@@ -1,0 +1,3 @@
+{"manifest_version": 3, "name": "Kanto browser window", "version": "1", "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA8vmaCNUtso/O49TNXyNf1992pVFgWqp4sqbpoRFcgTzb82M47ksg5hFnQn0oXuABZKzd7hRegW4MaDTu2WbFedIR0IdGs6PwmFSfd55v2piSfCobkTT4yVaaF8aKatqijv0eoauG8lT5XdcZVtGi5ouMugJgXPGQczhYIN1JGehOje7LAtNnFm0PKJukYu4Cne/d5bwxkh7weHTKEm3ROOJKlZUvpTCgN3lqssh9Ot3EvaxLTkmVq21pLNcAQbACoPeKmG8u0egGsbLUM2aVLKyqZWTNVcQEVWvSpsYh/IJlAVrjUn+uyLMFt8UHd78fEhqbaWajE3eOD2DU5L6PVwIDAQAB",
+ "permissions": ["tabs", "debugger"], "host_permissions": ["<all_urls>"],
+ "background": {"service_worker": "worker.js"}}

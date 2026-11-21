@@ -1,0 +1,9 @@
+/* The wide layout's title row: the sidebar toggle over the sidebar, then the tabs and +. */
+.desktop-title-row { grid-column: 1 / -1; display: flex; align-items: center; min-width: 0; height: 40px; background: var(--chrome); z-index: 20; }
+.desktop-title-brand { display: flex; align-items: center; flex: none; gap: 8px; width: var(--rail); height: 100%; padding: 0 8px 0 18px; transition: width 340ms cubic-bezier(.22, 1, .36, 1); }
+.desktop-title-row[data-collapsed=true] .desktop-title-brand { width: 88px; }
+.desktop-title-mark { display: inline-flex; flex: none; width: 18px; height: 18px; color: var(--secondary); }
+.desktop-title-mark svg { width: 18px; height: 18px; }
+.desktop-title-nav { display: flex; align-items: center; gap: 2px; margin-left: auto; }
+/* The first SSR paint has no measured width; a phone never shows this row. */
+@media (max-width: 768px) { .desktop-title-row { display: none; } }

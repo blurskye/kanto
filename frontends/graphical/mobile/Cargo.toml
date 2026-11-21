@@ -1,0 +1,17 @@
+[package]
+name = "kanto-mobile"
+version = "0.1.0"
+edition = "2021"
+build = "../../../scripts/native-build.rs"
+
+[dependencies]
+dioxus = { workspace = true, features = ["router", "fullstack"] }
+dioxus-desktop = { workspace = true, optional = true }
+kanto-ui = { workspace = true }
+kanto-client = { workspace = true }
+
+[features]
+default = ["remote-client"]
+remote-client = ["kanto-ui/remote-client", "kanto-ui/device-store", "kanto-client/iroh-client"]
+# Android rendering uses the system WebView; the Android release stays a remote client.
+webview = ["dioxus/desktop", "dep:dioxus-desktop", "remote-client"]

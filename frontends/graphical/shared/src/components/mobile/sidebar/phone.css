@@ -1,0 +1,135 @@
+/* The phone drawer: the desktop sidebar sized for a thumb, after the design
+   mock's phone-sidebar.css. The mock draws the phone at 90 %, so its plain px
+   appear here at 0.9x; its zoom-divided sizes (rows, the switcher, the search
+   bar, gutters) stay whole device px through --ui-scale. */
+.mobile-drawer {
+  --pb-row: calc(44px / var(--ui-scale, 1));
+  --pb-gutter: calc(16px / var(--ui-scale, 1));
+  --pb-text: 15.3px;
+  --pb-pad: 10.8px;
+  --pb-icon: 19.8px;
+  --icon-stroke: 1.65;
+  color: var(--kanto-text-primary);
+}
+.mobile-drawer .ellipsis { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mobile-drawer .lucide-icon { flex: none; width: var(--pb-icon); height: var(--pb-icon); }
+.mobile-drawer .mobile-drawer-body,
+.mobile-drawer .mobile-sidebar-retained-track { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.mobile-drawer .mobile-sidebar-retained-track[hidden] { display: none; }
+
+/* Search: a rounded field; the magnifier turns into Back while searching. */
+.mobile-drawer .mobile-search-header { flex: none; padding: 7.2px var(--pb-gutter); }
+.mobile-drawer .mobile-search-bar { display: flex; align-items: center; height: calc(48px / var(--ui-scale, 1)); padding: 1.8px; border-radius: calc(24px / var(--ui-scale, 1)); background: var(--kanto-panel); transition: background-color 200ms ease; }
+.mobile-drawer.search-mode .mobile-search-bar { background: var(--kanto-raised); }
+.mobile-drawer .mobile-search-bar:focus-within { outline: 1.8px solid var(--kanto-text-primary); outline-offset: 1.8px; }
+.kanto-app[data-focus-rings=off] .mobile-drawer .mobile-search-bar:focus-within { outline: none; }
+.mobile-drawer .phone-icon-button { position: relative; display: grid; place-items: center; flex: none; width: var(--pb-row); height: var(--pb-row); min-width: 0; min-height: 0; padding: 0; border-radius: 50%; color: var(--kanto-text-secondary); }
+.mobile-drawer .phone-icon-button:active { background: var(--kanto-selected); }
+.mobile-drawer .phone-search-symbol { display: grid; place-items: center; grid-area: 1 / 1; transition: opacity 250ms ease, transform 250ms ease; }
+.mobile-drawer .phone-search-symbol[data-symbol=back] { opacity: 0; transform: rotate(90deg) scale(.7); }
+.mobile-drawer.search-mode .phone-search-symbol[data-symbol=search] { opacity: 0; transform: rotate(-90deg) scale(.7); }
+.mobile-drawer.search-mode .phone-search-symbol[data-symbol=back] { opacity: 1; transform: none; }
+.mobile-drawer .mobile-search-text-btn { flex: 1; min-width: 0; height: 100%; min-height: 0; padding: 0 0 0 3.6px; color: var(--kanto-text-secondary); font-size: var(--pb-text); font-weight: 450; text-align: left; }
+.mobile-drawer .mobile-search-input { flex: 1; width: 0; min-width: 0; height: 100%; padding: 0 7.2px; border: 0; border-radius: 0; outline: none; background: transparent; box-shadow: none; color: var(--kanto-text-primary); font-size: var(--pb-text); }
+.mobile-drawer .mobile-search-input::placeholder { color: var(--kanto-text-muted); }
+.mobile-drawer .mobile-search-input::-webkit-search-cancel-button { display: none; }
+.mobile-drawer .mobile-search-header[data-list=true] .mobile-search-icon-btn { display: none; }
+.mobile-drawer .mobile-search-header[data-list=true] .mobile-search-input { padding-inline: 14.4px; }
+
+/* A page over the lists (all projects, one project): Back and its name. */
+.mobile-drawer .phone-browse-heading { display: flex; flex: none; align-items: center; gap: 7.2px; height: calc(56px / var(--ui-scale, 1)); padding: 0 calc(12px / var(--ui-scale, 1)); }
+.mobile-drawer .phone-browse-heading h2 { min-width: 0; margin: 0; font-size: calc(20px / var(--ui-scale, 1)); font-weight: 600; overflow-wrap: anywhere; }
+
+/* New chat, then Scheduled: the desktop's rows, each on its own row. */
+.mobile-drawer .mobile-sidebar-nav { display: flex; flex: none; flex-direction: column; gap: .9px; padding: 1.8px var(--pb-gutter) 9px; }
+.mobile-drawer .mobile-sidebar-nav[hidden] { display: none; }
+.mobile-drawer .nav-row { display: flex; align-items: center; justify-content: flex-start; gap: 10.8px; width: 100%; height: var(--pb-row); min-height: var(--pb-row); padding: 0 var(--pb-pad); border-radius: 7.2px; color: var(--kanto-text-secondary); font-size: var(--pb-text); font-weight: 450; text-align: left; }
+.mobile-drawer .nav-row > .lucide-icon { color: var(--kanto-text-muted); }
+.mobile-drawer .nav-row:active { background: var(--kanto-hover); color: var(--kanto-text-primary); }
+.mobile-drawer .nav-row.new-chat { color: var(--kanto-text-primary); }
+.mobile-drawer .nav-row.new-chat > .lucide-icon { color: var(--kanto-text-secondary); }
+
+/* Bots | Projects | Chats: a filled track with a raised tab that slides. */
+.mobile-drawer .sidebar-segments { position: relative; display: flex; flex: none; height: calc(46px / var(--ui-scale, 1)); margin: 3.6px var(--pb-gutter) 10.8px; padding: 2.7px; border-radius: 9px; background: var(--phone-segment-track); }
+.mobile-drawer .sidebar-tab-indicator { position: absolute; top: 2.7px; bottom: 2.7px; left: 2.7px; width: calc((100% - 5.4px) / 3); border-radius: 7.2px; background: var(--phone-segment-active); box-shadow: 0 .9px 1.8px rgb(0 0 0 / .2); transition: transform .34s cubic-bezier(.22, 1, .36, 1); pointer-events: none; }
+.mobile-drawer .sidebar-segments button { position: relative; flex: 1; height: 100%; min-width: 0; min-height: 0; padding: 0 5.4px; border-radius: 7.2px; color: var(--kanto-text-secondary); font-size: 14.4px; font-weight: 500; transition: color .22s ease; }
+/* The tab is 40px tall inside its track; its touch area reaches the track's 46. */
+.mobile-drawer .sidebar-segments button::after { content: ""; position: absolute; inset: -2.7px 0; }
+.mobile-drawer .sidebar-segments button.active { color: var(--kanto-text-primary); }
+
+/* Lists run to the drawer's gutter; their actions are quiet rows at the end. */
+.mobile-drawer .sidebar-pane-scroll { flex: 1; min-height: 0; padding: 0 var(--pb-gutter) 10.8px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+.mobile-drawer .sidebar-pane-action, .mobile-drawer .sidebar-pane-action > .lucide-icon { color: var(--kanto-text-muted); }
+.mobile-drawer :is(.sidebar-bot-row, .sidebar-empty) + .sidebar-pane-action { margin-top: 3.6px; }
+.mobile-drawer :is(.sidebar-empty, .sidebar-empty-note) { margin: 0; padding: 9px var(--pb-pad); color: var(--kanto-text-muted); font-size: var(--pb-text); }
+
+/* Projects: a bold name beside one neutral folder; its chats step in under the name. */
+.mobile-drawer .project-branch { margin-bottom: 5.4px; }
+.mobile-drawer .project-branch-heading { display: flex; align-items: center; gap: 10.8px; width: 100%; height: var(--pb-row); min-height: var(--pb-row); padding: 0 var(--pb-pad); border-radius: 7.2px; color: var(--kanto-text-primary); font-size: var(--pb-text); font-weight: 500; text-align: left; }
+.mobile-drawer .project-branch-heading > .lucide-icon { color: var(--kanto-text-muted); }
+.mobile-drawer .project-branch-heading:active { background: var(--kanto-hover); }
+.mobile-drawer .project-branch .sidebar-chat-list { margin: .9px 0 3.6px; padding: 0; }
+.mobile-drawer .project-branch .chat-row { padding-left: 34.2px; }
+
+/* Chat rows: the title, and a spinner while it runs; hold one for its sheet. */
+.mobile-drawer .sidebar-reorder-list { display: flex; flex-direction: column; gap: .9px; }
+.mobile-drawer .chat-row { display: flex; align-items: center; height: var(--pb-row); min-height: var(--pb-row); margin: 0; padding: 0 var(--pb-pad); border-radius: 7.2px; color: var(--kanto-text-secondary); font-size: var(--pb-text); line-height: 19.8px; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: pan-y; transition: background-color 140ms ease-out; }
+.mobile-drawer .chat-row:not(.selected):active { background: var(--kanto-hover); }
+.mobile-drawer .chat-row.selected { background: var(--kanto-selected); color: var(--kanto-text-primary); }
+.mobile-drawer .chat-link { display: flex; flex: 1; align-items: center; gap: 7.2px; height: 100%; min-width: 0; min-height: 0; padding: 0; font-weight: 450; text-align: left; white-space: nowrap; }
+.mobile-drawer .chat-link .ellipsis { flex: 1; min-width: 0; }
+
+/* Bot and group rows: a face, name and time, then the last words. */
+.mobile-drawer .phone-bot-row { display: flex; align-items: center; width: 100%; min-height: calc(64px / var(--ui-scale, 1)); margin-bottom: 1.8px; padding: 0; border-radius: 9px; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.mobile-drawer .phone-bot-row.selected { background: var(--kanto-selected); }
+.mobile-drawer .phone-bot-row:not(.selected):active { background: var(--kanto-hover); }
+.mobile-drawer .phone-bot-row .sidebar-bot-open { display: flex; flex: 1; align-self: stretch; align-items: center; gap: 10.8px; min-width: 0; padding: 0 var(--pb-pad) 0 7.2px; text-align: left; }
+.mobile-drawer .phone-bot-text { display: flex; flex: 1; flex-direction: column; gap: 2.7px; min-width: 0; }
+.mobile-drawer .phone-bot-line { display: flex; align-items: baseline; gap: 7.2px; min-width: 0; }
+.mobile-drawer .phone-bot-name { flex: 0 1 auto; min-width: 0; color: var(--kanto-text-primary); font-size: var(--pb-text); font-weight: 550; line-height: 19.8px; }
+.mobile-drawer .phone-bot-time { flex: none; margin-left: auto; color: var(--kanto-text-muted); font-size: 11.7px; font-variant-numeric: tabular-nums; }
+.mobile-drawer .phone-bot-detail { color: var(--kanto-text-secondary); font-size: 13.5px; line-height: 18px; }
+
+/* One footer row: the machine, then Dashboard (with its count) and Settings. */
+.mobile-drawer .phone-drawer-actions { display: flex; flex: none; align-items: center; gap: 1.8px; padding: 7.2px var(--pb-gutter) calc(7.2px + env(safe-area-inset-bottom, 0px)); }
+.mobile-drawer .phone-machine { display: flex; flex: 1; align-items: center; gap: 10.8px; min-width: 0; height: var(--pb-row); min-height: 0; padding: 0 var(--pb-pad); border-radius: 7.2px; color: var(--kanto-text-secondary); font-size: var(--pb-text); text-align: left; }
+.mobile-drawer .phone-machine > .lucide-icon { color: var(--kanto-text-muted); }
+.mobile-drawer .phone-machine > .lucide-icon:last-child { width: 16.2px; height: 16.2px; }
+.mobile-drawer .phone-machine > .ellipsis { flex: 1; min-width: 0; }
+.mobile-drawer .phone-machine > small { flex: none; color: var(--kanto-text-muted); font-size: 11.7px; }
+.mobile-drawer .phone-machine:active { background: var(--kanto-hover); color: var(--kanto-text-primary); }
+.mobile-drawer .phone-tool { position: relative; display: grid; place-items: center; flex: none; width: var(--pb-row); height: var(--pb-row); min-width: 0; min-height: 0; padding: 0; border-radius: 7.2px; color: var(--kanto-text-muted); }
+.mobile-drawer .phone-tool:active { background: var(--kanto-hover); color: var(--kanto-text-primary); }
+.mobile-drawer .needs-count { position: absolute; top: 2.7px; right: .9px; min-width: 17.1px; height: 17.1px; padding: 0 4.5px; border-radius: 9px; background: color-mix(in srgb, var(--kanto-text-primary) 16%, var(--kanto-sidebar)); box-shadow: 0 0 0 1.8px var(--kanto-sidebar); color: var(--kanto-text-primary); font: 600 10.35px/17.1px var(--ui-font); font-variant-numeric: tabular-nums; text-align: center; pointer-events: none; }
+
+/* Search results and list pages over the lists. */
+.mobile-drawer .phone-results { display: flex; flex-direction: column; min-height: 100%; }
+.mobile-drawer .phone-results-actions { display: flex; justify-content: flex-end; padding: 0 7.2px; }
+.mobile-drawer .phone-text-button { min-height: var(--pb-row); padding: 6.3px 8.1px; border-radius: 5.4px; color: var(--kanto-text-secondary); font-size: 10.8px; }
+.mobile-drawer .phone-text-button:active { background: var(--kanto-hover); color: var(--kanto-text-primary); }
+.mobile-drawer .phone-section { padding: 12.6px 3.6px 7.2px; color: var(--kanto-text-muted); font-size: 10.8px; font-weight: 740; letter-spacing: .02em; }
+.mobile-drawer .phone-status { display: flex; align-items: center; justify-content: center; min-height: 86.4px; margin: 0; padding: 36px 18px; color: var(--kanto-text-muted); font-size: 13.5px; text-align: center; }
+.mobile-drawer .phone-project { display: flex; align-items: center; gap: 9px; width: 100%; min-height: max(44px, calc(44px / var(--ui-scale, 1))); padding: 0 10.8px; border-radius: 12.6px; color: var(--kanto-text-secondary); font-size: 12.6px; font-weight: 560; text-align: left; }
+.mobile-drawer .phone-project:active { background: var(--kanto-hover); }
+.mobile-drawer .phone-project > .lucide-icon { width: 16.2px; height: 16.2px; color: var(--kanto-text-muted); }
+.mobile-drawer .phone-project > .ellipsis { flex: 1; min-width: 0; }
+.mobile-drawer .phone-more { width: 100%; min-height: max(44px, calc(44px / var(--ui-scale, 1))); border-radius: 10.8px; color: var(--kanto-text-muted); font-size: 10.8px; font-weight: 600; text-align: center; }
+.mobile-drawer .phone-more:active { background: var(--kanto-hover); }
+.mobile-drawer .phone-project-page { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+
+/* Bot options in the shared bottom sheet (components/mobile/sheet.css). */
+.chat-actions-overlay[data-sheet=true] .chat-actions-option { gap: 12.6px; min-height: calc(56px / var(--ui-scale, 1)); padding: 9px 12.6px; border-radius: 10.8px; font-size: 12.6px; }
+.chat-actions-overlay[data-sheet=true] .chat-actions-option svg { width: 19.8px; height: 19.8px; }
+.chat-actions-overlay[data-sheet=true] .chat-actions-option:active:enabled { background: var(--kanto-selected); }
+.chat-actions-overlay[data-sheet=true] h2 { margin: 7.2px 12.6px; font-size: 14.4px; font-weight: 600; overflow-wrap: anywhere; }
+.chat-actions-overlay[data-sheet=true] .sheet-danger { color: var(--kanto-danger); }
+
+.mobile-drawer .phone-bot-actions { gap: 4px; }
+.mobile-drawer :is(.phone-bot-action,.phone-bot-chat) { border: 0; background: transparent; color: var(--kanto-text-secondary); cursor: pointer; min-height: 44px; border-radius: 8px; }
+.mobile-drawer :is(.phone-bot-action,.phone-bot-chat):is(:hover,:active,:focus-visible) { background: var(--kanto-hover); color: var(--kanto-text-primary); }
+.mobile-drawer .phone-bot-action { padding: 0 12px; border:1px solid var(--kanto-border); font-size:14px; }
+.mobile-drawer .phone-bot-chat[aria-current=page] { background:var(--kanto-selected); color:var(--kanto-text-primary); }
+.mobile-drawer .phone-bot-chat { display: grid; gap: 3px; align-content: center; min-width: 0; padding: 8px 12px; text-align: left; }
+.mobile-drawer .phone-bot-chat-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mobile-drawer .phone-bot-chat-detail { min-width: 0; font-size: 12px; }
+.pd .pd-need-marked { background: var(--kanto-selected); }

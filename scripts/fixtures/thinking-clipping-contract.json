@@ -1,0 +1,30 @@
+{
+  "name": "thinking-clipping-contract",
+  "owner": "arch-finalize-e2e (disposable fixture contract)",
+  "product_behavior": {
+    "streaming": "live deltas stream in full through LiveRun/reveal; no clipping while streaming",
+    "settled": "authoritative bounded page: 4096-char preview plus Earlier/Later pager over content_chars total",
+    "copy": "Copy reasoning copies the displayed page only; the pager note states this",
+    "reload": "history reload renders the same preview+pager; full persisted text remains reachable via content_page",
+    "collapse_reopen": "collapse/reopen preserves the loaded range"
+  },
+  "gui_paging_fixture": {
+    "markers": {"first": "THINK-FIRST", "middle": "THINK-MIDDLE", "final": "THINK-FINAL"},
+    "body_chars": 20039,
+    "preview_chars": 4096,
+    "expected_ranges": ["Characters 1-4096 of 20039", "Characters 4097-8192 of 20039"],
+    "controls": ["Earlier text", "Later text", "Copy reasoning"],
+    "owner_commit": "383067f (arch-finalize-thinking-ui-fix)",
+    "note": "static fixture cannot serve /api/conversations/content; real Earlier/Later must run against the disposable daemon full app"
+  },
+  "runtime_exactness_fixture": {
+    "generator": "scripts/tests/thinking_fixture.py",
+    "markers": {"first": "⟦thinking:first:α⟧", "middle": "⟦thinking:middle:β⟧", "last": "⟦thinking:last:γ⟧"},
+    "answer": "Fixture thinking answer",
+    "chars": 5014,
+    "deltas": 218,
+    "proof": "scripts/check-cli-daemon.py --checks thinking: streamed deltas, SQLite transcript message, and authenticated /api/app/chat/load after daemon restart must each equal the contract text byte-exactly",
+    "reasoning_effort": "provider advertises reasoning_options low/high; the fixture asserts the adapter sends reasoning_effort=low"
+  },
+  "evidence_rule": "stored data exactness is not visible UI geometry; record both separately"
+}

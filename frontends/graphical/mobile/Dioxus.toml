@@ -1,0 +1,40 @@
+# Kanto Bot mobile shell configuration.
+#
+# The hosted instance is kanto.bot; platform identifiers derive from that domain
+# (reverse-DNS `bot.kanto.app`). No functional dependence on the hostname: the
+# server address always comes from the pairing ticket or saved machine profile.
+[application]
+name = "Kanto Bot"
+# Official dx Tailwind: dx downloads the standalone CLI and rebuilds the shared
+# sheet from the UI sources, so no npm step is part of the mobile build.
+tailwind_input = "../shared/input.css"
+tailwind_output = "../shared/assets/tailwind.css"
+# The generated project labels the launcher from the Cargo package name, so a
+# source manifest pins the product label.
+android_manifest = "android/AndroidManifest.xml"
+# The default activity does nothing about chrome colors; ours pins the window,
+# both system bars and the WebView to the app canvas and resizes for the
+# keyboard instead of panning (frontends/graphical/mobile/android/MainActivity.kt).
+android_main_activity = "android/MainActivity.kt"
+
+[bundle]
+identifier = "bot.kanto.app"
+
+# Launcher icon: the Kanto mark on the app canvas.
+[android]
+icon = ["assets/icon.png"]
+
+# Local releases retain the installed app's signing identity, not debuggability.
+# dx 0.7.10 accepts [android.signing] but its Gradle builder still selects
+# assembleRelease/signingConfigs from [bundle.android]. Its template resolves
+# this path from the workspace root. Publishing needs a real release key.
+[bundle.android]
+jks_file = "../../../.android/debug.keystore"
+jks_password = "android"
+key_alias = "androiddebugkey"
+key_password = "android"
+
+# Android is a native build, so wasm-opt does not apply; keep the section for
+# parity with the web manifest in case this package is ever built for web.
+[web.wasm_opt]
+level = "z"

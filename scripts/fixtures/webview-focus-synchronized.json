@@ -1,0 +1,325 @@
+[
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "kanto-focus-root",
+      "actions": 0
+    }
+  },
+  {
+    "kind": "capture"
+  },
+  {
+    "kind": "key",
+    "text": "Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "editor"
+    }
+  },
+  {
+    "kind": "type",
+    "text": "d"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "draft_length": 1
+    }
+  },
+  {
+    "kind": "type",
+    "text": "r"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "draft_length": 2
+    }
+  },
+  {
+    "kind": "type",
+    "text": "a"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "draft_length": 3
+    }
+  },
+  {
+    "kind": "type",
+    "text": "f"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "draft_length": 4
+    }
+  },
+  {
+    "kind": "type",
+    "text": "t"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "draft_length": 5
+    }
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "draft_length": 5
+    }
+  },
+  {
+    "kind": "key",
+    "text": "ctrl+k"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "actions": 0,
+      "palette": false,
+      "draft_length": 5
+    }
+  },
+  {
+    "kind": "key",
+    "text": "Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "password"
+    }
+  },
+  {
+    "kind": "key",
+    "text": "ctrl+k"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "actions": 0,
+      "palette": false
+    }
+  },
+  {
+    "kind": "key",
+    "text": "Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "select"
+    }
+  },
+  {
+    "kind": "key",
+    "text": "ctrl+k"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "actions": 0,
+      "palette": false
+    }
+  },
+  {
+    "kind": "key",
+    "text": "Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "commands-trigger"
+    }
+  },
+  {
+    "kind": "key",
+    "text": "ctrl+k"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "actions": 1,
+      "palette": true,
+      "focus": "Search commands"
+    }
+  },
+  {
+    "kind": "capture"
+  },
+  {
+    "kind": "key",
+    "text": "shift+Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "Close Commands"
+    }
+  },
+  {
+    "kind": "key",
+    "text": "Escape"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "commands-trigger",
+      "palette": false,
+      "draft_length": 5
+    }
+  },
+  {
+    "kind": "key",
+    "text": "ctrl+shift+l"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "editor",
+      "actions": 2,
+      "draft_length": 5
+    }
+  },
+  {
+    "kind": "key",
+    "text": "Tab Tab Tab Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "dialog-trigger"
+    }
+  },
+  {
+    "kind": "key",
+    "text": "space"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "modal": true,
+      "focus": "dialog-first"
+    }
+  },
+  {
+    "kind": "click",
+    "x": 300,
+    "y": 320
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "modal": true,
+      "palette": false,
+      "focus": "dialog-first"
+    }
+  },
+  {
+    "kind": "key",
+    "text": "Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "nested-trigger"
+    }
+  },
+  {
+    "kind": "key",
+    "text": "space"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "nested": true
+    }
+  },
+  {
+    "kind": "key",
+    "text": "Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "inner"
+    }
+  },
+  {
+    "kind": "key",
+    "text": "Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "inner"
+    }
+  },
+  {
+    "kind": "capture"
+  },
+  {
+    "kind": "key",
+    "text": "Escape"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "nested": false,
+      "modal": true,
+      "focus": "nested-trigger"
+    }
+  },
+  {
+    "kind": "key",
+    "text": "Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "dialog-last"
+    }
+  },
+  {
+    "kind": "key",
+    "text": "Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "dialog-first"
+    }
+  },
+  {
+    "kind": "key",
+    "text": "shift+Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "dialog-last"
+    }
+  },
+  {
+    "kind": "capture"
+  },
+  {
+    "kind": "key",
+    "text": "Escape"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "dialog-trigger",
+      "modal": false,
+      "draft_length": 5
+    }
+  }
+]

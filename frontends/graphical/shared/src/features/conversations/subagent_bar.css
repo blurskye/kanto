@@ -1,0 +1,22 @@
+.agent-switch-desktop { position:relative; z-index:2; display:flex; align-items:center; gap:8px; min-width:0; align-self:stretch; margin:0 12px 6px; color:var(--secondary); font-size:12px; line-height:18px; }
+.agent-switch-desktop button { border:0; background:transparent; color:inherit; cursor:pointer; }
+.agent-switch-desktop .agent-switch-toggle { display:flex; align-items:center; gap:8px; min-width:0; height:var(--row,28px); padding:0 8px 0 5px; border-radius:6px; }
+.agent-switch-desktop .agent-switch-toggle > svg { flex:none; width:14px; height:14px; }
+.agent-switch-desktop .agent-switch-faces { display:inline-flex; flex:none; align-items:center; gap:3px; }
+.agent-switch-desktop .agent-switch-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.agent-switch-desktop .agent-switch-back { display:flex; align-items:center; gap:5px; flex:none; height:28px; padding:0 9px; border-radius:14px; color:var(--text); }
+.agent-switch-desktop :is(.agent-switch-toggle,.agent-switch-back):is(:hover,:active) { background:var(--hover); color:var(--text); }
+.agent-switch-desktop .agent-switch-spacer { flex:1; }
+.agent-switch-desktop .agent-switch-keys { flex:none; color:var(--muted); font-size:11px; }
+.agent-switch-desktop .agent-switch-keys.armed { color:var(--text); }
+.agent-switch-desktop kbd { padding:1px 5px; border-radius:5px; background:var(--selected); font:inherit; font-size:11px; }
+.agent-switch-desktop .agent-switch-dismiss { position:fixed; inset:0; z-index:1; }
+.agent-switch-desktop :is(.agent-switch-toggle,.agent-switch-back) { position:relative; z-index:2; }
+.agent-switch-desktop .agent-switch-list { position:absolute; z-index:3; bottom:calc(100% + 6px); left:0; display:flex; flex-direction:column; gap:2px; width:min(340px,100%); max-height:320px; padding:5px; overflow-y:auto; border:1px solid var(--line); border-radius:12px; background:var(--raised); box-shadow:var(--shadow); }
+.agent-switch-desktop .agent-switch-list button { display:flex; align-items:center; gap:10px; width:100%; min-height:40px; padding:5px 8px; border-radius:8px; text-align:left; }
+.agent-switch-desktop .agent-switch-list button:is(:hover,:active,:focus-visible,.here) { background:var(--selected); }
+.agent-switch-desktop .agent-switch-face { display:grid; place-items:center; flex:none; width:20px; height:20px; }
+.agent-switch-desktop .agent-switch-copy { display:flex; flex:1; flex-direction:column; min-width:0; }
+.agent-switch-desktop .agent-switch-copy b { color:var(--text); font-weight:500; }
+.agent-switch-desktop .agent-switch-copy small { overflow:hidden; color:var(--muted); font-size:11px; text-overflow:ellipsis; white-space:nowrap; }
+.agent-switch-desktop .agent-switch-done { flex:none; color:var(--muted); font-size:11px; }

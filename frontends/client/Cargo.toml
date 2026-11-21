@@ -1,0 +1,52 @@
+[package]
+name = "kanto-client"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+kanto-contracts = { workspace = true }
+kanto-frontend-shared = { workspace = true }
+kanto-platform = { workspace = true, optional = true }
+base64 = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Pure captured-source digest validation; no parser or backend implementation.
+sha2 = { workspace = true }
+url = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+kanto-iroh-transport = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+futures-timer = { workspace = true, optional = true }
+futures-channel = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Location", "Request", "RequestInit", "RequestMode", "RequestCredentials", "RequestRedirect", "RequestCache", "Headers", "Response", "ReadableStream", "ReadableStreamDefaultReader", "AbortController", "AbortSignal"] }
+
+[dev-dependencies]
+rand = { workspace = true }
+axum = { workspace = true }
+futures-util = { workspace = true }
+# Framing fixtures must match the pinned Dioxus fullstack wire; native local
+# attach tests drive a real axum router over the private Unix socket.
+dioxus = { workspace = true, features = ["fullstack", "server"] }
+tokio = { workspace = true }
+
+[features]
+default = []
+# Explicit native HTTP connection. No backend execution or canonical storage.
+native-client = ["dep:reqwest", "dep:url", "dep:tokio"]
+# Private installation files and client directory resolution (Unix).
+native-files = ["dep:kanto-platform", "kanto-platform/installation"]
+# Local Linux daemon discovery/attach/start plus protected native credentials.
+local-client = ["native-client", "native-files", "dep:tokio"]
+# Rust browser Fetch/streaming over same-origin cookies; no canonical runtime.
+browser-client = ["dep:futures-util", "dep:futures-timer", "dep:url"]
+# Type-erased in-process dispatch owned by the daemon server-rendering composition.
+in-process-client = ["dep:futures-channel"]
+# Paired-machine Iroh transport and native pairing/profile custody.
+iroh-client = ["dep:kanto-iroh-transport", "dep:kanto-platform", "kanto-platform/saved-avatar", "kanto-platform/installation", "dep:tokio", "dep:rand", "dep:futures-util"]

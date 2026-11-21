@@ -1,0 +1,7 @@
+# Desktop shell configuration.
+[application]
+name = "Kanto Bot"
+# Official dx Tailwind: dx downloads the standalone CLI and rebuilds the shared
+# sheet from the UI sources, so no npm step is part of the build.
+tailwind_input = "../shared/input.css"
+tailwind_output = "../shared/assets/tailwind.css"

@@ -1,0 +1,15 @@
+.desktop-leader-dismiss { position:fixed; inset:0; z-index:6090; border:0; background:transparent; }
+.desktop-leader-menu { position:fixed; z-index:6100; inset:auto 14px 14px; display:flex; flex-wrap:wrap; justify-content:center; gap:7px 29px; width:fit-content; max-width:calc(100% - 32px); margin-inline:auto; padding:11px 18px; border:1px solid var(--kanto-border); border-radius:12px; background:var(--kanto-raised); box-shadow:0 16px 40px rgb(0 0 0 / .18); }
+.desktop-leader-menu section { display:flex; flex-direction:column; gap:3px; }
+.desktop-leader-menu h2 { margin:0 0 4px; color:var(--kanto-text-muted); font-size:9.9px; line-height:14px; font-weight:400; }
+.desktop-leader-row { display:flex; align-items:center; gap:8px; padding:0; border:0; background:transparent; color:var(--kanto-text-secondary); font:inherit; font-size:10.8px; white-space:nowrap; text-align:left; cursor:pointer; }
+.desktop-leader-row kbd { display:grid; place-items:center; min-width:18px; height:18px; padding:0 4px; border:1px solid var(--kanto-border); border-radius:5px; color:var(--kanto-text-primary); font:inherit; font-size:10px; }
+.desktop-leader-row:hover { color:var(--kanto-text-primary); }
+.desktop-leader-row:focus-visible { outline:1px solid var(--kanto-accent); outline-offset:2px; }
+
+.phone-leader-menu { position:fixed; z-index:6100; inset:auto 0 calc(64px + env(safe-area-inset-bottom, 0px)); max-height:min(70dvh, calc(100dvh - 112px)); overflow-y:auto; padding:8px 16px calc(12px + env(safe-area-inset-bottom, 0px)); border:1px solid var(--kanto-border); border-radius:18px 18px 0 0; background:var(--kanto-raised); }
+.phone-leader-menu::before { content:""; display:block; width:32px; height:4px; margin:0 auto 8px; background:var(--kanto-text-muted); border-radius:2px; }
+.phone-leader-menu h2 { padding:4px 8px; color:var(--kanto-text-muted); font-size:13px; }
+.phone-leader-menu .desktop-leader-row { min-height:48px; width:100%; padding:0 8px; border-radius:8px; color:var(--kanto-text-primary); font-size:14px; }
+.phone-leader-menu .desktop-leader-row kbd { width:24px; height:24px; font-size:12px; }
+.phone-leader-menu .desktop-leader-row:is(:focus-visible,:active) { background:var(--kanto-hover); }

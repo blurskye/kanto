@@ -1,0 +1,244 @@
+/* Wide dashboard: Needs you, today, then what got done with what still runs
+   beside it. Sizes, spacing and colours from the crisp mock's dashboard.css;
+   the kind hues are tokens in desktop-dark.css and desktop-light.css. */
+.dash { display: flex; flex-direction: column; height: 100%; min-height: 0; container-type: inline-size; color: var(--text); font-size: var(--text-base, 13px); }
+.dash [data-kind=chat] { --kind: var(--kind-chat); } .dash [data-kind=subagent] { --kind: var(--kind-subagent); } .dash [data-kind=bot] { --kind: var(--kind-bot); } .dash [data-kind=workflow] { --kind: var(--kind-workflow); }
+.dash button { font: inherit; cursor: pointer; }
+.dash button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* Buttons, as the mock's controls. */
+.dash-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: var(--row); height: var(--row); padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: transparent; color: var(--text); font-size: var(--text-small) !important; font-weight: 500 !important; white-space: nowrap; }
+.dash-button:hover:enabled { background: var(--hover); }
+.dash-reset { transition: background .12s ease, color .12s ease; }
+.kanto-main-track[data-reduced=true] .dash-reset { transition: none; }
+.dash-button:disabled { opacity: .5; cursor: default; }
+.dash-icon { display: inline-grid; place-items: center; flex: none; width: var(--row); height: var(--row); padding: 0; border: 0; border-radius: var(--radius); background: transparent; color: var(--secondary); }
+.dash-icon:hover { background: var(--hover); color: var(--text); }
+.dash svg.dash-glyph { flex: none; }
+
+/* One title row. */
+.dash-bar { display: flex; align-items: center; gap: 10px; height: 48px; flex: none; padding: 0 16px 0 12px; border-bottom: 1px solid var(--line); }
+.dash-bar h1 { margin: 0; font-size: 13px; font-weight: 600; line-height: 1; letter-spacing: -.005em; }
+.dash-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+.dash-scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.dash-page { display: grid; gap: 36px; max-width: 1240px; margin: 0 auto; padding: 24px 32px 48px; }
+.dash-notice { margin: 0 0 -24px; color: var(--secondary); font-size: 12px; }
+
+.dash-label { display: flex; align-items: baseline; gap: 10px; margin: 0 0 10px; color: var(--text); font-size: 14px; font-weight: 600; letter-spacing: -.01em; }
+.dash-label span { color: var(--muted); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.dash-meta { color: var(--muted); font-size: 12px; }
+.dash-none { margin: 0; color: var(--muted); font-size: 12px; }
+.dash-link { min-width: 0; padding: 0; border: 0; overflow: hidden; background: none; color: var(--text); font-weight: 500 !important; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.dash-link:hover { text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+.dash-name { color: var(--text); font-weight: 500; white-space: nowrap; }
+.dash-card { border: 1px solid var(--line); border-radius: var(--radius-panel, 10px); background: var(--content); overflow: visible; }
+.dash-kind { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--kind, var(--muted)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--kind, var(--muted)) 25%, transparent); }
+
+/* Who a row is about: a bot's face, an icon, or nothing for an agent run. */
+.dash-actor { display: grid; place-items: center; flex: none; width: 28px; height: 28px; }
+.dash-actor-icon { display: grid; place-items: center; width: 100%; height: 100%; border: 1px solid var(--line); border-radius: 8px; color: var(--secondary); }
+.dash-actor-icon > svg { width: 15px; height: 15px; }
+.dash-actor-icon.error { border-color: color-mix(in srgb, var(--red) 30%, transparent); color: var(--red); }
+.dash-actor-icon .settings-provider-mark { width: 100%; height: 100%; }
+
+/* Needs you. */
+.dash-needs { display: flex; flex-direction: column; min-width: 0; }
+.dash-group { overflow: hidden; }
+.dash-band { margin: 0; padding: 10px 14px 4px; color: var(--muted); font: 500 10px/16px var(--mono-font); letter-spacing: .08em; text-transform: uppercase; }
+.dash-group + .dash-group { border-top: 1px solid var(--line); }
+.need { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; grid-template-rows: auto auto; column-gap: 12px; row-gap: 3px; align-items: center; padding: 10px 14px; transition: background .15s; }
+.need + .need { border-top: 1px solid var(--line); }
+.need:hover { background: var(--hover); }
+.need > .dash-actor { grid-row: 1 / span 2; align-self: start; margin-top: 1px; }
+.need-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; line-height: 20px; }
+.need-line .dash-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.need-age { grid-column: 3; justify-self: end; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; line-height: 20px; }
+.need-detail { grid-column: 2; display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--secondary); line-height: 20px; }
+.need-detail > span, .need-detail > code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.need-detail > code { padding: 0; border: 0; background: none; font: 12px var(--mono-font); color: var(--text); }
+.need-detail > svg { flex: none; width: 12px; height: 12px; color: var(--red); }
+/* A bot copy's diff: the counts, then a hairline split by added vs removed. */
+.need-diff { display: inline-flex; align-items: center; gap: 5px; flex: none; font: 500 12px var(--mono-font); font-variant-numeric: tabular-nums; }
+.need-diff b { color: var(--green); font-weight: 500; } .need-diff s { color: var(--red); text-decoration: none; }
+.need-diff i { width: 44px; height: 4px; margin-left: 2px; border-radius: 2px; background: linear-gradient(90deg, var(--green) calc(var(--add) * 100%), var(--red) 0); opacity: .85; }
+.need-actions { grid-column: 3; grid-row: 2; display: flex; justify-content: flex-end; gap: 6px; }
+.need-actions .dash-button { height: 26px; min-height: 26px; padding: 0 10px; }
+.dash-chip { min-width: 44px; justify-content: center; }
+.need:not(:has(.need-age)) .need-actions { grid-row: 1 / span 2; }
+/* What the machine said when an action on the row was refused. */
+.need-note { grid-column: 2 / span 2; margin: 2px 0 0; color: var(--red); font-size: 12px; line-height: 18px; }
+
+.dash-empty { display: grid; place-content: center; gap: 4px; min-height: 120px; padding: 24px; border: 1px dashed var(--line-strong, var(--line)); border-radius: var(--radius-panel, 10px); text-align: center; }
+.dash-empty p { margin: 0; line-height: 1.5; }
+.dash-empty p:first-child { color: var(--secondary); font-size: 14px; }
+.dash-empty p + p { color: var(--muted); font-size: 12px; }
+
+/* The list past its first rows folds behind one button; nothing urgent is ever folded (bands sort first). */
+.dash-more { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; padding: 9px 14px; border: 0; border-top: 1px solid var(--line); border-radius: 0 0 var(--radius-panel, 10px) var(--radius-panel, 10px); background: none; color: var(--secondary); font-size: 12px !important; }
+.dash-more:hover { background: var(--hover); color: var(--text); }
+.dash-more svg { width: 14px; height: 14px; transition: transform .16s; } .dash-more[aria-expanded=true] svg { transform: rotate(180deg); }
+
+/* The day row: step days, the day's counts, Now when away from the clock, zoom. */
+.dash-dayrow { align-items: center; }
+.dash-days { display: inline-flex; align-items: center; gap: 2px; margin-left: -6px; }
+.dash-days h2 { min-width: 64px; margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -.01em; text-align: center; }
+.dash-days .dash-icon, .dash-zoom .dash-icon { width: 24px; height: 24px; border-radius: 6px; color: var(--muted); }
+.dash-days .dash-icon:first-child svg { transform: rotate(180deg); }
+.dash-days .dash-icon:hover:enabled, .dash-zoom .dash-icon:hover { color: var(--text); }
+.dash-days .dash-icon:disabled { opacity: .3; cursor: default; }
+.dash-days .dash-icon:disabled:hover { background: transparent; }
+.dash-dayrow-end { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+.dash-zoom { display: inline-flex; gap: 2px; }
+.dash-now { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px 0 8px; border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); border-radius: 12px; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); font-size: 11.5px !important; font-weight: 600 !important; white-space: nowrap; }
+.dash-now i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: dash-now 1.8s ease-out infinite; }
+@keyframes dash-now { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 50%, transparent); } 70% { box-shadow: 0 0 0 4px transparent; } }
+.dash-now:hover { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+
+/* The day as a timeline card. */
+.dash-timeline { padding: 12px 16px 10px; background: linear-gradient(180deg, color-mix(in srgb, var(--content) 92%, var(--text)) 0, var(--content) 56px); }
+.tl { --label: 132px; --gap: 14px; position: relative; font-size: 12px; }
+.tl-axis, .tl-lane { display: grid; grid-template-columns: var(--label) minmax(0, 1fr); gap: var(--gap); }
+.tl-axis > div { position: relative; height: 22px; }
+.tl-axis small { position: absolute; top: 2px; transform: translateX(-50%); color: var(--muted); font: 500 10.5px var(--mono-font); font-variant-numeric: tabular-nums; letter-spacing: .02em; white-space: nowrap; }
+.tl-axis small.edge { transform: none; }
+.tl-now-tag { position: absolute; top: -1px; left: calc(var(--now) * 100%); display: inline-flex; align-items: center; gap: 5px; height: 18px; padding: 0 7px 0 6px; border-radius: 9px; background: var(--text); color: var(--bg); font: 600 10.5px var(--mono-font); font-variant-numeric: tabular-nums; transform: translateX(-50%); white-space: nowrap; z-index: 3; }
+.tl-now-tag i { position: relative; width: 6px; height: 6px; border-radius: 50%; background: var(--bg); }
+.tl-now-tag i::after { content: ''; position: absolute; inset: -4px; border-radius: 50%; border: 1.5px solid var(--bg); opacity: 0; animation: tl-pulse 2s ease-out infinite; }
+@keyframes tl-pulse { 0% { transform: scale(.4); opacity: .9; } 100% { transform: scale(1.3); opacity: 0; } }
+.tl-body { position: relative; border-radius: 6px; cursor: grab; outline-offset: 4px; }
+.tl-body.dragging { cursor: grabbing; user-select: none; }
+.tl-body:focus { outline: 0; } .tl-body:focus-visible { outline: 2px solid var(--accent); }
+.tl-clip { position: absolute; inset: 0; overflow: hidden; }
+.tl-lane { padding: 6px 0; border-top: 1px solid var(--line); }
+.tl-lane-label { display: grid; align-content: start; gap: 1px; padding-top: 6px; min-width: 0; }
+.tl-lane-label strong { overflow: hidden; font-size: 12.5px; font-weight: 600; letter-spacing: -.005em; text-overflow: ellipsis; white-space: nowrap; }
+.tl-lane-label small { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.tl-track { position: relative; min-width: 0; touch-action: pan-y; }
+.tl-grid { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); }
+.tl-grid.day { background: var(--line-strong, var(--line)); width: 2px; margin-left: -1px; }
+.tl-axis small.day { color: var(--secondary); font-weight: 600; }
+/* One now line and one shaded future across every lane, placed in track coordinates. */
+.tl-now, .tl-future { position: absolute; top: 0; bottom: 0; left: calc(var(--label) + var(--gap) + (100% - var(--label) - var(--gap)) * var(--now)); pointer-events: none; }
+.tl-now { width: 1px; background: var(--text); opacity: .85; z-index: 2; }
+.tl-now::before { content: ''; position: absolute; top: -2px; bottom: -2px; left: -2px; width: 5px; border-radius: 3px; background: var(--text); opacity: .18; filter: blur(2px); }
+.tl-now::after { content: ''; position: absolute; top: 0; bottom: 0; right: 1px; width: 56px; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--text) 5%, transparent)); }
+.tl-future { right: 0; background: repeating-linear-gradient(-55deg, transparent 0 7px, var(--line) 7px 8px); opacity: var(--tl-future-opacity, .7); z-index: 0; }
+.tl-future.all { left: calc(var(--label) + var(--gap)); }
+
+/* Bars: the kind's colour with a lit top edge; live ones glow and keep growing. A short bar's title sits after it. */
+.tl-bar { position: absolute; display: flex; align-items: center; gap: 7px; padding: 0; border: 0; border-radius: 7px; background: none; color: var(--text); font-size: 11.5px !important; font-weight: 500 !important; white-space: nowrap; text-align: left; z-index: 1; }
+.tl-fill { position: relative; display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 8px 0 7px; border-radius: 7px; overflow: hidden; font-style: normal; color: #fff;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--kind) 88%, white), color-mix(in srgb, var(--kind) 86%, black));
+  box-shadow: var(--tl-fill-shadow, inset 0 1px 0 rgb(255 255 255 / .28), inset 0 -1px 0 rgb(0 0 0 / .18), 0 1px 2px rgb(0 0 0 / .25));
+  transition: box-shadow .18s, filter .18s, width .4s linear; }
+.tl-body.dragging .tl-fill { transition: none; }
+.tl-fill span { overflow: hidden; text-overflow: ellipsis; text-shadow: 0 1px 1px rgb(0 0 0 / .25); }
+.tl-fill > svg { flex: none; width: 11px; height: 11px; color: #fff; }
+.tl-fill > .bot-avatar { flex: none; }
+.tl-after { min-width:0; overflow:hidden; text-overflow:ellipsis; color: var(--secondary); font-size: 11.5px; transition: color .15s; }
+.tl-bar:hover .tl-after, .tl-bar:focus-visible .tl-after { color: var(--text); }
+.tl-bar:hover .tl-fill, .tl-bar:focus-visible .tl-fill { z-index: 4; filter: brightness(1.1) saturate(1.05); box-shadow: inset 0 1px 0 rgb(255 255 255 / .3), 0 4px 16px color-mix(in srgb, var(--kind) 45%, transparent); }
+.tl-bar:hover, .tl-bar:focus-visible { z-index: 4; }
+.tl-bar.live .tl-fill { box-shadow: inset 0 1px 0 rgb(255 255 255 / .32), 0 0 0 1px color-mix(in srgb, var(--kind) 35%, transparent), 0 2px 18px color-mix(in srgb, var(--kind) 55%, transparent), 0 0 4px color-mix(in srgb, var(--kind) 60%, transparent); }
+.tl-bar.live .tl-fill::after { content: ''; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 25%, rgb(255 255 255 / .28) 50%, transparent 75%); background-size: 250% 100%; animation: tl-sheen 2.8s ease-in-out infinite; pointer-events: none; }
+.tl-bar.live .tl-fill::before { content: ''; position: absolute; top: 0; bottom: 0; right: 0; width: 3px; background: #fff; opacity: .9; box-shadow: 0 0 10px 2px #fff; }
+@keyframes tl-sheen { 0% { background-position: 250% 0; } 55%, 100% { background-position: -250% 0; } }
+.tl-bar.cut .tl-fill { border-radius: 0 7px 7px 0; }
+.tl-bar.cut .tl-fill::after { content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 12px; background: linear-gradient(90deg, var(--content), transparent); opacity: .5; pointer-events: none; }
+.tl-bar.live.cut .tl-fill::after { background: linear-gradient(100deg, transparent 25%, rgb(255 255 255 / .28) 50%, transparent 75%); background-size: 250% 100%; width: auto; left: 0; right: 0; opacity: 1; }
+.tl-bar.stopped .tl-fill { background: transparent; color: var(--secondary); text-shadow: none; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--kind) 55%, transparent), inset 3px 0 0 var(--kind); }
+.tl-bar.stopped .tl-fill span { text-shadow: none; }
+.tl-bar.stopped .tl-fill::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(-55deg, transparent 0 5px, color-mix(in srgb, var(--kind) 18%, transparent) 5px 6px); pointer-events: none; }
+.dash .tl-bar.failed { --kind: var(--red); }
+.tl-bar.failed .tl-fill { background: linear-gradient(180deg, color-mix(in srgb, var(--red) 70%, var(--content)), color-mix(in srgb, var(--red) 55%, var(--content))); }
+/* A scheduled run past now: a dashed outline where it will start. */
+.tl-ghost { position: absolute; display: flex; align-items: center; gap: 5px; max-width: 46%; padding: 0 8px 0 6px; border: 1px dashed var(--line-strong, var(--line)); border-radius: 5px; background: none; color: var(--secondary); font-size: 11.5px !important; white-space: nowrap; z-index: 1; transition: color .15s, border-color .15s; }
+.tl-ghost::before { content: ''; position: absolute; top: -3px; bottom: -3px; left: -1px; width: 2px; border-radius: 1px; background: var(--secondary); }
+.tl-ghost.flip { transform: translateX(-100%); } .tl-ghost.flip::before { left: auto; right: -1px; }
+.tl-ghost span { overflow: hidden; text-overflow: ellipsis; }
+.tl-ghost:hover { color: var(--text); border-color: var(--secondary); }
+/* A ghost whose label gave way: its marker only. */
+.tl-ghost-mark { position: absolute; width: 10px; margin-left: -5px; padding: 0; border: 0; background: none; z-index: 1; }
+.tl-ghost-mark::before { content: ''; position: absolute; top: -3px; bottom: -3px; left: 4px; width: 2px; border-radius: 1px; background: var(--secondary); transition: background .15s; }
+.tl-ghost-mark:hover::before { background: var(--text); }
+.tl-tip { position: absolute; z-index: 6; display: grid; gap: 3px; width: max-content; max-width: min(320px, 60cqw); padding: 9px 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--raised, var(--panel)); box-shadow: var(--shadow); color: var(--secondary); font-size: 11.5px; line-height: 1.45; pointer-events: none; animation: tl-tip .14s ease-out; }
+.tl-tip.flip { transform: translateX(-100%); }
+.tl-tip strong { color: var(--text); font-size: 12.5px; font-weight: 600; }
+.tl-tip-result { color: var(--text); } .tl-tip-result[data-result=failed] { color: var(--red); } .tl-tip-result[data-result=stopped] { color: var(--muted); } .tl-tip-result[data-result=live] { color: var(--green); }
+@keyframes tl-tip { from { opacity: 0; translate: 0 -3px; } }
+.tl-quiet { margin: 0; padding: 26px 0 18px; color: var(--muted); text-align: center; }
+.tl-later { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0 0; padding-top: 8px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11.5px; }
+.tl-later button { padding: 0; border: 0; background: none; color: var(--secondary); font-size: 11.5px !important; font-variant-numeric: tabular-nums; } .tl-later button:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+/* While a drag moves: a sheet over the page that keeps the pointer. */
+.tl-capture { position: fixed; inset: 0; z-index: 90; cursor: grabbing; }
+
+/* Done feed and the running rail. */
+.dash-lower { display: grid; grid-template-columns: minmax(0, 1fr) clamp(240px, 24%, 320px); gap: 40px; align-items: start; }
+.dash-lower.single { grid-template-columns: minmax(0, 1fr); }
+.dash-done-grid { columns: 2 300px; column-gap: 14px; }
+.dash-done-grid > * { break-inside: avoid; margin-bottom: 14px; }
+.dash-done-group { display: flex; flex-direction: column; padding: 4px 0 6px; overflow: hidden; }
+.dash-done-group h3 { display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 8px 14px 6px; font-size: 12px; font-weight: 600; }
+.dash-done-group h3 small { color: var(--muted); font-weight: 400; font-size: 11px; }
+.dash-done-row { display: grid; grid-template-columns: 38px 18px minmax(0, 1fr) auto; align-items: center; column-gap: 10px; width: 100%; padding: 7px 14px; border: 0; background: none; color: var(--text); text-align: left; transition: background .15s; }
+.dash-done-row:hover { background: var(--hover); }
+.dash-done-row time { color: var(--muted); font: 500 11px var(--mono-font); font-variant-numeric: tabular-nums; }
+.dash-done-row > .dash-kind, .dash-done-row > .bot-avatar, .dash-done-row > .bot-cluster { justify-self: center; }
+.dash-done-main { display: grid; gap: 1px; min-width: 0; }
+.dash-done-main strong, .dash-done-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dash-done-main strong { font-weight: 500; line-height: 18px; }
+.dash-done-main small { color: var(--secondary); font-size: 12px; line-height: 16px; }
+.dash-done-row em { color: var(--muted); font-size: 11px; font-style: normal; }
+.dash-done-row.stopped strong { color: var(--secondary); } .dash-done-row.stopped small { color: var(--muted); font-style: italic; }
+
+.dash-running { display: grid; align-content: start; min-width: 0; }
+.dash-run { display: flex; align-items: flex-start; gap: 10px; padding: 9px 0; }
+.dash-run + .dash-run { border-top: 1px solid var(--line); }
+.dash-run > .bot-avatar, .dash-run > .bot-cluster, .dash-run > .dash-kind { flex: none; margin-top: 2px; }
+.dash-run > .dash-kind { margin: 7px 6px 0; animation: dash-breathe 2.4s ease-in-out infinite; }
+@keyframes dash-breathe { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--kind, var(--muted)) 12%, transparent); } }
+.dash-run-main { flex: 1; min-width: 0; display: grid; gap: 1px; }
+.dash-run-main .dash-link { line-height: 20px; }
+.dash-step { overflow: hidden; color: var(--secondary); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.dash-run .dash-meta { font-variant-numeric: tabular-nums; }
+.dash-stop { flex: none; height: 24px; margin-top: -2px; padding: 0 6px; border: 0; border-radius: var(--radius); background: none; color: var(--muted); font-size: var(--text-small) !important; }
+.dash-stop:hover:enabled { background: var(--hover); color: var(--text); }
+.dash-stop:disabled { opacity: .5; cursor: default; }
+
+/* Popovers: the menu surface, anchored to their button. */
+.dash-anchor { position: relative; display: inline-flex; }
+.dash-popover { position: absolute; z-index: 80; top: calc(100% + 4px); right: 0; padding: 4px; border: 1px solid var(--line-strong); border-radius: var(--menu-radius); background: var(--panel); box-shadow: var(--menu-shadow); color: var(--text); }
+.dash-other { display: grid; gap: 2px; width: 240px; }
+.dash-other input { width: 100%; min-height: 28px; height: 28px; margin: 0 0 4px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: transparent; color: var(--text); font-size: var(--text-base); }
+.dash-other input:focus-visible { border-color: var(--secondary); box-shadow: none; outline: 0; }
+.dash-other button { display: flex; align-items: center; gap: 8px; width: 100%; height: var(--row); padding: 0 8px; border: 0; border-radius: 4px; background: transparent; color: var(--text); font-size: var(--text-base) !important; text-align: left; }
+.dash-other button > svg { flex: none; width: 14px; height: 14px; color: var(--muted); }
+.dash-other button:hover:enabled, .dash-other button:focus-visible { outline: 0; background: var(--hover); }
+.dash-other button:disabled { opacity: .5; cursor: default; }
+.dash-dismiss { position: fixed; inset: 0; z-index: 79; padding: 0; border: 0; background: transparent; cursor: default; }
+
+/* Narrow: one column. */
+@container (max-width: 959px) {
+  .dash-page { gap: 30px; padding: 20px 20px 36px; }
+  .dash-lower { grid-template-columns: minmax(0, 1fr); gap: 30px; }
+  .tl { --label: 96px; --gap: 10px; }
+}
+@container (max-width: 560px) {
+  .need-actions { grid-column: 2 / span 2; grid-row: 3; justify-content: flex-start; margin-top: 6px; }
+  .need:not(:has(.need-age)) .need-actions { grid-row: 3; }
+  .tl { --label: 72px; --gap: 8px; }
+}
+/* Clip the sliding panels without giving focus/scroll-into-view a horizontal
+   scroll container. The active panel has no transform, so fixed menus still
+   place against the window. */
+.kanto-main-views { display:contents; }
+.kanto-main-track { position:relative; display:flex; flex:1; min-height:0; min-width:0; overflow:clip; }
+.kanto-main-panel { position:absolute; inset:0; display:flex; flex-direction:column; min-width:0; overflow:hidden; transition:transform 340ms cubic-bezier(.22,1,.36,1); }
+.kanto-main-dashboard { overflow:clip; }
+.kanto-main-dashboard, .kanto-main-scheduled { transform:translateX(-100%); }
+.kanto-main-track[data-view=dashboard] .kanto-main-dashboard, .kanto-main-track[data-view=scheduled] .kanto-main-scheduled { transform:none; animation:kanto-main-in 340ms cubic-bezier(.22,1,.36,1); }
+/* A view mounted on open has no earlier place to slide from. */
+@keyframes kanto-main-in { from { transform:translateX(-100%); } }
+.kanto-main-track:not([data-view=chat]) .kanto-main-chat { transform:translateX(100%); }
+.kanto-main-track[data-reduced=true] .kanto-main-panel { transition:none; animation:none; }

@@ -1,0 +1,114 @@
+/* The wide sidebar, as the design mock draws it (src/desktop/sidebar.css):
+   36px rows at 14.5px, a Bots | Projects | Chats switcher, one machine row.
+   Generated selectors are scoped to the wide sidebar only. */
+.kanto-app[data-phone=false] .desktop-navigation { --sb-row: 36px; --sb-text: 14.5px; --sb-pad: 10px; display: flex; flex-direction: column; flex-shrink: 0; height: 100%; min-height: 0; overflow: hidden; padding: 4px 8px 8px 10px; border-right: 0; background: var(--chrome); color: var(--text); font-family: var(--ui-font); user-select: none; -webkit-user-select: none; }
+.kanto-app[data-phone=false] .desktop-navigation :is(button, kbd) { font-family: inherit; }
+.kanto-app[data-phone=false] .desktop-navigation button { display: flex; align-items: center; margin: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.kanto-app[data-phone=false] .desktop-navigation button:disabled { cursor: default; opacity: .5; }
+.kanto-app[data-phone=false] .desktop-navigation .lucide-icon { flex: none; width: 14px; height: 14px; }
+.kanto-app[data-phone=false] .desktop-navigation .ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-body { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; gap: 0; }
+
+/* New chat, Search, Scheduled. */
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-nav { display: flex; flex-direction: column; flex: none; gap: 1px; margin: 0 0 14px; }
+.kanto-app[data-phone=false] .desktop-navigation .nav-row { gap: 10px; min-height: var(--sb-row); height: var(--sb-row); padding: 0 var(--sb-pad); border-radius: var(--radius); color: var(--secondary); font-size: var(--sb-text); font-weight: 450; }
+.kanto-app[data-phone=false] .desktop-navigation .nav-row > .lucide-icon { width: 16px; height: 16px; color: var(--muted); }
+.kanto-app[data-phone=false] .desktop-navigation .nav-row:hover, .kanto-app[data-phone=false] .desktop-navigation .nav-row.active { background: var(--hover); color: var(--text); }
+.kanto-app[data-phone=false] .desktop-navigation .nav-row:hover > .lucide-icon, .kanto-app[data-phone=false] .desktop-navigation .nav-row.active > .lucide-icon { color: var(--secondary); }
+.kanto-app[data-phone=false] .desktop-navigation .nav-row.new-chat { color: var(--text); }
+.kanto-app[data-phone=false] .desktop-navigation .nav-row.new-chat > .lucide-icon { color: var(--secondary); }
+.kanto-app[data-phone=false] .desktop-navigation .nav-row kbd { display: inline-flex; align-items: center; margin-left: auto; padding: 0; border: 0; color: var(--muted); font: 500 10px/1 var(--mono-font); letter-spacing: .02em; }
+
+/* Bots | Projects | Chats: a 38px filled track with 32px tabs; the active tab is raised. */
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-segments { position: relative; display: grid; flex: none; grid-template-columns: repeat(3, minmax(0, 1fr)); height: 38px; margin: 0 0 12px; padding: 3px; border: 0; border-radius: 8px; background: var(--segment-track); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-tab-indicator { position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc((100% - 6px) / 3); border-radius: var(--radius); background: var(--segment-active); box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgb(0 0 0 / .2); pointer-events: none; will-change: transform; transition: transform 340ms cubic-bezier(.22, 1, .36, 1); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-segments button { position: relative; z-index: 1; justify-content: center; min-height: 0; height: 100%; gap: 0; padding: 0 6px; border-radius: var(--radius); color: var(--secondary); font-size: 14px; font-weight: 500; letter-spacing: -.005em; transition: color 220ms ease; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-segments button:hover, .kanto-app[data-phone=false] .desktop-navigation .sidebar-segments button.active { color: var(--text); }
+/* Keyboard focus: no ring; a focused tab that isn't the open one gets the hover surface. */
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-segments button:focus-visible { outline: 0; color: var(--text); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-segments button:not(.active):focus-visible { background: var(--hover); }
+
+/* Each view is its rows; its actions are quiet rows at the end. */
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-track-viewport { margin: 0 -2px; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-panel { overflow: hidden; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-pane-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; padding: 0 2px 8px; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-pane-action { width: 100%; color: var(--muted); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-pane-action > .lucide-icon { color: var(--muted); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-row + .sidebar-pane-action, .kanto-app[data-phone=false] .desktop-navigation .sidebar-empty + .sidebar-pane-action { margin-top: 4px; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-pane-heading { display: flex; align-items: center; flex: none; gap: 4px; min-height: 0; height: 34px; padding: 0 4px; color: var(--muted); font-size: var(--text-small); font-weight: 500; letter-spacing: .01em; }
+/* An opened project: "← Projects / name" leads back to every project. */
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-back { display: inline-flex; flex: none; gap: 4px; height: 26px; padding: 0 6px; border-radius: 4px; color: var(--muted); font-size: var(--text-small); font-weight: 500; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-back > .lucide-icon { width: 12px; height: 12px; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-back:hover { background: var(--hover); color: var(--text); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-crumb-sep { flex: none; color: var(--line-strong); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-crumb { display: flex; flex: 1; min-width: 0; color: var(--secondary); font-size: var(--text-base); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-recent-label { padding: 18px var(--sb-pad) 6px; color: var(--muted); font-size: var(--text-small); font-weight: 500; letter-spacing: .01em; }
+.kanto-app[data-phone=false] .desktop-navigation :is(.sidebar-empty, .sidebar-empty-note) { margin: 0; padding: 8px var(--sb-pad); color: var(--muted); font-size: var(--text-base); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-project-page { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-project-page[hidden] { display: none; }
+
+/* No focus ring in the sidebar: a focused row or button shows the hover surface. */
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-track-viewport button:focus-visible, .kanto-app[data-phone=false] .desktop-navigation .sidebar-nav button:focus-visible, .kanto-app[data-phone=false] .desktop-navigation .sidebar-footer > button:focus-visible { outline: 0; background: var(--hover); color: var(--text); }
+.kanto-app[data-phone=false] .desktop-navigation :is(.chat-link, .sidebar-bot-open, .project-branch-heading):focus-visible { background: transparent; }
+.kanto-app[data-phone=false] .desktop-navigation .chat-row:has(> .chat-link:focus-visible), .kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-row:has(> .sidebar-bot-open:focus-visible), .kanto-app[data-phone=false] .desktop-navigation .project-branch-row:has(.project-branch-heading:focus-visible) { background: var(--hover); color: var(--text); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-action:focus-visible { opacity: 1; }
+.kanto-app[data-phone=false] .desktop-navigation :is(.sidebar-pane-scroll, .sidebar-chat-list):focus-visible { outline: 0; }
+
+/* Bots: a 60px item each (face, name and time, a details line), edit and remove on hover. */
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-row { position: relative; display: flex; align-items: center; gap: 0; height: 60px; min-height: 60px; margin-bottom: 2px; padding: 0; border-radius: 8px; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-row:hover { background: var(--hover); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-row.selected { background: var(--selected); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-open { flex: 1; gap: 12px; min-width: 0; height: 100%; padding: 0 var(--sb-pad) 0 7px; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-text { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-time { flex: none; margin-left: auto; color: var(--muted); font-size: var(--text-small); font-variant-numeric: tabular-nums; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-row:hover .sidebar-bot-time { visibility: hidden; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-name { flex: 0 1 auto; color: var(--text); font-size: var(--sb-text); font-weight: 550; line-height: 19px; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-detail { color: var(--secondary); font-size: var(--text-base); line-height: 18px; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-actions { position: absolute; top: 8px; right: 6px; display: flex; gap: 0; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-action { display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border-radius: 4px; color: var(--muted); opacity: 0; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-action:hover { background: var(--hover); color: var(--text); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-bot-row:hover .sidebar-bot-action { opacity: 1; }
+
+/* Projects: one 36px row, its newest chats a step in below it. */
+.kanto-app[data-phone=false] .desktop-navigation .project-branch { margin-bottom: 6px; }
+.kanto-app[data-phone=false] .desktop-navigation .project-branch-row { display: flex; align-items: center; gap: 0; height: var(--sb-row); padding-right: 2px; border-radius: var(--radius); }
+.kanto-app[data-phone=false] .desktop-navigation .project-branch-row:hover { background: var(--hover); }
+.kanto-app[data-phone=false] .desktop-navigation .project-branch-drop { display: flex; flex: 1; min-width: 0; height: 100%; }
+.kanto-app[data-phone=false] .desktop-navigation .project-branch-heading { flex: 1; min-width: 0; min-height: 0; height: 100%; gap: 10px; padding: 0 var(--sb-pad); border-radius: var(--radius); color: var(--text); font-size: var(--sb-text); font-weight: 500; }
+.kanto-app[data-phone=false] .desktop-navigation .project-branch-heading > .lucide-icon { width: 16px; height: 16px; color: var(--muted); }
+.kanto-app[data-phone=false] .desktop-navigation .project-branch .sidebar-chat-list { margin: 1px 0 4px; padding: 0; }
+.kanto-app[data-phone=false] .desktop-navigation .project-branch .chat-row { padding-left: 30px; }
+
+/* Chat rows: an optional status glyph, the title and a quiet relative time. */
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-chat-list, .kanto-app[data-phone=false] .desktop-navigation .sidebar-reorder-list { display: flex; flex-direction: column; gap: 1px; }
+.kanto-app[data-phone=false] .desktop-navigation .chat-row { display: flex; align-items: center; min-height: var(--sb-row); height: var(--sb-row); margin: 0; padding: 0 4px 0 var(--sb-pad); gap: 0; border-radius: var(--radius); color: var(--secondary); font-size: var(--sb-text); touch-action: pan-y; transition: background-color 140ms ease-out; }
+.kanto-app[data-phone=false] .desktop-navigation .chat-row:hover { background: var(--hover); color: var(--text); }
+.kanto-app[data-phone=false] .desktop-navigation .chat-row.selected { background: var(--selected); color: var(--text); }
+.kanto-app[data-phone=false] .desktop-navigation .chat-link { flex: 1; gap: 8px; min-width: 0; min-height: 0; height: 100%; padding: 0 6px 0 0; font-weight: 450; cursor: grab; }
+.kanto-app[data-phone=false] .desktop-navigation .chat-link:active { cursor: grabbing; }
+.kanto-app[data-phone=false] .desktop-navigation .chat-time { flex: none; color: var(--muted); font: 400 var(--text-small)/1 var(--mono-font); font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+.kanto-app[data-phone=false] .desktop-navigation .chat-row .row-options { display: none; place-items: center; flex: none; width: 26px; height: 26px; padding: 0; border-radius: 4px; color: var(--secondary); }
+.kanto-app[data-phone=false] .desktop-navigation .chat-row .row-options .lucide-icon { width: 14px; height: 14px; }
+.kanto-app[data-phone=false] .desktop-navigation .chat-row:hover .row-options, .kanto-app[data-phone=false] .desktop-navigation .chat-row:focus-within .row-options { display: grid; }
+.kanto-app[data-phone=false] .desktop-navigation .chat-row:hover .chat-time, .kanto-app[data-phone=false] .desktop-navigation .chat-row:focus-within .chat-time { display: none; }
+.kanto-app[data-phone=false] .desktop-navigation[data-sidebar-dragging=true] .chat-row .row-options { opacity: 0; pointer-events: none; }
+
+/* Status glyphs appear only while something is happening. */
+.kanto-app[data-phone=false] .desktop-navigation .chat-link > .ellipsis { flex: 1; }
+.kanto-app[data-phone=false] .desktop-navigation .status-glyph[data-state=failed]::before { content: ''; position: absolute; inset: 4px; border-radius: 1px; background: var(--red); }
+.kanto-app[data-phone=false] .desktop-navigation .status-glyph[data-state=attention]::before { content: ''; position: absolute; inset: 4px; border-radius: 50%; background: var(--orange); }
+
+/* The machine row, Dashboard and Settings. */
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-footer { position: relative; display: flex; align-items: center; flex: none; gap: 2px; margin: 0; padding: 8px 0 0; border-top: 0; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-machine { flex: 1; gap: 10px; min-width: 0; height: var(--sb-row); padding: 0 var(--sb-pad); border-radius: var(--radius); color: var(--secondary); font-size: var(--sb-text); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-machine > .lucide-icon { color: var(--muted); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-machine > .lucide-icon:last-child { width: 12px; height: 12px; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-machine > .ellipsis { flex: 1; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-machine:hover, .kanto-app[data-phone=false] .desktop-navigation .sidebar-machine[aria-expanded=true] { background: var(--hover); color: var(--text); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-tool { position: relative; display: grid; place-items: center; flex: none; width: var(--sb-row); height: var(--sb-row); padding: 0; border-radius: var(--radius); color: var(--muted); }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-tool:hover:enabled, .kanto-app[data-phone=false] .desktop-navigation .sidebar-tool.active { background: var(--hover); color: var(--text); }
+.kanto-app[data-phone=false] .desktop-navigation .needs-count { position: absolute; top: -3px; right: -4px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px; background: color-mix(in srgb, var(--text) 16%, var(--chrome)); box-shadow: 0 0 0 2px var(--chrome); color: var(--text); font: 600 9.5px/15px var(--ui-font); font-variant-numeric: tabular-nums; text-align: center; pointer-events: none; }
+
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-project-settings { display:grid; place-items:center; width:26px; height:28px; flex:none; border-radius:4px; color:var(--muted); cursor:pointer; }
+.kanto-app[data-phone=false] .desktop-navigation .sidebar-project-settings:hover { background:var(--hover); color:var(--text); }

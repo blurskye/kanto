@@ -1,0 +1,56 @@
+/* A bot's avatar, as the crisp mock's BotAvatar. The SVG is in user units
+   (viewBox 3 3 94 94), so px inside the face are body units, not screen px. */
+.bot-avatar { position:relative; display:grid; place-items:center; flex:none; width:var(--size); height:var(--size); user-select:none; }
+.bot-avatar > svg { grid-area:1 / 1; display:block; width:var(--size); height:var(--size); overflow:visible; }
+/* The eyes travel about a sixth of the body toward where they look; noticing you, the whole face leans in a
+   little from its base. Drifting between their own glances is slow; turning to you is quick. */
+.bot-avatar .face, .bot-avatar .eyes { transition:transform .9s cubic-bezier(.45,0,.3,1); }
+.bot-avatar.noticed :is(.face, .eyes) { transition:transform .14s cubic-bezier(.2,.7,.3,1); }
+.bot-avatar .face { transform-origin:50px 94px; transform:translate(calc(var(--lx) * 2px), calc(var(--ly) * 1.5px)) rotate(calc(var(--lx) * 4deg)) scaleY(calc(1 - var(--ly) * var(--ly) * .03)); }
+.bot-avatar .eyes { transform:translate(calc(var(--gx) * 12px), calc(var(--ey, 0px) + var(--gy) * 15px)); }
+/* Hovered, the eyes open a touch wider; needing you, they lift a little. */
+.bot-avatar .eye-open { transform-box:fill-box; transform-origin:center; transition:transform .14s ease-out; }
+.bot-avatar.hovering .eye-open { transform:scale(1.1); }
+.bot-avatar.attention { --ey:-3px; }
+/* A blink every few seconds, out of step with its neighbours. */
+.bot-avatar .eye { transform-box:fill-box; transform-origin:center; animation:bot-avatar-blink 5.2s infinite; }
+@keyframes bot-avatar-blink { 0%, 93%, 100% { transform:scaleY(1); } 95.5% { transform:scaleY(.12); } }
+.bot-avatar.still :is(.face, .eyes, .eye, .eye-open) { animation:none; transition:none; }
+/* A new look pops in over the old one as it fades. */
+.bot-avatar > .entering { animation:bot-avatar-in .22s cubic-bezier(.33,1,.68,1); }
+.bot-avatar > .leaving { animation:bot-avatar-out .14s linear forwards; }
+@keyframes bot-avatar-in { from { opacity:0; transform:scale(.82); } }
+@keyframes bot-avatar-out { to { opacity:0; } }
+.bot-avatar-picture { display:block; width:100%; height:100%; overflow:hidden; border-radius:calc(var(--size) * .28); background:var(--kanto-raised); }
+.bot-avatar-picture img { width:100%; height:100%; object-fit:cover; }
+/* The typing badge: three dots that bob in turn, on the bottom-right corner. */
+.bot-avatar-working {
+  --dot:max(2px, calc(var(--size) * .07));
+  position:absolute; right:calc(var(--dot) * -1.2); bottom:calc(var(--dot) * -.6); display:flex; align-items:center; gap:calc(var(--dot) * .6);
+  height:calc(var(--dot) * 3.4); padding:0 calc(var(--dot) * .9); border-radius:999px;
+  background:var(--kanto-raised); box-shadow:0 0 0 1.5px var(--kanto-sidebar, var(--kanto-canvas)), 0 1px 3px rgb(0 0 0 / .3);
+}
+.bot-avatar-working i { width:var(--dot); height:var(--dot); border-radius:50%; background:var(--kanto-text-primary); animation:bot-avatar-dot 1.1s ease-in-out infinite; }
+.bot-avatar-working i:nth-child(2) { animation-delay:.15s; }
+.bot-avatar-working i:nth-child(3) { animation-delay:.3s; }
+@keyframes bot-avatar-dot { 0%, 60%, 100% { transform:translateY(0); opacity:.55; } 30% { transform:translateY(calc(var(--dot) * -.7)); opacity:1; } }
+.bot-avatar.still .bot-avatar-working i { animation:none; opacity:.8; }
+
+/* A group chat's face: up to four bots. Two sit larger, corner to corner and overlapping; three or four share
+   a 2×2 grid, the third centred below. */
+.bot-cluster { display:grid; flex:none; grid-template-columns:var(--mini) var(--mini); grid-auto-rows:var(--mini); place-content:space-between; width:var(--size); height:var(--size); }
+.bot-cluster[data-count='1'] { place-content:center; }
+.bot-cluster[data-count='2'] { position:relative; display:block; }
+.bot-cluster[data-count='2'] > * { position:absolute; top:0; left:0; }
+.bot-cluster[data-count='2'] > :last-child { top:auto; left:auto; right:0; bottom:0; }
+.bot-cluster[data-count='3'] > :last-child { grid-column:1 / 3; justify-self:center; }
+
+/* The bot editor: the face sits in a rounded square, and New look sits on its other bottom corner, opposite
+   the camera and matching it. */
+.avatar-editor.square .avatar-editor-preview { display:grid; place-items:center; border:0; border-radius:18px; background:transparent; }
+.avatar-editor:has(.avatar-shuffle) { display:grid; justify-items:center; }
+.avatar-editor:has(.avatar-shuffle) :is(.avatar-upload, .avatar-shuffle) { grid-area:1 / 1; }
+.avatar-shuffle { position:relative; z-index:1; align-self:end; justify-self:start; display:grid; place-items:center; width:34px; height:34px; margin:0 0 -3px -3px; padding:0; border:3px solid var(--kanto-canvas); border-radius:50%; background:var(--kanto-raised); color:var(--kanto-text-primary); cursor:pointer; }
+.avatar-shuffle:hover { background:var(--kanto-hover); }
+.avatar-shuffle:focus-visible { outline:2px solid var(--kanto-text-primary); outline-offset:2px; }
+.avatar-shuffle svg { width:17px; height:17px; }

@@ -1,0 +1,34 @@
+[package]
+name = "kanto-mobile-bridge"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "kanto_mobile_bridge"
+# The cdylib is the Android library Flutter loads; rlib serves host tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+flutter_rust_bridge = "=2.12.0"
+base64 = { workspace = true }
+kanto-client = { workspace = true, features = ["native-client", "iroh-client"] }
+kanto-contracts = { workspace = true }
+kanto-frontend-shared = { workspace = true }
+kanto-iroh-transport = { workspace = true }
+futures-channel = { workspace = true }
+futures-util = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+kanto-client = { workspace = true, features = ["in-process-client"] }
+
+# Android needs the application context for ndk-context and the TLS platform
+# verifier. The Dioxus shell gets it from tao; a Flutter host must hand it over.
+# Versions match the ones already in Cargo.lock through kanto-client.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "=0.22.4"
+ndk-context = "=0.1.1"
+rustls-platform-verifier = "=0.7.0"

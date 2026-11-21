@@ -1,0 +1,32 @@
+[
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "kanto-focus-root",
+      "actions": 0
+    }
+  },
+  {
+    "kind": "capture"
+  },
+  {
+    "kind": "key",
+    "text": "Tab"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "focus": "editor"
+    }
+  },
+  {
+    "kind": "type",
+    "text": "draft"
+  },
+  {
+    "kind": "expect",
+    "state": {
+      "draft_length": 5
+    }
+  }
+]

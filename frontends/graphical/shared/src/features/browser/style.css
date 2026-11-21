@@ -1,0 +1,59 @@
+.kanto-browser{position:relative;display:flex;flex-direction:column;flex:1;min-height:0;min-width:0;background:var(--kanto-canvas);color:var(--kanto-text-primary);font-size:13px;overflow:hidden}
+.kanto-browser button,.kanto-browser select,.kanto-browser input{font:inherit;color:inherit}
+.kanto-browser button{border-radius:4px;padding:4px 8px;min-height:30px;background:transparent;border:1px solid transparent;cursor:pointer}
+.kanto-browser button:hover:not(:disabled){background:var(--kanto-hover)}
+.kanto-browser button:disabled{opacity:.5;cursor:default}
+.kanto-browser button[aria-pressed="true"],.kanto-browser button[aria-selected="true"]{background:var(--kanto-selected)}
+.kanto-browser button.primary{border-color:var(--kanto-border);background:var(--kanto-raised)}
+.kanto-browser button:focus-visible,.kanto-browser select:focus-visible,.kanto-browser input:focus-visible{outline:2px solid var(--kanto-accent);outline-offset:2px}
+.kanto-browser-profile{min-height:30px;border:1px solid var(--kanto-border);border-radius:4px;background:var(--kanto-input);padding:2px 6px}
+.kanto-browser-grant{display:inline-flex;border:1px solid var(--kanto-border);border-radius:6px;overflow:hidden}
+.kanto-browser-grant button{border-radius:0;border:0;padding:4px 10px}
+.kanto-browser-grant button+button{border-left:1px solid var(--kanto-border)}
+.kanto-browser-tabs{display:flex;align-items:center;gap:4px;padding:4px 8px;overflow-x:auto;scrollbar-width:none;flex-shrink:0}
+.kanto-browser-tabs::-webkit-scrollbar{display:none}
+.kanto-browser-tab-row{display:inline-flex;align-items:center;flex-shrink:0}
+.kanto-browser-tab{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kanto-browser-tab-close{min-width:24px;padding:4px}
+.kanto-browser-address{display:flex;align-items:center;gap:4px;padding:4px 8px;border-bottom:1px solid var(--kanto-border);flex-shrink:0}
+.kanto-browser-icon{min-width:30px;padding:4px}
+.kanto-browser-url{flex:1;min-width:0;min-height:30px;padding:4px 8px;border:1px solid var(--kanto-border);border-radius:4px;background:var(--kanto-input)}
+.kanto-browser-loading{position:absolute;top:0;left:0;right:0;z-index:2;height:3px;overflow:hidden;pointer-events:none;background:var(--kanto-border)}
+.kanto-browser-loading::after{content:"";display:block;width:35%;height:100%;background:var(--kanto-accent);animation:kanto-browser-progress 1.2s ease-in-out infinite}
+@keyframes kanto-browser-progress{from{transform:translateX(-100%)}to{transform:translateX(390%)}}
+.kanto-browser-surface{position:relative;flex:1 1 auto;min-height:0;min-width:0;overflow:hidden;background:var(--kanto-panel);touch-action:manipulation;user-select:none}
+.kanto-browser-frame{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none;-webkit-user-drag:none}
+.kanto-browser-video{position:absolute;left:0;top:0;width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none}
+.kanto-browser-video-waiting{visibility:hidden;pointer-events:none}
+/* Video Speed Controller injects a "1.00" playback box. This is a live browser, not a clip. */
+.kanto-browser-surface vsc-controller,.kanto-browser-surface .vsc-controller{display:none!important}
+.kanto-browser-elsewhere{position:absolute;inset:0;z-index:3;align-content:center;gap:12px;background:var(--kanto-panel)}
+.kanto-browser-elsewhere p{margin:0;color:var(--kanto-text-secondary)}
+.kanto-browser-placeholder{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;margin:0;padding:16px;text-align:center;color:var(--kanto-text-secondary)}
+.kanto-browser-keys{display:flex;flex-wrap:wrap;gap:4px;padding:6px 8px;border-top:1px solid var(--kanto-border);flex-shrink:0}
+.kanto-browser-key{min-width:44px;justify-content:center}
+.kanto-browser-status{margin:0;padding:5px 8px;min-height:27px;color:var(--kanto-text-muted);border-top:1px solid var(--kanto-border);flex-shrink:0;overflow-wrap:anywhere}
+.kanto-browser-files{position:relative;flex-shrink:0;min-width:0}
+.kanto-browser-actions{display:flex;align-items:center;gap:2px;flex:none}
+.kanto-browser-preferences{position:relative;color:var(--kanto-text-secondary)}
+.kanto-browser-preferences>summary{display:grid;place-items:center;width:30px;height:30px;border-radius:6px;cursor:pointer;list-style:none}
+.kanto-browser-preferences>summary::-webkit-details-marker{display:none}
+.kanto-browser-preferences>summary:hover,.kanto-browser-preferences[open]>summary{background:var(--kanto-hover);color:var(--kanto-text-primary)}
+.kanto-browser-preferences>summary:focus-visible{outline:2px solid var(--kanto-accent);outline-offset:-2px}
+.kanto-browser-menu{position:absolute;right:0;top:calc(100% + 6px);z-index:7;display:grid;gap:10px;width:272px;padding:12px;background:var(--kanto-raised);border:1px solid var(--kanto-border);border-radius:10px;box-shadow:0 8px 24px #0004;font-size:12px}
+.kanto-browser-menu-row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:30px}
+.kanto-browser-menu-row>span{color:var(--kanto-text-secondary)}
+.kanto-browser-menu .kanto-browser-profile{min-width:120px}
+.kanto-browser-menu .kanto-browser-button{width:100%}
+.kanto-browser-files>.kanto-browser-file-list{position:absolute;right:0;top:100%;z-index:7;width:min(360px,80vw);background:var(--kanto-raised);border:1px solid var(--kanto-border);border-radius:8px;box-shadow:0 8px 24px #0003}
+.kanto-browser-address>.kanto-browser-files .kanto-browser-file-bar{padding:0}
+.kanto-browser-address>.kanto-browser-files .kanto-browser-file-bar:empty{display:none}
+.kanto-browser-file-bar,.kanto-browser-file-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:4px 8px}
+.kanto-browser-file-list{max-height:220px;overflow:auto;padding:4px 0;overscroll-behavior:contain}
+.kanto-browser-file-list p,.kanto-browser-files>p{margin:0;padding:4px 8px;overflow-wrap:anywhere}
+.kanto-browser-file-row{overflow-wrap:anywhere;min-width:0}
+.kanto-browser-file-row span:first-child{flex:1;min-width:100px}
+.kanto-browser-upload{margin:0;max-width:100%}
+.kanto-browser-upload label{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.kanto-browser-upload input{max-width:220px}
+@media(pointer:coarse){.kanto-browser button{min-height:44px;min-width:44px}.kanto-browser-address{min-height:44px}}

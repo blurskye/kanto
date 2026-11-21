@@ -1,0 +1,33 @@
+/* Component-owned global chat tabs in the wide layout's title row; workspace
+   and file tabs stay in their owners. */
+.chat-app-tabs { display:flex; align-items:center; flex:1; gap:2px; min-width:0; height:40px; padding:0 0 0 8px; overflow-x:auto; scrollbar-width:none; }
+.chat-app-tabs::-webkit-scrollbar { display:none; }
+.chat-app-tab { display:flex; align-items:center; flex:0 1 auto; min-width:0; max-width:200px; height:var(--row); padding:0 2px 0 0; border-radius:var(--radius); color:var(--secondary); }
+.chat-app-tab:hover { background:var(--hover); color:var(--text); }
+.chat-app-tab.selected { background:var(--selected); color:var(--text); }
+.chat-app-tab:not(.selected):has(> .chat-app-tab-select:focus-visible) { background:var(--hover); color:var(--text); }
+.chat-app-tab-select, .chat-app-tab-close, .chat-app-new-tab { padding:0; border:0; background:transparent; color:inherit; font:inherit; cursor:pointer; }
+.chat-app-tab-select { display:flex; align-items:center; gap:7px; height:100%; min-width:0; padding:0 2px 0 10px; font-size:var(--text-small); font-weight:450; text-align:left; }
+.chat-app-tab-select:focus-visible { outline:0; }
+.chat-app-tab-icon { display:grid; flex:none; width:14px; height:14px; place-items:center; color:var(--muted); }
+.chat-app-tab.selected .chat-app-tab-icon { color:var(--secondary); }
+.chat-app-tab-icon svg { width:14px; height:14px; }
+.chat-app-tab-label { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.chat-app-tab-close { display:grid; flex:none; place-items:center; width:20px; height:20px; margin-left:2px; border-radius:4px; color:var(--muted); opacity:0; }
+.chat-app-tab:hover .chat-app-tab-close, .chat-app-tab-close:focus-visible { opacity:1; }
+.chat-app-tab-close:hover { background:var(--hover); color:var(--text); }
+.chat-app-tab-close svg { width:12px; height:12px; }
+.chat-app-new-tab { display:grid; flex:none; place-items:center; width:var(--row); height:var(--row); margin:0 0 0 2px; border-radius:var(--radius); color:var(--muted); }
+.chat-app-new-tab:hover { background:var(--hover); color:var(--text); }
+.chat-app-new-tab svg { width:14px; height:14px; }
+.chat-app-tabs button:disabled { opacity:.5; cursor:default; }
+/* Status glyphs appear only while something is happening. */
+.status-glyph { position:relative; display:inline-block; flex:none; width:14px; height:14px; }
+.status-glyph[data-state=running]::before { content:''; position:absolute; inset:2px; border:1.5px solid color-mix(in srgb, var(--accent) 30%, transparent); border-top-color:var(--accent); border-radius:50%; animation:status-glyph-spin .9s linear infinite; }
+@keyframes status-glyph-spin { to { transform:rotate(360deg); } }
+/* Retain the actual DOM nodes/Undo stack; never publish another owner's editor. */
+.chat-message-editor-bank, .chat-message-editor-owner { display:flex; flex:1; min-width:0; }
+.chat-message-editor-owner[hidden] { display:none; }
+/* Hide desktop tabs on the first compact SSR paint, before the Rust viewport
+   owner removes the strip. Native mobile never mounts it, including landscape. */
+@media (max-width:768px) { .chat-app-tabs { display:none; } }
