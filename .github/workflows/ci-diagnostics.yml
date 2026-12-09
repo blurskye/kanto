@@ -6,65 +6,49 @@ on:
 permissions:
   actions: read
 jobs:
-  benchmark-reports:
-    name: Hosted report (${{ matrix.target }})
+  mac-cadence:
     runs-on: ubuntu-latest
     timeout-minutes: 8
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [linux-x86_64, linux-aarch64, windows-x86_64, macos-arm64, macos-x86_64]
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TARGET: ${{ matrix.target }}
     steps:
-      - name: Summarize both decoder modes from the saved benchmark report
+      - name: Compare saved macOS input, capture, encode, and decode stages
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48310182929 -n "browser-benchmark-$TARGET" -D "$reports"
-          python3 - "$reports" "$TARGET" <<'PY'
+          for target in macos-x86_64 macos-arm64; do
+            gh run download 48310182929 -n "browser-benchmark-$target" -D "$reports/$target"
+          done
+          python3 - "$reports" <<'PY'
           import json
-          import re
           import sys
           from pathlib import Path
 
-          root, target = Path(sys.argv[1]), sys.argv[2]
-          redacted = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
+          root = Path(sys.argv[1])
+          stages = ("to daemon", "daemon queue", "input helper", "engine total",
+                    "engine to paint", "paint to capture", "encode", "relay", "to viewer", "decode")
 
-          def value(number):
-              return "—" if number is None else f"{number:.2f}"
+          def show(values):
+              # Rows use the headings from report.rs.
+              return ", ".join(f"{stage}={values[stage]:.1f}" for stage in stages if values.get(stage) is not None)
 
           def note(title, lines):
-              body = "\n".join(redacted.sub("[redacted]", str(line))[:700] for line in lines)[:3750]
-              print(f"::notice title={target} {title}::" + body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+              body = "\n".join(lines)
+              print(f"::notice title={title}::" + body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
-          for mode in ("auto", "software"):
-              report = json.loads((root / mode / "report.json").read_text())
-              lines = []
-              for key in ("encoder", "decoder"):
-                  codec = report.get(key) or {}
-                  lines.append(f"{key}: {codec.get('name', 'unknown')}; hardware={codec.get('hardware')}")
-              for load in report["loads"]:
-                  if "60 Hz input" not in load["name"]:
-                      continue
-                  gaps = load.get("frame_interval_ms") or {}
-                  viewport = load.get("fixture_viewport") or {}
-                  lines.append(f"{load['name']}: input {value(load.get('input_hz'))} Hz; "
-                               f"p50/p95 {value(load.get('p50_ms'))}/{value(load.get('p95_ms'))} ms; "
-                               f"pictures {value(load.get('pictures_per_second'))} Hz; "
-                               f"H.264 {value(load.get('stream_pictures_per_second'))} Hz; "
-                               f"gap p95/max {value(gaps.get('p95'))}/{value(gaps.get('max'))} ms; "
-                               f"skips {load.get('skipped')}; shown {load.get('shown')}/{load.get('sent')}; "
-                               f"stream gaps/missed {load.get('stream_gap_events')}/{load.get('stream_gap_missed')}; "
-                               f"viewport {viewport.get('width_css')}×{viewport.get('height_css')} @{viewport.get('dpr')}")
-              note(mode, lines)
-              checks = report.get("checks") or []
-              note(f"{mode} checks and copies", [
-                  f"{'pass' if check['passed'] else 'FAIL'}: {check['name']}: {check['detail']}"
-                  for check in checks
-              ] + [f"{key}: {report[key]}" for key in report
-                   if "copies" in key])
-              note(f"{mode} budgets", [f"{len(report['failures'])} entries", *report["failures"]])
+          for target in ("macos-x86_64", "macos-arm64"):
+              for mode in ("auto", "software"):
+                  data = json.loads((root / target / mode / "report.json").read_text())
+                  rows = []
+                  for load in data["loads"]:
+                      if "60 Hz input" not in load["name"]:
+                          continue
+                      rows.extend([
+                          f"{load['name']}: end-of-motion lag {load['stop_lag_ms']} ms, "
+                          f"growth {load['growth_ms']} ms",
+                          "Stage p50 ms: " + show(load["stage_medians_ms"]),
+                          "Stage p95 ms: " + show(load["stage_p95_ms"]),
+                      ])
+                  note(f"{target} {mode} scroll stages", rows)
           PY
