@@ -13,48 +13,23 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read the passing Linux host and clean-container checks
+      - name: Read the refreshed Apple Silicon engine smokes
         run: |
           set -euo pipefail
-          reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48290104584 -p 'report-host-*' -p 'report-proof-*' -D "$reports"
-          python3 - "$reports" <<'PY'
-          from collections import Counter
-          import json
+          gh run view --job 148245604025 --log-failed > "$RUNNER_TEMP/macos-smokes.log"
+          python3 - "$RUNNER_TEMP/macos-smokes.log" <<'PY'
           from pathlib import Path
           import re
           import sys
 
-          root = Path(sys.argv[1])
+          lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
           secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
-
-          def text(path):
-              return path.read_text(errors="replace") if path.is_file() else ""
-
-          def load(path):
-              return json.loads(text(path) or "{}")
-
-          def note(title, items):
-              detail = "\n".join(secret.sub("[redacted]", str(item))[:700] for item in items if item)[:3650]
-              if detail:
-                  print(f"::notice title={title}::" + detail.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
-
-          def launch(path):
-              data = load(path)
-              failures = Counter((scenario["name"], item["step"], item["cause"], item["detail"])
-                                 for scenario in data.get("scenarios", [])
-                                 for item in scenario.get("failures", []))
-              return [data.get("summary"), data.get("failures"), data.get("leaks"),
-                      data.get("encoder"), *failures.most_common(3)]
-
-          for folder in sorted(root.iterdir()):
-              if folder.name.startswith("report-host-"):
-                  note(folder.name, [text(folder / "steps.txt"), text(folder / "typing.txt"),
-                                     *launch(folder / "launch/report.json")])
-              else:
-                  base = folder / "proof"
-                  for proof in load(base / "report.json").get("runs", []):
-                      note(folder.name, [proof.get("failures"), proof.get("unexpected"),
-                                         proof.get("typing"),
-                                         *launch(base / proof["label"] / "browser_launch_check/report.json")])
+          for name in ("bidi-pipe", "adblock", "ml-off"):
+              start = next((i for i, line in enumerate(lines) if f"=== smoke: {name} ===" in line), None)
+              if start is None:
+                  continue
+              end = next((i for i in range(start + 1, len(lines)) if f"SMOKE {name} EXIT=" in lines[i]), len(lines) - 1)
+              excerpt = [line.split("\t")[-1] for line in lines[max(start, end - 12):end + 1]]
+              message = "\n".join(secret.sub("[redacted]", line)[:340] for line in excerpt)[:3500]
+              print(f"::notice title=Refreshed Apple Silicon {name} smoke::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
           PY
