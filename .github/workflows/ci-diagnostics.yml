@@ -13,13 +13,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Compare Intel startup stages and the new Linux descriptor checks
+      - name: Read the passing Linux host and clean-container checks
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48289696910 -n launch-macos-26-intel -D "$reports/mac"
-          gh run download 48290104584 -p 'report-proof-*' -D "$reports/linux"
+          gh run download 48290104584 -p 'report-host-*' -p 'report-proof-*' -D "$reports"
           python3 - "$reports" <<'PY'
+          from collections import Counter
           import json
           from pathlib import Path
           import re
@@ -28,40 +28,33 @@ jobs:
           root = Path(sys.argv[1])
           secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
 
-          def note(title, items):
-              text = "\n".join(secret.sub("[redacted]", str(item))[:620] for item in items if item)[:3650]
-              if text:
-                  print(f"::notice title={title}::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          def text(path):
+              return path.read_text(errors="replace") if path.is_file() else ""
 
           def load(path):
-              return json.loads(path.read_text()) if path.is_file() else {}
+              return json.loads(text(path) or "{}")
 
-          report = load(root / "mac/report.json")
-          mac = []
-          for case in report.get("scenarios", []):
-              if case.get("na"):
-                  continue
-              mac.append(f"{case['name']}: open {case['open_ms']}; first {case['first_picture_ms']}; close {case['close_ms']}")
-          note("Intel macOS startup by scenario", [*mac, report.get("launch_steps")])
+          def note(title, items):
+              detail = "\n".join(secret.sub("[redacted]", str(item))[:700] for item in items if item)[:3650]
+              if detail:
+                  print(f"::notice title={title}::" + detail.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
-          log = (root / "mac/daemon.log").read_text(errors="replace").splitlines()
-          stages = {}
-          for line in log:
-              found = re.search(r'\bstep="?([a-z_]+)"?.*?\bstep_ms=(\d+)', line)
-              if found:
-                  stages.setdefault(found[1], []).append((int(found[2]), line))
-          for stage, samples in sorted(stages.items()):
-              samples.sort(key=lambda entry: entry[0], reverse=True)
-              note("Intel macOS " + stage, [f"{len(samples)} logged events", *(line for _, line in samples[:3])])
+          def launch(path):
+              data = load(path)
+              failures = Counter((scenario["name"], item["step"], item["cause"], item["detail"])
+                                 for scenario in data.get("scenarios", [])
+                                 for item in scenario.get("failures", []))
+              return [data.get("summary"), data.get("failures"), data.get("leaks"),
+                      data.get("encoder"), *failures.most_common(3)]
 
-          for folder in sorted((root / "linux").iterdir()):
-              base = folder / "proof"
-              for proof in load(base / "report.json").get("runs", []):
-                  launch = load(base / proof["label"] / "browser_launch_check/report.json")
-                  leaks = launch.get("leaks", {})
-                  note(folder.name, [
-                      f"failures: {proof.get('failures')}; unexpected: {proof.get('unexpected')}",
-                      f"descriptors: {leaks.get('fds_before')} to {leaks.get('fds_after')}; "
-                      f"launches: {launch.get('summary', {}).get('launches_succeeded')}",
-                  ])
+          for folder in sorted(root.iterdir()):
+              if folder.name.startswith("report-host-"):
+                  note(folder.name, [text(folder / "steps.txt"), text(folder / "typing.txt"),
+                                     *launch(folder / "launch/report.json")])
+              else:
+                  base = folder / "proof"
+                  for proof in load(base / "report.json").get("runs", []):
+                      note(folder.name, [proof.get("failures"), proof.get("unexpected"),
+                                         proof.get("typing"),
+                                         *launch(base / proof["label"] / "browser_launch_check/report.json")])
           PY
