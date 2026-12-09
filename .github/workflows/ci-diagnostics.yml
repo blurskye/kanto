@@ -11,23 +11,21 @@ permissions:
 jobs:
   linux-reports:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      SOURCE_RUN: "48248989839"
+      SOURCE_RUN: "48250588378"
     steps:
-      - name: Read the saved public CI reports
+      - name: Read the saved Linux browser check reports
         run: |
+          set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download "$SOURCE_RUN" -n report-package-x86_64 -D "$reports/package"
-          gh run download 48227566257 -n bins-x86_64 -D "$reports"
-          tar -xf "$reports/bins-x86_64.tar" -C "$reports" bins-x86_64/agentfox
-          strip --strip-all "$reports/bins-x86_64/agentfox"
+          gh run download "$SOURCE_RUN" -D "$reports" \
+            -p 'report-host-*' -p 'report-proof-*debian-stable'
           python3 - "$reports" <<'PY'
           from pathlib import Path
           import re
-          import subprocess
           import sys
 
           reports = Path(sys.argv[1])
@@ -36,28 +34,38 @@ jobs:
               r"(?i)(\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+"
               r"|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}"
           )
+          failure = re.compile(
+              r"(?i)(?:\berror\b|\bfailed\b|\bfail\b|fatal|exception|not found|missing|"
+              r"traceback|undefined symbol|permission denied|could not|timed out|"
+              r"no display|cannot|unable to|no such file|\bEXIT=[1-9])"
+          )
 
-          def read(folder, pattern):
-              return ansi.sub("", next((reports / folder).rglob(pattern)).read_text(errors="replace"))
+          def read(file):
+              return ansi.sub("", file.read_text(errors="replace")).splitlines()
 
           def report(title, lines):
-              selected = list(dict.fromkeys(lines))[:10]
-              if not selected:
-                  selected = ["No matching diagnostics in the saved report."]
-              clean = [credential.sub("[redacted]", line.strip())[:220] for line in selected]
-              message = "\n".join(clean)
-              escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::notice title={title}::{escaped}")
+              clean = list(dict.fromkeys(credential.sub("[redacted]", line.strip())[:350]
+                                         for line in lines if line.strip()))[-10:]
+              if not clean:
+                  return
+              message = "\n".join(clean).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::notice title={title}::{message}")
 
-          packaging = read("package", "round.log").partition("=== package ===")[2].split("\nSTEP package", 1)[0]
-          failures = [line for line in packaging.splitlines() if re.search(
-              r"(?i)error|failed|fatal|missing|not found|unexpected|unresolved|not stripped|forbidden|GLIBC|needed|license",
-              line,
-          )]
-          report("Linux x86_64 package log tail", packaging.splitlines()[-10:])
-          driver = reports / "bins-x86_64/agentfox"
-          references = re.findall(rb"/nix/store/[0-9a-z]{32}-[A-Za-z0-9.+_/-]+", driver.read_bytes())
-          report("Store paths in packaged agentfox", [ref.decode("ascii") for ref in references])
-          dynamic = subprocess.check_output(["readelf", "-dW", driver], text=True)
-          report("AgentFox loader paths", [line for line in dynamic.splitlines() if "PATH)" in line])
+          for artifact in sorted(reports.iterdir()):
+              for name in ("steps.txt", "typing.txt", "proof/report.txt"):
+                  file = artifact / name
+                  if file.is_file():
+                      report(f"{artifact.name} {name}", read(file))
+              for file in sorted(artifact.rglob("*")):
+                  if file.suffix not in (".log", ".txt") or file.name in {"steps.txt", "typing.txt"}:
+                      continue
+                  if file.name not in {"round.log", "daemon.log", "harness.log", "app.log",
+                                      "errors.txt", "report.txt", "stderr.log"} and "probe" not in file.parts:
+                      continue
+                  if not file.is_file() or file.stat().st_size > 10_000_000:
+                      continue
+                  lines = read(file)
+                  matches = [line for line in lines if failure.search(line)]
+                  if matches or file.name in {"daemon.log", "harness.log", "app.log", "stderr.log"}:
+                      report(f"{artifact.name} {file.relative_to(artifact)}", matches or lines[-4:])
           PY
