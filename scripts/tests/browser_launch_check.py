@@ -332,8 +332,10 @@ def run(args, package, tool, output):
         phases = ("sequential ", "parallel:", "same_profile:", "kill_engine:", "kill_cage:",
                   "while_streaming:")
         try:
-            with (output / "tool.log").open("w", encoding="utf-8") as tool_log, \\
-                 (output / "descriptors.jsonl").open("w", encoding="utf-8") as fd_log:
+            with (
+                (output / "tool.log").open("w", encoding="utf-8") as tool_log,
+                (output / "descriptors.jsonl").open("w", encoding="utf-8") as fd_log,
+            ):
                 for line in process.stdout:
                     print(line, end="", flush=True)
                     tool_log.write(line)
@@ -345,7 +347,7 @@ def run(args, package, tool, output):
                         removed = {fd: target for fd, target in previous.items()
                                    if descriptors.get(fd) != target}
                         phase = line.strip()
-                        fd_log.write(json.dumps({"phase": phase, "descriptors": descriptors}) + "\\n")
+                        fd_log.write(json.dumps({"phase": phase, "descriptors": descriptors}) + "\n")
                         fd_log.flush()
                         data = {"phase": phase, "total": len(descriptors)}
                         if previous:
