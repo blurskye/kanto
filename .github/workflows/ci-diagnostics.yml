@@ -7,58 +7,64 @@ permissions:
   actions: read
 jobs:
   benchmark-reports:
+    name: Hosted report (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-x86_64, linux-aarch64, windows-x86_64, macos-arm64, macos-x86_64]
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      TARGET: ${{ matrix.target }}
     steps:
-      - name: Read Windows and macOS hosted scroll reports
+      - name: Summarize both decoder modes from the saved benchmark report
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          mkdir -p "$reports"
-          for target in windows-x86_64 macos-arm64 macos-x86_64; do
-            gh run download 48310182929 -n "browser-benchmark-$target" -D "$reports/$target" ||
-              echo "::notice title=$target::Artifact not available yet."
-          done
-          python3 - "$reports" <<'PY'
+          gh run download 48310182929 -n "browser-benchmark-$TARGET" -D "$reports"
+          python3 - "$reports" "$TARGET" <<'PY'
           import json
-          from pathlib import Path
+          import re
           import sys
+          from pathlib import Path
+
+          root, target = Path(sys.argv[1]), sys.argv[2]
+          redacted = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
 
           def value(number):
               return "—" if number is None else f"{number:.2f}"
 
           def note(title, lines):
-              detail = "\n".join(lines)[:3750]
-              print(f"::notice title={title}::" + detail.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+              body = "\n".join(redacted.sub("[redacted]", str(line))[:700] for line in lines)[:3750]
+              print(f"::notice title={target} {title}::" + body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
-          for target in sorted(Path(sys.argv[1]).iterdir()):
-              for mode in ("auto", "software"):
-                  path = target / mode / "report.json"
-                  if not path.is_file():
-                      codes = target / "exit-codes.tsv"
-                      note(f"{target.name} {mode}", ["Report missing.", codes.read_text() if codes.is_file() else ""])
+          for mode in ("auto", "software"):
+              report = json.loads((root / mode / "report.json").read_text())
+              lines = []
+              for key in ("encoder", "decoder"):
+                  codec = report.get(key) or {}
+                  lines.append(f"{key}: {codec.get('name', 'unknown')}; hardware={codec.get('hardware')}")
+              for load in report["loads"]:
+                  if "60 Hz input" not in load["name"]:
                       continue
-                  report = json.loads(path.read_text())
-                  lines = []
-                  for key in ("encoder", "decoder"):
-                      codec = report.get(key) or {}
-                      lines.append(f"{key}: {codec.get('name', 'unknown')}; hardware={codec.get('hardware')}")
-                  for load in report["loads"]:
-                      if "60 Hz input" not in load["name"]:
-                          continue
-                      gap = load.get("frame_interval_ms") or {}
-                      viewport = load.get("fixture_viewport") or {}
-                      lines.append(f"{load['name']}: input {value(load.get('input_hz'))} Hz; "
-                                   f"p50/p95 {value(load.get('p50_ms'))}/{value(load.get('p95_ms'))} ms; "
-                                   f"pictures {value(load.get('pictures_per_second'))} Hz; "
-                                   f"gap p95/max {value(gap.get('p95'))}/{value(gap.get('max'))} ms; "
-                                   f"skips {load.get('skipped')}; shown {load.get('shown')}/{load.get('sent')}; "
-                                   f"{viewport.get('width_css')}×{viewport.get('height_css')} @{viewport.get('dpr')}")
-                  note(f"{target.name} {mode}", lines)
-                  failures = report["failures"]
-                  note(f"{target.name} {mode} budgets",
-                       [f"{len(failures)} failed checks or budgets", *(str(f)[:320] for f in failures[:12])])
+                  gaps = load.get("frame_interval_ms") or {}
+                  viewport = load.get("fixture_viewport") or {}
+                  lines.append(f"{load['name']}: input {value(load.get('input_hz'))} Hz; "
+                               f"p50/p95 {value(load.get('p50_ms'))}/{value(load.get('p95_ms'))} ms; "
+                               f"pictures {value(load.get('pictures_per_second'))} Hz; "
+                               f"H.264 {value(load.get('stream_pictures_per_second'))} Hz; "
+                               f"gap p95/max {value(gaps.get('p95'))}/{value(gaps.get('max'))} ms; "
+                               f"skips {load.get('skipped')}; shown {load.get('shown')}/{load.get('sent')}; "
+                               f"stream gaps/missed {load.get('stream_gap_events')}/{load.get('stream_gap_missed')}; "
+                               f"viewport {viewport.get('width_css')}×{viewport.get('height_css')} @{viewport.get('dpr')}")
+              note(mode, lines)
+              checks = report.get("checks") or []
+              note(f"{mode} checks and copies", [
+                  f"{'pass' if check['passed'] else 'FAIL'}: {check['name']}: {check['detail']}"
+                  for check in checks
+              ] + [f"{key}: {report[key]}" for key in report
+                   if "copies" in key])
+              note(f"{mode} budgets", [f"{len(report['failures'])} entries", *report["failures"]])
           PY
