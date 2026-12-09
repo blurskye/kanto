@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
+        arch: [aarch64]
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/kanto-ui-reports"
-          gh run download 48340466076 -n "browser-ui-retry-$ARCH" -D "$root"
+          gh run download 48347397173 -n browser-ui-arm64-chrome -D "$root"
           python3 - "$root" "$ARCH" <<'PY'
           import json
           from math import isclose
@@ -45,7 +45,7 @@ jobs:
 
           root, arch = Path(sys.argv[1]), sys.argv[2]
           codes = (root / "exit-codes.tsv").read_text().strip()
-          note("exit codes", [codes])
+          note("Chrome version and exit codes", [(root / "chrome-version.txt").read_text().strip(), codes])
           for pair in ("preflight", "1", "2"):
               a, b = root / f"{pair}-gpui", root / f"{pair}-web"
               if not all((path / "report.json").is_file() for path in (a, b)):
