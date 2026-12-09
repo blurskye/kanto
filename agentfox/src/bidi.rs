@@ -1046,6 +1046,11 @@ impl BidiConnection {
         self.event_sender.subscribe()
     }
 
+    /// The transport has stopped, even if callers still own event senders.
+    pub(crate) async fn closed(&self) {
+        self.requests.closed().await;
+    }
+
     async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit, String> {
         tokio::time::timeout(COMMAND_TIMEOUT, self.permits.clone().acquire_owned())
             .await

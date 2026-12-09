@@ -7,7 +7,7 @@
 # the same way and run on the builder on nixpkgs' glibc (toolchain.nix, COMPAT_RUNNABLE),
 # and so does ffmpeg-sys-next's out/check, a program its build script compiles with the
 # host's compiler and runs; proc-macros load into rustc, whose glibc is newer.
-{ pkgs, compat }:
+{ pkgs, compat, rust }:
 let
   inherit (pkgs) lib;
   forArch =
@@ -30,6 +30,10 @@ let
       "CXX_${target}" = tool "c++" "${t}-clang++";
       "AR_${target}" = "${c.toolchain}/bin/llvm-ar";
       "CARGO_TARGET_${lib.toUpper target}_LINKER" = cc;
+      # Rust resolves inlined stdlib locations through rust-src. Keep file and
+      # line diagnostics without hard-coding this compiler's Nix store path.
+      "CARGO_TARGET_${lib.toUpper target}_RUSTFLAGS" =
+        "--remap-path-prefix=${rust}/lib/rustlib/src/rust=/rust";
       "PKG_CONFIG_${target}" = tool "pkg-config" "${t}-pkg-config";
       "PKG_CONFIG_SYSROOT_DIR_${target}" = "${c.sysroot}";
       "PKG_CONFIG_LIBDIR_${target}" = lib.concatMapStringsSep ":" (dir: "${c.sysroot}/${dir}") [

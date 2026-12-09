@@ -40,6 +40,12 @@ mkdir -p "$stage/engine"
 tar --zstd -xf "$archive" -C "$stage/engine"
 mv -- "$stage/engine/agentfox" "$browser/engine"
 test -x "$browser/engine/agentfox"
+# ClearKey lives under engine/gmp-clearkey/<version>; its NSS and SQLite
+# libraries are in engine/, two levels above the module.
+for module in "$browser/engine/gmp-clearkey/"*/libclearkey.so; do
+  [[ -f $module ]] || continue
+  "${PATCHELF:-patchelf}" --add-rpath '$ORIGIN/../..' "$module"
+done
 # The engine's licences join the others; its desktop entry, icon and installer
 # are for the standalone engine, not Kanto's.
 mkdir -p "$browser/share/licenses/agentfox-engine"
@@ -56,7 +62,7 @@ fi
 # One row per engine file (the native runtime's rows cover everything else,
 # the driver included).
 python3 -I - "$browser" <<'PY'
-import configparser, pathlib, sys
+import configparser, hashlib, pathlib, sys, uuid
 
 browser = pathlib.Path(sys.argv[1])
 ini = configparser.ConfigParser(interpolation=None)
@@ -79,6 +85,29 @@ URLS = {"libagentfox_adblock.so": f"{kanto} https://crates.io/crates/adblock/0.1
 rows = browser / "runtime-dependencies.txt"
 existing = {line.split("\t", 1)[0] for line in rows.read_text(encoding="utf-8").splitlines()}
 lines = []
+# Fontconfig 2.13 writes a .uuid next to the fonts on first use. Ship stable
+# cache IDs so starting the engine never adds files to the sealed package.
+for fonts in (browser / "engine/fonts", browser / "share/fonts"):
+    directories = sorted(path for path in fonts.rglob("*") if path.is_dir())
+    if fonts.is_dir():
+        directories.insert(0, fonts)
+    for directory in directories:
+        assets = sorted(path for path in directory.rglob("*")
+                        if path.is_file() and not path.name.startswith("."))
+        if not assets:
+            continue
+        digest = hashlib.sha256()
+        for path in assets:
+            digest.update(path.relative_to(directory).as_posix().encode() + b"\0")
+            with path.open("rb") as font:
+                digest.update(hashlib.file_digest(font, "sha256").digest())
+        marker = directory / ".uuid"
+        relative = marker.relative_to(browser).as_posix()
+        marker.write_text(str(uuid.uuid5(uuid.NAMESPACE_URL, f"{kanto}/{relative}/{digest.hexdigest()}")),
+                          encoding="ascii")
+        if relative not in existing:
+            lines.append("\t".join((relative, "agentfox-font-cache-id", version, "Apache-2.0", kanto)))
+            existing.add(relative)
 for path in sorted((browser / "engine").rglob("*")):
     relative = path.relative_to(browser).as_posix()
     if not path.is_file() or relative in existing:

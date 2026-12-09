@@ -3,6 +3,11 @@ name = "kanto-platform"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "kanto-desktop-launcher"
+path = "src/desktop_launcher.rs"
+required-features = ["desktop-launcher"]
+
 [dependencies]
 kanto-contracts = { workspace = true }
 anyhow = { workspace = true }
@@ -16,6 +21,7 @@ base64 = { workspace = true, optional = true }
 fdeflate = "=0.3.7"
 
 [features]
+desktop-launcher = []
 # Shared descriptor-safe installation metadata, never canonical store/startup policy.
 installation = ["dep:dirs", "dep:rand"]
 # Enabled by the client feature that owns protected pairing/device profiles.

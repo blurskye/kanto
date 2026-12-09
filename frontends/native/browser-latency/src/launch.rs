@@ -41,7 +41,7 @@ use kanto_client::{
 use kanto_contracts::browser::*;
 use kanto_live::{
     input::{self, WheelDelta},
-    native::{Pipeline, MAX_BACKLOG},
+    native::{InputChannel, Pipeline, MAX_BACKLOG},
     Output,
 };
 use serde_json::{json, Value};
@@ -170,13 +170,15 @@ pub async fn run(options: Options) -> Result<bool> {
         audio: Audio::default(),
         stream_encoder: None,
     };
-    run.sequential().await;
+    run.sequential().await?;
     run.parallel().await;
     run.same_profile().await;
     run.kill_part("kill_engine", false).await;
     run.kill_part("kill_cage", true).await;
     run.while_streaming().await;
-    // Counted before the daemon is killed: its new self starts from nothing.
+    // Discard the launch client's idle sockets before measuring the daemon,
+    // just as for the baseline. A daemon restart would erase its resource counts.
+    run.connection = connect().await?;
     run.leaks.after = run.counts_after().await;
     run.daemon_kill().await;
     run.page_check(&fixture).await;
@@ -323,11 +325,14 @@ struct Watch {
     pipeline: Arc<Pipeline>,
     seen: Arc<Mutex<Seen>>,
     reader: tokio::task::JoinHandle<()>,
+    peer: tokio::task::JoinHandle<()>,
+    channel: InputChannel,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
         self.reader.abort();
+        self.peer.abort();
     }
 }
 
@@ -351,6 +356,21 @@ impl Watch {
             .browser_session_stream(profile.to_owned())
             .await
             .map_err(|error| Missed::new("stream", "request_failed", format!("{error:?}")))?;
+        // The event stream alone only receives stills. Use the viewer ID from
+        // its first status to open the same live peer as the browser panel.
+        let (session, viewer) = match tokio::time::timeout(COMMAND_LIMIT, events.next()).await {
+            Ok(Ok(Some(BrowserStreamEvent::Status {
+                view,
+                viewer: Some(viewer),
+            }))) if view.phase == BrowserPhase::Running => (view.session, viewer),
+            _ => {
+                return Err(Missed::new(
+                    "stream",
+                    "no_viewer",
+                    "no running viewer on the stream",
+                ))
+            }
+        };
         let runtime = tokio::runtime::Handle::current();
         let (key_connection, key_profile) = (connection.clone(), profile.to_owned());
         let want_key = move || {
@@ -396,6 +416,20 @@ impl Watch {
             }
             noted.lock().expect("watch").ended = true;
         });
+        let (channel, work) =
+            browser_live::open(connection.clone(), profile.to_owned(), session, viewer);
+        let watch = Self {
+            pipeline,
+            seen,
+            reader,
+            peer: tokio::spawn(work),
+            channel,
+        };
+        wait(COMMAND_LIMIT, || watch.channel.is_open().then_some(()))
+            .await
+            .ok_or_else(|| {
+                Missed::new("stream", "no_input_channel", "the live peer did not open")
+            })?;
         let resize = BrowserSessionAction::Resize {
             width: WIDTH,
             height: HEIGHT,
@@ -403,11 +437,7 @@ impl Watch {
         };
         // A panel that cannot fit the page still shows it; the pictures decide.
         let _ = call(connection, profile, resize, COMMAND_LIMIT).await;
-        Ok(Self {
-            pipeline,
-            seen,
-            reader,
-        })
+        Ok(watch)
     }
 
     /// A picture decoded at or after `after`, waiting at most `limit`.
@@ -811,7 +841,7 @@ impl Run {
     }
 
     /// The daemon's counts back near where they started, or the last ones after
-    /// [`SETTLE_LIMIT`]: idle pool threads take a while to go.
+    /// [`SETTLE_LIMIT`]: idle daemon threads can take a while to go.
     async fn counts_after(&self) -> Option<Counts> {
         let before = self.leaks.before?;
         let deadline = Instant::now() + SETTLE_LIMIT;
@@ -826,7 +856,7 @@ impl Run {
         }
     }
 
-    async fn sequential(&mut self) {
+    async fn sequential(&mut self) -> Result<()> {
         let mut scenario = Scenario::new("sequential");
         let profile = self.profiles[0].clone();
         for cycle in 0..self.options.cycles {
@@ -843,6 +873,7 @@ impl Run {
             let sample = (cycle + 1).is_multiple_of(10);
             if cycle == 0 {
                 // After the first browser, so what a daemon makes once does not count.
+                self.connection = connect().await?;
                 self.leaks.before = self.settled_counts().await;
             } else if sample {
                 if let Some(counts) = procs::counts(self.daemon) {
@@ -859,6 +890,7 @@ impl Run {
             }
         }
         self.scenarios.push(scenario);
+        Ok(())
     }
 
     async fn parallel(&mut self) {

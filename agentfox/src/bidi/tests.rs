@@ -84,6 +84,16 @@ async fn broadcasts_forwarded_events_without_retaining_them_in_command_queue() {
 }
 
 #[tokio::test]
+async fn closing_the_wire_wakes_a_connection_with_live_subscribers() {
+    let (pipe, event_browser, _command_browser) = test_bidi_pipe();
+    let _subscriber = pipe.subscribe_events();
+    drop(event_browser);
+    tokio::time::timeout(Duration::from_secs(2), pipe.closed())
+        .await
+        .expect("BiDi closure must be observable before event subscribers are dropped");
+}
+
+#[tokio::test]
 async fn bounds_queued_and_pending_bidi_commands_at_64() {
     let (pipe, mut event_browser, mut command_browser) = test_bidi_pipe();
     let calls = (0..65)

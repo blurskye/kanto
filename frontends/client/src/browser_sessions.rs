@@ -472,7 +472,7 @@ fn checked_profiles(
                 && profile
                     .folder_path
                     .as_ref()
-                    .is_none_or(|path| path.starts_with('/') && path.len() <= 4096)
+                    .is_none_or(|path| absolute_profile_folder(path))
         })
         && find(&view.default_profile).is_some()
         && view
@@ -499,6 +499,33 @@ fn checked_profiles(
     } else {
         Err(ClientError::InvalidResponse)
     }
+}
+
+/// The path belongs to the daemon, which may run on a different OS than this client.
+fn absolute_profile_folder(path: &str) -> bool {
+    if path.len() > 4096 || path.contains('\0') {
+        return false;
+    }
+    if path.starts_with('/') {
+        return true;
+    }
+    let verbatim = path.strip_prefix(r"\\?\");
+    if matches!(verbatim.unwrap_or(path).as_bytes(), [drive, b':', b'\\' | b'/', ..]
+        if drive.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    let share = match verbatim {
+        Some(path) => path.strip_prefix(r"UNC\"),
+        None => path.strip_prefix(r"\\"),
+    };
+    share.is_some_and(|share| {
+        let mut parts = share.split(['\\', '/']);
+        parts
+            .next()
+            .is_some_and(|server| !matches!(server, "" | "." | "?" | ".."))
+            && parts.next().is_some_and(|name| !name.is_empty())
+    })
 }
 
 fn check_profile(profile: &str) -> Result<(), ClientError> {
@@ -619,6 +646,23 @@ mod tests {
         assert!(checked_selection(Ok(None)).is_ok());
         assert!(checked_selection(Ok(Some("é".repeat(MAX_BROWSER_SELECTION / 2)))).is_ok());
         assert!(checked_selection(Ok(Some("é".repeat(MAX_BROWSER_SELECTION / 2 + 1)))).is_err());
+    }
+
+    #[test]
+    fn profile_folders_accept_paths_from_both_daemon_platforms() {
+        for absolute in [
+            "/home/kanto/browser",
+            r"C:\Users\owner\browser",
+            "D:/kanto/browser",
+            r"\\server\share\browser",
+            r"\\?\UNC\server\share\browser",
+            r"\\?\C:\browser",
+        ] {
+            assert!(absolute_profile_folder(absolute), "{absolute}");
+        }
+        for relative in ["browser", r"C:browser", r"\browser", r"\\server", "a\0b"] {
+            assert!(!absolute_profile_folder(relative), "{relative}");
+        }
     }
 
     #[test]

@@ -34,10 +34,8 @@ impl HttpTransport {
             .map(|binding| binding.principal_id.as_str())
     }
 }
-impl HttpConnection {
-    /// Supply a protected native session token, never a provider key. Daemon
-    /// identity/version negotiation is separately required at startup.
-    pub fn new(origin: &str, session_token: &str) -> Result<Self, ClientError> {
+impl HttpTransport {
+    fn target(origin: &str, session_token: &str) -> Result<(Url, HeaderValue), ClientError> {
         let origin = Url::parse(origin).map_err(|_| ClientError::InvalidRequest)?;
         let local = origin.host_str().is_some_and(|host| {
             host == "localhost"
@@ -59,6 +57,14 @@ impl HttpConnection {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {session_token}"))
             .map_err(|_| ClientError::InvalidRequest)?;
         authorization.set_sensitive(true);
+        Ok((origin, authorization))
+    }
+}
+impl HttpConnection {
+    /// Supply a protected native session token, never a provider key. Daemon
+    /// identity/version negotiation is separately required at startup.
+    pub fn new(origin: &str, session_token: &str) -> Result<Self, ClientError> {
+        let (origin, authorization) = HttpTransport::target(origin, session_token)?;
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -88,10 +94,13 @@ impl HttpConnection {
         if !binding.is_valid() {
             return Err(ClientError::InvalidResponse);
         }
-        let mut connection = Self::new(origin, token)?;
-        connection.0.client = client;
-        connection.0.binding = Some(binding);
-        Ok(connection)
+        let (origin, authorization) = HttpTransport::target(origin, token)?;
+        Ok(ServiceConnection(HttpTransport {
+            origin,
+            client,
+            authorization,
+            binding: Some(binding),
+        }))
     }
 }
 #[cfg(feature = "iroh-client")]

@@ -307,11 +307,13 @@ case $job in
     step desktop-runtime 90m nix build --out-link "$out/desktop-runtime-$arch" ".#desktop-runtime-$arch"
     # GPUI turns on the system libwayland, so the app builds on its own.
     step desktop 330m compat cargo build --locked --release --target "$triple" -p kanto-desktop-native
-    if [[ -f $rel/kanto-desktop-native ]] && ok desktop-runtime; then
+    step desktop-launcher 20m compat cargo build --locked --release --target "$triple" \
+      -p kanto-platform --bin kanto-desktop-launcher --features desktop-launcher
+    if [[ -f $rel/kanto-desktop-native ]] && ok desktop-runtime && ok desktop-launcher; then
       step app 20m compat bash scripts/package-app.sh "$rel/kanto-desktop-native" \
-        "$out/desktop-runtime-$arch" "$out/app-$arch"
+        "$rel/kanto-desktop-launcher" "$out/desktop-runtime-$arch" "$out/app-$arch"
     else
-      skip app "no desktop build or runtime"
+      skip app "no desktop build, launcher or runtime"
     fi
     if [[ -d $out/app-$arch ]]; then
       step inventory 15m bash "$here/inventory.sh" "$report" "app-$arch" "$out/app-$arch"
