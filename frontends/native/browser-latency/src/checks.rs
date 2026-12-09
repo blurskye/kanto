@@ -80,6 +80,8 @@ pub struct Options {
     pub cpu: Vec<cpu::Root>,
     /// Only the typing check (--only typing).
     pub typing_only: bool,
+    /// Gate the paired UI comparison on the same input using one-second workloads.
+    pub scroll_preflight: bool,
     /// The decoder asked for (--decoder): auto, hardware or software.
     pub decoder: String,
 }
@@ -420,6 +422,8 @@ impl<'a> Suite<'a> {
         let app = self.viewer.is_app();
         let parts = if self.options.typing_only {
             Vec::new()
+        } else if self.options.scroll_preflight {
+            vec![("scrolling with 60 Hz input", 3)]
         } else {
             parts.to_vec()
         };
@@ -434,8 +438,23 @@ impl<'a> Suite<'a> {
                 1 => Box::pin(self.loads()).await,
                 2 => Box::pin(self.long_page(WHEEL_EVERY_50_MS, TOUCHPAD_120_HZ, 80)).await,
                 3 => {
-                    Box::pin(self.long_page(WHEEL_60_HZ, TOUCHPAD_60_HZ, LONG_SCROLL_SECTIONS))
-                        .await
+                    let (wheel, pan) = if self.options.scroll_preflight {
+                        (
+                            Scroll {
+                                seconds: 1,
+                                label: "wheel 60 Hz input, preflight",
+                                ..WHEEL_60_HZ
+                            },
+                            Scroll {
+                                seconds: 1,
+                                label: "touchpad 60 Hz input, preflight",
+                                ..TOUCHPAD_60_HZ
+                            },
+                        )
+                    } else {
+                        (WHEEL_60_HZ, TOUCHPAD_60_HZ)
+                    };
+                    Box::pin(self.long_page(wheel, pan, LONG_SCROLL_SECTIONS)).await
                 }
                 4 => Box::pin(self.sound()).await,
                 _ => Box::pin(self.sites()).await,
@@ -450,7 +469,7 @@ impl<'a> Suite<'a> {
                 break;
             }
         }
-        if !self.viewer.ended() {
+        if !self.viewer.ended() && !self.options.scroll_preflight {
             Box::pin(self.typing()).await;
         }
         self.explain_refresh();

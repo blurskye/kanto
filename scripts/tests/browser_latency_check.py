@@ -46,6 +46,7 @@ import http.cookiejar
 import json
 import os
 import secrets
+import select
 import shutil
 import subprocess
 import sys
@@ -186,7 +187,7 @@ import {createRequire} from 'node:module';
 import {appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync} from 'node:fs';
 import {setTimeout as wait} from 'node:timers/promises';
 const [modulePath, executablePath, profile, flagList, origin, user, password, tracePath,
-       out, displayReady, ready, done] = process.argv.slice(2);
+       out, displayReady, ready, done, viewport] = process.argv.slice(2);
 const {chromium} = createRequire(import.meta.url)(modulePath);
 const log = (...a) => console.error(...a);
 const write = entry => appendFileSync(tracePath, JSON.stringify(entry) + '\n');
@@ -262,6 +263,19 @@ try {
   if (!await openBrowser()) {
     throw new Error('the web viewer did not open its browser panel (Ctrl+Space, then A, three times): ' +
                     'no "Browser page" area after 60 s');
+  }
+  if (viewport) {
+    const [w, h] = viewport.split('x').map(Number);
+    await page.addStyleTag({content: `
+      .kanto-browser-surface {
+        width: ${w}px !important; height: ${h}px !important; flex: none !important;
+      }`});
+    await surface.evaluate(element => {
+      const box = element.getBoundingClientRect();
+      if (box.left < 0 || box.top < 0 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1) {
+        throw new Error('the requested benchmark viewport is clipped by the window');
+      }
+    });
   }
   await shot('browser-open');
   writeFileSync(ready, 'ready\n');
@@ -370,10 +384,12 @@ def start_web(args, state, env, output, origin, password):
     log_path = output / "web-driver.log"
     with log_path.open("w") as log:
         cage = subprocess.Popen(
-            [str(args.cage), "--", "node", str(script), str(args.playwright.resolve()),
+            ["dbus-run-session", "--", str(args.cage), "--", "node", str(script), str(args.playwright.resolve()),
              str(args.chromium.resolve()), str(profile), json.dumps(flags), origin, "latency",
-             password, str(trace), str(output), str(display_ready), str(ready), str(done)],
+             password, str(trace), str(output), str(display_ready), str(ready), str(done),
+             args.web_viewport or ""],
             env=web_env, stdout=log, stderr=log, start_new_session=True)
+        seat = None
         try:
             wait_for_web(cage, lambda: any(p.suffix != ".lock" for p in run.glob("wayland-*")),
                          30, f"Chromium's cage made no display; see {log_path}")
@@ -381,12 +397,26 @@ def start_web(args, state, env, output, origin, password):
                 if not args.typing_only:
                     raise RuntimeError("could not set the Chromium display size and refresh")
                 print("Chromium's display kept its first size.", flush=True)
+            # Chromium on the hosted compositor must see a virtual input device at
+            # startup. Keep it connected until the measured input tool has finished.
+            seat = subprocess.Popen(
+                [str(args.injector), str(run)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=log, text=True, start_new_session=True)
+            seat.stdin.write('{"release":true}\n')
+            seat.stdin.flush()
+            if not select.select([seat.stdout], [], [], 5)[0]:
+                raise RuntimeError("the Chromium seat did not answer")
+            answer = seat.stdout.readline()
+            if not answer or not json.loads(answer).get("ok"):
+                raise RuntimeError("the Chromium seat did not start")
             display_ready.touch()
             wait_for_web(cage, ready.is_file, 180, f"the web viewer is not ready; see {log_path}")
         except BaseException:
+            if seat is not None:
+                stop(seat)
             stop(cage)
             raise
-    return cage, run, trace, done
+    return cage, run, trace, done, seat
 
 
 def wait_for_web(cage, ready, seconds, error):
@@ -427,10 +457,13 @@ def main():
     parser.add_argument("--chromium", type=Path)
     parser.add_argument("--playwright", type=Path)
     parser.add_argument("--web-size", default="2700x960")
+    parser.add_argument("--web-viewport", help="set the web browser panel's CSS size (WIDTHxHEIGHT)")
     parser.add_argument("--web-software", action="store_true")
     parser.add_argument("--phone-bridge", action="store_true")
     parser.add_argument("--tool-library-path")
-    parser.add_argument("--typing-only", action="store_true")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--typing-only", action="store_true")
+    selection.add_argument("--scroll-preflight", action="store_true")
     parser.add_argument("--decoder", choices=("auto", "hardware", "software"), default="auto")
     args = parser.parse_args()
     if args.web and args.decoder != "auto":
@@ -441,6 +474,11 @@ def main():
         parser.error("--app needs --cage and --injector")
     if args.web and not (args.chromium and args.playwright and args.cage and args.injector):
         parser.error("--web needs --chromium, --playwright, --cage and --injector")
+    if args.web_viewport:
+        dimensions = args.web_viewport.split("x")
+        if not args.web or len(dimensions) != 2 or any(not side.isdecimal() or int(side) < 1
+                                                      for side in dimensions):
+            parser.error("--web-viewport needs --web and a positive WIDTHxHEIGHT")
     if (args.app or args.web) and sys.platform != "linux":
         parser.error("the desktop and web display injection requires Linux")
     package, tool, output = args.package.resolve(), args.tool.resolve(), args.output.resolve()
@@ -463,6 +501,8 @@ def main():
                    "--client", client, "--decoder", args.decoder]
         if args.typing_only:
             command += ["--only", "typing"]
+        elif args.scroll_preflight:
+            command += ["--only", "scroll-preflight"]
         if args.benchmark_media and not args.typing_only:
             for name, flag in (("sync.webm", "--sync-video"), ("loop.webm", "--loop-video")):
                 sample = (args.benchmark_media / name).resolve()
@@ -515,9 +555,9 @@ def main():
                     if args.app_area:
                         command += ["--app-area", args.app_area]
                 if args.web:
-                    cage, display, app_trace, web_done = start_web(args, state, env, output,
-                                                                   origin, password)
-                    owned.append(cage)
+                    cage, display, app_trace, web_done, seat = start_web(
+                        args, state, env, output, origin, password)
+                    owned.extend([cage, seat])
                     command += ["--app-display", str(display), "--app-trace", str(app_trace),
                                 "--injector", str(args.injector.resolve()),
                                 "--cpu", f"web={cage.pid}"]

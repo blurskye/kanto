@@ -5,7 +5,7 @@
 //!
 //! Usage: kanto-browser-latency --out DIR [--trace FILE] [--sync-video PATH]
 //!        [--loop-video PATH] [--profile NAME] [--label TEXT] [--no-sites]
-//!        [--client app|web|phone-bridge|viewer] [--cpu NAME=PID ...] [--only typing]
+//!        [--client app|web|phone-bridge|viewer] [--cpu NAME=PID ...] [--only typing|scroll-preflight]
 //!        [--decoder auto|hardware|software]
 //!        [--app-display DIR --app-trace FILE --injector PATH [--app-area X,Y,W,H,WW,WH]]
 //! The daemon is the local one (KANTO_DATA_DIR, KANTO_DAEMON_PORT). --trace names the file
@@ -63,6 +63,7 @@ struct Args {
     cpu: Vec<cpu::Root>,
     decoder: String,
     typing_only: bool,
+    scroll_preflight: bool,
 }
 
 /// What kanto-video reads to force its decoder (measurement only).
@@ -91,6 +92,7 @@ fn args(mut given: impl Iterator<Item = String>) -> Result<Args> {
         client: None,
         cpu: Vec::new(),
         typing_only: false,
+        scroll_preflight: false,
         decoder: "auto".into(),
     };
     while let Some(arg) = given.next() {
@@ -112,13 +114,11 @@ fn args(mut given: impl Iterator<Item = String>) -> Result<Args> {
             "--profile" => args.profile = value()?,
             "--label" => args.label = value()?,
             "--no-sites" => args.sites = false,
-            "--only" => {
-                let part = value()?;
-                if part != "typing" {
-                    bail!("--only {part}: only typing runs alone");
-                }
-                args.typing_only = true;
-            }
+            "--only" => match value()?.as_str() {
+                "typing" => args.typing_only = true,
+                "scroll-preflight" => args.scroll_preflight = true,
+                part => bail!("--only {part}: choose typing or scroll-preflight"),
+            },
             "--app-display" => args.app_display = Some(value()?.into()),
             "--app-trace" => args.app_trace = Some(value()?.into()),
             "--injector" => args.injector = Some(value()?.into()),
@@ -263,6 +263,7 @@ async fn run(args: Args) -> Result<bool> {
             }])
             .collect(),
         typing_only: args.typing_only,
+        scroll_preflight: args.scroll_preflight,
         decoder: args.decoder.clone(),
         app,
     };

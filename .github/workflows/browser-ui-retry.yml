@@ -65,7 +65,7 @@ jobs:
         run: |
           sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends nasm libegl1 libgles2 libgbm1 libegl-mesa0 \
+          sudo apt-get install -y -q --no-install-recommends dbus-daemon nasm libegl1 libgles2 libgbm1 libegl-mesa0 \
             libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
           cargo metadata --format-version 1 > /dev/null
           cargo build --locked --profile daemon -p kanto-browser-latency
@@ -89,7 +89,8 @@ jobs:
           chromium=$(node -e 'console.log(require(process.argv[1]).chromium.executablePath())' "$module")
           common=(--benchmark-media media --no-sites --cage "$cage" --injector "$PWD/release/bins-$ARCH/kanto-browser-input")
           gpui=(--app "$PWD/release/app-$ARCH/kanto-desktop-native" --decoder software)
-          web=(--web --web-software --chromium "$chromium" --playwright "$module")
+          web=(--web --web-software --chromium "$chromium" --playwright "$module"
+               --web-size 2700x1024 --web-viewport 1280x816)
           run() {
             local label=$1 code=0
             shift
@@ -97,10 +98,16 @@ jobs:
               "benchmark/$label" --label "hosted-$ARCH-$label" "${common[@]}" "$@" || code=$?
             printf '%s\t%s\n' "$label" "$code" >> benchmark/exit-codes.tsv
           }
+          run preflight-gpui "${gpui[@]}" --scroll-preflight
+          run preflight-web "${web[@]}" --scroll-preflight
+          python3 -I scripts/tests/browser_ui_match.py benchmark/preflight-gpui benchmark/preflight-web
+
           run 1-gpui "${gpui[@]}"
           run 1-web "${web[@]}"
           run 2-web "${web[@]}"
           run 2-gpui "${gpui[@]}"
+          python3 -I scripts/tests/browser_ui_match.py benchmark/1-gpui benchmark/1-web
+          python3 -I scripts/tests/browser_ui_match.py benchmark/2-gpui benchmark/2-web
       - name: Summarize client draws and compare measured viewports
         if: ${{ !cancelled() }}
         run: |
