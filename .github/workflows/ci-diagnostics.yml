@@ -13,23 +13,41 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read the Apple Silicon engine smokes
+      - name: Compare Linux browser release tools
         run: |
           set -euo pipefail
-          gh run view --job 148230998537 --log-failed > "$RUNNER_TEMP/macos-smokes.log"
-          python3 - "$RUNNER_TEMP/macos-smokes.log" <<'PY'
+          reports="$RUNNER_TEMP/kanto-reports"
+          gh run download 48268650624 -n report-host-aarch64 -D "$reports/native"
+          gh run download 48282977360 -n report-proof-x86_64-debian-stable -D "$reports/release"
+          python3 - "$reports" <<'PY'
+          import json
           from pathlib import Path
           import re
           import sys
 
-          lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          root = Path(sys.argv[1])
           secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
-          for name in ("bidi-pipe", "adblock", "ml-off"):
-              start = next((i for i, line in enumerate(lines) if f"=== smoke: {name} ===" in line), None)
-              if start is None:
-                  continue
-              end = next((i for i in range(start + 1, len(lines)) if f"SMOKE {name} EXIT=" in lines[i]), len(lines) - 1)
-              excerpt = [line.split("\t")[-1] for line in lines[max(start, end - 12):end + 1]]
-              message = "\n".join(secret.sub("[redacted]", line)[:340] for line in excerpt)[:3500]
-              print(f"::notice title=Apple Silicon {name} smoke::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+
+          def load(path):
+              return json.loads(path.read_text()) if path.is_file() else {}
+
+          def note(title, items):
+              text = "\n".join(secret.sub("[redacted]", str(item))[:475] for item in items)[:3400]
+              print(f"::notice title={title}::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+
+          report = load(root / "native/launch/report.json")
+          note("Rebuilt Linux ARM64 daemon", [report.get("summary"), report.get("failures"),
+                                            report.get("leaks"), report.get("encoder")])
+
+          reports = root / "release/proof"
+          for proof in load(reports / "report.json").get("runs", []):
+              folder = reports / proof["label"] / "browser_launch_check"
+              launch = load(folder / "report.json")
+              log = folder / "harness.log"
+              lines = log.read_text(errors="replace").splitlines() if log.is_file() else []
+              misses = [line for line in lines if "no_picture" in line or "no picture" in line]
+              note("Linux release retry before live-peer patch", [
+                  proof.get("failures"), launch.get("summary"), launch.get("failures"),
+                  *misses[:4], *lines[-2:],
+              ])
           PY
