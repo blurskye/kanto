@@ -17,7 +17,6 @@ jobs:
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48263026224 -n launch-windows-2025 -D "$reports/windows"
           gh run download 48263067121 -p 'report-proof-*-debian-stable' -p 'report-proof-*-no-mesa-debian-stable' -D "$reports/linux"
           python3 - "$reports" <<'PY'
           from collections import Counter
@@ -39,38 +38,28 @@ jobs:
               message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
               print(f"::notice title={title}::{message}")
 
-          windows = reports / "windows"
-          launch = load(windows / "report.json")
-          if launch:
-              note("Windows launch totals", [launch.get("summary"), launch.get("failures"),
-                                            launch.get("input"), launch.get("audio"), launch.get("leaks")])
-              cases = []
-              for case in launch.get("scenarios", []):
-                  failures = Counter((f["step"], f["cause"], f["detail"]) for f in case.get("failures", []))
-                  cases.append(f"{case['name']}: {case['succeeded']}/{case['attempted']}; {failures.most_common(2)}")
-              note("Windows launch failed scenarios", cases)
-          else:
-              note("Windows launch tool", excerpt(windows / "tool.log"))
-          daemon = windows / "daemon.log"
-          if daemon.is_file():
-              lines = daemon.read_text(errors="replace").splitlines()
-              messages = [line for line in lines if re.search(
-                  r"picture encoder failed|live video encodes|browser sent no first picture|browser stopped|panic",
-                  line, re.I)]
-              note("Windows encoder and browser failures", list(dict.fromkeys(messages))[:7] or lines[-6:])
-
           for artifact in sorted((reports / "linux").iterdir()):
               aggregate = load(artifact / "proof/report.json")
               for run in aggregate.get("runs", []):
                   folder = artifact / "proof" / run["label"]
                   report = load(folder / "browser_launch_check/report.json")
-                  notes = [
-                      f"GPU: {run.get('gpu')}; failed checks: {run.get('failures')}",
-                      f"Unexpected libraries ({len(run.get('unexpected', []))}): {run.get('unexpected', [])[:5]}",
-                      f"Launch: {report.get('summary')}; {report.get('failures')}",
-                      f"Typing: {run.get('typing')}",
-                  ]
-                  for phase in ("browser_launch_check", "browser_latency_check", "typing-viewer"):
-                      notes.extend(excerpt(folder / phase / "harness.log")[-3:])
-                  note(artifact.name, notes)
+                  launch = report.get("scenarios", [])
+                  notes = []
+                  for case in launch[:3]:
+                      failures = Counter((f["step"], f["cause"], f["detail"]) for f in case.get("failures", []))
+                      notes.append(f"{case['name']}: {failures.most_common(2)}")
+                  log = folder / "browser_launch_check/daemon.log"
+                  if log.is_file():
+                      lines = log.read_text(errors="replace").splitlines()
+                      messages = [line for line in lines if re.search(
+                          r"Gtk:ERROR|Gdk.*error|cannot|error while loading|panic|"
+                          r"browser.*step=|launch failed|unable|symbol lookup|not permitted", line, re.I)]
+                      notes.extend(list(dict.fromkeys(messages))[:5])
+                  note(artifact.name, notes or excerpt(folder / "probe.log"))
+                  if "no-mesa" in artifact.name:
+                      gl = run.get("software_gl", {})
+                      note(artifact.name + " GL probe", [
+                          gl.get("renderer"), gl.get("exit"), gl.get("loaded"),
+                          *excerpt(folder / "software-gl/cage.log")[-4:],
+                      ])
           PY
