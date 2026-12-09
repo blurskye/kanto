@@ -3290,17 +3290,27 @@ impl Render for BrowserView {
                     if !this.page_ready() {
                         return;
                     }
-                    let (dx, dy) = wheel_step(event.delta, event.modifiers.shift);
+                    let (dx, dy, notch) = if app_trace::legacy_wheel() {
+                        legacy_wheel_step(event.delta)
+                    } else {
+                        let (dx, dy) = wheel_step(event.delta, event.modifiers.shift);
+                        (dx, dy, false)
+                    };
                     if dx == 0. && dy == 0. {
                         return;
                     }
                     let Some(at) = this.page_spot(event.position, false) else {
                         return;
                     };
-                    // Each wheel event goes to the display's own pointer as it comes, as
-                    // the pixel pan the web viewer sends; the page scrolls itself and the
-                    // next picture shows it.
-                    if !this.send_live(live_input::pan(at, dx, dy)) {
+                    // The current path sends the same pixel pan as the web viewer.
+                    let wheel = BrowserInputEvent::Wheel {
+                        x: at.0,
+                        y: at.1,
+                        dx,
+                        dy,
+                        notch,
+                    };
+                    if !this.send_live(wheel) {
                         live_fallback("wheel");
                         this.page_input(
                             BrowserCommand::Wheel {
@@ -3448,6 +3458,16 @@ fn wheel_step(delta: ScrollDelta, shift: bool) -> (f64, f64) {
         },
     };
     live_input::desktop_scroll(delta, shift, System::current())
+}
+
+/// The mapping before ca34a8f33: native Firefox notches and unscaled GPUI touchpad pixels.
+fn legacy_wheel_step(delta: ScrollDelta) -> (f64, f64, bool) {
+    let notch = matches!(delta, ScrollDelta::Lines(_));
+    let line_pixels = if notch { WHEEL_LINE_PIXELS as f32 } else { 1. };
+    let pixels = delta.pixel_delta(px(line_pixels));
+    let clip =
+        |value| f64::from((-f32::from(value)).clamp(-(MAX_SCROLL as f32), MAX_SCROLL as f32));
+    (clip(pixels.x), clip(pixels.y), notch)
 }
 
 /// The DOM button number of a pointer button.

@@ -27,13 +27,15 @@ def main():
         decoder = data.get("decoder") or {}
         encoder = data.get("encoder") or {}
         failures = data.get("failures", [])
+        copies = (data.get("copies") or {}).get("viewer") or {}
         lines += [
             f"#### {mode}: {data['client']}",
             f"Encoder: {encoder.get('name', 'unknown')}; decoder: {decoder.get('name', 'unknown')}.",
+            f"Viewer picture path: {copies.get('path', 'unknown')}; CPU copies: {copies.get('cpu_copies', 'unknown')}.",
             f"Failed checks or budgets: {len(failures)} (see the report).",
             "",
-            "| Workload | Viewport (CSS px) | Input Hz | Input-to-picture p50 / p95 (ms) | Picture rate (Hz) | Frame gap p95 / max (ms) | Skipped |",
-            "|---|---:|---:|---:|---:|---:|---:|",
+            "| Workload | Viewport (CSS px) | Input Hz | Input-to-draw p50 / p95 (ms) | Stop lag (ms) | Draw / stream rate (Hz) | Draw gap p95 / max (ms) | Skipped | App CPU (% of one core) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for load in loads:
             gap = load.get("frame_interval_ms") or {}
@@ -41,14 +43,20 @@ def main():
             if viewport:
                 size_key = (viewport["width_css"], viewport["height_css"], viewport["dpr"])
                 viewports.setdefault(load["name"], set()).add(size_key)
+            else:
+                complete = False
             size = (f"{viewport['width_css']:g}×{viewport['height_css']:g} @{viewport['dpr']:g}"
                     if viewport else "—")
+            roles = (load.get("cpu") or {}).get("roles", [])
+            app_cpu = next((role["percent"] for role in roles if role["role"] == "app"), None)
             lines.append(
                 f"| {load['name']} | {size} | {number(load.get('input_hz'))} | "
                 f"{number(load.get('p50_ms'))} / {number(load.get('p95_ms'))} | "
-                f"{number(load.get('pictures_per_second'))} | "
+                f"{number(load.get('stop_lag_ms'))} | "
+                f"{number(load.get('pictures_per_second'))} / {number(load.get('stream_pictures_per_second'))} | "
                 f"{number(gap.get('p95'))} / {number(gap.get('max'))} | "
-                f"{load['skipped'] if load.get('skipped') is not None else '—'} |"
+                f"{load['skipped'] if load.get('skipped') is not None else '—'} | "
+                f"{number(app_cpu)} |"
             )
         if len(loads) != 4 or any(not load.get("shown") or not load.get("pictures_per_second")
                                   for load in loads):
@@ -58,6 +66,7 @@ def main():
     for workload, sizes in viewports.items():
         if len(sizes) > 1:
             lines.append(f"- **{workload}:** viewport differs between runs; raw timing is not a matched comparison.")
+            complete = False
     with summary.open("a", encoding="utf-8") as out:
         out.write("\n".join(lines) + "\n")
     return 0 if complete else 1

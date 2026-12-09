@@ -46,6 +46,18 @@ pub(super) fn enabled() -> bool {
     trace().is_some()
 }
 
+/// Uses the wheel mapping from the earlier GPUI benchmark on this benchmark branch.
+pub(super) fn legacy_wheel() -> bool {
+    static OLD_WHEEL: OnceLock<bool> = OnceLock::new();
+    *OLD_WHEEL.get_or_init(|| enabled() && std::env::var_os("KANTO_BENCH_LEGACY_WHEEL").is_some())
+}
+
+/// Uses the earlier decoder-to-window BGRA path while taking a benchmark trace.
+pub(super) fn bgra_output() -> bool {
+    static BGRA: OnceLock<bool> = OnceLock::new();
+    *BGRA.get_or_init(|| enabled() && std::env::var_os("KANTO_BENCH_BGRA").is_some())
+}
+
 fn write(line: &serde_json::Value) {
     if let Some(trace) = trace() {
         let mut trace = trace.lock().unwrap_or_else(|e| e.into_inner());

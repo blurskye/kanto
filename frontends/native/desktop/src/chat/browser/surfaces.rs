@@ -127,6 +127,9 @@ impl Surfaces {
     /// The output to start the decoder with. Noted, so a decoder started on a guess is
     /// restarted once the window says what it draws.
     pub(super) fn output(&mut self) -> Output {
+        if super::app_trace::bgra_output() {
+            return Output::Bgra;
+        }
         let gpu = self.gpu.clone().unwrap_or_else(assumed);
         self.opened = Some(gpu.clone());
         #[cfg(target_os = "macos")]

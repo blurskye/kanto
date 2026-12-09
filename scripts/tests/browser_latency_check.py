@@ -150,6 +150,10 @@ def start_app(args, package, state, env, output):
     })
     if args.decoder != "auto":
         app_env["KANTO_VIDEO_DECODER"] = args.decoder
+    if args.gpui_legacy_wheel:
+        app_env["KANTO_BENCH_LEGACY_WHEEL"] = "1"
+    if args.gpui_bgra:
+        app_env["KANTO_BENCH_BGRA"] = "1"
     if args.app_library_path:
         app_env["LD_LIBRARY_PATH"] = args.app_library_path
     log = (output / "app.log").open("w")
@@ -420,6 +424,8 @@ def main():
     parser.add_argument("--app-size", default="2700x960")
     parser.add_argument("--app-library-path")
     parser.add_argument("--app-area")
+    parser.add_argument("--gpui-legacy-wheel", action="store_true")
+    parser.add_argument("--gpui-bgra", action="store_true")
     parser.add_argument("--web", action="store_true")
     parser.add_argument("--chromium", type=Path)
     parser.add_argument("--playwright", type=Path)
@@ -436,6 +442,8 @@ def main():
         parser.error("--app, --web and --phone-bridge are different clients; pick one")
     if args.app and not (args.cage and args.injector):
         parser.error("--app needs --cage and --injector")
+    if not args.app and (args.gpui_legacy_wheel or args.gpui_bgra):
+        parser.error("the GPUI comparison switches need --app")
     if args.web and not (args.chromium and args.playwright and args.cage and args.injector):
         parser.error("--web needs --chromium, --playwright, --cage and --injector")
     if (args.app or args.web) and sys.platform != "linux":
