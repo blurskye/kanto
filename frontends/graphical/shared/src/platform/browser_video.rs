@@ -773,10 +773,14 @@ mod web {
             if let Some(old) = self.frame.borrow_mut().replace(frame) {
                 old.close();
             }
-            if self.render(now()) {
+            let Some(active) = self.render_video(now()) else {
+                return;
+            };
+            let drawn = traced.as_ref().map(|_| wall());
+            if active {
                 self.next_tick();
             }
-            if let (Some(traced), Some(trace)) = (traced, live_trace()) {
+            if let (Some(traced), Some(drawn), Some(trace)) = (traced, drawn, live_trace()) {
                 let timing = traced.timing;
                 note(
                     &trace,
@@ -787,8 +791,7 @@ mod web {
                         "received": traced.received,
                         "decoded": decoded,
                         "taken": decoded,
-                        "drawn": wall(),
-                        "skipped": 0,
+                        "drawn": drawn,
                         "width": width,
                         "height": height,
                     } }),
@@ -806,11 +809,15 @@ mod web {
             if self.layered.get() {
                 return self.render_layers(time);
             }
+            self.render_video(time).unwrap_or(false)
+        }
+
+        /// None when no video frame was drawn; otherwise whether prediction is still active.
+        fn render_video(&self, time: f64) -> Option<bool> {
             let frame = self.frame.borrow();
             let canvas = self.canvas.borrow();
-            let (Some(frame), Some((canvas, context))) = (frame.as_ref(), canvas.as_ref()) else {
-                return false;
-            };
+            let frame = frame.as_ref()?;
+            let (canvas, context) = canvas.as_ref()?;
             let (rows, view) = {
                 let mut scroll = self.scroll.borrow_mut();
                 (scroll.rows(), scroll.view(time))
@@ -834,7 +841,7 @@ mod web {
                 page_rows,
             );
             if drawn.is_err() {
-                return false;
+                return None;
             }
             for still in &view.still {
                 let (x, y) = (f64::from(still.x), f64::from(still.y));
@@ -842,7 +849,7 @@ mod web {
                 let _ = context.draw_frame_part(frame, x, top + y, w, h, x, y, w, h);
             }
             self.place(canvas);
-            self.scroll.borrow().active()
+            Some(self.scroll.borrow().active())
         }
 
         /// Draws the page's layers with the root page's own scroll layers where the

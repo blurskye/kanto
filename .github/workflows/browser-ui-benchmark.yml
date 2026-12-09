@@ -1,0 +1,209 @@
+name: browser-ui-benchmark
+
+# Measure GPUI and Chromium's actual draws on the same hosted Linux runner.
+on:
+  push:
+    branches: [browser-ui-benchmark-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+  NIX_EXPORT: /af/nix-ci
+  OUT: /af/out
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  traced-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Room on the runner
+        run: |
+          for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+            /usr/local/share/powershell /opt/microsoft /opt/az; do
+            if [[ -e $dir ]]; then sudo rm -rf "$dir" & fi
+          done
+          wait
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          room() { df --output=avail -B1G "$1" | tail -n 1 | tr -d ' '; }
+          sudo mkdir -p /af
+          if mountpoint -q /mnt && (( $(room /mnt) > $(room /) )); then
+            sudo mkdir -p /mnt/af /mnt/workspace
+            sudo mount --bind /mnt/af /af
+            sudo mount --bind /mnt/workspace "$GITHUB_WORKSPACE"
+          fi
+          sudo chown "$(id -u):$(id -g)" /af "$GITHUB_WORKSPACE"
+          df -h / /mnt 2> /dev/null || df -h /
+      - uses: actions/checkout@v4
+      - name: Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            max-jobs = auto
+            cores = 0
+            download-buffer-size = 268435456
+      - name: The saved Nix store export
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: nix-store
+          path: /af/nix-ci
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: Use it
+        run: bash scripts/linux-ci/nix-store.sh use "$NIX_EXPORT"
+      - name: The settled Cargo.lock
+        uses: actions/download-artifact@v4
+        with:
+          name: cargo-lock
+          path: /af/lock
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: The packaged browser
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-${{ env.ARCH }}
+          path: /af/in
+          run-id: "48268650624"
+          github-token: ${{ github.token }}
+      - name: The x86_64 manifest writer
+        if: env.ARCH != 'x86_64'
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-x86_64
+          path: /af/in
+          run-id: "48268650624"
+          github-token: ${{ github.token }}
+      - name: Build the daemon and web viewer with actual draw tracing
+        run: |
+          mkdir -p "$OUT"
+          cp /af/lock/Cargo.lock Cargo.lock
+          bash scripts/linux-ci/round.sh daemon "$ARCH" "$OUT"
+      - name: Package it with the released AgentFox browser
+        run: |
+          for archive in /af/in/*.tar; do tar -xf "$archive" -C /af/in; done
+          tar -xf "$OUT/web-$ARCH.tar" -C "$OUT"
+          nix develop .#linux-compat -c bash -euo pipefail -s <<'BASH'
+          export CARGO_BUILD_TARGET=$ARCH-unknown-linux-gnu
+          export ORT_LIB_PATH="$OUT/onnxruntime-$ARCH/lib"
+          pkg=$(bash scripts/package-daemon.sh --browser "/af/in/pkg-$ARCH/browser" \
+            --manifest-writer /af/in/pkg-x86_64/kanto-daemon "$OUT/web" | tail -n 1)
+          mv "$pkg" "$OUT/pkg-$ARCH"
+          tar -C "$OUT" -cf "$OUT/pkg-$ARCH.tar" "pkg-$ARCH"
+          BASH
+      - uses: actions/upload-artifact@v4
+        with:
+          name: traced-package-${{ env.ARCH }}
+          path: /af/out/pkg-${{ env.ARCH }}.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  ui:
+    name: GPUI and web (${{ matrix.arch }})
+    needs: traced-package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: traced-package-${{ env.ARCH }}
+          path: inputs
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-${{ env.ARCH }}
+          path: inputs
+          run-id: "48272083548"
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-${{ env.ARCH }}
+          path: inputs
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: benchmark-media
+          path: media
+          run-id: "48310182929"
+          github-token: ${{ github.token }}
+      - name: Build the observer and install the hosted display dependencies
+        run: |
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends nasm libegl1 libgles2 libgbm1 libegl-mesa0 \
+            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
+          cargo metadata --format-version 1 > /dev/null
+          cargo build --locked --profile daemon -p kanto-browser-latency
+          npm install --prefix "$RUNNER_TEMP/playwright" --no-audit --no-fund playwright@1.58.2
+          runner="$RUNNER_TEMP/playwright/node_modules/.bin/playwright"
+          "$runner" install --with-deps chromium
+      - name: Alternate GPUI and web trials on the same hosted runner
+        run: |
+          mkdir -p benchmark release
+          for archive in inputs/*.tar; do tar -xf "$archive" -C release; done
+          pkg=$PWD/release/pkg-$ARCH
+          cage=$RUNNER_TEMP/benchmark-cage
+          cat > "$cage" <<BASH
+          #!/usr/bin/env bash
+          if [[ \${1:-} == -- ]]; then shift; fi
+          exec env WLR_RENDERER=pixman LD_LIBRARY_PATH='$pkg/browser/lib' XKB_CONFIG_ROOT='$pkg/browser/share/xkb' \
+            '$pkg/browser/cage' -- env -u LD_LIBRARY_PATH -u XKB_CONFIG_ROOT "\$@"
+          BASH
+          chmod +x "$cage"
+          module=$RUNNER_TEMP/playwright/node_modules/playwright
+          chromium=$(node -e 'console.log(require(process.argv[1]).chromium.executablePath())' "$module")
+          common=(--benchmark-media media --no-sites --cage "$cage" --injector "$PWD/release/bins-$ARCH/kanto-browser-input")
+          gpui=(--app "$PWD/release/app-$ARCH/kanto-desktop-native" --decoder software)
+          web=(--web --web-software --chromium "$chromium" --playwright "$module")
+          run() {
+            local label=$1 code=0
+            shift
+            python3 -I scripts/tests/browser_latency_check.py "$pkg" target/daemon/kanto-browser-latency \
+              "benchmark/$label" --label "hosted-$ARCH-$label" "${common[@]}" "$@" || code=$?
+            printf '%s\t%s\n' "$label" "$code" >> benchmark/exit-codes.tsv
+          }
+          run 1-gpui "${gpui[@]}"
+          run 1-web "${web[@]}"
+          run 2-web "${web[@]}"
+          run 2-gpui "${gpui[@]}"
+      - name: Summarize client draws and compare measured viewports
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I scripts/tests/browser_benchmark_summary.py benchmark "$GITHUB_STEP_SUMMARY" \
+            1-gpui 1-web 2-web 2-gpui
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-ui-benchmark-${{ env.ARCH }}
+          path: benchmark
+          if-no-files-found: warn
+          retention-days: 14
