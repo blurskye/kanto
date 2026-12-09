@@ -21,9 +21,13 @@ jobs:
         run: |
           reports="$RUNNER_TEMP/kanto-reports"
           gh run download "$SOURCE_RUN" -n report-package-x86_64 -D "$reports/package"
+          gh run download 48227566257 -n bins-x86_64 -D "$reports"
+          tar -xf "$reports/bins-x86_64.tar" -C "$reports" bins-x86_64/agentfox
+          strip --strip-all "$reports/bins-x86_64/agentfox"
           python3 - "$reports" <<'PY'
           from pathlib import Path
           import re
+          import subprocess
           import sys
 
           reports = Path(sys.argv[1])
@@ -51,5 +55,9 @@ jobs:
               line,
           )]
           report("Linux x86_64 package log tail", packaging.splitlines()[-10:])
-          report("Linux x86_64 package error matches", failures[-10:])
+          driver = reports / "bins-x86_64/agentfox"
+          references = re.findall(rb"/nix/store/[0-9a-z]{32}-[A-Za-z0-9.+_/-]+", driver.read_bytes())
+          report("Store paths in packaged agentfox", [ref.decode("ascii") for ref in references])
+          dynamic = subprocess.check_output(["readelf", "-dW", driver], text=True)
+          report("AgentFox loader paths", [line for line in dynamic.splitlines() if "PATH)" in line])
           PY
