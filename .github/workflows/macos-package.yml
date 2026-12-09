@@ -1,0 +1,126 @@
+name: macos-package
+
+on:
+  push:
+    branches: [macos-package-ci]
+    paths: [.github/workflows/macos-package.yml]
+
+permissions:
+  actions: read
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            target: macos-arm64
+            daemon_run: "48227810178"
+            engine_run: "48283221830"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      OS: ${{ matrix.os }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Git keeps line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: kanto-${{ matrix.os }}
+          path: ${{ runner.temp }}/download/kanto
+          run-id: ${{ matrix.daemon_run }}
+          github-token: ${{ github.token }}
+      - name: The engine
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-${{ matrix.os }}
+          path: ${{ runner.temp }}/download/engine
+          run-id: ${{ matrix.engine_run }}
+          github-token: ${{ github.token }}
+      - name: The corrected launch tool
+        uses: actions/download-artifact@v4
+        with:
+          name: latency-tool-${{ matrix.os }}
+          path: ${{ runner.temp }}/download/tool
+          run-id: "48266252087"
+          github-token: ${{ github.token }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Rebuild the browser driver with exit notification
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          cargo build --locked --profile daemon -p agentfox
+      - name: The package
+        run: |
+          cd "$RUNNER_TEMP"
+          tar -xf download/kanto/kanto.tar
+          cp "$GITHUB_WORKSPACE/target/daemon/agentfox" kanto/bins/agentfox
+          tar -xf download/tool/latency-tool.tar -C kanto/bins
+          mkdir -p engine
+          tar -xzf download/engine/engine.tar.gz -C engine
+          pkg=$RUNNER_TEMP/package/kanto-$TARGET
+          mkdir -p "$RUNNER_TEMP/package"
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle "$pkg" \
+            --agentfox kanto/bins/agentfox --engine engine/AgentFox.app
+          count() { find "$1" -type f | wc -l | tr -d ' '; }
+          daemon=$(count kanto/pkg) engine=$(count engine) total=$(count "$pkg")
+          echo "- $TARGET files: daemon package $daemon, agentfox 1, engine $engine; the package $total" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          ls -la "$pkg" "$pkg/browser"
+          tar -C package -czf "kanto-$TARGET.tar.gz" "kanto-$TARGET"
+          echo "- $TARGET archive (side note): $(( $(wc -c < "kanto-$TARGET.tar.gz") / 1048576 )) MiB" >> "$GITHUB_STEP_SUMMARY"
+          { echo "PACKAGE=$pkg"; echo "DRIVER=$pkg/browser/agentfox"; } >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.target }}
+          path: ${{ runner.temp }}/kanto-${{ matrix.target }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - name: Machine
+        run: |
+          uname -a
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          system_profiler SPDisplaysDataType
+      # Launches, sessions, leaks, the local and public page with keys, wheel and clicks,
+      # the page's sound (an audio element and Web Audio, heard at their pitch), and the
+      # encoder; one row per system goes to the run summary.
+      # It runs the package's own daemon, which finds browser/ beside itself; meanwhile the
+      # processes of every browser session are counted.
+      - name: Launch check (from the package)
+        run: |
+          mkdir -p "$RUNNER_TEMP/launch"
+          python -I scripts/winmac/session-processes.py "$DRIVER" "$RUNNER_TEMP/launch/stop-counting" \
+            "$RUNNER_TEMP/launch/processes.json" > "$RUNNER_TEMP/launch/processes.txt" 2>&1 &
+          counter=$!
+          status=0
+          python -I scripts/tests/browser_launch_check.py "$PACKAGE" \
+            "$RUNNER_TEMP/kanto/bins/kanto-browser-latency" "$RUNNER_TEMP/launch" \
+            --label "gh-$TARGET" --summary "$GITHUB_STEP_SUMMARY" --time-limit 50 || status=$?
+          touch "$RUNNER_TEMP/launch/stop-counting"
+          wait "$counter" || true
+          echo "processes per browser session:"
+          cat "$RUNNER_TEMP/launch/processes.txt"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: launch-${{ matrix.os }}
+          path: ${{ runner.temp }}/launch
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Nothing the package loads from outside it but the OS
+        if: ${{ !cancelled() && env.PACKAGE != '' }}
+        run: python -I scripts/winmac/bundle-audit.py "$PACKAGE"

@@ -903,16 +903,19 @@ impl Embed {
     }
 
     async fn events(self: Arc<Self>, mut receiver: broadcast::Receiver<Value>) {
+        let Ok(browser) = self.browser() else { return };
         loop {
-            match receiver.recv().await {
+            let event = tokio::select! {
+                () = browser.conn.closed() => break,
+                event = receiver.recv() => event,
+            };
+            match event {
                 Ok(packet) => self.on_event(&packet).await,
                 Err(broadcast::error::RecvError::Lagged(_)) => self.dirty.notify_one(),
-                Err(broadcast::error::RecvError::Closed) => {
-                    self.gone.notify_one();
-                    return;
-                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
+        self.gone.notify_one();
     }
 
     async fn on_event(self: &Arc<Self>, packet: &Value) {
