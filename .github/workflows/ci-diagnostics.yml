@@ -13,12 +13,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read the finished Linux and ARM64 desktop checks
+      - name: Compare the original Linux failures with the clean package retry
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48266123767 -p 'report-proof-*' -p 'report-host-*' -n report-first-stream -D "$reports/linux"
-          gh run download 48270231873 -n report-arm64-desktop -D "$reports/desktop"
+          gh run download 48261247365 -p 'report-host-*' -p 'report-proof-*-no-mesa-*' -D "$reports/original"
+          gh run download 48266123767 -p 'report-proof-*' -D "$reports/clean"
           python3 - "$reports" <<'PY'
           from collections import Counter
           import json
@@ -57,34 +57,33 @@ jobs:
                   parts.append(f"{case['name']}: {case['succeeded']}/{case['attempted']}; {bad.most_common(1)}")
               return [data.get("failures"), data.get("summary"), "; ".join(parts)]
 
-          for folder in sorted((root / "linux").iterdir()):
-              if folder.name.startswith("report-proof-"):
-                  for path in sorted(folder.glob("proof/*/report.json")):
-                      if path.parent.name == "browser_launch_check":
-                          continue
-                      proof = load(path)
-                      gl = proof.get("software_gl", {})
-                      note(folder.name, [
-                          f"failures: {proof.get('failures')}",
-                          f"typing: {proof.get('typing')}",
-                          f"software_gl: {gl}",
-                          *launch(path.parent / "browser_launch_check/report.json"),
+          for branch in ("original", "clean"):
+              for artifact in sorted((root / branch).iterdir()):
+                  if artifact.name.startswith("report-host-"):
+                      log = artifact / "round.log"
+                      launch_dir = artifact / "launch"
+                      section = ""
+                      if log.is_file():
+                          before, separator, after = log.read_text(errors="replace").partition("=== launch ===")
+                          if separator:
+                              section = after.partition("\\n=== ")[0]
+                      launch_lines = [
+                          line for line in ansi.sub("", section).splitlines()
+                          if re.search(r"failed|error|blocked|certificate|browser latency", line, re.I)
+                      ]
+                      note(branch + " " + artifact.name, [
+                          *launch(launch_dir / "report.json"),
+                          *logs(launch_dir / "tool.log"),
+                          *launch_lines[-5:],
                       ])
-              elif folder.name.startswith("report-host-"):
-                  app = folder / "typing-app"
-                  note(folder.name, [
-                      *launch(folder / "launch/report.json"),
-                      *logs(app / "app.log"),
-                  ])
-              else:
-                  for path in sorted(folder.rglob("report.json")):
-                      data = load(path)
-                      note(folder.name, [data.get("failures"), data.get("summary"), data.get("encoder"),
-                                        data.get("hardware_encode"), data.get("pictures")])
-
-          app = root / "desktop"
-          report = load(app / "report.json")
-          note("Published ARM64 GPUI launcher", [
-              report.get("failures"), report.get("checks"), *logs(app / "app.log"),
-          ])
+                  else:
+                      aggregate = load(artifact / "proof/report.json")
+                      for proof in aggregate.get("runs", []):
+                          path = artifact / "proof" / proof["label"] / "browser_launch_check/report.json"
+                          leaks = load(path).get("leaks", {})
+                          note(branch + " " + artifact.name, [
+                              f"failures: {proof.get('failures')}",
+                              f"unexpected libraries: {proof.get('unexpected')}",
+                              f"launch leftovers: {leaks}",
+                          ])
           PY
