@@ -13,13 +13,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Compare Linux browser release tools
+      - name: Read the Apple Silicon packaged browser launch failure
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48268650624 -n report-host-aarch64 -D "$reports/native"
-          gh run download 48282977360 -n report-proof-x86_64-debian-stable -D "$reports/release"
+          gh run download 48286109710 -n launch-macos-26 -D "$reports"
           python3 - "$reports" <<'PY'
+          from collections import Counter
           import json
           from pathlib import Path
           import re
@@ -28,26 +28,32 @@ jobs:
           root = Path(sys.argv[1])
           secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
 
-          def load(path):
-              return json.loads(path.read_text()) if path.is_file() else {}
-
           def note(title, items):
-              text = "\n".join(secret.sub("[redacted]", str(item))[:475] for item in items)[:3400]
-              print(f"::notice title={title}::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+              text = "\n".join(secret.sub("[redacted]", str(item))[:750] for item in items)[:3600]
+              if text:
+                  print(f"::notice title={title}::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
-          report = load(root / "native/launch/report.json")
-          note("Rebuilt Linux ARM64 daemon", [report.get("summary"), report.get("failures"),
-                                            report.get("leaks"), report.get("encoder")])
+          def read(name):
+              path = root / name
+              return path.read_text(errors="replace") if path.is_file() else ""
 
-          reports = root / "release/proof"
-          for proof in load(reports / "report.json").get("runs", []):
-              folder = reports / proof["label"] / "browser_launch_check"
-              launch = load(folder / "report.json")
-              log = folder / "harness.log"
-              lines = log.read_text(errors="replace").splitlines() if log.is_file() else []
-              misses = [line for line in lines if "no_picture" in line or "no picture" in line]
-              note("Linux release retry before live-peer patch", [
-                  proof.get("failures"), launch.get("summary"), launch.get("failures"),
-                  *misses[:4], *lines[-2:],
-              ])
+          report = json.loads(read("report.json") or "{}")
+          note("Apple Silicon packaged launch", [report.get(key) for key in
+               ("summary", "failures", "input", "audio", "encoder", "leaks")])
+          for scenario in report.get("scenarios", []):
+              failures = Counter()
+              for item in scenario.get("failures", []):
+                  failures[(item.get("step"), item.get("cause"), item.get("detail"))] += 1
+              if failures:
+                  note(scenario["name"], [f"{scenario['succeeded']}/{scenario['attempted']}",
+                                          *failures.most_common(3)])
+          tool = read("tool.log").splitlines()
+          if not report:
+              note("Apple Silicon launch tool", tool[-12:])
+          daemon = read("daemon.log").splitlines()
+          matches = [line for line in daemon if re.search(
+              r"WARN|ERROR|dyld|first.picture|picture.encoder|panic|no such file|permission denied",
+              line, re.I)]
+          note("Apple Silicon daemon errors", list(dict.fromkeys(matches))[:6])
+          note("Apple Silicon daemon final errors", list(dict.fromkeys(matches))[-6:])
           PY
