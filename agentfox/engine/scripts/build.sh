@@ -99,8 +99,9 @@ case ${1:-check} in
     ./mach configure "${configure_flags[@]}"
     ;;
   compile)
+    shift
     configure
-    ./mach build
+    ./mach build "$@"
     ;;
   build)
     configure

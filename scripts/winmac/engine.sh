@@ -274,7 +274,8 @@ case $step in
     status=0
     # The engine alone; the package step comes after, so a failure there still leaves
     # this finished tree to pack.
-    limited "$minutes" "$build" compile || status=$?
+    # Limit parallelism for this Intel runner recovery branch.
+    limited "$minutes" "$build" compile -j 2 || status=$?
     case $status in
       0) echo 'done' > "$work/state" ;;
       # Out of time: stopped by INT (124) or, five minutes later, by KILL (137).
