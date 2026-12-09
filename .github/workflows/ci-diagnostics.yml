@@ -13,90 +13,52 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Compare Intel startup and read the finished Linux stream benchmarks
+      - name: Read available hosted scroll reports
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48305143497 -n launch-macos-26-intel -D "$reports/release"
-          gh run download 48310853492 -n intel-launch-benchmark -D "$reports/startup"
-          gh run download 48310182929 -p 'browser-benchmark-linux-*' -D "$reports/linux"
+          mkdir -p "$reports"
+          for target in linux-x86_64 linux-aarch64 windows-x86_64 macos-arm64 macos-x86_64; do
+            gh run download 48310182929 -n "browser-benchmark-$target" -D "$reports/$target" ||
+              echo "::notice title=$target::Artifact not available yet."
+          done
           python3 - "$reports" <<'PY'
-          from collections import Counter
-          from datetime import datetime
           import json
           from pathlib import Path
-          import re
-          from statistics import median
           import sys
 
-          root = Path(sys.argv[1])
-          secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
+          def value(number):
+              return "—" if number is None else f"{number:.2f}"
 
-          def text(path):
-              return path.read_text(errors="replace") if path.is_file() else ""
+          def note(title, lines):
+              detail = "\n".join(lines)[:3750]
+              print(f"::notice title={title}::" + detail.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
-          def load(path):
-              return json.loads(text(path) or "{}")
-
-          def note(title, items):
-              detail = "\n".join(secret.sub("[redacted]", str(item))[:710] for item in items if item)[:3750]
-              if detail:
-                  print(f"::notice title={title}::" + detail.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
-
-          for name in ("release", "startup"):
-              folder = root / name
-              data = load(folder / "report.json")
-              rows = []
-              for case in data.get("scenarios", []):
-                  if case.get("na"):
-                      continue
-                  bad = Counter((f["step"], f["cause"]) for f in case.get("failures", []))
-                  first = case["first_picture_ms"]
-                  rows.append(f"{case['name']}: {case['succeeded']}/{case['attempted']}; "
-                              f"open p95 {case['open_ms']['p95']}, first picture p50/p95 "
-                              f"{first['p50']}/{first['p95']} ms; {bad.most_common(3)}")
-              note("Intel " + name, [data.get("summary"), data.get("failures"), *rows])
-              note("Intel " + name + " stages", [data.get("launch_steps"), data.get("leaks"),
-                                               *text(folder / "machine.txt").splitlines()[:9]])
-
-          samples = []
-          date = None
-          for line in text(root / "startup/runner-load.log").splitlines():
-              if re.fullmatch(r"[\d-]+T[\d:]+Z", line):
-                  date = datetime.fromisoformat(line)
-              match = re.search(r"\{\s*(\d+(?:\.\d+)?)", line)
-              if date and match:
-                  samples.append((date, float(match[1])))
-          if samples:
-              values = [value for _, value in samples]
-              timed_out = []
-              for line in text(root / "startup/daemon.log").splitlines():
-                  if "bidi_timeout" not in line:
-                      continue
-                  stamp = line.split(None, 1)[0]
-                  try:
-                      time = datetime.fromisoformat(stamp)
-                  except ValueError:
-                      continue
-                  sample = min(samples, key=lambda s: abs(s[0] - time))
-                  timed_out.append((stamp, sample[1]))
-              note("Intel hosted load", [f"{len(values)} load samples: min {min(values):g}, "
-                                         f"median {median(values):g}, peak {max(values):g}",
-                                         f"Load nearest each BiDi timeout: {timed_out}"])
-
-          for folder in sorted((root / "linux").iterdir()):
+          for target in sorted(Path(sys.argv[1]).iterdir()):
               for mode in ("auto", "software"):
-                  data = load(folder / mode / "report.json")
-                  if not data:
-                      note(f"{folder.name} {mode}", [text(folder / "exit-codes.tsv"),
-                           *text(folder / mode / "daemon.log").splitlines()[-4:]])
+                  path = target / mode / "report.json"
+                  if not path.is_file():
+                      codes = target / "exit-codes.tsv"
+                      note(f"{target.name} {mode}", ["Report missing.", codes.read_text() if codes.is_file() else ""])
                       continue
-                  cases = []
-                  for case in data.get("loads", []):
-                      if "60 Hz input" not in case["name"]:
+                  report = json.loads(path.read_text())
+                  lines = []
+                  for key in ("encoder", "decoder"):
+                      codec = report.get(key) or {}
+                      lines.append(f"{key}: {codec.get('name', 'unknown')}; hardware={codec.get('hardware')}")
+                  for load in report["loads"]:
+                      if "60 Hz input" not in load["name"]:
                           continue
-                      cases.append({key: case.get(key) for key in ("name", "input_hz", "p50_ms", "p95_ms",
-                                   "pictures_per_second", "frame_interval_ms", "skipped", "shown", "fixture_viewport")})
-                  note(f"{folder.name} {mode}", [data.get("encoder"), data.get("decoder"),
-                       f"Check/budget failures: {len(data.get('failures', []))}", *cases])
+                      gap = load.get("frame_interval_ms") or {}
+                      viewport = load.get("fixture_viewport") or {}
+                      lines.append(f"{load['name']}: input {value(load.get('input_hz'))} Hz; "
+                                   f"p50/p95 {value(load.get('p50_ms'))}/{value(load.get('p95_ms'))} ms; "
+                                   f"pictures {value(load.get('pictures_per_second'))} Hz; "
+                                   f"gap p95/max {value(gap.get('p95'))}/{value(gap.get('max'))} ms; "
+                                   f"skips {load.get('skipped')}; shown {load.get('shown')}/{load.get('sent')}; "
+                                   f"{viewport.get('width_css')}×{viewport.get('height_css')} @{viewport.get('dpr')}")
+                  note(f"{target.name} {mode}", lines)
+                  failures = report["failures"]
+                  note(f"{target.name} {mode} budgets",
+                       [f"{len(failures)} failed checks or budgets", *(str(f)[:320] for f in failures[:12])])
           PY
