@@ -50,5 +50,6 @@ jobs:
               r"(?i)error|failed|fatal|missing|not found|unexpected|unresolved|not stripped|forbidden|GLIBC|needed|license",
               line,
           )]
-          report("Linux x86_64 package failure", failures[-10:] or packaging.splitlines()[-8:])
+          report("Linux x86_64 package log tail", packaging.splitlines()[-10:])
+          report("Linux x86_64 package error matches", failures[-10:])
           PY
