@@ -268,6 +268,23 @@ try {
     failures.push("the ML engine did not refuse to start: " + engine);
   }
 
+  const prompts = await inChrome([
+    "(() => {",
+    "  const { openAIEngine } = ChromeUtils.importESModule(",
+    "    'moz-src:///browser/components/aiwindow/models/Utils.sys.mjs'",
+    "  );",
+    "  try {",
+    "    openAIEngine.getRemoteClient();",
+    "    return 'client created';",
+    "  } catch (error) {",
+    "    return error.message;",
+    "  }",
+    "})()",
+  ]);
+  if (prompts !== "Smart Window is disabled.") {
+    failures.push("the disabled Smart Window did not refuse prompt lookups: " + prompts);
+  }
+
   // A page, an address form and a PDF, in several tabs.
   const tabs = {};
   for (const path of ["/", "/form", "/doc.pdf", "/", "/form"]) {

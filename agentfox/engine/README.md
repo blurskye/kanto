@@ -35,7 +35,7 @@ the source baseline in a temporary index and requires the exact tree recorded
 in `source.mk`:
 
 ```text
-34 patches -> a18c5e148d6795a2d6329e59feadbfa30e1536b6
+34 patches -> 518ad178f14bfedc6ba9c3bd499bff98e78c1e5b
 ```
 
 This makes reviewing, rebasing, and bisecting AgentFox changes independent of a
