@@ -22,6 +22,7 @@ jobs:
           reports="$RUNNER_TEMP/kanto-reports"
           gh run download "$SOURCE_RUN" -n report-engine-x86_64-p1 -D "$reports/engine"
           gh run download "$SOURCE_RUN" -n report-flutter -D "$reports/flutter"
+          gh run download "$SOURCE_RUN" -n report-package-x86_64 -D "$reports/package"
           python3 - "$reports" <<'PY'
           from pathlib import Path
           import re
@@ -62,4 +63,11 @@ jobs:
           )]
           failure_progress = [line for line in flutter_lines if re.search(r"\+\d+\s+-[1-9]\d*:", line)]
           report("Flutter failing test", explicit + failure_progress[:3])
+
+          packaging = read("package", "round.log").partition("=== package ===")[2]
+          failures = [line for line in packaging.splitlines() if re.search(
+              r"(?i)error|failed|fatal|missing|not found|unexpected|unresolved|not stripped|forbidden|GLIBC|needed|license",
+              line,
+          )]
+          report("Linux x86_64 package failure", failures[-10:] or packaging.splitlines()[-8:])
           PY
