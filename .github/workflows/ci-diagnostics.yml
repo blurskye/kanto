@@ -9,65 +9,31 @@ permissions:
   actions: read
 
 jobs:
-  linux-reports:
+  windows-package:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 5
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      SOURCE_RUN: "48250588378"
+      JOB: "148156481243"
     steps:
-      - name: Read the saved Linux browser check reports
+      - name: Read the completed Windows packaging step
         run: |
           set -euo pipefail
-          reports="$RUNNER_TEMP/kanto-reports"
-          gh run download "$SOURCE_RUN" -D "$reports" \
-            -p 'report-host-x86_64' -p 'report-proof-x86_64*debian-stable'
-          python3 - "$reports" <<'PY'
+          gh run view 48261572496 --job "$JOB" --log-failed > "$RUNNER_TEMP/package.log"
+          python3 - "$RUNNER_TEMP/package.log" <<'PY'
           from pathlib import Path
           import re
           import sys
 
-          reports = Path(sys.argv[1])
-          ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-          credential = re.compile(
-              r"(?i)(\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+"
-              r"|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}"
-          )
-          failure = re.compile(
-              r"(?i)(?:\berror\b|\bfailed\b|\bfail\b|fatal|exception|not found|missing|"
-              r"traceback|undefined symbol|permission denied|could not|timed out|"
-              r"no display|cannot|unable to|no such file|\bEXIT=[1-9])"
-          )
-
-          def read(file):
-              return ansi.sub("", file.read_text(errors="replace")).splitlines()
-
-          def report(title, lines):
-              clean = list(dict.fromkeys(credential.sub("[redacted]", line.strip())[:350]
-                                         for line in lines if line.strip()))[-10:]
-              if not clean:
-                  return
-              message = "\n".join(clean).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::notice title={title}::{message}")
-
-          host = reports / "report-host-x86_64"
-          for path in ("probe/embed.log", "probe/report.txt"):
-              file = host / path
-              if file.is_file():
-                  lines = read(file)
-                  report(f"Host x86_64 {path}", lines[-10:])
-          lines = read(host / "round.log")
-          start = next(i for i, line in enumerate(lines) if line == "=== probe-video ===")
-          end = next(i for i, line in enumerate(lines[start:], start) if line.startswith("STEP probe-video"))
-          report("Host x86_64 end of probe-video check", lines[start:end][-10:])
-          launch = read(host / "launch/daemon.log")
-          messages = [line for line in launch if re.search(
-              r"picture encoder failed|video socket|no encoder|ffmpeg|h264|wayland.*error", line, re.I)]
-          report("Host x86_64 encoder messages", messages[:10] or ["No matching encoder messages."])
-
-          for artifact in sorted(reports.glob("report-proof*")):
-              logs = sorted(artifact.rglob("harness.log"))
-              for file in logs:
-                  report(f"{artifact.name} {file.parent.name}", read(file)[-10:])
+          lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          step = [line.split("\t", 2)[-1] for line in lines if "\tThe package\t" in line]
+          selected = [line for line in step if re.search(
+              r"(?i)error|cannot|failed|not found|missing|unexpected|refused|denied|"
+              r"no such file|fatal|tar:|gzip:|traceback", line
+          )][-10:] or (step or lines)[-10:]
+          secret = re.compile(r"(?i)\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
+          message = "\n".join(secret.sub("[redacted]", line)[:350] for line in selected)
+          message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::notice title=Windows package log::{message}")
           PY
