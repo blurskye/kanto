@@ -14,10 +14,14 @@ puts its input into the app's display and times each answer to when the app drew
 With --web, the checks time the Kanto web viewer the same way: a Chromium of the check's
 own (never a person's browser) in a private headless cage, with a private debugging port,
 signed in by a small Playwright driver that also passes the viewer's latency trace on to
-the tool and says whether WebCodecs offers a hardware decoder.
+the tool and probes WebCodecs configuration support. It cannot identify the active decoder.
 
 With --phone-bridge, the tool's own viewer is the client: the same kanto-live pipeline the
 phone bridge runs, on this machine, labelled as such.
+
+--decoder hardware or software forces the decoder (KANTO_VIDEO_DECODER) of the desktop app
+and of the tool's own viewer, for measuring both on one machine; auto, the default, leaves
+each to choose. The web viewer's WebCodecs always chooses for itself.
 
 Each run also reports what the daemon's tree (the engine's parent and content processes,
 the input helper), the client and the tool used of the CPU while each load went.
@@ -25,16 +29,17 @@ the input helper), the client and the tool used of the CPU while each load went.
 The app's and the viewer's displays are sized with the input tool (--injector), the way the
 daemon sizes the browser's.
 
-Usage: browser_latency_check.py DAEMON-PACKAGE TOOL OUTPUT [--ffmpeg FFMPEG]
+Usage: browser_latency_check.py DAEMON-PACKAGE TOOL OUTPUT [--ffmpeg FFMPEG | --benchmark-media DIR]
        [--label LABEL] [--no-sites]
        [--app APP --cage CAGE --injector INPUT-TOOL [--app-size WxH]
         [--app-library-path PATH] [--app-area X,Y,W,H,WW,WH]]
        [--web --chromium CHROMIUM --playwright PLAYWRIGHT-DIR --cage CAGE --injector INPUT-TOOL
         [--web-size WxH] [--web-software]]
-       [--phone-bridge] [--tool-library-path PATH] [--typing-only]
+       [--phone-bridge] [--tool-library-path PATH] [--typing-only] [--decoder auto|hardware|software]
 
 --typing-only runs just the typing check: "é ñ ж 日本 ü" into the fixture's field through
 live input and through the agent's type action. It needs no GPU and no --ffmpeg.
+--benchmark-media uses the same prebuilt sync.webm and loop.webm across machines.
 """
 import argparse
 import http.cookiejar
@@ -42,8 +47,6 @@ import json
 import os
 import secrets
 import shutil
-import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -52,8 +55,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-# The browser's own engine and helpers, when the caller points the daemon at them.
-KEEP = {"KANTO_BROWSER_AGENTFOX", "KANTO_BROWSER_ENGINE", "KANTO_BROWSER_LAYERS"}
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from browser_launch_check import WINDOWS, free_port, private_env, spawn_daemon, stop, wait_ready
 
 
 def resize_display(injector, display_dir, width, height, log):
@@ -67,17 +70,13 @@ def resize_display(injector, display_dir, width, height, log):
     except subprocess.TimeoutExpired:
         return False
     log.write(done.stderr)
+    log.write(done.stdout)
+    log.flush()
     answer = done.stdout.splitlines()[:1]
     try:
         return bool(answer and json.loads(answer[0]).get("ok"))
     except json.JSONDecodeError:
         return False
-
-
-def free_port():
-    with socket.socket(socket.AF_INET) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
 
 
 def sync_video(ffmpeg, path):
@@ -103,8 +102,7 @@ def loop_video(ffmpeg, path):
 
 
 def start_daemon(package, state, env, log, password=None):
-    daemon = subprocess.Popen([str(package / "kanto-daemon"), "--managed-daemon"],
-                              cwd=state, env=env, stdout=log, stderr=log, start_new_session=True)
+    daemon = spawn_daemon(package, state, env, log)
     origin = f"http://localhost:{env['KANTO_DAEMON_PORT']}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                          urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -116,23 +114,15 @@ def start_daemon(package, state, env, log, password=None):
             return json.load(response)
 
     token = Path(env["KANTO_DATA_DIR"]) / "initialization-token"
-    deadline = time.monotonic() + 90
-    while time.monotonic() < deadline:
-        if daemon.poll() is not None:
-            raise RuntimeError("the daemon exited during startup")
-        if token.is_file():
-            try:
-                post("/api/auth/status", {})
-                break
-            except (urllib.error.URLError, TimeoutError):
-                pass
-        time.sleep(0.2)
-    else:
-        raise RuntimeError("the daemon did not become ready")
-    post("/api/provider/setup/complete", {"request": {
-        "initialization_token": token.read_text().strip(),
-        "username": "latency", "password": password or secrets.token_urlsafe(24)}})
-    binding = post("/api/auth/status", {})["binding"]
+    try:
+        wait_ready(daemon, post, 90, token)
+        post("/api/provider/setup/complete", {"request": {
+            "initialization_token": token.read_text().strip(),
+            "username": "latency", "password": password or secrets.token_urlsafe(24)}})
+        binding = post("/api/auth/status", {})["binding"]
+    except BaseException:
+        stop(daemon)
+        raise
     headers.update({"x-kanto-runtime": binding["runtime_id"],
                     "x-kanto-principal": binding["principal_id"],
                     "x-kanto-session": binding["session_id"]})
@@ -158,6 +148,8 @@ def start_app(args, package, state, env, output):
         "KANTO_DAEMON_EXE": str(package / "kanto-daemon"),
         "KANTO_BROWSER_APP_TRACE": str(trace),
     })
+    if args.decoder != "auto":
+        app_env["KANTO_VIDEO_DECODER"] = args.decoder
     if args.app_library_path:
         app_env["LD_LIBRARY_PATH"] = args.app_library_path
     log = (output / "app.log").open("w")
@@ -172,8 +164,12 @@ def start_app(args, package, state, env, output):
                         if not path.name.endswith(".lock")), None)
         time.sleep(0.05)
     if display is None:
+        stop(cage)
         raise RuntimeError("the app's cage made no display")
     if not resize_display(args.injector, run, *args.app_size.split("x"), log):
+        if not args.typing_only:
+            stop(cage)
+            raise RuntimeError("could not set the app display size and refresh")
         print("The app's display kept its first size.", flush=True)
     # The app connects, lays out its window and opens its first chat.
     time.sleep(10)
@@ -183,8 +179,9 @@ def start_app(args, package, state, env, output):
 
 
 # Drives the Kanto web viewer in the check's own Chromium: signs in, writes what WebCodecs
-# offers, then passes the viewer's latency trace (globalThis.__kantoLiveTrace, wall-clock
-# microseconds) and where the browser page shows on to the trace file until told "done".
+# offers, opens the browser panel, then passes the viewer's latency trace
+# (globalThis.__kantoLiveTrace, wall-clock microseconds), where the browser page shows and
+# how many keys the page got on to the trace file until told "done".
 WEB_DRIVER = r"""
 import {createRequire} from 'node:module';
 import {createInterface} from 'node:readline';
@@ -196,12 +193,16 @@ const write = entry => appendFileSync(tracePath, JSON.stringify(entry) + '\n');
 writeFileSync(tracePath, JSON.stringify({clock: 'wall'}) + '\n');
 const browser = await chromium.connectOverCDP(endpoint);
 const context = browser.contexts()[0];
-// Before any of the viewer's own code runs: it notes its inputs and pictures here.
-await context.addInitScript(() => { globalThis.__kantoLiveTrace = []; });
+// Before any of the viewer's own code runs: it notes its inputs and pictures here, and
+// every key the page gets is counted, so keys that never reach it show as such.
+await context.addInitScript(() => {
+  globalThis.__kantoLiveTrace = [];
+  globalThis.__kantoKeys = 0;
+  addEventListener('keydown', () => { globalThis.__kantoKeys += 1; }, true);
+});
 const page = context.pages()[0] ?? await context.newPage();
 const shot = name => page.screenshot({path: out + '/web-' + name + '.png'}).catch(e => log('shot', e.message));
-// WebCodecs does not say which decoder it runs; whether it offers one on the hardware
-// for the stream's codecs is the best sign there is.
+// Configuration support is diagnostic, not evidence of the active decoder or canvas path.
 const webcodecs = () => page.evaluate(async () => {
   if (typeof VideoDecoder === 'undefined') {
     return {name: 'webcodecs', hardware: null, detail: 'VideoDecoder is missing'};
@@ -216,16 +217,29 @@ const webcodecs = () => page.evaluate(async () => {
     }
   };
   const said = [];
-  let hardware = false, known = true;
   for (const codec of ['avc1.42E01F', 'avc1.4D401F', 'avc1.64001F']) {
     const hw = await ask(codec, 'prefer-hardware');
     const sw = await ask(codec, 'prefer-software');
     said.push(codec + ' prefer-hardware ' + hw + ', prefer-software ' + sw);
-    if (hw === null) known = false; else if (hw) hardware = true;
   }
-  const likely = !known ? 'cannot tell' : hardware ? 'hardware likely' : 'hardware unlikely';
-  return {name: 'webcodecs', hardware: null, detail: likely + ' (isConfigSupported: ' + said.join('; ') + ')'};
+  return {name: 'webcodecs', hardware: null, detail: 'isConfigSupported: ' + said.join('; ')};
 });
+// The browser panel, opened as a person opens it from the keyboard: the leader
+// (Ctrl+Space), then A, the address bar of the chat's browser tab (a new one when there is
+// none). Signing in leaves the focus on the page's body, where no app shortcut listens, so
+// the focus goes into the app first.
+const surface = page.locator('[aria-label="Browser page"]').first();
+const openBrowser = async () => {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (await surface.isVisible()) return true;
+    await page.locator('#kanto-focus-root').focus().catch(e => log('focus', e.message));
+    await page.keyboard.press('Control+Space');
+    await page.waitForTimeout(250);
+    await page.keyboard.press('a');
+    await surface.waitFor({state: 'visible', timeout: 20000}).catch(() => {});
+  }
+  return surface.isVisible();
+};
 try {
   await page.goto(origin, {waitUntil: 'networkidle', timeout: 90000});
   await page.getByLabel('Username', {exact: true}).fill(user, {timeout: 60000});
@@ -235,6 +249,11 @@ try {
   await page.waitForTimeout(1500);
   await shot('signed-in');
   write({decoder: await webcodecs()});
+  if (!await openBrowser()) {
+    throw new Error('the web viewer did not open its browser panel (Ctrl+Space, then A, three times): ' +
+                    'no "Browser page" area after 60 s');
+  }
+  await shot('browser-open');
   console.log(JSON.stringify({ready: true}));
 } catch (e) {
   log('driver failed:', e.message);
@@ -247,20 +266,28 @@ const lines = createInterface({input: process.stdin});
 lines.on('line', line => { if (line.trim() === 'done') done = true; });
 lines.on('close', () => { done = true; });
 let placed = '';
+let keys = -1;
 while (!done) {
   try {
     const got = await page.evaluate(() => {
       const trace = globalThis.__kantoLiveTrace;
       const entries = Array.isArray(trace) ? trace.splice(0) : [];
-      const area = document.querySelector('[aria-label="Browser page"]');
-      const box = area ? area.getBoundingClientRect() : null;
+      const keys = globalThis.__kantoKeys ?? 0;
+      const panel = document.querySelector('[aria-label="Browser page"]');
+      const area = panel?.querySelector('canvas.kanto-browser-video:not(.kanto-browser-video-waiting)') ?? panel;
+      const box = area?.getBoundingClientRect();
       return {
         entries,
+        keys,
         box: box && {x: box.x, y: box.y, width: box.width, height: box.height},
         view: {width: innerWidth, height: innerHeight, outerWidth, outerHeight, dpr: devicePixelRatio},
       };
     });
     for (const entry of got.entries) write(entry);
+    if (got.keys !== keys) {
+      keys = got.keys;
+      write({keys});
+    }
     if (got.box && got.box.width > 0 && got.box.height > 0) {
       // Device pixels of the window; the page sits under any browser bars there are.
       const v = got.view;
@@ -335,6 +362,9 @@ def start_web(args, state, env, output, origin, password):
         stop(cage)
         raise RuntimeError("Chromium's cage made no display")
     if not resize_display(args.injector, run, width, height, log):
+        if not args.typing_only:
+            stop(cage)
+            raise RuntimeError("could not set the Chromium display size and refresh")
         print("Chromium's display kept its first size.", flush=True)
     endpoint = f"http://127.0.0.1:{cdp}"
     deadline = time.monotonic() + 30
@@ -359,7 +389,8 @@ def start_web(args, state, env, output, origin, password):
     if not answer.get("ready"):
         stop(driver)
         stop(cage)
-        raise RuntimeError(f"the web viewer did not sign in: {answer.get('error', 'no answer')}")
+        raise RuntimeError(f"the web viewer is not ready: {answer.get('error', 'no answer')}"
+                           f" (see {output / 'web-driver.log'} and the web-*.png pictures)")
     return cage, run, trace, driver
 
 
@@ -373,26 +404,14 @@ def finish_driver(driver):
         pass
 
 
-def stop(process):
-    if process.poll() is not None:
-        return
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=30)
-    except (ProcessLookupError, subprocess.TimeoutExpired):
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=10)
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("package", type=Path)
     parser.add_argument("tool", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--ffmpeg")
+    media = parser.add_mutually_exclusive_group()
+    media.add_argument("--ffmpeg")
+    media.add_argument("--benchmark-media", type=Path)
     parser.add_argument("--label", default="builder")
     parser.add_argument("--no-sites", action="store_true")
     parser.add_argument("--app", type=Path)
@@ -409,34 +428,28 @@ def main():
     parser.add_argument("--phone-bridge", action="store_true")
     parser.add_argument("--tool-library-path")
     parser.add_argument("--typing-only", action="store_true")
+    parser.add_argument("--decoder", choices=("auto", "hardware", "software"), default="auto")
     args = parser.parse_args()
+    if args.web and args.decoder != "auto":
+        parser.error("--decoder applies to native decoders; for the web software case use --web-software")
     if sum(map(bool, (args.app, args.web, args.phone_bridge))) > 1:
         parser.error("--app, --web and --phone-bridge are different clients; pick one")
     if args.app and not (args.cage and args.injector):
         parser.error("--app needs --cage and --injector")
     if args.web and not (args.chromium and args.playwright and args.cage and args.injector):
         parser.error("--web needs --chromium, --playwright, --cage and --injector")
+    if (args.app or args.web) and sys.platform != "linux":
+        parser.error("the desktop and web display injection requires Linux")
     package, tool, output = args.package.resolve(), args.tool.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     # Short: the daemon's sockets live under it.
-    state = Path(tempfile.mkdtemp(prefix="kl-", dir="/tmp"))
+    state = Path(tempfile.mkdtemp(prefix="kl-", dir=None if WINDOWS else "/tmp"))
+    if WINDOWS:
+        state = state.resolve()
     try:
-        for name in ("home", "config", "data-home", "state", "cache", "run"):
-            (state / name).mkdir(mode=0o700)
         trace = state / "input-trace.jsonl"
-        env = {key: value for key, value in os.environ.items()
-               if not key.startswith("KANTO_") or key in KEEP}
-        env.update({
-            "HOME": str(state / "home"),
-            "XDG_CONFIG_HOME": str(state / "config"),
-            "XDG_DATA_HOME": str(state / "data-home"),
-            "XDG_STATE_HOME": str(state / "state"),
-            "XDG_CACHE_HOME": str(state / "cache"),
-            "XDG_RUNTIME_DIR": str(state / "run"),
-            "KANTO_DATA_DIR": str(state / "data"),
-            "KANTO_DAEMON_PORT": str(free_port()),
-            "KANTO_BROWSER_INPUT_TRACE": str(trace),
-        })
+        env = private_env(state)
+        env["KANTO_BROWSER_INPUT_TRACE"] = str(trace)
         origin = f"http://localhost:{env['KANTO_DAEMON_PORT']}"
         if args.web:
             # The web viewer signs in at the daemon's own origin.
@@ -444,9 +457,15 @@ def main():
         client = "app" if args.app else "web" if args.web else (
             "phone-bridge" if args.phone_bridge else "viewer")
         command = [str(tool), "--out", str(output), "--trace", str(trace), "--label", args.label,
-                   "--client", client]
+                   "--client", client, "--decoder", args.decoder]
         if args.typing_only:
             command += ["--only", "typing"]
+        if args.benchmark_media and not args.typing_only:
+            for name, flag in (("sync.webm", "--sync-video"), ("loop.webm", "--loop-video")):
+                sample = (args.benchmark_media / name).resolve()
+                if not sample.is_file():
+                    raise RuntimeError(f"Missing benchmark media: {sample}")
+                command += [flag, str(sample)]
         if args.ffmpeg and not args.typing_only:
             video = state / "sync.webm"
             try:
@@ -460,7 +479,7 @@ def main():
                 loop_video(args.ffmpeg, looping)
                 command += ["--loop-video", str(looping)]
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                print(f"The loop video could not be made: {error}", flush=True)
+                raise RuntimeError(f"the loop video could not be made: {error}") from error
         if args.no_sites:
             command.append("--no-sites")
         owned = []
@@ -503,7 +522,10 @@ def main():
                 # the video libraries the daemon does not.
                 tool_env = dict(env)
                 if args.tool_library_path:
-                    tool_env["LD_LIBRARY_PATH"] = args.tool_library_path
+                    name = "PATH" if WINDOWS else (
+                        "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+                    tool_env[name] = os.pathsep.join(filter(None, [args.tool_library_path,
+                                                                    tool_env.get(name)]))
                 try:
                     result = subprocess.run(command, env=tool_env, timeout=40 * 60)
                     code = result.returncode
@@ -528,4 +550,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except RuntimeError as error:
+        print(f"The latency check could not run: {error}", flush=True)
+        sys.exit(2)

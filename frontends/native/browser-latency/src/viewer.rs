@@ -60,6 +60,7 @@ pub struct Picture {
     pub received: u64,
     pub decoded: u64,
     pub timing: Option<BrowserVideoTiming>,
+    pub size: (u32, u32),
     /// Where the page was scrolled and how far it goes, as the engine reported.
     pub y: Option<f64>,
     pub max_y: Option<f64>,
@@ -99,9 +100,17 @@ pub struct Sound {
     pub onset: Option<usize>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct StreamCounts {
+    pub visible_video_parts: u64,
+    pub gap_events: u64,
+    pub gap_missed: u64,
+}
+
 #[derive(Default)]
 struct Shared {
     pictures: Vec<Picture>,
+    stream_counts: StreamCounts,
     sounds: Vec<Sound>,
     /// The last [`SAMPLE_CHUNKS`] chunks of sound as received, for the pitch checks.
     samples: VecDeque<(u64, Vec<i16>)>,
@@ -113,6 +122,8 @@ struct Shared {
     ended: bool,
     /// The engine's encoder, as the stream's latest configuration named it.
     encoder: Option<BrowserVideoEncoder>,
+    /// Every encoder the configurations named, each change once, the latest last.
+    encoders: Vec<BrowserVideoEncoder>,
 }
 
 pub struct Viewer {
@@ -127,6 +138,8 @@ pub struct Viewer {
     app: Option<Mutex<Injector>>,
     /// What kind each input sent into the app was, by its stamp.
     kinds: Mutex<HashMap<u64, &'static str>>,
+    /// The web viewer's trace, where its driver counts the keys the page got.
+    web_trace: Option<std::path::PathBuf>,
     last_stamp: AtomicU64,
     pub dropped: AtomicU64,
 }
@@ -217,11 +230,15 @@ impl Viewer {
                 live: None,
                 app: Some(Mutex::new(Injector::start(link)?)),
                 kinds: Mutex::new(HashMap::new()),
+                web_trace: link.web.then(|| link.trace.clone()),
                 last_stamp: AtomicU64::new(0),
                 dropped: AtomicU64::new(0),
             };
-            // Leader, then n: a chat, whose side panel holds the browser.
-            this.leader("KeyN", "n").await;
+            // Leader, then n: a chat, whose side panel holds the browser. The web
+            // viewer's driver opened its browser panel on the chat it shows already.
+            if !link.web {
+                this.leader("KeyN", "n").await;
+            }
             return Ok(this);
         }
         let taken = open(BrowserSessionAction::Control {
@@ -247,6 +264,7 @@ impl Viewer {
             live: Some((channel, lease)),
             app: None,
             kinds: Mutex::new(HashMap::new()),
+            web_trace: None,
             last_stamp: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         };
@@ -386,12 +404,16 @@ impl Viewer {
         if self.app.is_some() {
             // Typed keys can land before the app's panel is ready for them: type again.
             for _ in 0..2 {
-                if self
-                    .navigate_once(url, Duration::from_secs(20))
-                    .await
-                    .is_ok()
-                {
-                    return Ok(());
+                let keys = self.web_keys();
+                match self.navigate_once(url, Duration::from_secs(20)).await {
+                    Ok(()) => return Ok(()),
+                    // Typing again would not help a page no key reaches.
+                    Err(error) if keys.is_some() && self.web_keys() == keys => {
+                        return Err(error.context(
+                            "the web viewer's page got none of the keys typed into its display",
+                        ));
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -427,6 +449,11 @@ impl Viewer {
         })
         .await
         .with_context(|| format!("{url} did not finish loading."))
+    }
+
+    /// The keys the web viewer's page got so far, as its driver counts them.
+    fn web_keys(&self) -> Option<u64> {
+        AppTrace::read(self.web_trace.as_ref()?, 0).keys
     }
 
     pub fn active_url(&self) -> String {
@@ -642,6 +669,17 @@ impl Viewer {
         self.shared.lock().expect("viewer").encoder.clone()
     }
 
+    /// Visible key/delta events and reported gaps in this tool's subscription.
+    pub fn stream_counts(&self) -> StreamCounts {
+        self.shared.lock().expect("viewer").stream_counts
+    }
+
+    /// Every encoder the stream's configurations named, each change once, the latest
+    /// last: a fall back while running shows as a second one.
+    pub fn encoders(&self) -> Vec<BrowserVideoEncoder> {
+        self.shared.lock().expect("viewer").encoders.clone()
+    }
+
     /// Every picture this viewer read, one JSON line each: the runtime's stamps, this
     /// viewer's, and when the client drew the same capture.
     pub fn write_pictures(&self, path: &std::path::Path, app: Option<&AppTrace>) -> Result<()> {
@@ -652,7 +690,7 @@ impl Viewer {
             let captured = timing.map(|timing| timing.captured);
             let drawn = app
                 .zip(captured)
-                .and_then(|(app, captured)| app.drawn(captured).filter(|d| d.captured == captured));
+                .and_then(|(app, captured)| app.drawn(captured));
             let line = serde_json::json!({
                 "captured": captured,
                 "encoded": timing.map(|timing| timing.encoded),
@@ -660,6 +698,7 @@ impl Viewer {
                 "received": picture.received,
                 "decoded": picture.decoded,
                 "skipped": picture.skipped,
+                "size": picture.size,
                 "y": picture.y,
                 "client": drawn.map(|drawn| serde_json::json!({
                     "received": drawn.received,
@@ -772,13 +811,30 @@ fn receive(shared: &Mutex<Shared>, pipeline: &Pipeline, event: BrowserStreamEven
             shared.view = Some(view);
         }
         BrowserStreamEvent::Video { .. } | BrowserStreamEvent::Gap { .. } => {
-            if let BrowserStreamEvent::Video {
-                part: BrowserVideoPart::Config,
-                encoder: Some(encoder),
-                ..
-            } = &event
             {
-                shared.lock().expect("viewer").encoder = Some(encoder.clone());
+                let mut shared = shared.lock().expect("viewer");
+                match &event {
+                    BrowserStreamEvent::Video {
+                        part: BrowserVideoPart::Config,
+                        encoder,
+                        ..
+                    } => {
+                        if let Some(encoder) = encoder {
+                            if shared.encoders.last() != Some(encoder) {
+                                shared.encoders.push(encoder.clone());
+                            }
+                            shared.encoder = Some(encoder.clone());
+                        }
+                    }
+                    BrowserStreamEvent::Video { hidden: false, .. } => {
+                        shared.stream_counts.visible_video_parts += 1;
+                    }
+                    BrowserStreamEvent::Gap { missed } => {
+                        shared.stream_counts.gap_events += 1;
+                        shared.stream_counts.gap_missed += missed;
+                    }
+                    _ => {}
+                }
             }
             pipeline.push(event);
         }
@@ -860,6 +916,7 @@ fn show(shared: &Mutex<Shared>, pipeline: &Pipeline, frame: LiveFrame) {
         received,
         decoded,
         timing,
+        size: (width, height),
         y: page.map(|page| page.y),
         max_y: page.map(|page| page.max_y),
         marker: view.marker(),

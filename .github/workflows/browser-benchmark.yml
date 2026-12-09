@@ -1,0 +1,132 @@
+name: browser-benchmark
+
+on:
+  push:
+    branches: [browser-benchmark-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make one pair of benchmark videos for all five targets
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ffmpeg
+          mkdir -p media
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import sys
+
+          sys.path.insert(0, "scripts/tests")
+          from browser_latency_check import loop_video, sync_video
+
+          sync_video("ffmpeg", Path("media/sync.webm"))
+          loop_video("ffmpeg", Path("media/loop.webm"))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-media
+          path: media/*.webm
+          if-no-files-found: error
+
+  stream:
+    name: Stream benchmark (${{ matrix.target }})
+    needs: media
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: linux-x86_64, artifact: pkg-x86_64, package: pkg-x86_64, run: "48268650624", suffix: "" }
+          - { runner: ubuntu-24.04-arm, target: linux-aarch64, artifact: pkg-aarch64, package: pkg-aarch64, run: "48268650624", suffix: "" }
+          - { runner: windows-2025, target: windows-x86_64, artifact: package-windows-x86_64, package: kanto-windows-x86_64, run: "48269060400", suffix: ".exe" }
+          - { runner: macos-26, target: macos-arm64, artifact: package-macos-arm64, package: kanto-macos-arm64, run: "48298683938", suffix: "" }
+          - { runner: macos-26-intel, target: macos-x86_64, artifact: package-macos-x86_64, package: kanto-macos-x86_64, run: "48305143497", suffix: "" }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 130
+    env:
+      TARGET: ${{ matrix.target }}
+      PACKAGE_DIR: ${{ matrix.package }}
+      EXE: ${{ matrix.suffix }}
+    steps:
+      - name: Git keeps line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+        if: runner.os == 'Windows'
+      - uses: Swatinem/rust-cache@v2
+      - name: The release package
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: inputs
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+      - name: The common benchmark media
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-media
+          path: media
+      - name: Build the 60 Hz benchmark tool for this architecture
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          if [[ $RUNNER_OS == Windows ]]; then
+            export RUSTFLAGS='-C target-feature=+crt-static'
+            cargo build --locked --profile daemon --target x86_64-pc-windows-msvc -p kanto-browser-latency
+            echo "TOOL=target/x86_64-pc-windows-msvc/daemon/kanto-browser-latency.exe" >> "$GITHUB_ENV"
+          else
+            cargo build --locked --profile daemon -p kanto-browser-latency
+            echo "TOOL=target/daemon/kanto-browser-latency" >> "$GITHUB_ENV"
+          fi
+      - name: Collect the host and package details
+        run: |
+          mkdir -p release benchmark
+          for archive in inputs/*.tar inputs/*.tar.gz; do
+            if [[ -f $archive ]]; then tar -xf "$archive" -C release; fi
+          done
+          test -x "release/$PACKAGE_DIR/kanto-daemon$EXE"
+          {
+            echo "GitHub-hosted runner: $RUNNER_OS $RUNNER_ARCH"
+            echo "Package artifact: $PACKAGE_DIR"
+            uname -a
+            case "$RUNNER_OS" in
+              Linux) lscpu; ls -l /dev/dri || true ;;
+              macOS) sw_vers; sysctl machdep.cpu.brand_string hw.ncpu; system_profiler SPDisplaysDataType ;;
+              Windows) powershell -NoProfile -Command 'Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors; Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion' ;;
+            esac
+          } | tee benchmark/machine.txt
+      - name: Run the full suite with automatic and software decode
+        run: |
+          status=0
+          for decode in auto software; do
+            code=0
+            python -I scripts/tests/browser_latency_check.py "release/$PACKAGE_DIR" "$TOOL" \
+              "benchmark/$decode" --label "hosted-$TARGET-$decode" --decoder "$decode" \
+              --benchmark-media media --no-sites || code=$?
+            printf '%s\t%s\n' "$decode" "$code" >> benchmark/exit-codes.tsv
+            if [[ $code -gt 1 ]]; then status=1; fi
+          done
+          exit "$status"
+      - name: Summarize the measured 60 Hz workloads
+        if: ${{ !cancelled() }}
+        run: python -I scripts/tests/browser_benchmark_summary.py benchmark "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-benchmark-${{ matrix.target }}
+          path: benchmark
+          if-no-files-found: warn
+          retention-days: 14

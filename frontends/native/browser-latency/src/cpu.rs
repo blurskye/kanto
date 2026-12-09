@@ -246,10 +246,13 @@ fn role(root: &str, is_root: bool, engine_parent: bool, process: &Process) -> St
             } else if has(args, "-contentproc") {
                 // Page content runs in "tab" processes; the rest decode media, do the
                 // network or other helper work.
-                if has(args, "-isForBrowser") || args.last().is_some_and(|arg| arg == "tab") {
-                    "engine content"
-                } else {
-                    "engine helper"
+                // The kind is the last argument.
+                match args.last().map(String::as_str) {
+                    _ if has(args, "-isForBrowser") => "engine content",
+                    Some("tab") => "engine content",
+                    Some("gpu") => "engine gpu",
+                    Some("rdd") => "engine rdd",
+                    _ => "engine helper",
                 }
             } else if has(args, "-forkserver") {
                 "engine helper"
@@ -307,6 +310,9 @@ fn role(root: &str, is_root: bool, engine_parent: bool, process: &Process) -> St
     };
     role.to_owned()
 }
+
+/// The engine's GPU and media decoding (RDD) processes, when it runs them.
+pub const ENGINE_GPU_ROLES: [&str; 2] = ["engine gpu", "engine rdd"];
 
 /// The web viewer's processes, all of them Chromium's.
 pub const WEB_ROLES: [&str; 4] = ["web browser", "web renderer", "web gpu", "web helper"];
@@ -450,10 +456,10 @@ mod tests {
         processes.insert(10, process(1, "kanto-daemon", &[], 0));
         processes.insert(11, process(10, "kanto-browser-input", &[], 0));
         processes.insert(12, process(10, "cage", &["cage", "--"], 0));
-        processes.insert(17, process(12, "agentfox", &["agentfox", "embed"], 0));
+        processes.insert(19, process(12, "agentfox", &["agentfox", "embed"], 0));
         processes.insert(
             13,
-            process(17, "agentfox-bin", &["agentfox-bin", "--kiosk"], 0),
+            process(19, "agentfox-bin", &["agentfox-bin", "--kiosk"], 0),
         );
         processes.insert(
             14,
@@ -477,6 +483,24 @@ mod tests {
                 0,
             ),
         );
+        processes.insert(
+            17,
+            process(
+                13,
+                "agentfox-bin",
+                &["agentfox-bin", "-contentproc", "11", "gpu"],
+                0,
+            ),
+        );
+        processes.insert(
+            18,
+            process(
+                13,
+                "agentfox-bin",
+                &["agentfox-bin", "-contentproc", "12", "socket"],
+                0,
+            ),
+        );
         let parents = engine_parents(&processes);
         assert_eq!(parents, HashSet::from([13]));
         let named = |pid: u32| {
@@ -493,8 +517,10 @@ mod tests {
         assert_eq!(named(13), "engine parent");
         assert_eq!(named(14), "engine helper");
         assert_eq!(named(15), "engine content");
-        assert_eq!(named(16), "engine helper");
-        assert_eq!(named(17), "engine driver");
+        assert_eq!(named(16), "engine rdd");
+        assert_eq!(named(17), "engine gpu");
+        assert_eq!(named(18), "engine helper");
+        assert_eq!(named(19), "engine driver");
 
         let app = process(20, "kanto-desktop-native", &[], 1);
         assert_eq!(role("app", false, false, &app), "app");

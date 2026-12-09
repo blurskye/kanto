@@ -6,6 +6,7 @@
 //! Usage: kanto-browser-latency --out DIR [--trace FILE] [--sync-video PATH]
 //!        [--loop-video PATH] [--profile NAME] [--label TEXT] [--no-sites]
 //!        [--client app|web|phone-bridge|viewer] [--cpu NAME=PID ...] [--only typing]
+//!        [--decoder auto|hardware|software]
 //!        [--app-display DIR --app-trace FILE --injector PATH [--app-area X,Y,W,H,WW,WH]]
 //! The daemon is the local one (KANTO_DATA_DIR, KANTO_DAEMON_PORT). --trace names the file
 //! the daemon was started with in KANTO_BROWSER_INPUT_TRACE, for the per-stage breakdown.
@@ -22,6 +23,8 @@
 //! this tool's own is always watched. --loop-video is the video the long page plays.
 //! --only typing runs just the typing check: "é ñ ж 日本 ü" into the fixture's field
 //! through live input and through the agent's type action.
+//! --decoder sets KANTO_VIDEO_DECODER for this tool's own decoder (the desktop app gets
+//! it from whoever starts it, as the release check does); auto leaves each to choose.
 //!
 //! `kanto-browser-latency launch --out DIR --daemon-pid PID ...` instead opens and closes
 //! the browser many ways and checks each launch worked and nothing was left (launch.rs).
@@ -58,10 +61,21 @@ struct Args {
     app_area: Option<[i64; 6]>,
     client: Option<String>,
     cpu: Vec<cpu::Root>,
+    decoder: String,
     typing_only: bool,
 }
 
-fn args() -> Result<Args> {
+/// What kanto-video reads to force its decoder (measurement only).
+const DECODER_VAR: &str = "KANTO_VIDEO_DECODER";
+
+fn decoder_choice(text: &str) -> Result<String> {
+    match text {
+        "auto" | "hardware" | "software" => Ok(text.to_owned()),
+        _ => bail!("--decoder {text} is not auto, hardware or software"),
+    }
+}
+
+fn args(mut given: impl Iterator<Item = String>) -> Result<Args> {
     let mut args = Args {
         out: PathBuf::new(),
         trace: None,
@@ -77,8 +91,8 @@ fn args() -> Result<Args> {
         client: None,
         cpu: Vec::new(),
         typing_only: false,
+        decoder: "auto".into(),
     };
-    let mut given = std::env::args().skip(1);
     while let Some(arg) = given.next() {
         let mut value = || given.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -87,6 +101,7 @@ fn args() -> Result<Args> {
             "--sync-video" => args.sync_video = Some(value()?.into()),
             "--loop-video" => args.loop_video = Some(value()?.into()),
             "--client" => args.client = Some(value()?),
+            "--decoder" => args.decoder = decoder_choice(&value()?)?,
             "--cpu" => {
                 let text = value()?;
                 args.cpu.push(
@@ -158,6 +173,27 @@ fn main() -> ExitCode {
     // Before any thread starts: it sets an environment variable.
     #[cfg(target_os = "linux")]
     kanto_live::use_system_va_drivers();
+    let mut given = std::env::args().skip(1).peekable();
+    let launch = given.peek().is_some_and(|arg| arg == "launch");
+    let options = if launch {
+        None
+    } else {
+        let options = match args(&mut given) {
+            Ok(options) => options,
+            Err(error) => {
+                eprintln!("The latency check could not run: {error:#}");
+                return ExitCode::from(2);
+            }
+        };
+        // This tool's decoder reads the environment when its pipeline starts.
+        // Set its override before starting any runtime threads.
+        if options.decoder == "auto" {
+            std::env::remove_var(DECODER_VAR);
+        } else {
+            std::env::set_var(DECODER_VAR, &options.decoder);
+        }
+        Some(options)
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -169,13 +205,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let outcome = if std::env::args().nth(1).as_deref() == Some("launch") {
+    let outcome = if let Some(options) = options {
+        runtime.block_on(run(options))
+    } else {
         runtime.block_on(async {
-            let options = launch::Options::parse(std::env::args().skip(2))?;
+            let options = launch::Options::parse(given.skip(1))?;
             launch::run(options).await
         })
-    } else {
-        runtime.block_on(run())
     };
     match outcome {
         Ok(true) => ExitCode::SUCCESS,
@@ -188,8 +224,7 @@ fn main() -> ExitCode {
 }
 
 /// True when every budget held.
-async fn run() -> Result<bool> {
-    let args = args()?;
+async fn run(args: Args) -> Result<bool> {
     std::fs::create_dir_all(&args.out)?;
     let daemon = LocalInstallation::default_installation()?
         .connect()
@@ -205,6 +240,7 @@ async fn run() -> Result<bool> {
             trace,
             injector,
             area: args.app_area,
+            web: args.client.as_deref() == Some("web"),
         }),
         _ => None,
     };
@@ -213,6 +249,7 @@ async fn run() -> Result<bool> {
         out: args.out,
         trace: args.trace,
         sync_video: args.sync_video.is_some(),
+        loop_video: args.loop_video.is_some(),
         sites: args.sites,
         client: args
             .client
@@ -226,6 +263,7 @@ async fn run() -> Result<bool> {
             }])
             .collect(),
         typing_only: args.typing_only,
+        decoder: args.decoder.clone(),
         app,
     };
     let mut suite = checks::Suite::new(&viewer, &fixture, &options, args.label);
@@ -239,4 +277,27 @@ async fn run() -> Result<bool> {
     std::fs::write(options.out.join("report.txt"), &text)?;
     println!("{text}");
     Ok(report.failures().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_decoder_option_does_not_match_another_options_value() {
+        let parse = |extra: &[&str]| {
+            args(
+                ["--out", "x"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(str::to_owned),
+            )
+        };
+        assert_eq!(parse(&["--label", "--decoder"]).unwrap().decoder, "auto");
+        assert_eq!(
+            parse(&["--decoder", "software"]).unwrap().decoder,
+            "software"
+        );
+        assert!(parse(&["--decoder", "unsupported"]).is_err());
+    }
 }

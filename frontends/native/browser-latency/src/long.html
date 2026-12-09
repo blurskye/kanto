@@ -30,7 +30,9 @@ const sentence = () => {
 };
 const article = document.getElementById("article");
 const parts = [];
-for (let i = 1; i <= 80; i++) {
+// ?sections=N makes the page longer, for scrolling that would run past 80 sections.
+const sections = Math.min(Math.max(Number(new URLSearchParams(location.search).get("sections")) || 80, 1), 400);
+for (let i = 1; i <= sections; i++) {
   parts.push("<h2>Section " + i + "</h2>");
   for (let p = 0; p < 3; p++) parts.push("<p>" + Array.from({length: 6}, sentence).join(" ") + "</p>");
   const hue = (i * 37) % 360;
@@ -43,29 +45,34 @@ for (let i = 1; i <= 80; i++) {
   }
 }
 article.insertAdjacentHTML("beforeend", parts.join(""));
-// With ?video=1 a video loops in the page's left gutter, where it stays while the page
-// scrolls, as a playing video's pictures change every frame. Without the loop video a
-// canvas animates there instead.
-if (new URLSearchParams(location.search).get("video") === "1") {
-  const animate = () => {
-    const screen = document.createElement("canvas");
-    screen.width = 200; screen.height = 360;
-    screen.id = "player";
-    document.body.appendChild(screen);
-    const v = screen.getContext("2d");
-    const play = t => {
-      for (let i = 0; i < 12; i++) { v.fillStyle = "hsl(" + ((t / 8 + i * 30) % 360) + " 80% 50%)"; v.fillRect(0, i * 30, 200, 30); }
-      v.fillStyle = "#fff"; v.fillRect((t / 4) % 180, (t / 3) % 340, 20, 20);
-      requestAnimationFrame(play);
-    };
-    requestAnimationFrame(play);
-  };
+// The video and canvas are separate fixtures; never substitute one for the other.
+const query = new URLSearchParams(location.search);
+const report = media => fetch("/report", {method: "POST", body: JSON.stringify({
+  t: "long", visit: query.get("visit"), vw: innerWidth, vh: innerHeight,
+  dpr: devicePixelRatio, media
+})});
+if (query.get("video") === "1") {
   const video = document.createElement("video");
   video.id = "player";
   video.src = "/loop.webm";
   video.muted = true; video.loop = true; video.autoplay = true; video.playsInline = true;
-  video.addEventListener("error", () => { video.remove(); animate(); }, {once: true});
+  video.addEventListener("error", () => report("video error"), {once: true});
   document.body.appendChild(video);
-  video.play().catch(() => {});
+  video.play().then(() => report("video"), () => report("video error"));
+} else if (query.get("animate") === "1") {
+  const screen = document.createElement("canvas");
+  screen.width = 200; screen.height = 360;
+  screen.id = "player";
+  document.body.appendChild(screen);
+  const v = screen.getContext("2d");
+  const play = t => {
+    for (let i = 0; i < 12; i++) { v.fillStyle = "hsl(" + ((t / 8 + i * 30) % 360) + " 80% 50%)"; v.fillRect(0, i * 30, 200, 30); }
+    v.fillStyle = "#fff"; v.fillRect((t / 4) % 180, (t / 3) % 340, 20, 20);
+    requestAnimationFrame(play);
+  };
+  requestAnimationFrame(play);
+  report("animation");
+} else {
+  report("none");
 }
 </script></body></html>

@@ -1,19 +1,16 @@
 //! The measurements: every input kind on the fixture, the same inputs under load with
-//! no waits between them, sound, and real sites. Each answer is the first decoded
-//! picture in this viewer that shows the input, so queues anywhere on the way count.
+//! no waits between them, sound, and real sites. The tool reads answers from decoded
+//! captures and joins them to client draw stamps when timing the desktop or web viewer.
 use crate::{
     app::{AppLink, AppTrace},
     cpu,
     fixture::Fixture,
-    report::{client_text, percentile, Budget, Codec, Latency, Load, Report, Stages},
-    viewer::{now_us, Marker, Picture, Viewer, HEIGHT, WIDTH},
+    report::{client_text, percentile, Budget, Codec, Latency, Load, LoadCadence, Report, Stages},
+    viewer::{now_us, Marker, Picture, StreamCounts, Viewer, HEIGHT, WIDTH},
 };
 use anyhow::{bail, Context as _, Result};
-use kanto_contracts::browser::{BrowserCommand, BrowserInputEvent, WHEEL_LINE_PIXELS};
-use kanto_live::{
-    input::{self, WheelDelta},
-    stats::Stats,
-};
+use kanto_contracts::browser::{BrowserCommand, BrowserInputEvent, FrameCopies, WHEEL_LINE_PIXELS};
+use kanto_live::input::{self, WheelDelta};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -73,6 +70,7 @@ pub struct Options {
     pub out: PathBuf,
     pub trace: Option<PathBuf>,
     pub sync_video: bool,
+    pub loop_video: bool,
     pub sites: bool,
     /// Timing the desktop app or the web viewer: where it runs and what it traces.
     pub app: Option<AppLink>,
@@ -82,6 +80,55 @@ pub struct Options {
     pub cpu: Vec<cpu::Root>,
     /// Only the typing check (--only typing).
     pub typing_only: bool,
+    /// The decoder asked for (--decoder): auto, hardware or software.
+    pub decoder: String,
+}
+
+/// A scrolling load: `hz` inputs a second for `seconds`, each a wheel notch or `step`
+/// touchpad pixels, named by `label`.
+#[derive(Clone, Copy)]
+struct Scroll {
+    hz: u64,
+    seconds: u64,
+    step: f64,
+    label: &'static str,
+}
+
+const WHEEL_EVERY_50_MS: Scroll = Scroll {
+    hz: 20,
+    seconds: 5,
+    step: NOTCH,
+    label: "wheel every 50 ms, 5 s",
+};
+const TOUCHPAD_120_HZ: Scroll = Scroll {
+    hz: 120,
+    seconds: 5,
+    step: 6.0,
+    label: "touchpad 120 Hz, 5 s",
+};
+/// Continuous scrolling with a target of 60 inputs per second.
+const WHEEL_60_HZ: Scroll = Scroll {
+    hz: 60,
+    seconds: 10,
+    step: NOTCH,
+    label: "wheel 60 Hz input, 10 s",
+};
+/// The same page speed as the 120 Hz touchpad, in samples twice as large.
+const TOUCHPAD_60_HZ: Scroll = Scroll {
+    hz: 60,
+    seconds: 10,
+    step: 12.0,
+    label: "touchpad 60 Hz input, 10 s",
+};
+/// Enough room for ten seconds of notches, even when a notch moves more than 120 px.
+const LONG_SCROLL_SECTIONS: u32 = 240;
+
+/// When each of `hz` inputs a second for `seconds` goes, in microseconds from the
+/// first: evenly spaced, to the microsecond, with no drift over the run.
+fn offsets(hz: u64, seconds: u64) -> Vec<u64> {
+    (0..hz * seconds)
+        .map(|index| index * 1_000_000 / hz)
+        .collect()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -152,10 +199,11 @@ pub struct Suite<'a> {
     pub report: Report,
     layout: Option<Layout>,
     size: (f64, f64),
+    long_dpr: Option<f64>,
     /// This machine's wall clock minus its monotonic clock, in microseconds.
     wall_offset: i64,
     visits: u32,
-    /// What the engine took a frame to be on the fixture, in ms, and how far after the
+    /// The fixture's animation callback interval, in ms, and how far after the
     /// engine saw a wheel notch its first moved picture was captured.
     frame_ms: Option<f64>,
     wheel_engine: Vec<f64>,
@@ -169,7 +217,14 @@ pub struct Suite<'a> {
     /// What the watched processes used and what this viewer's pipeline did while the
     /// last paced input went, for the load that reports it.
     cpu: Option<cpu::Usage>,
-    stream: Option<(Stats, Stats)>,
+    paced: Option<Paced>,
+}
+
+struct Paced {
+    from: u64,
+    to: u64,
+    before: StreamCounts,
+    after: StreamCounts,
 }
 
 fn wall_offset() -> i64 {
@@ -268,7 +323,10 @@ fn answers(
             if stamps[next] != 0 {
                 // A picture from before an input was sent never answers it; a later one
                 // showing it or more does.
-                if picture.received < stamps[next] {
+                let captured = picture
+                    .timing
+                    .map_or(picture.received, |timing| timing.captured);
+                if captured < stamps[next] {
                     break;
                 }
                 out[next] = Some(picture.clone());
@@ -331,10 +389,12 @@ impl<'a> Suite<'a> {
                 label,
                 client: options.client.clone(),
                 app: viewer.is_app(),
+                decoder_asked: options.decoder.clone(),
                 ..Report::default()
             },
             layout: None,
             size: (f64::from(WIDTH), f64::from(HEIGHT)),
+            long_dpr: None,
             wall_offset: wall_offset(),
             visits: 0,
             frame_ms: None,
@@ -344,17 +404,18 @@ impl<'a> Suite<'a> {
             app_area: None,
             watch: cpu::Watch::new(options.cpu.clone()),
             cpu: None,
-            stream: None,
+            paced: None,
         }
     }
 
     pub async fn run(&mut self) {
-        let parts: [(&str, u8); 5] = [
+        let parts: [(&str, u8); 6] = [
             ("fixture", 0),
             ("fixture under load", 1),
             ("long page", 2),
-            ("sound", 3),
-            ("real sites", 4),
+            ("scrolling with 60 Hz input", 3),
+            ("sound", 4),
+            ("real sites", 5),
         ];
         let app = self.viewer.is_app();
         let parts = if self.options.typing_only {
@@ -364,15 +425,19 @@ impl<'a> Suite<'a> {
         };
         for (name, part) in parts {
             // Sound and real sites do not go through the app's input or pictures.
-            if app && part >= 3 {
+            if app && part >= 4 {
                 continue;
             }
             // Boxed: each part is a deep async state machine of its own.
             let result = match part {
                 0 => Box::pin(self.single_inputs()).await,
                 1 => Box::pin(self.loads()).await,
-                2 => Box::pin(self.long_page()).await,
-                3 => Box::pin(self.sound()).await,
+                2 => Box::pin(self.long_page(WHEEL_EVERY_50_MS, TOUCHPAD_120_HZ, 80)).await,
+                3 => {
+                    Box::pin(self.long_page(WHEEL_60_HZ, TOUCHPAD_60_HZ, LONG_SCROLL_SECTIONS))
+                        .await
+                }
+                4 => Box::pin(self.sound()).await,
                 _ => Box::pin(self.sites()).await,
             };
             if let Err(error) = result {
@@ -403,10 +468,14 @@ impl<'a> Suite<'a> {
             self.report.notes.push(format!(
                 "timed through {client}: input went into its display as a person's does; sound and real sites were not part of this run"
             ));
-            if !AppTrace::read(&link.trace, self.wall_offset).drew_any() {
-                self.report.notes.push(format!(
-                    "{client} wrote no draw times, so times run to this tool's own decode of the same pictures, which it cannot show any sooner"
-                ));
+            if !AppTrace::read(&link.trace, self.wall_offset).drew_any()
+                && !self.options.typing_only
+            {
+                self.report.check(
+                    "client draw trace",
+                    false,
+                    format!("{client} wrote no draw stamps"),
+                );
             }
             if let Some([x, y, width, height, window_width, window_height]) = self.app_area {
                 self.report.notes.push(format!(
@@ -508,36 +577,94 @@ impl<'a> Suite<'a> {
     /// used and what this viewer's pipeline did while they went, for the load that
     /// reports them.
     fn paced(&mut self, events: &[(u64, BrowserInputEvent)]) -> Vec<u64> {
-        let (from, stream) = (self.watch.snapshot(), self.viewer.stats());
+        let cpu_before = self.watch.snapshot();
+        let before = self.viewer.stream_counts();
+        let from = now_us();
         let stamps = self.viewer.pace(events);
-        let to = self.watch.snapshot();
-        self.cpu = Some(self.watch.usage(&from, &to));
-        self.stream = Some((stream, self.viewer.stats()));
+        let to = now_us();
+        let after = self.viewer.stream_counts();
+        self.cpu = Some(self.watch.usage(&cpu_before, &self.watch.snapshot()));
+        self.paced = Some(Paced {
+            from,
+            to,
+            before,
+            after,
+        });
         stamps
     }
 
-    /// Which decoder showed the pictures and which encoder made them, as each side said.
+    /// Which decoder showed the pictures and which encoder made them, as each side said,
+    /// and how many times a picture was copied on each leg of its way.
     fn record_codecs(&mut self) {
-        let codec = |name: &str, hardware: bool| Codec {
-            name: name.to_owned(),
-            hardware: Some(hardware),
+        let decoder = self.viewer.decoder();
+        let tool = decoder.map(|kind| Codec {
+            name: kind.name.to_owned(),
+            hardware: Some(kind.hardware),
+            zero_copy: Some(kind.zero_copy),
             detail: String::new(),
-        };
-        let tool = self
-            .viewer
-            .decoder()
-            .map(|kind| codec(kind.name, kind.hardware));
-        self.report.encoder = self
-            .viewer
-            .encoder()
-            .map(|encoder| codec(&encoder.name, encoder.hardware));
+        });
+        self.report.encoder = self.viewer.encoder().map(|encoder| Codec {
+            name: encoder.name,
+            hardware: Some(encoder.hardware),
+            zero_copy: None,
+            detail: String::new(),
+        });
+        // The engine's leg, from its greeting; a fall back while running is a change.
+        let mut encoders = self.viewer.encoders();
+        self.report.engine_copies = encoders.pop().and_then(|encoder| encoder.copies);
+        let mut earlier: Vec<_> = encoders
+            .into_iter()
+            .filter_map(|encoder| encoder.copies)
+            .collect();
+        earlier.dedup();
+        if earlier.last() == self.report.engine_copies.as_ref() {
+            earlier.pop();
+        }
+        self.report.engine_copies_earlier = earlier;
         match self.app_trace() {
             Some(app) => {
+                // The client's leg, as its trace said how it draws.
+                let (viewer, earlier) = app.copies();
+                self.report.viewer_copies = viewer;
+                self.report.viewer_copies_earlier = earlier;
                 let mut decoders = app.decoders;
                 self.report.decoder = decoders.pop();
                 self.report.earlier_decoders = decoders;
             }
-            None => self.report.decoder = tool.clone(),
+            None => {
+                self.report.decoder = tool.clone();
+                self.report.viewer_copies = decoder.map(|kind| FrameCopies {
+                    path: kind.copies.path.to_owned(),
+                    gpu_passes: kind.copies.gpu_passes,
+                    cpu_copies: kind.copies.cpu_copies,
+                    cpu_convert: kind.copies.cpu_convert,
+                });
+            }
+        }
+        for (leg, earlier, now) in [
+            (
+                "engine",
+                &self.report.engine_copies_earlier,
+                &self.report.engine_copies,
+            ),
+            (
+                "client",
+                &self.report.viewer_copies_earlier,
+                &self.report.viewer_copies,
+            ),
+        ] {
+            if let (false, Some(now)) = (earlier.is_empty(), now) {
+                let paths: Vec<&str> = earlier
+                    .iter()
+                    .chain([now])
+                    .map(|copies| copies.path.as_str())
+                    .collect();
+                let note = format!(
+                    "the {leg} changed how it copies pictures while running: {}",
+                    paths.join(", then ")
+                );
+                self.report.notes.push(note);
+            }
         }
         self.report.tool_decoder = tool;
         let stats = self.viewer.stats();
@@ -554,15 +681,18 @@ impl<'a> Suite<'a> {
 
     async fn open_fixture(&mut self, path: &str) -> Result<()> {
         self.fixture.clear();
+        self.layout = None;
+        self.long_dpr = None;
         self.visits += 1;
         let joint = if path.contains('?') { '&' } else { '?' };
         let url = format!("{}{path}{joint}visit={}", self.fixture.origin, self.visits);
         // A playing video is not a change on the page.
-        self.viewer.ignore_left(if path.contains("video=1") {
-            VIDEO_WIDTH
-        } else {
-            0
-        });
+        self.viewer
+            .ignore_left(if path.contains("video=1") || path.contains("animate=1") {
+                VIDEO_WIDTH
+            } else {
+                0
+            });
         if let Err(error) = self.viewer.navigate(&url).await {
             self.viewer
                 .save_latest(&self.options.out.join("fixture-unloaded.png"));
@@ -617,6 +747,41 @@ impl<'a> Suite<'a> {
                 bail!("the fixture's marker could not be read from the decoded pictures");
             }
         }
+        if page == "/long" {
+            let visit = self.visits.to_string();
+            let expected = if path.contains("video=1") {
+                "video"
+            } else if path.contains("animate=1") {
+                "animation"
+            } else {
+                "none"
+            };
+            let mut ready = None;
+            for _ in 0..100 {
+                ready = self.fixture.reports().into_iter().find(|report| {
+                    report["t"] == "long" && report["visit"].as_str() == Some(visit.as_str())
+                });
+                if ready.is_some() {
+                    break;
+                }
+                self.sleep(50).await;
+            }
+            let ready = ready.context("the long fixture did not report its viewport and media")?;
+            if ready["media"] != expected {
+                bail!("long fixture expected {expected}; got {}", ready["media"]);
+            }
+            self.size = (
+                ready["vw"]
+                    .as_f64()
+                    .filter(|w| *w > 1.0)
+                    .context("invalid long fixture width")?,
+                ready["vh"]
+                    .as_f64()
+                    .filter(|h| *h > 1.0)
+                    .context("invalid long fixture height")?,
+            );
+            self.long_dpr = ready["dpr"].as_f64().filter(|dpr| *dpr > 0.0);
+        }
         self.place_app_page().await?;
         self.quiet().await;
         Ok(())
@@ -655,10 +820,9 @@ impl<'a> Suite<'a> {
             .map(|link| AppTrace::read(&link.trace, self.wall_offset))
     }
 
-    /// When a person saw `picture`: when the app drew it, or, timing this viewer or an
-    /// app that writes no draw times, when this viewer decoded it.
+    /// Client draw time for this exact capture, or this tool's decode time in viewer mode.
     fn seen(app: Option<&AppTrace>, picture: &Picture) -> Option<u64> {
-        match app.filter(|app| app.drew_any()) {
+        match app {
             Some(app) => Some(app.drawn(picture.timing?.captured)?.drawn),
             None => Some(picture.decoded),
         }
@@ -779,12 +943,16 @@ impl<'a> Suite<'a> {
         let painted = record.and_then(|record| record.painted);
         let span = |from: Option<u64>, to: Option<u64>| Some(ms(from?, to?));
         let drawn = app
-            .filter(|app| app.drew_any())
             .zip(captured)
             .and_then(|(app, captured)| app.drawn(captured));
-        let (received, decoded) = drawn.map_or((picture.received, picture.decoded), |drawn| {
-            (drawn.received, drawn.decoded)
-        });
+        let (received, decoded) = if app.is_some() {
+            (
+                drawn.map(|drawn| drawn.received),
+                drawn.map(|drawn| drawn.decoded),
+            )
+        } else {
+            (Some(picture.received), Some(picture.decoded))
+        };
         [
             span(Some(shown.stamp), app_sent.map(|(at, _)| at)),
             span(sent, trace.received),
@@ -795,8 +963,8 @@ impl<'a> Suite<'a> {
             span(painted, captured),
             span(captured, encoded),
             span(encoded, relayed),
-            span(relayed, Some(received)),
-            span(Some(received), Some(decoded)),
+            span(relayed, received),
+            span(received, decoded),
             drawn.map(|drawn| ms(drawn.decoded, drawn.drawn)),
             span(trace.injected, captured),
         ]
@@ -876,7 +1044,12 @@ impl<'a> Suite<'a> {
         if stamp == 0 {
             return None;
         }
-        let picture = self.viewer.wait_for(stamp, ANSWER, answer).await?;
+        let picture = self
+            .viewer
+            .wait_for(stamp, ANSWER, |picture| {
+                picture.timing.is_none_or(|timing| timing.captured >= stamp) && answer(picture)
+            })
+            .await?;
         Some(Shown {
             stamp,
             picture,
@@ -1393,11 +1566,13 @@ impl<'a> Suite<'a> {
         // What a notch moves the fixture, measured; without a measurement, two notches'
         // worth of lines, which is what the engine scrolled on every page so far.
         let notch = self.fixture_scroll.map_or(2.0 * NOTCH, |(notch, _)| notch);
-        self.wheel_load("fixture", notch, true).await?;
+        self.wheel_load("fixture", notch, true, WHEEL_EVERY_50_MS)
+            .await?;
         self.open_fixture("/").await?;
         let ratio = self.pan_ratio().await?;
         self.open_fixture("/").await?;
-        self.pan_load("fixture", ratio, true).await?;
+        self.pan_load("fixture", ratio, true, TOUCHPAD_120_HZ)
+            .await?;
         self.open_fixture("/").await?;
         self.typing_load().await?;
         self.open_fixture("/").await?;
@@ -1406,22 +1581,25 @@ impl<'a> Suite<'a> {
         self.mash_load(true).await
     }
 
-    /// Continuous wheel and touchpad scrolling down a long article page, then the same
-    /// while a video plays on it: where the stream works hardest, so pictures a second
-    /// and CPU matter most here.
-    async fn long_page(&mut self) -> Result<()> {
-        // What a notch moved the fixture, measured; the apps send a notch as 120 px.
+    /// Pace the same wheel and touchpad input on the plain article and the moving-media
+    /// article. Reload between loads so each starts at the top.
+    async fn long_page(&mut self, wheel: Scroll, pan: Scroll, sections: u32) -> Result<()> {
         let notch = self.fixture_scroll.map_or(NOTCH, |(notch, _)| notch);
+        let (media, media_label) = if self.options.loop_video {
+            ("video=1", "long page, video playing")
+        } else {
+            ("animate=1", "long page, canvas animation")
+        };
         for (path, site) in [
-            ("/long", "long page"),
-            ("/long?video=1", "long page, video playing"),
+            (format!("/long?sections={sections}"), "long page"),
+            (format!("/long?sections={sections}&{media}"), media_label),
         ] {
-            self.open_fixture(path).await?;
-            self.wheel_load(site, notch, false).await?;
-            self.open_fixture(path).await?;
+            self.open_fixture(&path).await?;
+            self.wheel_load(site, notch, false, wheel).await?;
+            self.open_fixture(&path).await?;
             let ratio = self.pan_ratio().await?;
-            self.open_fixture(path).await?;
-            self.pan_load(site, ratio, false).await?;
+            self.open_fixture(&path).await?;
+            self.pan_load(site, ratio, false, pan).await?;
         }
         Ok(())
     }
@@ -1493,13 +1671,14 @@ impl<'a> Suite<'a> {
             budget,
         } = label;
         let scroll = reach.is_some();
-        let (cpu, stream) = (self.cpu.take(), self.stream.take());
+        let (cpu, paced) = (self.cpu.take(), self.paced.take());
         // Let a smooth scroll or a fling finish before judging when pictures stopped.
         self.sleep(800).await;
         self.viewer
             .settle(Duration::from_millis(500), Duration::from_secs(6))
             .await;
         let sent = stamps.len();
+        let injected = stamps.iter().filter(|&&stamp| stamp != 0).count();
         let first_sent = stamps.iter().copied().find(|s| *s != 0).unwrap_or(0);
         let last_sent = stamps.iter().copied().rev().find(|s| *s != 0).unwrap_or(0);
         // Scrolling inputs that would take the page past its end can never show; only
@@ -1532,14 +1711,13 @@ impl<'a> Suite<'a> {
         let first_stamp = stamps.iter().copied().find(|s| *s != 0).unwrap_or(0);
         let last_stamp = stamps.iter().copied().rev().find(|s| *s != 0).unwrap_or(0);
         let pictures = self.viewer.pictures_since(first_stamp);
-        let shown = answers(&stamps, &pictures, progress);
         let app = self.app_trace();
         let app = app.as_ref();
-        // A picture the app never drew was never seen.
-        let shown: Vec<Option<Picture>> = shown
-            .into_iter()
-            .map(|picture| picture.filter(|picture| Self::seen(app, picture).is_some()))
-            .collect();
+        // Keep looking for the threshold in later captures if the app did not draw this one.
+        let shown = answers(&stamps, &pictures, |picture| {
+            Self::seen(app, picture)?;
+            progress(picture)
+        });
         let mut all = Vec::new();
         let mut first = Vec::new();
         let mut last = Vec::new();
@@ -1592,22 +1770,62 @@ impl<'a> Suite<'a> {
                 })
             })
             .collect();
-        // Pictures a second while the input went: drawn by the client, or decoded here
-        // when the client says nothing; and what the stream carried meanwhile.
-        let seconds = last_sent.saturating_sub(first_sent) as f64 / 1e6;
-        let per_second = |count: u64| (seconds > 0.0).then_some(count as f64 / seconds);
-        let decoded = self
-            .viewer
-            .pictures_since(first_sent)
-            .iter()
-            .filter(|picture| picture.received <= last_sent)
-            .count();
-        let pictures_per_second = match app.filter(|app| app.drew_any()) {
-            Some(app) => per_second(app.drawn_between(first_sent, last_sent) as u64),
-            None => per_second(decoded as u64),
-        };
-        let stream_per_second = stream
-            .and_then(|(before, after)| per_second(after.received.saturating_sub(before.received)));
+        let (mut cadence, mut pictures_per_second, mut stream_per_second, mut skipped) =
+            (LoadCadence::default(), None, None, None);
+        if let Some(Paced {
+            from,
+            to,
+            before,
+            after,
+        }) = paced
+        {
+            let seconds = (to - from) as f64 / 1e6;
+            let per_second = |count: u64| (seconds > 0.0).then(|| count as f64 / seconds);
+            cadence.window_us = Some((from, to));
+            cadence.viewport_css = self.long_dpr.map(|dpr| (self.size.0, self.size.1, dpr));
+            let observed = self.viewer.pictures_since(from);
+            cadence.frame_sizes = observed
+                .iter()
+                .filter(|picture| picture.received < to)
+                .map(|picture| picture.size)
+                .collect();
+            cadence.frame_sizes.sort_unstable();
+            cadence.frame_sizes.dedup();
+            let mut frame_times: Vec<u64> = match app {
+                Some(app) => app
+                    .drawn_between(from, to)
+                    .map(|picture| picture.drawn)
+                    .collect(),
+                None => observed
+                    .iter()
+                    .filter(|picture| (from..to).contains(&picture.decoded))
+                    .map(|picture| picture.decoded)
+                    .collect(),
+            };
+            frame_times.sort_unstable();
+            if app.is_none_or(AppTrace::drew_any) {
+                pictures_per_second = per_second(frame_times.len() as u64);
+            }
+            cadence.frame_intervals_ms = frame_times
+                .windows(2)
+                .map(|pair| ms(pair[0], pair[1]))
+                .collect();
+            cadence.input_hz = (last_sent > first_sent)
+                .then(|| (injected - 1) as f64 * 1e6 / (last_sent - first_sent) as f64);
+            stream_per_second = per_second(after.visible_video_parts - before.visible_video_parts);
+            cadence.stream_gap_events = Some(after.gap_events - before.gap_events);
+            cadence.stream_gap_missed = Some(after.gap_missed - before.gap_missed);
+            skipped = match app {
+                Some(app) => app.skipped_between(from, to),
+                None => Some(
+                    observed
+                        .iter()
+                        .filter(|picture| (from..to).contains(&picture.decoded))
+                        .map(|picture| u64::from(picture.skipped))
+                        .sum(),
+                ),
+            };
+        }
         let records = self.page_records().await;
         let traces = self.traces();
         let stages = sampled
@@ -1620,15 +1838,17 @@ impl<'a> Suite<'a> {
             sent,
             missed,
             dropped: self.viewer.dropped.load(Ordering::Relaxed) - dropped_before,
+            stop_lag: (!reached_end && !all.is_empty()).then_some(stop),
             all,
             first,
             last,
-            stop_lag: (!reached_end).then_some(stop),
             stages,
             note,
             cpu,
             pictures_per_second,
             stream_per_second,
+            skipped,
+            cadence,
         });
         self.mark = now_us();
     }
@@ -1670,9 +1890,16 @@ impl<'a> Suite<'a> {
         Ok(())
     }
 
-    /// Notches every 50 ms for 5 s. A notch counts as shown once the page moved past
-    /// where all earlier notches take it. On the fixture the page's own count is also kept.
-    async fn wheel_load(&mut self, site: &str, notch: f64, fixture: bool) -> Result<()> {
+    /// Wheel notches paced as `scroll` says. A notch counts as shown once the page moved
+    /// past where all earlier notches take it; `notch` is how far one moves the page. On
+    /// the fixture the page's own count is also kept.
+    async fn wheel_load(
+        &mut self,
+        site: &str,
+        notch: f64,
+        fixture: bool,
+        scroll: Scroll,
+    ) -> Result<()> {
         let at = (self.size.0 / 2.0, self.size.1 * 0.6);
         self.viewer.send(self.move_to(at));
         self.quiet().await;
@@ -1685,16 +1912,17 @@ impl<'a> Suite<'a> {
             );
             return Ok(());
         };
-        let events: Vec<_> = (0..100u64)
-            .map(|index| (index * 50_000, self.wheel(at, NOTCH, true)))
+        let events: Vec<_> = offsets(scroll.hz, scroll.seconds)
+            .into_iter()
+            .map(|offset| (offset, self.wheel(at, scroll.step, true)))
             .collect();
         let dropped = self.viewer.dropped.load(Ordering::Relaxed);
         let stamps = self.paced(&events);
         let pictures_from = stamps[0];
         self.finish_load(
             LoadLabel {
-                name: format!("{site} wheel every 50 ms, 5 s (page moved)"),
-                note: format!("a notch is {notch:.0} px; smooth scrolling keeps the picture behind the notches sent"),
+                name: format!("{site} {} (page moved)", scroll.label),
+                note: format!("progress uses a calibrated {notch:.0} px per notch; smooth scrolling delays that progress"),
                 budget: Budget::None,
             },
             stamps.clone(),
@@ -1717,18 +1945,19 @@ impl<'a> Suite<'a> {
         if fixture {
             // The same run by the page's own count: when the engine got each notch.
             let pictures = self.viewer.pictures_since(pictures_from);
+            let app = self.app_trace();
             let shown = answers(&stamps, &pictures, |p| {
+                Self::seen(app.as_ref(), p)?;
                 p.marker.and_then(|m| input_index(m.wheel, wheels))
             });
             let first_stamp = stamps[0];
             let last_stamp = *stamps.last().unwrap_or(&0);
-            let app = self.app_trace();
             let seen: Vec<Option<u64>> = shown
                 .iter()
                 .map(|picture| Self::seen(app.as_ref(), picture.as_ref()?))
                 .collect();
             let mut load = Load {
-                name: "fixture wheel every 50 ms, 5 s (page got it)".into(),
+                name: format!("{site} {} (page got it)", scroll.label),
                 budget: Budget::None,
                 sent: stamps.len(),
                 missed: seen.iter().filter(|seen| seen.is_none()).count(),
@@ -1742,6 +1971,8 @@ impl<'a> Suite<'a> {
                 cpu: None,
                 pictures_per_second: None,
                 stream_per_second: None,
+                skipped: None,
+                cadence: LoadCadence::default(),
             };
             for (stamp, seen) in stamps.iter().zip(&seen) {
                 let Some(seen) = seen else { continue };
@@ -1759,9 +1990,16 @@ impl<'a> Suite<'a> {
         Ok(())
     }
 
-    /// Touchpad pans at 120 Hz for 5 s, 6 px each. A pan counts as shown once the page
-    /// moved past where the earlier pans take it.
-    async fn pan_load(&mut self, site: &str, ratio: f64, fixture: bool) -> Result<()> {
+    /// Touchpad pans paced as `scroll` says, each `scroll.step` px. A pan counts as shown
+    /// once the page moved past where the earlier pans take it; `ratio` is how many page
+    /// pixels a pan pixel moves.
+    async fn pan_load(
+        &mut self,
+        site: &str,
+        ratio: f64,
+        fixture: bool,
+        scroll: Scroll,
+    ) -> Result<()> {
         let at = (self.size.0 / 2.0, self.size.1 * 0.6);
         self.viewer.send(self.move_to(at));
         self.quiet().await;
@@ -1774,17 +2012,17 @@ impl<'a> Suite<'a> {
             );
             return Ok(());
         };
-        const STEP: f64 = 6.0;
-        let events: Vec<_> = (0..600u64)
-            .map(|index| (index * 8_333, self.wheel(at, STEP, false)))
+        let events: Vec<_> = offsets(scroll.hz, scroll.seconds)
+            .into_iter()
+            .map(|offset| (offset, self.wheel(at, scroll.step, false)))
             .collect();
         let dropped = self.viewer.dropped.load(Ordering::Relaxed);
         let stamps = self.paced(&events);
-        let pixel = STEP * ratio;
+        let pixel = scroll.step * ratio;
         self.finish_load(
             LoadLabel {
-                name: format!("{site} touchpad 120 Hz, 5 s"),
-                note: "stop lag includes the fling the engine runs when the pan ends".into(),
+                name: format!("{site} {}", scroll.label),
+                note: format!("progress uses a calibrated {pixel:.1} px per pan sample; stop lag includes the fling"),
                 budget: Budget::None,
             },
             stamps,
@@ -2057,12 +2295,14 @@ impl<'a> Suite<'a> {
             .await
         {
             let (notch, ratio) = self.scroll_singles("Wikipedia", false).await?;
-            self.wheel_load("Wikipedia", notch, false).await?;
+            self.wheel_load("Wikipedia", notch, false, WHEEL_EVERY_50_MS)
+                .await?;
             if self
                 .visit("Wikipedia", "https://en.wikipedia.org/wiki/World_War_II")
                 .await
             {
-                self.pan_load("Wikipedia", ratio, false).await?;
+                self.pan_load("Wikipedia", ratio, false, TOUCHPAD_120_HZ)
+                    .await?;
             }
         }
         if self
@@ -2082,9 +2322,10 @@ impl<'a> Suite<'a> {
         }
         if self.visit("CNN", "https://edition.cnn.com/").await {
             let (notch, ratio) = self.scroll_singles("CNN", false).await?;
-            self.wheel_load("CNN", notch, false).await?;
+            self.wheel_load("CNN", notch, false, WHEEL_EVERY_50_MS)
+                .await?;
             if self.visit("CNN", "https://edition.cnn.com/").await {
-                self.pan_load("CNN", ratio, false).await?;
+                self.pan_load("CNN", ratio, false, TOUCHPAD_120_HZ).await?;
             }
         }
         Ok(())
@@ -2255,7 +2496,7 @@ impl<'a> Suite<'a> {
         };
         let start = percentile(&self.wheel_engine, 0.5);
         self.report.notes.push(format!(
-            "the engine paints a frame every {frame:.1} ms ({:.0} Hz); a wheel notch's first moved picture was captured {} after the engine saw the notch{}",
+            "the fixture scheduled animation callbacks every {frame:.1} ms ({:.0} Hz); a wheel notch's first moved picture was captured {} after the engine saw the notch{}",
             1000.0 / frame,
             start.map_or("-".into(), |ms| format!("{ms:.1} ms")),
             start.map_or(String::new(), |ms| format!(", {:.1} frames", ms / frame))
@@ -2405,6 +2646,35 @@ mod tests {
     }
 
     #[test]
+    fn sixty_inputs_a_second_are_scheduled_without_drift() {
+        let sixty = offsets(WHEEL_60_HZ.hz, WHEEL_60_HZ.seconds);
+        assert_eq!(sixty.len(), 600);
+        assert_eq!(sixty[0], 0);
+        assert_eq!(sixty[60], 1_000_000);
+        assert_eq!(*sixty.last().unwrap(), 9_983_333);
+        assert!(sixty
+            .windows(2)
+            .all(|pair| (16_666..=16_667).contains(&(pair[1] - pair[0]))));
+        assert_eq!(
+            offsets(TOUCHPAD_60_HZ.hz, TOUCHPAD_60_HZ.seconds).len(),
+            600
+        );
+        // The older loads keep their pace: 100 notches 50 ms apart, 600 pans at 120 Hz.
+        let wheel = offsets(WHEEL_EVERY_50_MS.hz, WHEEL_EVERY_50_MS.seconds);
+        assert_eq!(wheel.len(), 100);
+        assert!(wheel
+            .iter()
+            .enumerate()
+            .all(|(i, at)| *at == i as u64 * 50_000));
+        let pan = offsets(TOUCHPAD_120_HZ.hz, TOUCHPAD_120_HZ.seconds);
+        assert_eq!(pan.len(), 600);
+        assert_eq!(pan[1], 8_333);
+        // The 60 Hz input touchpad moves the page as fast as the 120 Hz one.
+        let speed = |scroll: Scroll| scroll.step * scroll.hz as f64;
+        assert_eq!(speed(TOUCHPAD_60_HZ), speed(TOUCHPAD_120_HZ));
+    }
+
+    #[test]
     fn the_move_path_reads_back_from_the_marker() {
         for index in [0, 1, 799, 800, 801, 1599, 1600, 4999] {
             let (x, y) = path_point(index);
@@ -2430,6 +2700,7 @@ mod tests {
             received,
             decoded: received + 1000,
             timing: None,
+            size: (WIDTH, HEIGHT),
             y: value.map(|v| v as f64),
             max_y: None,
             marker: None,
@@ -2475,6 +2746,19 @@ mod tests {
             .map(|p| p.as_ref().map(|p| p.received))
             .collect();
         assert_eq!(at, [Some(150), Some(250), Some(350)]);
+    }
+
+    #[test]
+    fn a_capture_before_the_input_cannot_answer_it_even_if_it_arrives_late() {
+        let mut early = picture(250, Some(0));
+        early.timing = Some(kanto_contracts::browser::BrowserVideoTiming {
+            captured: 150,
+            encoded: 210,
+            relayed: 230,
+        });
+        let later = picture(350, Some(0));
+        let shown = answers(&[200], &[early, later], |p| p.y.map(|y| y as usize));
+        assert_eq!(shown[0].as_ref().map(|p| p.received), Some(350));
     }
 
     #[test]

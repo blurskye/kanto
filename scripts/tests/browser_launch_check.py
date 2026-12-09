@@ -249,6 +249,10 @@ def main():
 def run(args, package, tool, output):
     # Short on Linux and macOS: the daemon's sockets live under it.
     state = Path(tempfile.mkdtemp(prefix="kl-", dir=None if WINDOWS else "/tmp"))
+    if WINDOWS:
+        # The hosted runner can put TEMP under an 8.3 alias. Pass the real
+        # spelling of this owned root to the daemon and its socket client.
+        state = state.resolve(strict=True)
     daemons = []
     log = None
     try:

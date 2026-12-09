@@ -26,7 +26,7 @@ pub struct Fixture {
 
 impl Fixture {
     /// Serves the pages on a loopback port. Without a sync video, the sync page plays
-    /// nothing; without a loop video, the long page animates a canvas in its place.
+    /// nothing; the suite selects the canvas fixture when no loop video was supplied.
     pub async fn start(sync_video: Option<&Path>, loop_video: Option<&Path>) -> Result<Self> {
         let read = |path: Option<&Path>, what: &str| -> Result<Vec<u8>> {
             match path {

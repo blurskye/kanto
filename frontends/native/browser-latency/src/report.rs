@@ -1,5 +1,6 @@
 //! What the suite measured, the budgets it holds the browser to, and the plain tables.
-use crate::cpu::{Usage, DECODE_THREAD, WEB_ROLES};
+use crate::cpu::{Usage, DECODE_THREAD, ENGINE_GPU_ROLES, WEB_ROLES};
+use kanto_contracts::browser::FrameCopies;
 use kanto_live::stats::Stats;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
@@ -63,16 +64,23 @@ pub struct Codec {
     pub name: String,
     /// On the video hardware; None when the side that ran it could not tell.
     pub hardware: Option<bool>,
+    /// The picture reaches the window's GPU without passing the CPU; None when the side
+    /// that ran it did not say.
+    pub zero_copy: Option<bool>,
     pub detail: String,
 }
 
 impl Codec {
     pub fn text(&self) -> String {
-        let path = match self.hardware {
+        let mut path = match self.hardware {
             Some(true) => "hardware",
             Some(false) => "software",
             None => "hardware unknown",
-        };
+        }
+        .to_owned();
+        if self.zero_copy == Some(true) {
+            path.push_str(", zero-copy");
+        }
         if self.detail.is_empty() {
             format!("{} ({path})", self.name)
         } else {
@@ -81,7 +89,12 @@ impl Codec {
     }
 
     fn json(&self) -> Value {
-        json!({ "name": self.name, "hardware": self.hardware, "detail": self.detail })
+        json!({
+            "name": self.name,
+            "hardware": self.hardware,
+            "zero_copy": self.zero_copy,
+            "detail": self.detail,
+        })
     }
 }
 
@@ -90,21 +103,22 @@ fn codec_text(codec: Option<&Codec>, missing: &str) -> String {
 }
 
 /// The CPU columns of a load, % of one core.
-pub const CPU_COLUMNS: [&str; 7] = [
-    "client", "decode", "main", "engine", "content", "daemon", "input",
+pub const CPU_COLUMNS: [&str; 8] = [
+    "client", "decode", "main", "engine", "content", "gpu", "daemon", "input",
 ];
 
-/// The client, its decoding thread and its main thread, the engine's parent and content
-/// processes, the daemon and its input helper. The web viewer decodes in Chromium's own
-/// processes, which the JSON names one by one.
-pub fn cpu_columns(client: &str, usage: &Usage) -> [Option<f64>; 7] {
+/// The client, its decoding thread and its main thread, the engine's parent, content and
+/// GPU/media (RDD) processes, the daemon and its input helper. The web viewer decodes in
+/// Chromium's own processes, which the JSON names one by one; its main thread is the
+/// renderer's, where the viewer's code draws.
+pub fn cpu_columns(client: &str, usage: &Usage) -> [Option<f64>; 8] {
     let (total, decode, main) = match client {
         "app" => (
             usage.percent(&["app"]),
             usage.thread("app", DECODE_THREAD),
             usage.main("app"),
         ),
-        "web" => (usage.percent(&WEB_ROLES), None, None),
+        "web" => (usage.percent(&WEB_ROLES), None, usage.main("web renderer")),
         _ => (
             usage.percent(&["this tool"]),
             usage.thread("this tool", DECODE_THREAD),
@@ -117,6 +131,7 @@ pub fn cpu_columns(client: &str, usage: &Usage) -> [Option<f64>; 7] {
         main,
         usage.percent(&["engine parent"]),
         usage.percent(&["engine content"]),
+        usage.percent(&ENGINE_GPU_ROLES),
         usage.percent(&["daemon"]),
         usage.percent(&["input helper"]),
     ]
@@ -167,11 +182,24 @@ pub struct Load {
     pub note: String,
     /// What the processes used while the input went.
     pub cpu: Option<Usage>,
-    /// Pictures a person saw a second while the input went: drawn by the client, or
-    /// decoded by this tool when the client says nothing.
+    /// Unique captures drawn per second, or decoded per second in viewer mode.
     pub pictures_per_second: Option<f64>,
-    /// Pictures the stream carried a second meanwhile.
+    /// Visible key/delta video parts per second received by this tool.
     pub stream_per_second: Option<f64>,
+    /// Decoded pictures replaced in the newest-frame slot, where traced.
+    pub skipped: Option<u64>,
+    pub cadence: LoadCadence,
+}
+
+#[derive(Default)]
+pub struct LoadCadence {
+    pub window_us: Option<(u64, u64)>,
+    pub input_hz: Option<f64>,
+    pub frame_intervals_ms: Vec<f64>,
+    pub frame_sizes: Vec<(u32, u32)>,
+    pub viewport_css: Option<(f64, f64, f64)>,
+    pub stream_gap_events: Option<u64>,
+    pub stream_gap_missed: Option<u64>,
 }
 
 pub struct Check {
@@ -196,6 +224,15 @@ pub struct Report {
     pub tool_decoder: Option<Codec>,
     /// The engine's encoder, as the stream's configuration said.
     pub encoder: Option<Codec>,
+    /// The decoder this run asked for (--decoder): auto, hardware or software.
+    pub decoder_asked: String,
+    /// The engine's leg of the picture's way, from its painted frame to the encoder, as
+    /// its greeting said; the paths it left while running before it.
+    pub engine_copies: Option<FrameCopies>,
+    pub engine_copies_earlier: Vec<FrameCopies>,
+    /// The client's leg, from its decoder to the texture its window draws.
+    pub viewer_copies: Option<FrameCopies>,
+    pub viewer_copies_earlier: Vec<FrameCopies>,
     /// This tool's live pipeline over the whole run.
     pub stream: Option<Stats>,
     pub latencies: Vec<Latency>,
@@ -246,6 +283,63 @@ fn stage_pair(stages: &[Stages], index: usize) -> String {
         ms(stage_percentile(stages, index, 0.5)),
         ms(stage_percentile(stages, index, 0.95))
     )
+}
+
+/// "dmabuf (gpu passes 2, cpu copies 0)", with ", cpu colour" when the CPU converts.
+pub fn copies_text(copies: Option<&FrameCopies>) -> String {
+    match copies {
+        Some(copies) => format!("{} ({})", copies.path, counts_text(&Total::of(copies))),
+        None => "unknown".into(),
+    }
+}
+
+fn counts_text(total: &Total) -> String {
+    format!(
+        "gpu passes {}, cpu copies {}{}",
+        total.gpu_passes,
+        total.cpu_copies,
+        if total.cpu_convert {
+            ", cpu colour"
+        } else {
+            ""
+        }
+    )
+}
+
+/// The copies of a picture's whole way, paint to screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Total {
+    pub gpu_passes: u32,
+    pub cpu_copies: u32,
+    pub cpu_convert: bool,
+}
+
+impl Total {
+    fn of(copies: &FrameCopies) -> Self {
+        Self {
+            gpu_passes: copies.gpu_passes.into(),
+            cpu_copies: copies.cpu_copies.into(),
+            cpu_convert: copies.cpu_convert,
+        }
+    }
+
+    /// Both legs added up; None while either is unknown.
+    pub fn both(engine: Option<&FrameCopies>, viewer: Option<&FrameCopies>) -> Option<Self> {
+        let (engine, viewer) = (Self::of(engine?), Self::of(viewer?));
+        Some(Self {
+            gpu_passes: engine.gpu_passes + viewer.gpu_passes,
+            cpu_copies: engine.cpu_copies + viewer.cpu_copies,
+            cpu_convert: engine.cpu_convert || viewer.cpu_convert,
+        })
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "gpu_passes": self.gpu_passes,
+            "cpu_copies": self.cpu_copies,
+            "cpu_convert": self.cpu_convert,
+        })
+    }
 }
 
 fn stats_json(stats: &Stats) -> Value {
@@ -325,7 +419,10 @@ impl Load {
             problems.push(format!("stop lag {lag:.0} ms > {STOP_LAG} ms"));
         }
         if self.missed > 0 {
-            problems.push(format!("{} of {} never shown", self.missed, self.sent));
+            problems.push(format!(
+                "{} of {} had no matching answer",
+                self.missed, self.sent
+            ));
         }
         if self.dropped > 0 {
             problems.push(format!("{} could not be sent", self.dropped));
@@ -375,6 +472,15 @@ impl Report {
             "earlier_decoders": self.earlier_decoders.iter().map(Codec::json).collect::<Vec<_>>(),
             "tool_decoder": self.tool_decoder.as_ref().map(Codec::json),
             "encoder": self.encoder.as_ref().map(Codec::json),
+            "decoder_asked": self.decoder_asked,
+            "copies": {
+                "engine": self.engine_copies,
+                "viewer": self.viewer_copies,
+                "total": Total::both(self.engine_copies.as_ref(), self.viewer_copies.as_ref())
+                    .map(|total| total.json()),
+                "engine_earlier": self.engine_copies_earlier,
+                "viewer_earlier": self.viewer_copies_earlier,
+            },
             "stream": self.stream.as_ref().map(stats_json),
             "latencies": self.latencies.iter().map(|l| json!({
                 "name": l.name,
@@ -404,6 +510,22 @@ impl Report {
                 "stage_p95_ms": p95(&l.stages),
                 "pictures_per_second": l.pictures_per_second,
                 "stream_pictures_per_second": l.stream_per_second,
+                "skipped": l.skipped,
+                "input_window_us": l.cadence.window_us,
+                "input_hz": l.cadence.input_hz,
+                "frame_interval_ms": {
+                    "samples": l.cadence.frame_intervals_ms.len(),
+                    "p50": percentile(&l.cadence.frame_intervals_ms, 0.5),
+                    "p95": percentile(&l.cadence.frame_intervals_ms, 0.95),
+                    "max": l.cadence.frame_intervals_ms.iter().copied().reduce(f64::max),
+                },
+                "stream_frame_sizes": l.cadence.frame_sizes,
+                "fixture_viewport": l.cadence.viewport_css.map(|(width, height, dpr)| json!({
+                    "width_css": width, "height_css": height, "dpr": dpr
+                })),
+                "stream_gap_events": l.cadence.stream_gap_events,
+                "stream_gap_missed": l.cadence.stream_gap_missed,
+                "shown": l.all.len(),
                 "cpu": l.cpu.as_ref().map(Usage::json),
                 "note": l.note,
                 "failure": l.failure(),
@@ -438,9 +560,15 @@ impl Report {
         );
         let _ = writeln!(
             out,
+            "Decoder asked: {}.",
+            decoder_asked_text(&self.decoder_asked)
+        );
+        let _ = writeln!(out, "{}", self.copies_line());
+        let _ = writeln!(
+            out,
             "{}\n",
             if self.app {
-                "Times are from when the input reached the client's display to when the client drew the picture showing it, in ms."
+                "Times are from input injection to the client's draw stamp for a matching capture (ms). These stamps do not measure compositor presentation, scanout, or predicted redraws."
             } else {
                 "Times are from when this viewer sent the input to when it decoded the picture showing it, in ms."
             }
@@ -505,6 +633,29 @@ impl Report {
             );
         }
         self.cpu_text(&mut out);
+        let _ = writeln!(
+            out,
+            "\nCadence during paced input (frame intervals p50/p95/max, ms)"
+        );
+        for l in self
+            .loads
+            .iter()
+            .filter(|l| l.cadence.stream_gap_events.is_some())
+        {
+            let intervals = &l.cadence.frame_intervals_ms;
+            let _ = writeln!(
+                out,
+                "{}: input {} Hz; frame interval {}/{}/{} ({} intervals); stream gaps {}/{} (events/missed)",
+                l.name,
+                ms(l.cadence.input_hz),
+                ms(percentile(intervals, 0.5)),
+                ms(percentile(intervals, 0.95)),
+                ms(intervals.iter().copied().reduce(f64::max)),
+                intervals.len(),
+                l.cadence.stream_gap_events.unwrap_or(0),
+                l.cadence.stream_gap_missed.unwrap_or(0),
+            );
+        }
         let _ = writeln!(out, "\nEncode and decode per input (p50/p95, ms)");
         let _ = writeln!(
             out,
@@ -582,7 +733,26 @@ impl Report {
     }
 }
 
+/// What --decoder asked of the decoders, in words.
+fn decoder_asked_text(asked: &str) -> String {
+    match asked {
+        "hardware" | "software" => format!("{asked} (KANTO_VIDEO_DECODER={asked})"),
+        _ => "auto (each decoder chooses itself)".into(),
+    }
+}
+
 impl Report {
+    /// The one line of how many times a picture is copied from paint to screen.
+    pub fn copies_line(&self) -> String {
+        let total = Total::both(self.engine_copies.as_ref(), self.viewer_copies.as_ref())
+            .map_or_else(|| "unknown".to_owned(), |total| counts_text(&total));
+        format!(
+            "copies paint->screen: engine {}, viewer {}, total {total}",
+            copies_text(self.engine_copies.as_ref()),
+            copies_text(self.viewer_copies.as_ref()),
+        )
+    }
+
     /// Pictures a second and CPU for every load that measured them, then where each
     /// load's CPU went thread by thread.
     fn cpu_text(&self, out: &mut String) {
@@ -596,9 +766,14 @@ impl Report {
         }
         let _ = writeln!(
             out,
-            "\nWhile the input went: pictures a second and CPU (% of one core)"
+            "\nWhile the input went: unique {} captures/s, visible stream parts/s, slot replacements and CPU (% of one core)",
+            if self.app { "drawn" } else { "decoded" }
         );
-        let _ = write!(out, "{:<46} {:>7} {:>8}", "", "shown/s", "stream/s");
+        let _ = write!(
+            out,
+            "{:<46} {:>7} {:>8} {:>7}",
+            "", "frames/s", "stream/s", "slot"
+        );
         for column in CPU_COLUMNS {
             let _ = write!(out, " {column:>7}");
         }
@@ -606,15 +781,16 @@ impl Report {
         for l in &measured {
             let _ = write!(
                 out,
-                "{:<46} {:>7} {:>8}",
+                "{:<46} {:>7} {:>8} {:>7}",
                 truncate(&l.name, 46),
                 rate(l.pictures_per_second),
-                rate(l.stream_per_second)
+                rate(l.stream_per_second),
+                l.skipped.map_or("-".into(), |skipped| skipped.to_string())
             );
             let columns = l
                 .cpu
                 .as_ref()
-                .map_or([None; 7], |usage| cpu_columns(&self.client, usage));
+                .map_or([None; 8], |usage| cpu_columns(&self.client, usage));
             for value in columns {
                 let _ = write!(out, " {:>7}", rate(value));
             }
@@ -710,6 +886,8 @@ mod tests {
             cpu: None,
             pictures_per_second: None,
             stream_per_second: None,
+            skipped: None,
+            cadence: LoadCadence::default(),
         };
         assert!(load.failure().unwrap().contains("grew 15.0"));
         let steady = Load {
@@ -733,9 +911,16 @@ mod tests {
         let vaapi = Codec {
             name: "vaapi".into(),
             hardware: Some(true),
+            zero_copy: None,
             detail: String::new(),
         };
         assert_eq!(vaapi.text(), "vaapi (hardware)");
+        let zero = Codec {
+            zero_copy: Some(true),
+            ..vaapi.clone()
+        };
+        assert_eq!(zero.text(), "vaapi (hardware, zero-copy)");
+        assert_eq!(zero.json()["zero_copy"], true);
         let fallback = Codec {
             name: "openh264".into(),
             hardware: Some(false),
@@ -745,6 +930,7 @@ mod tests {
         let web = Codec {
             name: "webcodecs".into(),
             hardware: None,
+            zero_copy: None,
             detail: "hardware likely".into(),
         };
         assert_eq!(web.text(), "webcodecs (hardware unknown; hardware likely)");
@@ -769,6 +955,8 @@ mod tests {
                 role("app", 60.0, 20.0, &[(DECODE_THREAD, 30.0), ("main", 20.0)]),
                 role("engine parent", 55.0, 10.0, &[]),
                 role("engine content", 39.0, 30.0, &[]),
+                role("engine rdd", 4.0, 1.0, &[]),
+                role("engine gpu", 6.0, 2.0, &[]),
                 role("daemon", 3.0, 1.0, &[]),
                 role("web renderer", 25.0, 5.0, &[]),
                 role("web gpu", 10.0, 5.0, &[]),
@@ -783,11 +971,15 @@ mod tests {
                 Some(20.0),
                 Some(55.0),
                 Some(39.0),
+                Some(10.0),
                 Some(3.0),
                 None
             ]
         );
-        assert_eq!(cpu_columns("web", &usage)[..3], [Some(35.0), None, None]);
+        assert_eq!(
+            cpu_columns("web", &usage)[..3],
+            [Some(35.0), None, Some(5.0)]
+        );
         assert_eq!(
             cpu_columns("phone-bridge", &usage)[..3],
             [Some(15.0), Some(12.0), None]
@@ -808,6 +1000,8 @@ mod tests {
             cpu: Some(usage),
             pictures_per_second: Some(58.4),
             stream_per_second: Some(59.0),
+            skipped: Some(12),
+            cadence: LoadCadence::default(),
         };
         let report = Report {
             label: "test".into(),
@@ -816,6 +1010,7 @@ mod tests {
             encoder: Some(Codec {
                 name: "h264_vaapi".into(),
                 hardware: Some(true),
+                zero_copy: None,
                 detail: String::new(),
             }),
             loads: vec![load],
@@ -833,5 +1028,46 @@ mod tests {
         assert_eq!(json["encoder"]["hardware"], true);
         assert_eq!(json["loads"][0]["pictures_per_second"], 58.4);
         assert_eq!(json["loads"][0]["cpu"]["roles"][0]["role"], "app");
+        assert_eq!(json["loads"][0]["skipped"], 12);
+        assert!(text.contains("Decoder asked: auto (each decoder chooses itself)."));
+        assert!(
+            text.contains("copies paint->screen: engine unknown, viewer unknown, total unknown")
+        );
+        assert_eq!(json["copies"]["total"], Value::Null);
+    }
+
+    #[test]
+    fn copies_add_up_both_legs_of_the_way() {
+        let copies = |path: &str, gpu_passes: u8, cpu_copies: u8, cpu_convert: bool| FrameCopies {
+            path: path.into(),
+            gpu_passes,
+            cpu_copies,
+            cpu_convert,
+        };
+        let report = Report {
+            decoder_asked: "software".into(),
+            engine_copies: Some(copies("dmabuf", 2, 0, false)),
+            engine_copies_earlier: vec![copies("readback", 1, 2, false)],
+            viewer_copies: Some(copies("bgra", 0, 1, true)),
+            ..Report::default()
+        };
+        assert_eq!(
+            report.copies_line(),
+            "copies paint->screen: engine dmabuf (gpu passes 2, cpu copies 0), viewer bgra (gpu passes 0, cpu copies 1, cpu colour), total gpu passes 2, cpu copies 1, cpu colour"
+        );
+        let text = report.text();
+        assert!(text.contains("Decoder asked: software (KANTO_VIDEO_DECODER=software)."));
+        let json = report.json();
+        assert_eq!(json["decoder_asked"], "software");
+        assert_eq!(json["copies"]["engine"]["path"], "dmabuf");
+        assert_eq!(json["copies"]["engine"]["gpu_passes"], 2);
+        assert_eq!(json["copies"]["viewer"]["cpu_convert"], true);
+        assert_eq!(json["copies"]["engine_earlier"][0]["path"], "readback");
+        assert_eq!(
+            json["copies"]["total"],
+            json!({"gpu_passes": 2, "cpu_copies": 1, "cpu_convert": true})
+        );
+        // One leg unknown leaves the total unknown.
+        assert_eq!(Total::both(report.engine_copies.as_ref(), None), None);
     }
 }

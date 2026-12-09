@@ -6,7 +6,7 @@
 //! clock this tool and the runtime stamp with.
 use crate::report::Codec;
 use anyhow::{Context as _, Result};
-use kanto_contracts::browser::BrowserInputEvent;
+use kanto_contracts::browser::{BrowserInputEvent, FrameCopies};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead as _, BufReader, Write as _},
@@ -25,6 +25,9 @@ pub struct AppLink {
     pub injector: PathBuf,
     /// Where the app shows the page, for an app that does not write it to its trace.
     pub area: Option<[i64; 6]>,
+    /// The client is the web viewer: its driver opened the browser panel already, and
+    /// its trace counts the keys the page got.
+    pub web: bool,
 }
 
 /// The app display's pointer and keyboard.
@@ -123,6 +126,18 @@ pub struct Drawn {
     pub decoded: u64,
     pub taken: u64,
     pub drawn: u64,
+    /// Decoded pictures a newer one replaced before this one was taken.
+    pub skipped: Option<u64>,
+}
+
+/// How the client draws the live picture: its decoder and the copies from the
+/// decoder's output to the texture its window draws.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draw {
+    pub decoder: String,
+    pub hardware: Option<bool>,
+    pub zero_copy: Option<bool>,
+    pub copies: Option<FrameCopies>,
 }
 
 /// One live input the app sent.
@@ -146,6 +161,11 @@ pub struct AppTrace {
     pub area: Option<[i64; 6]>,
     /// The decoders the app said it ran, the one running now last.
     pub decoders: Vec<Codec>,
+    /// How the app drew the picture, each time that changed; the one now last.
+    pub draws: Vec<Draw>,
+    /// The keys the web viewer's page got so far, as its driver counts them; None for a
+    /// client that does not count.
+    pub keys: Option<u64>,
 }
 
 impl AppTrace {
@@ -197,7 +217,11 @@ impl AppTrace {
                     decoded: local(decoded),
                     taken: local(taken),
                     drawn: local(drawn),
+                    skipped: stamp("skipped"),
                 });
+            }
+            if let Some(keys) = entry["keys"].as_u64() {
+                trace.keys = Some(keys);
             }
             let area = &entry["area"];
             let place = |name: &str| area[name].as_i64();
@@ -216,8 +240,28 @@ impl AppTrace {
                 trace.decoder(Codec {
                     name: name.to_owned(),
                     hardware: decoder["hardware"].as_bool(),
+                    zero_copy: decoder["zero_copy"].as_bool(),
                     detail: decoder["detail"].as_str().unwrap_or_default().to_owned(),
                 });
+            }
+            let draw = &entry["draw"];
+            if let Some(name) = draw["decoder"].as_str() {
+                let said = Draw {
+                    decoder: name.to_owned(),
+                    hardware: draw["hardware"].as_bool(),
+                    zero_copy: draw["zero_copy"].as_bool(),
+                    copies: serde_json::from_value(draw["copies"].clone()).ok(),
+                };
+                // The draw path names the decoder too, and whether it is zero-copy.
+                trace.decoder(Codec {
+                    name: said.decoder.clone(),
+                    hardware: said.hardware,
+                    zero_copy: said.zero_copy,
+                    detail: String::new(),
+                });
+                if trace.draws.last() != Some(&said) {
+                    trace.draws.push(said);
+                }
             }
         }
         trace.inputs.sort_by_key(|sent| sent.at);
@@ -236,6 +280,9 @@ impl AppTrace {
                 if said.hardware.is_some() {
                     last.hardware = said.hardware;
                 }
+                if said.zero_copy.is_some() {
+                    last.zero_copy = said.zero_copy;
+                }
                 if !said.detail.is_empty() {
                     last.detail = said.detail;
                 }
@@ -248,21 +295,42 @@ impl AppTrace {
         !self.pictures.is_empty()
     }
 
-    /// The first picture the app drew that was captured no earlier than `captured`: the
-    /// first one a person saw showing what that capture shows.
+    /// Only the exact capture has known content and timing.
     pub fn drawn(&self, captured: u64) -> Option<Drawn> {
         let at = self
             .pictures
-            .partition_point(|picture| picture.captured < captured);
-        self.pictures.get(at).copied()
+            .binary_search_by_key(&captured, |picture| picture.captured)
+            .ok()?;
+        Some(self.pictures[at])
     }
 
-    /// How many pictures the app drew from `from` to `to`.
-    pub fn drawn_between(&self, from: u64, to: u64) -> usize {
+    pub fn drawn_between(&self, from: u64, to: u64) -> impl Iterator<Item = &Drawn> {
         self.pictures
             .iter()
-            .filter(|picture| (from..=to).contains(&picture.drawn))
-            .count()
+            .filter(move |picture| (from..to).contains(&picture.drawn))
+    }
+
+    /// The trace can count newest-slot replacements, not GPU draw or scanout failures.
+    pub fn skipped_between(&self, from: u64, to: u64) -> Option<u64> {
+        let mut draws = self.drawn_between(from, to).peekable();
+        draws.peek()?;
+        draws.map(|picture| picture.skipped).sum()
+    }
+
+    /// The copies from the app's decoder to its window now, and the earlier ones.
+    pub fn copies(&self) -> (Option<FrameCopies>, Vec<FrameCopies>) {
+        let Some((current, earlier)) = self.draws.split_last() else {
+            return (None, Vec::new());
+        };
+        let mut earlier: Vec<_> = earlier
+            .iter()
+            .filter_map(|draw| draw.copies.clone())
+            .collect();
+        earlier.dedup();
+        if earlier.last() == current.copies.as_ref() {
+            earlier.pop();
+        }
+        (current.copies.clone(), earlier)
     }
 
     /// The first input of `kind` the app sent at or after `stamp`, within a second: when
@@ -302,12 +370,13 @@ mod tests {
         assert_eq!(trace.sent_after("key", 900), Some((1000, 1000)));
         assert_eq!(trace.sent_after("key", 1001), Some((2000, 2000)));
         assert_eq!(trace.sent_after("move", 1600), None);
-        // The first draw of a capture, and a skipped capture shows in the next one drawn.
+        // Keep the first draw and do not assign a different capture to a missing draw.
         assert_eq!(trace.drawn(5000).map(|p| p.drawn), Some(5400));
-        assert_eq!(trace.drawn(6000).map(|p| p.drawn), Some(7400));
+        assert_eq!(trace.drawn(6000), None);
+        assert_eq!(trace.skipped_between(5000, 7401), None);
         assert_eq!(trace.drawn(8000), None);
-        assert_eq!(trace.drawn_between(5000, 7400), 2);
-        assert_eq!(trace.drawn_between(5500, 9000), 1);
+        assert_eq!(trace.drawn_between(5000, 7401).count(), 2);
+        assert_eq!(trace.drawn_between(5500, 9000).count(), 1);
         assert!(trace.drew_any());
         // A fallback while running is a change of decoder.
         let names: Vec<&str> = trace.decoders.iter().map(|d| d.name.as_str()).collect();
@@ -341,6 +410,7 @@ mod tests {
                 decoded: 5200,
                 taken: 5300,
                 drawn: 5400,
+                skipped: None,
             })
         );
         assert_eq!(
@@ -348,8 +418,49 @@ mod tests {
             [Codec {
                 name: "webcodecs".into(),
                 hardware: None,
+                zero_copy: None,
                 detail: "hardware likely".into(),
             }]
         );
+    }
+
+    #[test]
+    fn draw_lines_say_the_viewer_leg_and_the_web_driver_counts_keys() {
+        let trace = AppTrace::parse(
+            concat!(
+                "{\"decoder\":{\"name\":\"vaapi\",\"hardware\":true}}\n",
+                "{\"draw\":{\"decoder\":\"vaapi\",\"hardware\":true,\"zero_copy\":true,\"copies\":{\"path\":\"dmabuf\",\"gpu_passes\":0,\"cpu_copies\":0,\"cpu_convert\":false}}}\n",
+                "{\"draw\":{\"decoder\":\"vaapi\",\"hardware\":true,\"zero_copy\":true,\"copies\":{\"path\":\"dmabuf\",\"gpu_passes\":0,\"cpu_copies\":0,\"cpu_convert\":false}}}\n",
+                "{\"picture\":{\"captured\":5000,\"received\":5100,\"decoded\":5200,\"taken\":5300,\"drawn\":5400,\"skipped\":2}}\n",
+                "{\"picture\":{\"captured\":6000,\"received\":6100,\"decoded\":6200,\"taken\":6300,\"drawn\":6400,\"skipped\":1}}\n",
+                "{\"draw\":{\"decoder\":\"vaapi\",\"hardware\":true,\"zero_copy\":false,\"copies\":{\"path\":\"planes\",\"gpu_passes\":0,\"cpu_copies\":2,\"cpu_convert\":false}}}\n",
+                "{\"keys\":3}\n",
+                "{\"keys\":9}\n",
+            ),
+            0,
+        );
+        // The same draw said twice is one; a change of path is another.
+        assert_eq!(trace.draws.len(), 2);
+        let (now, earlier) = trace.copies();
+        assert_eq!(now.as_ref().map(|c| c.path.as_str()), Some("planes"));
+        assert_eq!(now.map(|c| c.cpu_copies), Some(2));
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].path, "dmabuf");
+        // The decoder keeps its name and takes what the draw lines said last.
+        assert_eq!(trace.decoders.len(), 1);
+        assert_eq!(trace.decoders[0].zero_copy, Some(false));
+        assert_eq!(trace.decoders[0].hardware, Some(true));
+        assert_eq!(trace.skipped_between(5000, 6401), Some(3));
+        assert_eq!(trace.skipped_between(6000, 7000), Some(1));
+        assert_eq!(trace.keys, Some(9));
+        // An app that counts no keys says nothing.
+        assert_eq!(AppTrace::parse("{\"keys\":\"x\"}\n", 0).keys, None);
+        // A draw line without copies (an older app) still names the decoder.
+        let old = AppTrace::parse(
+            "{\"draw\":{\"decoder\":\"openh264\",\"hardware\":false}}\n",
+            0,
+        );
+        assert_eq!(old.copies(), (None, vec![]));
+        assert_eq!(old.decoders[0].name, "openh264");
     }
 }
