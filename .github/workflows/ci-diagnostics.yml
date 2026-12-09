@@ -13,12 +13,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read the hosted launch and typing results
+      - name: Read the finished Linux and ARM64 desktop checks
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48266123767 -n report-proof-x86_64-no-mesa-debian-stable -D "$reports/no-mesa"
-          gh run download 48265304470 -n launch-windows-2025 -D "$reports/windows"
+          gh run download 48266123767 -p 'report-proof-*' -p 'report-host-*' -n report-first-stream -D "$reports/linux"
+          gh run download 48270231873 -n report-arm64-desktop -D "$reports/desktop"
           python3 - "$reports" <<'PY'
           from collections import Counter
           import json
@@ -29,40 +29,62 @@ jobs:
           root = Path(sys.argv[1])
           ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
           secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
-          def read(path):
-              return ansi.sub("", path.read_text(errors="replace")).splitlines() if path.is_file() else []
-          def note(title, items):
-              message = "\n".join(secret.sub("[redacted]", str(item))[:550] for item in items)[:3800]
-              if not message:
-                  return
-              message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::notice title={title}::{message}")
 
-          def launch(title, path):
+          def load(path):
+              return json.loads(path.read_text()) if path.is_file() else {}
+
+          def note(title, items):
+              message = "\n".join(secret.sub("[redacted]", str(item))[:690] for item in items if item)[:3650]
+              if message:
+                  message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::notice title={title}::{message}")
+
+          def logs(path):
               if not path.is_file():
-                  note(title, read(path.with_name("tool.log"))[-6:])
-                  return
-              data = json.loads(path.read_text())
-              cases = []
+                  return []
+              lines = ansi.sub("", path.read_text(errors="replace")).splitlines()
+              important = [line for line in lines if re.search(
+                  r"panic|error|fail|could not|missing|vulkan|libva|VK_", line, re.I)]
+              return (important or lines)[-7:]
+
+          def launch(path):
+              data = load(path)
+              if not data:
+                  return []
+              parts = []
               for case in data.get("scenarios", []):
                   bad = Counter((f["step"], f["cause"], f["detail"]) for f in case.get("failures", []))
-                  cases.append(f"{case['name']}: {case['succeeded']}/{case['attempted']}; {bad.most_common(2)}")
-              note(title, [data.get("summary"), data.get("failures"), *cases])
-              note(title + " input, audio and leftovers", [
-                  data.get("input"), data.get("audio"), data.get("encoder"),
-                  {key: data.get("leaks", {}).get(key) for key in ("procs", "dirs")},
-              ])
+                  parts.append(f"{case['name']}: {case['succeeded']}/{case['attempted']}; {bad.most_common(1)}")
+              return [data.get("failures"), data.get("summary"), "; ".join(parts)]
 
-          win_report = root / "windows/report.json"
-          win = json.loads(win_report.read_text())
-          note("Windows resource counts", [win.get("leaks")])
-          run_dir = root / "no-mesa/proof/no-mesa-debian-stable-no-dri"
-          proof = json.loads((run_dir / "report.json").read_text())
-          note("Linux no-Mesa fallback proof", [
-              f"Failures: {proof.get('failures')}",
-              f"Unexpected libraries: {proof.get('unexpected')}",
-              proof.get("software_gl"),
-              f"Typing: {proof.get('typing')}",
+          for folder in sorted((root / "linux").iterdir()):
+              if folder.name.startswith("report-proof-"):
+                  for path in sorted(folder.glob("proof/*/report.json")):
+                      if path.parent.name == "browser_launch_check":
+                          continue
+                      proof = load(path)
+                      gl = proof.get("software_gl", {})
+                      note(folder.name, [
+                          f"failures: {proof.get('failures')}",
+                          f"typing: {proof.get('typing')}",
+                          f"software_gl: {gl}",
+                          *launch(path.parent / "browser_launch_check/report.json"),
+                      ])
+              elif folder.name.startswith("report-host-"):
+                  app = folder / "typing-app"
+                  note(folder.name, [
+                      *launch(folder / "launch/report.json"),
+                      *logs(app / "app.log"),
+                  ])
+              else:
+                  for path in sorted(folder.rglob("report.json")):
+                      data = load(path)
+                      note(folder.name, [data.get("failures"), data.get("summary"), data.get("encoder"),
+                                        data.get("hardware_encode"), data.get("pictures")])
+
+          app = root / "desktop"
+          report = load(app / "report.json")
+          note("Published ARM64 GPUI launcher", [
+              report.get("failures"), report.get("checks"), *logs(app / "app.log"),
           ])
-          launch("Linux no-Mesa launch", run_dir / "browser_launch_check/report.json")
           PY
