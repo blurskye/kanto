@@ -222,12 +222,6 @@ fn capture_frame_trace() -> bool {
 // Frame updates invalidate only the picture, not the toolbar, menu or panel tabs.
 struct BrowserPicture {
     frame: Option<Arc<RenderImage>>,
-    /// The decoder's own picture, drawn as a surface: where it was decoded, or NV12 the
-    /// window uploads once.
-    surfaces: surfaces::Surfaces,
-    /// New pixels went into the frame's image in place: the window's copy of it needs
-    /// them before its next draw.
-    fresh: bool,
     /// Rows of the frame above and below the page, which never show.
     rows: (u32, u32),
     /// The page as layers, when the runtime streams those instead of video.
@@ -242,8 +236,6 @@ impl BrowserPicture {
     fn new(bounds: Rc<Cell<Option<Bounds<Pixels>>>>) -> Self {
         Self {
             frame: None,
-            surfaces: surfaces::Surfaces::default(),
-            fresh: false,
             rows: (0, 0),
             layers: None,
             bounds,
@@ -251,52 +243,12 @@ impl BrowserPicture {
         }
     }
 
-    /// Puts `frame` on screen. A frame the size of the shown one takes over its image, so
-    /// the window rewrites that image's pixels in place instead of making a texture for
-    /// every picture. Returns the replaced picture when nothing else holds it, for reuse.
-    fn replace(&mut self, mut frame: RenderImage, cx: &mut Context<Self>) -> Option<Picture> {
+    /// Puts `frame` on screen and releases the previous atlas entry.
+    fn replace(&mut self, frame: RenderImage, cx: &mut Context<Self>) {
         drop_layers(self, cx);
-        let spare = self.surfaces.clear();
-        let old = self.frame.take();
-        match &old {
-            Some(old)
-                if old.frame_count() == 1
-                    && frame.frame_count() == 1
-                    && old.size(0) == frame.size(0) =>
-            {
-                frame.id = old.id;
-                self.fresh = true;
-            }
-            Some(old) => {
-                // A replaced picture leaves the sprite atlas, or a live page fills it.
-                cx.drop_image(old.clone(), None);
-                self.fresh = false;
-            }
-            None => self.fresh = false,
-        }
-        self.frame = Some(Arc::new(frame));
-        if spare.is_some() {
-            return spare;
-        }
-        let old = Arc::try_unwrap(old?).ok()?;
-        let pixels = old.into_frames().into_iter().next()?.into_buffer();
-        let (width, height) = pixels.dimensions();
-        Some(Picture::Bgra {
-            width,
-            height,
-            pixels: pixels.into_raw(),
-        })
-    }
-
-    /// Puts the decoder's own picture on screen as a surface. Returns a picture for the
-    /// decoder to reuse.
-    fn replace_surface(&mut self, picture: Picture, cx: &mut Context<Self>) -> Option<Picture> {
-        drop_layers(self, cx);
-        if let Some(old) = self.frame.take() {
+        if let Some(old) = self.frame.replace(Arc::new(frame)) {
             cx.drop_image(old, None);
         }
-        self.fresh = false;
-        self.surfaces.show(picture)
     }
 
     /// Takes the picture off screen and out of the sprite atlas.
@@ -304,16 +256,11 @@ impl BrowserPicture {
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
-        self.surfaces.clear();
-        self.fresh = false;
         self.trace = None;
     }
 
     /// The shown picture's size in pixels.
     fn shown_size(&self) -> Option<(f32, f32)> {
-        if let Some((width, height)) = self.surfaces.size() {
-            return Some((width as f32, height as f32));
-        }
         let full = self.frame.as_ref()?.size(0);
         Some((full.width.0 as f32, full.height.0 as f32))
     }
@@ -321,22 +268,6 @@ impl BrowserPicture {
     /// The shown picture as an element: filling the page area, letterboxed, when `placed`
     /// is None; else `top` down from its clip's top at `width` x `height`.
     fn element(&self, placed: Option<(f32, f32, f32)>) -> Option<AnyElement> {
-        if let Some(surface) = self.surfaces.element() {
-            return Some(match placed {
-                None => surface
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element(),
-                Some((top, width, height)) => surface
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(top))
-                    .w(px(width))
-                    .h(px(height))
-                    .object_fit(ObjectFit::Fill)
-                    .into_any_element(),
-            });
-        }
         let image = img(self.frame.clone()?).id("browser-frame");
         Some(match placed {
             None => image
@@ -356,8 +287,7 @@ impl BrowserPicture {
 }
 
 impl Render for BrowserPicture {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.surfaces.check(window);
+    fn render(&mut self, _window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         if self.frame.is_some() && capture_frame_trace() {
             eprintln!("browser-frame: render image element");
         }
@@ -387,13 +317,6 @@ impl Render for BrowserPicture {
         let Some((width, height)) = self.shown_size() else {
             return picture;
         };
-        if let Some(frame) = self.frame.clone() {
-            // Pixels written over the shown image reach the window's copy before this draw;
-            // an image the window has not drawn yet goes in whole when it is drawn.
-            if std::mem::take(&mut self.fresh) && !window.update_image(&frame) {
-                let _ = window.drop_image(frame);
-            }
-        }
         let (above, below) = self.rows;
         let page_rows = height - (above + below) as f32;
         let trace = self.trace.take();
@@ -1295,15 +1218,10 @@ impl BrowserView {
                 // Live pictures decode on their own thread, which says when the newest one
                 // is ready to take, and when the decoder needs a key picture to go on.
                 let (picture_ready, key_wanted) = (sender.clone(), sender.clone());
-                // What the window draws decides how pictures leave the decoder.
-                let Ok(output) = this.update(cx, |this, cx| {
-                    this.picture
-                        .update(cx, |picture, _| picture.surfaces.output())
-                }) else {
-                    return;
-                };
+                // Upstream GPUI has no desktop video texture interface on Linux or Windows.
+                // Use its image path while validating the dependency upgrade.
                 let video = Pipeline::start(
-                    output,
+                    kanto_live::Output::Bgra,
                     app_trace::now,
                     move || {
                         let _ = picture_ready.unbounded_send(StreamItem::Picture);
@@ -1313,15 +1231,6 @@ impl BrowserView {
                     },
                 )
                 .map(Arc::new);
-                if let Some(video) = &video {
-                    let attached = this.update(cx, |this, cx| {
-                        this.picture
-                            .update(cx, |picture, _| picture.surfaces.attach(video))
-                    });
-                    if attached.is_err() {
-                        return;
-                    }
-                }
                 let decoder = video.clone();
                 let Ok(work) = this.update(cx, |_, cx| {
                     net::spawn(cx, async move {
@@ -2605,8 +2514,7 @@ impl BrowserView {
             .into_any_element()
     }
 
-    /// Shows a picture of the page; `rows` are its rows above and below the page. Returns
-    /// the picture it replaced, when nothing else holds it, for reuse.
+    /// Shows a picture of the page; `rows` are its rows above and below the page.
     fn show_frame(
         &mut self,
         frame: RenderImage,
@@ -2614,21 +2522,7 @@ impl BrowserView {
         rows: (u32, u32),
         trace: Option<app_trace::Picture>,
         cx: &mut Context<Self>,
-    ) -> Option<Picture> {
-        self.present(size, rows, trace, cx, |picture, cx| {
-            picture.replace(frame, cx)
-        })
-    }
-
-    /// Puts a picture of the page on screen with `replace`, as `show_frame` does.
-    fn present(
-        &mut self,
-        size: FrameSize,
-        rows: (u32, u32),
-        trace: Option<app_trace::Picture>,
-        cx: &mut Context<Self>,
-        replace: impl FnOnce(&mut BrowserPicture, &mut Context<BrowserPicture>) -> Option<Picture>,
-    ) -> Option<Picture> {
+    ) {
         let first = !self.picture_live;
         if capture_frame_trace() {
             eprintln!(
@@ -2643,21 +2537,18 @@ impl BrowserView {
             .as_ref()
             .and_then(|view| surface_tab(&view.tabs, self.tab))
             .and_then(|tab| site_name(&tab.url));
-        let replaced = self.picture.update(cx, |picture, cx| {
+        self.picture.update(cx, |picture, cx| {
             picture.rows = rows;
             picture.trace = trace;
-            let replaced = replace(picture, cx);
+            picture.replace(frame, cx);
             cx.notify();
-            replaced
         });
         if first {
             cx.notify();
         }
-        replaced
     }
 
-    /// Shows a decoded live picture, cropped to the page's own rows. Returns a picture to
-    /// reuse, as `show_frame` does.
+    /// Shows a decoded live picture, cropped to the page's own rows.
     fn show_live(
         &mut self,
         frame: LiveFrame,
@@ -2700,12 +2591,10 @@ impl BrowserView {
             Picture::Bgra { pixels, .. } => {
                 let pixels = image::RgbaImage::from_raw(width, height, pixels)?;
                 let frame = RenderImage::new([image::Frame::new(pixels)]);
-                self.show_frame(frame, size, rows, trace, cx)
+                self.show_frame(frame, size, rows, trace, cx);
+                None
             }
-            // Dmabufs, shared textures, pixel buffers and NV12 planes draw as surfaces.
-            picture => self.present(size, rows, trace, cx, |shown, cx| {
-                shown.replace_surface(picture, cx)
-            }),
+            picture => Some(picture),
         }
     }
 
@@ -3991,7 +3880,6 @@ mod app_trace;
 mod connection_tests;
 mod layers;
 pub(crate) mod shield;
-mod surfaces;
 
 #[cfg(test)]
 mod tests {

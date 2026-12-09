@@ -1,0 +1,63 @@
+name: gpui-upstream-pin
+
+on:
+  push:
+    branches: [gpui-upstream-pin-ci]
+    paths:
+      - .github/workflows/gpui-upstream-pin.yml
+      - Cargo.toml
+      - Cargo.lock
+      - frontends/native/desktop/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: GPUI desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-26, macos-26-intel]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libfreetype-dev libpulse-dev libudev-dev libwayland-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libssl-dev nasm pkg-config
+      - name: Check Kanto desktop against pinned GPUI
+        shell: python {0}
+        run: |
+          import json
+          import subprocess
+          import sys
+
+          command = ["cargo", "check", "--locked", "-p", "kanto-desktop-native", "--message-format=json"]
+          process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          for line in process.stdout:
+              try:
+                  record = json.loads(line)
+              except json.JSONDecodeError:
+                  print(line, end="", flush=True)
+                  continue
+              if record.get("reason") != "compiler-message":
+                  continue
+              diagnostic = record["message"]
+              print(diagnostic.get("rendered") or diagnostic["message"], flush=True)
+              if diagnostic["level"] == "error":
+                  span = next((span for span in diagnostic["spans"] if span["is_primary"]), None)
+                  if span and span["file_name"].startswith("frontends/native/desktop/"):
+                      text = diagnostic["message"].replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D")
+                      print(f"::error file={span['file_name']},line={span['line_start']}::{text}", flush=True)
+          sys.exit(process.wait())

@@ -19,7 +19,6 @@ members = [
     "frontends/native/mobile_bridge",
     "shared/transport/iroh",
     "agentfox",
-    "vendor/gpui",
 ]
 # Built by the AgentFox engine build with its own lock file.
 exclude = ["agentfox/engine/adblock"]
@@ -45,7 +44,8 @@ blocking = "=1.7.0"
 zbus = "5.19.0"
 futures-channel = "0.3.34"
 futures-util = "0.3.34"
-gpui = "=0.2.1"
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "1cf2f8f9b161533f250eff0dfb3db030e722edb3", default-features = false }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "1cf2f8f9b161533f250eff0dfb3db030e722edb3", default-features = false, features = ["font-kit", "wayland", "x11"] }
 futures-timer = { version = "3.0.4", features = ["wasm-bindgen"] }
 pulldown-cmark = "0.13.4"
 ratatui = "0.30.2"
@@ -141,9 +141,5 @@ panic = "unwind"
 # Current-render volatile attributes; Rust-only native editor reconciliation.
 dioxus-core = { path = "vendor/dioxus-core" }
 qdrant-edge = { path = "vendor/qdrant-edge" }
-# Text truncation that keeps every run's weight and colour.
-gpui = { path = "vendor/gpui" }
-# Draws the VA-API decoder's pictures straight from their dmabufs (Vulkan dmabuf import).
-blade-graphics = { path = "vendor/blade-graphics" }
 # adblock's serialized engines hash like the AgentFox engine's (rustc-hash 2).
 rustc-hash = { path = "agentfox/engine/adblock/rustc-hash" }

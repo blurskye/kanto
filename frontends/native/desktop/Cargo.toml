@@ -12,6 +12,7 @@ chrono = "=0.4.45"
 futures-channel = { workspace = true }
 futures-util = { workspace = true }
 gpui = { workspace = true }
+gpui_platform = { workspace = true }
 # GPUI already uses image and resvg: the live browser's frames and the bot faces are built with them.
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 kanto-client = { workspace = true, features = ["local-client", "iroh-client", "audio-capture", "live-browser"] }
