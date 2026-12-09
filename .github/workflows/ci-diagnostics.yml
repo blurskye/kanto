@@ -13,14 +13,21 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Compare the original Linux failures with the clean package retry
+      - name: Read the two GPUI reports and the Apple Silicon engine checkpoint
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48261247365 -p 'report-host-*' -p 'report-proof-*-no-mesa-*' -D "$reports/original"
-          gh run download 48266123767 -p 'report-proof-*' -D "$reports/clean"
+          gh run download 48272083548 -p 'report-desktop-*' -D "$reports/desktop"
+          gh run download 48227810178 -n engine-state-macos-26-p2 -D "$reports/mac"
+          gh run view 48227810178 --json jobs \
+            --jq '.jobs[] | select(.name | contains("macos-26, macos-arm64")) |
+                  [.databaseId, .name, .status, .conclusion] | @tsv' > "$reports/mac-jobs.tsv"
+          while IFS=$'\t' read -r id name status conclusion; do
+            if [[ $status == completed && $conclusion == failure && $name == engine-p2* ]]; then
+              gh run view --job "$id" --log-failed > "$reports/mac-build.log" || true
+            fi
+          done < "$reports/mac-jobs.tsv"
           python3 - "$reports" <<'PY'
-          from collections import Counter
           import json
           from pathlib import Path
           import re
@@ -30,60 +37,20 @@ jobs:
           ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
           secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
 
-          def load(path):
-              return json.loads(path.read_text()) if path.is_file() else {}
-
           def note(title, items):
-              message = "\n".join(secret.sub("[redacted]", str(item))[:690] for item in items if item)[:3650]
-              if message:
-                  message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                  print(f"::notice title={title}::{message}")
+              text = ansi.sub("", "\n".join(secret.sub("[redacted]", str(item))[:440] for item in items)[:3100])
+              print(f"::notice title={title}::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
-          def logs(path):
-              if not path.is_file():
-                  return []
-              lines = ansi.sub("", path.read_text(errors="replace")).splitlines()
-              important = [line for line in lines if re.search(
-                  r"panic|error|fail|could not|missing|vulkan|libva|VK_", line, re.I)]
-              return (important or lines)[-7:]
-
-          def launch(path):
-              data = load(path)
-              if not data:
-                  return []
-              parts = []
-              for case in data.get("scenarios", []):
-                  bad = Counter((f["step"], f["cause"], f["detail"]) for f in case.get("failures", []))
-                  parts.append(f"{case['name']}: {case['succeeded']}/{case['attempted']}; {bad.most_common(1)}")
-              return [data.get("failures"), data.get("summary"), "; ".join(parts)]
-
-          for branch in ("original", "clean"):
-              for artifact in sorted((root / branch).iterdir()):
-                  if artifact.name.startswith("report-host-"):
-                      log = artifact / "round.log"
-                      launch_dir = artifact / "launch"
-                      section = ""
-                      if log.is_file():
-                          before, separator, after = log.read_text(errors="replace").partition("=== launch ===")
-                          if separator:
-                              section = after.partition("\\n=== ")[0]
-                      launch_lines = [
-                          line for line in ansi.sub("", section).splitlines()
-                          if re.search(r"failed|error|blocked|certificate|browser latency", line, re.I)
-                      ]
-                      note(branch + " " + artifact.name, [
-                          *launch(launch_dir / "report.json"),
-                          *logs(launch_dir / "tool.log"),
-                          *launch_lines[-5:],
-                      ])
-                  else:
-                      aggregate = load(artifact / "proof/report.json")
-                      for proof in aggregate.get("runs", []):
-                          path = artifact / "proof" / proof["label"] / "browser_launch_check/report.json"
-                          leaks = load(path).get("leaks", {})
-                          note(branch + " " + artifact.name, [
-                              f"failures: {proof.get('failures')}",
-                              f"unexpected libraries: {proof.get('unexpected')}",
-                              f"launch leftovers: {leaks}",
-                          ])
+          for path in sorted((root / "desktop").glob("*/report.json")):
+              data = json.loads(path.read_text())
+              note(path.parent.name, [data.get("checks"), data.get("decoder"), data.get("encoder"),
+                                      data.get("failures")])
+          state = (root / "mac/state").read_text().strip()
+          jobs = (root / "mac-jobs.tsv").read_text().splitlines()
+          log = root / "mac-build.log"
+          errors = []
+          if log.is_file():
+              errors = [line for line in log.read_text(errors="replace").splitlines()
+                        if re.search(r"fatal error:|error:|exception|traceback|failed to|step returned", line, re.I)]
+          note("Apple Silicon engine phase 2", [f"Checkpoint state: {state}", *jobs, *errors[-7:]])
           PY
