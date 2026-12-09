@@ -4,6 +4,7 @@ scripts/package-daemon.sh (Linux) and ZC7:
 
   kanto-daemon[.exe]         the server
   public/                    web assets
+  lib/                       ONNX Runtime dylib on Intel macOS
   share/licenses/            quickjs, lobe-icons, onnxruntime (LICENSE + ThirdPartyNotices)
   providers/claude_agent_sdk/
   runtime-dependencies.txt   what each program loads, and from where (bundle-audit.py)
@@ -31,9 +32,9 @@ EXE = ".exe" if os.name == "nt" else ""
 SDK = ROOT / "backend/runtime/src/providers/adapters/claude/agent_sdk"
 SDK_FILES = ["bridge.py", "install.py", "release.txt", "requirements.txt", "requirements.lock",
              "README.md"]
-# On Windows and macOS ort-sys links pyke's prebuilt ONNX Runtime into the daemon, so its
-# notices ship like the Linux package's. ort-sys 2.0.0-rc.13 uses Microsoft's 1.28.0
-# (build/download/dist.tsv: ms@1.28.0); a new ort-sys needs these pins moved with it.
+# ort-sys 2.0.0-rc.13 uses Microsoft's 1.28.0 (build/download/dist.tsv: ms@1.28.0).
+# The same notices cover pyke's prebuilt runtime and the Intel macOS source build.
+# A new ort-sys needs these pins and the source build moved with it.
 ORT_SYS = "2.0.0-rc.13"
 ORT_NOTICES = "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.28.0/"
 ORT_FILES = {
@@ -54,7 +55,7 @@ def ort_notices(target):
         return
     if version != ORT_SYS:
         raise SystemExit(f"Cargo.lock has ort-sys {version}; move ORT_SYS and the ONNX Runtime "
-                         f"notice pins in {Path(__file__).name} to the ONNX Runtime it downloads.")
+                         f"source and notice pins to the matching version.")
     target.mkdir(parents=True)
     for name, sha256 in ORT_FILES.items():
         with urllib.request.urlopen(ORT_NOTICES + name, timeout=60) as response:
@@ -139,6 +140,13 @@ def main():
     shutil.copy2(server, daemon)
     if os.name == "nt":
         vc_runtime(out, daemon)
+    if sys.platform == "darwin":
+        # Carry the real versioned dylib from the portable dx bundle, before the audit
+        # and manifest writer run. Windows and Apple silicon use prebuilt static ORT.
+        ort = bundle / "lib/libonnxruntime.1.dylib"
+        if ort.is_file():
+            (out / "lib").mkdir()
+            shutil.copy2(ort, out / "lib" / ort.name)
     shutil.copytree(bundle / "public", out / "public")
     licenses = out / "share/licenses"
     licenses.mkdir(parents=True)
