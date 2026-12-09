@@ -50,9 +50,19 @@ jobs:
           sw_vers >> benchmark/machine.txt
           shasum -a 256 "$engine" > benchmark/engine.sha256
 
-          trial() {
+          trial() (
             local label=$1 rate=$2 code=0 wrapper
             wrapper="$RUNNER_TEMP/kanto-engine-$label"
+            mkdir -p "benchmark/$label"
+            (
+              while :; do
+                date -u +%FT%TZ
+                sysctl -n vm.loadavg
+                sleep 2
+              done
+            ) > "benchmark/$label/runner-load.log" &
+            sampler=$!
+            trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true' EXIT
             {
               printf '#!/bin/bash\nset -euo pipefail\nengine=%q\nrate=%q\n' "$engine" "$rate"
               cat <<'BASH'
@@ -77,7 +87,7 @@ jobs:
                 "benchmark/$label" --label "$label" --decoder software \
                 --benchmark-media media --no-sites || code=$?
             printf '%s\t%s\t%s\n' "$label" "$rate" "$code" >> benchmark/exit-codes.tsv
-          }
+          )
           trial 1-auto -1
           trial 2-60 60
           trial 3-60 60
@@ -97,8 +107,9 @@ jobs:
                   missing = True
                   continue
               data = json.loads(path.read_text())
-              lines = [note for note in data["notes"] if "animation callbacks" in note]
-              if not lines:
+              lines = [note for note in data["notes"]
+                       if "animation callbacks" in note or "fixture refresh probe" in note]
+              if not any("animation callbacks" in line for line in lines):
                   print(f"::error title={label}::Fixture refresh was not measured.")
                   missing = True
               loads = [load for load in data["loads"] if "60 Hz input" in load["name"]]

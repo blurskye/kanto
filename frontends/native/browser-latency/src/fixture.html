@@ -81,8 +81,17 @@ addEventListener("load", () => {
   // The clock's step, read for at most 20 ms so the page is never held up.
   const start = performance.now(); let last = start, smallest = 1e9;
   while (last - start < 20 && smallest >= 0.01) { const now = performance.now(); if (now > last) { smallest = Math.min(smallest, now - last); last = now; } }
-  const ticks = []; let n = 0;
-  const tick = t => { ticks.push(t); if (++n < 90) requestAnimationFrame(tick); else post({t: "refresh", ticks: ticks, timer: smallest}); };
+  // Report after a time window so slow refresh cannot keep the sample from being sent.
+  const ticks = []; const refreshStart = performance.now(); let sampling = true;
+  const tick = t => {
+    if (!sampling) return;
+    ticks.push(t);
+    requestAnimationFrame(tick);
+  };
   requestAnimationFrame(tick);
+  setTimeout(() => {
+    sampling = false;
+    post({t: "refresh", ticks, timer: smallest, windowMs: performance.now() - refreshStart});
+  }, 2000);
 });
 </script></body></html>

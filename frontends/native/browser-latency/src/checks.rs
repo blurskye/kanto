@@ -2459,7 +2459,7 @@ impl<'a> Suite<'a> {
     // ---------------------------------------------------------------- refresh
 
     async fn read_refresh(&mut self) {
-        for _ in 0..80 {
+        for _ in 0..240 {
             if let Some(report) = self
                 .fixture
                 .reports()
@@ -2474,6 +2474,12 @@ impl<'a> Suite<'a> {
                     .collect();
                 let gaps: Vec<f64> = ticks.windows(2).map(|pair| pair[1] - pair[0]).collect();
                 self.frame_ms = percentile(&gaps, 0.5);
+                if let Some(window) = report["windowMs"].as_f64() {
+                    self.report.notes.push(format!(
+                        "fixture refresh probe: {} callbacks in {window:.0} ms",
+                        ticks.len()
+                    ));
+                }
                 if let Some(timer) = report["timer"].as_f64() {
                     self.report
                         .notes
