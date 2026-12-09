@@ -15,7 +15,7 @@ def main():
     modes = sys.argv[3:] or ("auto", "software")
     lines = ["GitHub-hosted benchmark. Renderer and codec details are in the artifacts.", ""]
     complete = True
-    viewports = {}
+    workloads = {}
     for mode in modes:
         path = root / mode / "report.json"
         if not path.is_file():
@@ -38,9 +38,12 @@ def main():
         for load in loads:
             gap = load.get("frame_interval_ms") or {}
             viewport = load.get("fixture_viewport") or {}
-            if viewport:
-                size_key = (viewport["width_css"], viewport["height_css"], viewport["dpr"])
-                viewports.setdefault(load["name"], set()).add(size_key)
+            if viewport and load.get("stream_frame_sizes") and load.get("input_hz"):
+                match_key = (viewport["width_css"], viewport["height_css"], viewport["dpr"],
+                             tuple(map(tuple, load["stream_frame_sizes"])), load["sent"])
+                workloads.setdefault(load["name"], set()).add(match_key)
+            else:
+                complete = False
             size = (f"{viewport['width_css']:g}×{viewport['height_css']:g} @{viewport['dpr']:g}"
                     if viewport else "—")
             lines.append(
@@ -55,9 +58,11 @@ def main():
             complete = False
             lines.append("\nMissing measurements in the four wheel/touchpad workloads.")
         lines.append("")
-    for workload, sizes in viewports.items():
-        if len(sizes) > 1:
-            lines.append(f"- **{workload}:** viewport differs between runs; raw timing is not a matched comparison.")
+    for workload, configurations in workloads.items():
+        if len(configurations) > 1:
+            complete = False
+            lines.append(f"- **{workload}:** viewport, stream size, or input count differs between runs; "
+                         "raw timing is not a matched comparison.")
     with summary.open("a", encoding="utf-8") as out:
         out.write("\n".join(lines) + "\n")
     return 0 if complete else 1

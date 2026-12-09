@@ -12,7 +12,7 @@ on this machine's GPU, signed in to a loopback provider so it opens at a chat, a
 puts its input into the app's display and times each answer to when the app drew it.
 
 With --web, the checks time the Kanto web viewer the same way: a Chromium of the check's
-own (never a person's browser) in a private headless cage, with a private debugging port,
+own (never a person's browser) in a private headless cage, with Playwright's debugging pipe,
 signed in by a small Playwright driver that also passes the viewer's latency trace on to
 the tool and probes WebCodecs configuration support. It cannot identify the active decoder.
 
@@ -51,7 +51,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -181,18 +180,26 @@ def start_app(args, package, state, env, output):
 # Drives the Kanto web viewer in the check's own Chromium: signs in, writes what WebCodecs
 # offers, opens the browser panel, then passes the viewer's latency trace
 # (globalThis.__kantoLiveTrace, wall-clock microseconds), where the browser page shows and
-# how many keys the page got on to the trace file until told "done".
+# how many keys the page got on to the trace file until the harness signals completion.
 WEB_DRIVER = r"""
 import {createRequire} from 'node:module';
-import {createInterface} from 'node:readline';
-import {appendFileSync, readFileSync, unlinkSync, writeFileSync} from 'node:fs';
-const [modulePath, endpoint, origin, user, password, tracePath, out] = process.argv.slice(2);
+import {appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync} from 'node:fs';
+import {setTimeout as wait} from 'node:timers/promises';
+const [modulePath, executablePath, profile, flagList, origin, user, password, tracePath,
+       out, displayReady, ready, done] = process.argv.slice(2);
 const {chromium} = createRequire(import.meta.url)(modulePath);
 const log = (...a) => console.error(...a);
 const write = entry => appendFileSync(tracePath, JSON.stringify(entry) + '\n');
 writeFileSync(tracePath, JSON.stringify({clock: 'wall'}) + '\n');
-const browser = await chromium.connectOverCDP(endpoint);
-const context = browser.contexts()[0];
+// The cage starts this driver on its Wayland display. Wait for the harness to size the
+// output, then let Playwright launch Chromium with its own debugging pipe.
+for (let i = 0; !existsSync(displayReady); i++) {
+  if (i === 600) throw new Error('the harness did not size the Chromium display');
+  await wait(100);
+}
+const context = await chromium.launchPersistentContext(profile, {
+  executablePath, headless: false, viewport: null, args: JSON.parse(flagList),
+});
 // Before any of the viewer's own code runs: it notes its inputs and pictures here, and
 // every key the page gets is counted, so keys that never reach it show as such.
 await context.addInitScript(() => {
@@ -257,20 +264,16 @@ try {
                     'no "Browser page" area after 60 s');
   }
   await shot('browser-open');
-  console.log(JSON.stringify({ready: true}));
+  writeFileSync(ready, 'ready\n');
 } catch (e) {
   log('driver failed:', e.message);
   await shot('failed');
-  console.log(JSON.stringify({error: e.message}));
-  process.exit(1);
+  await context.close();
+  throw e;
 }
-let done = false;
-const lines = createInterface({input: process.stdin});
-lines.on('line', line => { if (line.trim() === 'done') done = true; });
-lines.on('close', () => { done = true; });
 let placed = '';
 let keys = -1;
-while (!done) {
+while (!existsSync(done)) {
   try {
     let url;
     try {
@@ -321,17 +324,15 @@ while (!done) {
   } catch (e) {
     log('poll', e.message);
   }
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await wait(100);
 }
 await shot('after');
-process.exit(0);
+await context.close();
 """
 
 
 def start_web(args, state, env, output, origin, password):
-    """The Kanto web viewer in a Chromium of this check's own, in a headless cage of its own
-    on a private debugging port, signed in. Returns the cage, its display directory, the
-    trace the driver writes, and the driver."""
+    """Runs a signed-in Chromium controlled by a Playwright driver in a private cage."""
     run = state / "web-run"
     run.mkdir(mode=0o700)
     width, height = args.web_size.split("x")
@@ -348,12 +349,12 @@ def start_web(args, state, env, output, origin, password):
         "WLR_BACKENDS": "headless",
         "WLR_LIBINPUT_NO_DEVICES": "1",
         "WLR_RENDERER": "pixman" if args.web_software else "gles2",
+        "DEBUG": "pw:browser",
     })
     flags = [
-        "--ozone-platform=wayland", f"--user-data-dir={profile}", "--no-first-run",
+        "--ozone-platform=wayland", "--no-first-run",
         "--no-default-browser-check", "--disable-extensions", "--password-store=basic",
-        "--disable-background-networking", "--disable-component-update",
-        "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "--kiosk",
+        "--disable-background-networking", "--disable-component-update", "--kiosk",
     ]
     if args.web_software:
         flags.append("--disable-gpu")
@@ -362,72 +363,47 @@ def start_web(args, state, env, output, origin, password):
         flags += ["--ignore-gpu-blocklist",
                   "--enable-features=AcceleratedVideoDecodeLinuxGL,"
                   "AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiIgnoreDriverChecks"]
-    log = (output / "chromium.log").open("w")
-    cage = subprocess.Popen([str(args.cage), "--", str(args.chromium), *flags, "about:blank"],
-                            env=web_env, stdout=log, stderr=log, start_new_session=True)
-    display = None
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline and display is None:
-        if cage.poll() is not None:
-            raise RuntimeError("Chromium's cage exited during startup")
-        display = next((path.name for path in run.glob("wayland-*")
-                        if not path.name.endswith(".lock")), None)
-        time.sleep(0.05)
-    if display is None:
-        stop(cage)
-        raise RuntimeError("Chromium's cage made no display")
-    if not resize_display(args.injector, run, width, height, log):
-        if not args.typing_only:
-            stop(cage)
-            raise RuntimeError("could not set the Chromium display size and refresh")
-        print("Chromium's display kept its first size.", flush=True)
-    port_file = profile / "DevToolsActivePort"
-    endpoint = None
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if cage.poll() is not None:
-            raise RuntimeError("Chromium exited before its debugging socket was ready")
-        try:
-            published = port_file.read_text().splitlines()
-        except FileNotFoundError:
-            published = []
-        if len(published) >= 2:
-            port, websocket = published[:2]
-            if port.isdecimal() and websocket.startswith("/devtools/browser/"):
-                endpoint = f"ws://127.0.0.1:{port}{websocket}"
-                break
-        time.sleep(0.1)
-    if not endpoint:
-        stop(cage)
-        raise RuntimeError("Chromium did not publish its debugging socket")
     script = state / "web-driver.mjs"
     script.write_text(WEB_DRIVER)
     trace = state / "web-trace.jsonl"
-    driver_env = dict(env)
-    for key in ("no_proxy", "NO_PROXY"):
-        driver_env[key] = ",".join(filter(None, (driver_env.get(key), "127.0.0.1", "localhost")))
-    driver = subprocess.Popen(
-        ["node", str(script), str(args.playwright), endpoint, origin, "latency", password,
-         str(trace), str(output)],
-        env=driver_env,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=(output / "web-driver.log").open("w"),
-        text=True, start_new_session=True)
-    answer = json.loads(driver.stdout.readline() or "{}")
-    if not answer.get("ready"):
-        stop(driver)
-        stop(cage)
-        raise RuntimeError(f"the web viewer is not ready: {answer.get('error', 'no answer')}"
-                           f" (see {output / 'web-driver.log'} and the web-*.png pictures)")
-    return cage, run, trace, driver
+    display_ready, ready, done = (state / name for name in ("web-display-ready", "web-ready", "web-done"))
+    log_path = output / "web-driver.log"
+    with log_path.open("w") as log:
+        cage = subprocess.Popen(
+            [str(args.cage), "--", "node", str(script), str(args.playwright.resolve()),
+             str(args.chromium.resolve()), str(profile), json.dumps(flags), origin, "latency",
+             password, str(trace), str(output), str(display_ready), str(ready), str(done)],
+            env=web_env, stdout=log, stderr=log, start_new_session=True)
+        try:
+            wait_for_web(cage, lambda: any(p.suffix != ".lock" for p in run.glob("wayland-*")),
+                         30, f"Chromium's cage made no display; see {log_path}")
+            if not resize_display(args.injector, run, width, height, log):
+                if not args.typing_only:
+                    raise RuntimeError("could not set the Chromium display size and refresh")
+                print("Chromium's display kept its first size.", flush=True)
+            display_ready.touch()
+            wait_for_web(cage, ready.is_file, 180, f"the web viewer is not ready; see {log_path}")
+        except BaseException:
+            stop(cage)
+            raise
+    return cage, run, trace, done
 
 
-def finish_driver(driver):
-    """Tells the web driver to stop passing the trace on, so it takes its last picture."""
+def wait_for_web(cage, ready, seconds, error):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and cage.poll() is None:
+        if ready():
+            return
+        time.sleep(0.1)
+    raise RuntimeError(error)
+
+
+def finish_driver(cage, done):
+    """Lets the driver take its last picture and close the browser."""
     try:
-        driver.stdin.write("done\n")
-        driver.stdin.flush()
-        driver.wait(timeout=30)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        done.touch()
+        cage.wait(timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
         pass
 
 
@@ -511,7 +487,7 @@ def main():
             command.append("--no-sites")
         owned = []
         app_trace = None
-        driver = None
+        web_done = None
         password = secrets.token_urlsafe(24)
         try:
             with (output / "daemon.log").open("w") as log:
@@ -539,9 +515,9 @@ def main():
                     if args.app_area:
                         command += ["--app-area", args.app_area]
                 if args.web:
-                    cage, display, app_trace, driver = start_web(args, state, env, output,
-                                                                 origin, password)
-                    owned += [cage, driver]
+                    cage, display, app_trace, web_done = start_web(args, state, env, output,
+                                                                   origin, password)
+                    owned.append(cage)
                     command += ["--app-display", str(display), "--app-trace", str(app_trace),
                                 "--injector", str(args.injector.resolve()),
                                 "--cpu", f"web={cage.pid}"]
@@ -559,8 +535,8 @@ def main():
                 except subprocess.TimeoutExpired:
                     print("The latency check ran out of time.", flush=True)
                     code = 2
-                if driver is not None:
-                    finish_driver(driver)
+                if web_done is not None:
+                    finish_driver(cage, web_done)
         finally:
             for process in reversed(owned):
                 if isinstance(process, subprocess.Popen):
