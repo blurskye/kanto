@@ -1,34 +1,76 @@
 name: ci-diagnostics
-
 on:
   push:
     branches: [ci-diagnostics]
     paths: [.github/workflows/ci-diagnostics.yml]
-
 permissions:
   actions: read
-
 jobs:
-  first-stream:
+  launch-reports:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read the successful Linux x86_64 raw-stream report
+      - name: Read the saved Windows launch and Linux container results
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48261247365 -n report-first-stream -D "$reports"
+          gh run download 48263026224 -n launch-windows-2025 -D "$reports/windows"
+          gh run download 48263067121 -p 'report-proof-*-debian-stable' -p 'report-proof-*-no-mesa-debian-stable' -D "$reports/linux"
           python3 - "$reports" <<'PY'
-          from pathlib import Path
+          from collections import Counter
           import json
+          from pathlib import Path
+          import re
           import sys
 
           reports = Path(sys.argv[1])
-          report = json.loads((reports / "probe" / "report.json").read_text())
-          summary = {k: report.get(k) for k in ("renderer", "encoders", "encoder_errors",
-                     "pictures_total", "picture_sizes", "failures")}
-          print("::notice title=Linux x86_64 hosted raw stream::" + json.dumps(summary))
+          secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
+          def load(path):
+              return json.loads(path.read_text()) if path.is_file() else {}
+          def excerpt(path):
+              if not path.is_file():
+                  return []
+              return path.read_text(errors="replace").splitlines()[-7:]
+          def note(title, items):
+              message = "\n".join(secret.sub("[redacted]", str(item))[:550] for item in items)[:3800]
+              message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::notice title={title}::{message}")
+
+          windows = reports / "windows"
+          launch = load(windows / "report.json")
+          if launch:
+              note("Windows launch totals", [launch.get("summary"), launch.get("failures"),
+                                            launch.get("input"), launch.get("audio"), launch.get("leaks")])
+              cases = []
+              for case in launch.get("scenarios", []):
+                  failures = Counter((f["step"], f["cause"], f["detail"]) for f in case.get("failures", []))
+                  cases.append(f"{case['name']}: {case['succeeded']}/{case['attempted']}; {failures.most_common(2)}")
+              note("Windows launch failed scenarios", cases)
+          else:
+              note("Windows launch tool", excerpt(windows / "tool.log"))
+          daemon = windows / "daemon.log"
+          if daemon.is_file():
+              lines = daemon.read_text(errors="replace").splitlines()
+              messages = [line for line in lines if re.search(
+                  r"picture encoder failed|live video encodes|browser sent no first picture|browser stopped|panic",
+                  line, re.I)]
+              note("Windows encoder and browser failures", list(dict.fromkeys(messages))[:7] or lines[-6:])
+
+          for artifact in sorted((reports / "linux").iterdir()):
+              aggregate = load(artifact / "proof/report.json")
+              for run in aggregate.get("runs", []):
+                  folder = artifact / "proof" / run["label"]
+                  report = load(folder / "browser_launch_check/report.json")
+                  notes = [
+                      f"GPU: {run.get('gpu')}; failed checks: {run.get('failures')}",
+                      f"Unexpected libraries ({len(run.get('unexpected', []))}): {run.get('unexpected', [])[:5]}",
+                      f"Launch: {report.get('summary')}; {report.get('failures')}",
+                      f"Typing: {run.get('typing')}",
+                  ]
+                  for phase in ("browser_launch_check", "browser_latency_check", "typing-viewer"):
+                      notes.extend(excerpt(folder / phase / "harness.log")[-3:])
+                  note(artifact.name, notes)
           PY
