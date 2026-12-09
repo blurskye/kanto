@@ -79,18 +79,38 @@ jobs:
           # full CPU runtime; upstream CMake owns the transitive link dependencies.
           commit=da9b5e364c465de65c49d91e696cd6485270757f
           cd "$RUNNER_TEMP"
+          log="$RUNNER_TEMP/onnxruntime-intel.log"
+          phase='download pinned source'
+          report_failure() {
+            local status=$? excerpt
+            excerpt=$(grep -Ei '(^FAILED:|error:|undefined symbols|not found|killed|no space left)' "$log" | tail -n 8) || true
+            if [[ -z $excerpt ]]; then excerpt=$(tail -n 8 "$log"); fi
+            if ((${#excerpt} > 2400)); then excerpt=${excerpt: -2400}; fi
+            excerpt=${excerpt//\%/%25}
+            excerpt=${excerpt//$'\r'/%0D}
+            excerpt=${excerpt//$'\n'/%0A}
+            printf '::error title=ONNX Runtime Intel %s::%s\n' "$phase" "$excerpt"
+            exit "$status"
+          }
+          : > "$log"
+          trap report_failure ERR
           curl --fail --location --retry 3 \
-            "https://codeload.github.com/microsoft/onnxruntime/tar.gz/$commit" -o onnxruntime.tar.gz
+            "https://codeload.github.com/microsoft/onnxruntime/tar.gz/$commit" -o onnxruntime.tar.gz 2>&1 | tee "$log"
+          phase='verify and unpack source'
           echo 'bf6f1db69e3bc7d075f97d1bd7271ce7b062b9ba33d8a3ffb82638ad57331f9f  onnxruntime.tar.gz' |
-            shasum -a 256 --check
-          tar -xzf onnxruntime.tar.gz
+            shasum -a 256 --check 2>&1 | tee "$log"
+          tar -xzf onnxruntime.tar.gz 2>&1 | tee "$log"
+          phase='configure'
           cmake -S "onnxruntime-$commit/cmake" -B onnxruntime-build -G Ninja \
             --compile-no-warning-as-error -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
             -DFETCHCONTENT_TRY_FIND_PACKAGE_MODE=NEVER -DBUILD_SHARED_LIBS=OFF \
-            -Donnxruntime_BUILD_SHARED_LIB=ON -Donnxruntime_BUILD_UNIT_TESTS=OFF
-          cmake --build onnxruntime-build --target onnxruntime --parallel "$(sysctl -n hw.ncpu)"
-          lipo -verify_arch x86_64 onnxruntime-build/libonnxruntime.1.dylib
+            -Donnxruntime_BUILD_SHARED_LIB=ON -Donnxruntime_BUILD_UNIT_TESTS=OFF 2>&1 | tee "$log"
+          phase='compile and link'
+          cmake --build onnxruntime-build --target onnxruntime --parallel "$(sysctl -n hw.ncpu)" 2>&1 | tee "$log"
+          phase='verify built x86_64 dylib'
+          lipo -verify_arch x86_64 onnxruntime-build/libonnxruntime.1.dylib 2>&1 | tee "$log"
+          trap - ERR
           # With these set, ort-sys links -lonnxruntime from this directory instead of
           # trying its prebuilt download.
           { echo "ORT_LIB_PATH=$RUNNER_TEMP/onnxruntime-build"; echo "ORT_PREFER_DYNAMIC_LINK=1"; } >> "$GITHUB_ENV"
