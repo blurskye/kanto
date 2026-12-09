@@ -6,18 +6,19 @@ on:
 permissions:
   actions: read
 jobs:
-  launch-reports:
+  browser-reports:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read the saved Windows launch and Linux container results
+      - name: Read the hosted launch and typing results
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48263067121 -n report-proof-x86_64-no-mesa-debian-stable -D "$reports/linux"
+          gh run download 48263067121 -p 'report-host-*' -D "$reports/linux"
+          gh run download 48265304470 -n launch-windows-2025 -D "$reports/windows"
           python3 - "$reports" <<'PY'
           from collections import Counter
           import json
@@ -25,24 +26,39 @@ jobs:
           import re
           import sys
 
-          reports = Path(sys.argv[1])
+          root = Path(sys.argv[1])
+          ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
           secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
-          def load(path):
-              return json.loads(path.read_text()) if path.is_file() else {}
-          def excerpt(path):
-              if not path.is_file():
-                  return []
-              return path.read_text(errors="replace").splitlines()[-7:]
+          def read(path):
+              return ansi.sub("", path.read_text(errors="replace")).splitlines() if path.is_file() else []
           def note(title, items):
               message = "\n".join(secret.sub("[redacted]", str(item))[:550] for item in items)[:3800]
+              if not message:
+                  return
               message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
               print(f"::notice title={title}::{message}")
 
-          folder = reports / "linux" / "proof" / "no-mesa-debian-stable-no-dri" / "software-gl"
-          if not folder.is_dir():
-              folder = next((reports / "linux").rglob("software-gl"))
-          for file in sorted(folder.glob("ld.*")):
-              lines = file.read_text(errors="replace").splitlines()
-              matched = [line for line in lines if re.search(r"libEGL_mesa|swrast_dri|libgallium", line)]
-              note(file.name, matched[:10] or lines[-2:])
+          def launch(title, path):
+              if not path.is_file():
+                  note(title, read(path.with_name("tool.log"))[-6:])
+                  return
+              data = json.loads(path.read_text())
+              cases = []
+              for case in data.get("scenarios", []):
+                  bad = Counter((f["step"], f["cause"], f["detail"]) for f in case.get("failures", []))
+                  cases.append(f"{case['name']}: {case['succeeded']}/{case['attempted']}; {bad.most_common(2)}")
+              note(title, [data.get("summary"), data.get("failures"), *cases])
+              note(title + " input, audio and leftovers", [
+                  data.get("input"), data.get("audio"), data.get("encoder"),
+                  {key: data.get("leaks", {}).get(key) for key in ("procs", "dirs")},
+              ])
+
+          launch("Windows canonical data root launch", root / "windows/report.json")
+          for artifact in sorted((root / "linux").iterdir()):
+              launch(artifact.name + " launch", artifact / "launch/report.json")
+              entries = read(artifact / "typing.txt")
+              logs = read(artifact / "typing-app/app.log")
+              errors = [line for line in logs if re.search(
+                  r"(?i)fail|error|panic|cannot|unsupported|not found|not available", line)]
+              note(artifact.name + " typing", entries + (errors[:5] or logs[-5:]))
           PY
