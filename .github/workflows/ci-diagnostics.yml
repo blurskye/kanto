@@ -13,13 +13,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read the Intel macOS packaged browser launch failure
+      - name: Compare Intel startup stages and the new Linux descriptor checks
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48289696910 -n launch-macos-26-intel -D "$reports"
+          gh run download 48289696910 -n launch-macos-26-intel -D "$reports/mac"
+          gh run download 48290104584 -p 'report-proof-*' -D "$reports/linux"
           python3 - "$reports" <<'PY'
-          from collections import Counter
           import json
           from pathlib import Path
           import re
@@ -29,31 +29,39 @@ jobs:
           secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
 
           def note(title, items):
-              text = "\n".join(secret.sub("[redacted]", str(item))[:750] for item in items)[:3600]
+              text = "\n".join(secret.sub("[redacted]", str(item))[:620] for item in items if item)[:3650]
               if text:
                   print(f"::notice title={title}::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
-          def read(name):
-              path = root / name
-              return path.read_text(errors="replace") if path.is_file() else ""
+          def load(path):
+              return json.loads(path.read_text()) if path.is_file() else {}
 
-          report = json.loads(read("report.json") or "{}")
-          note("Intel macOS packaged launch", [report.get(key) for key in
-               ("summary", "failures", "input", "audio", "encoder", "leaks")])
-          for scenario in report.get("scenarios", []):
-              failures = Counter()
-              for item in scenario.get("failures", []):
-                  failures[(item.get("step"), item.get("cause"), item.get("detail"))] += 1
-              if failures:
-                  note(scenario["name"], [f"{scenario['succeeded']}/{scenario['attempted']}",
-                                          *failures.most_common(3)])
-          tool = read("tool.log").splitlines()
-          if not report:
-              note("Intel macOS launch tool", tool[-12:])
-          daemon = read("daemon.log").splitlines()
-          matches = [line for line in daemon if re.search(
-              r"WARN|ERROR|dyld|first.picture|picture.encoder|panic|no such file|permission denied",
-              line, re.I)]
-          note("Intel macOS daemon errors", list(dict.fromkeys(matches))[:6])
-          note("Intel macOS daemon final errors", list(dict.fromkeys(matches))[-6:])
+          report = load(root / "mac/report.json")
+          mac = []
+          for case in report.get("scenarios", []):
+              if case.get("na"):
+                  continue
+              mac.append(f"{case['name']}: open {case['open_ms']}; first {case['first_picture_ms']}; close {case['close_ms']}")
+          note("Intel macOS startup by scenario", [*mac, report.get("launch_steps")])
+
+          log = (root / "mac/daemon.log").read_text(errors="replace").splitlines()
+          stages = {}
+          for line in log:
+              found = re.search(r'\bstep="?([a-z_]+)"?.*?\bstep_ms=(\d+)', line)
+              if found:
+                  stages.setdefault(found[1], []).append((int(found[2]), line))
+          for stage, samples in sorted(stages.items()):
+              samples.sort(key=lambda entry: entry[0], reverse=True)
+              note("Intel macOS " + stage, [f"{len(samples)} logged events", *(line for _, line in samples[:3])])
+
+          for folder in sorted((root / "linux").iterdir()):
+              base = folder / "proof"
+              for proof in load(base / "report.json").get("runs", []):
+                  launch = load(base / proof["label"] / "browser_launch_check/report.json")
+                  leaks = launch.get("leaks", {})
+                  note(folder.name, [
+                      f"failures: {proof.get('failures')}; unexpected: {proof.get('unexpected')}",
+                      f"descriptors: {leaks.get('fds_before')} to {leaks.get('fds_after')}; "
+                      f"launches: {launch.get('summary', {}).get('launches_succeeded')}",
+                  ])
           PY
