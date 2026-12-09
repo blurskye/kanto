@@ -90,7 +90,7 @@ jobs:
           common=(--benchmark-media media --no-sites --cage "$cage" --injector "$PWD/release/bins-$ARCH/kanto-browser-input")
           gpui=(--app "$PWD/release/app-$ARCH/kanto-desktop-native" --decoder software)
           web=(--web --web-software --chromium "$chromium" --playwright "$module"
-               --web-size 2700x1024 --web-viewport 1280x816)
+               --web-size 2700x1100 --web-viewport 1280x816)
           run() {
             local label=$1 code=0
             shift

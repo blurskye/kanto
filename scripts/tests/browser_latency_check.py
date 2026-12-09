@@ -268,7 +268,7 @@ try {
     const [w, h] = viewport.split('x').map(Number);
     await page.addStyleTag({content: `
       .kanto-chat-workbench {
-        --workspace-pane-width: ${w}px !important; transition: none !important;
+        --workspace-pane-width: ${w + 16}px !important; transition: none !important;
       }
       .kanto-browser-surface {
         width: ${w}px !important; height: ${h}px !important; flex: none !important;
@@ -278,14 +278,32 @@ try {
         const element = document.querySelector('[aria-label="Browser page"]');
         if (!element) return false;
         const box = element.getBoundingClientRect();
-        const inside = (x, y) => element.contains(document.elementFromPoint(x, y));
-        return Math.abs(box.width - width) < 1 && Math.abs(box.height - height) < 1 &&
-          inside(box.left + 2, box.top + 2) && inside(box.right - 2, box.bottom - 2);
+        if (Math.abs(box.width - width) >= 1 || Math.abs(box.height - height) >= 1 ||
+            box.left < 0 || box.top < 0 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1) {
+          return false;
+        }
+        // Toolbar overlays and controls don't determine whether the frame fits.
+        // Check the window and actual clipping bounds here; the paced preflight
+        // separately verifies the reported viewport and real Wayland wheel input.
+        for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+          const style = getComputedStyle(parent);
+          const outer = parent.getBoundingClientRect();
+          if (style.overflowX !== 'visible' && (box.left < outer.left - 1 || box.right > outer.right + 1)) return false;
+          if (style.overflowY !== 'visible' && (box.top < outer.top - 1 || box.bottom > outer.bottom + 1)) return false;
+        }
+        return true;
       }, [w, h], {timeout: 10000});
     } catch (error) {
-      const bounds = await surface.evaluate(element => ({
-        window: [innerWidth, innerHeight], surface: element.getBoundingClientRect().toJSON(),
-      }), undefined, {timeout: 1000});
+      const bounds = await surface.evaluate(element => {
+        const parents = [];
+        for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+          const style = getComputedStyle(parent);
+          if (style.overflowX !== 'visible' || style.overflowY !== 'visible') {
+            parents.push([parent.className, parent.getBoundingClientRect().toJSON()]);
+          }
+        }
+        return {window: [innerWidth, innerHeight], surface: element.getBoundingClientRect().toJSON(), parents};
+      }, undefined, {timeout: 1000});
       throw new Error(`the requested benchmark viewport did not fit: ${JSON.stringify(bounds)}`, {cause: error});
     }
   }
