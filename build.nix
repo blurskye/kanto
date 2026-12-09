@@ -161,7 +161,7 @@ rec {
   };
   # The linux shell plus the glibc 2.31 compat toolchain for both release
   # targets (agentfox/compat/shell.nix): what the Linux packages build in.
-  linux-compat = linux.overrideAttrs (_: import ./agentfox/compat/shell.nix { inherit pkgs compat; });
+  linux-compat = linux.overrideAttrs (_: import ./agentfox/compat/shell.nix { inherit pkgs compat rust; });
   web = pkgs.mkShell {
     packages = [
       rust

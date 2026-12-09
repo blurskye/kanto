@@ -20,15 +20,16 @@ defaults:
     shell: bash
 
 jobs:
-  package-x86_64:
+  drivers:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
     env:
-      ARCH: x86_64
-      WRITER: ""
-      ENGINE_RUN: "48246015427"
-      REPORT: package-x86_64
-    steps: &package-steps
+      ARCH: ${{ matrix.arch }}
+    steps:
       - &room
         name: Room on the runner
         run: |
@@ -59,7 +60,8 @@ jobs:
             max-jobs = auto
             cores = 0
             download-buffer-size = 268435456
-      - name: The saved Nix store export
+      - &nix-export
+        name: The saved Nix store export
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -67,8 +69,54 @@ jobs:
           path: /af/nix-ci
           run-id: "48227566257"
           github-token: ${{ github.token }}
-      - name: Use it
+      - &nix-use
+        name: Use it
         run: bash scripts/linux-ci/nix-store.sh use "$NIX_EXPORT"
+      - name: The settled Cargo.lock
+        uses: actions/download-artifact@v4
+        with:
+          name: cargo-lock
+          path: /af/lock
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: Build the portable AgentFox driver
+        run: |
+          cp /af/lock/Cargo.lock Cargo.lock
+          mkdir -p "$OUT"
+          nix develop .#linux-compat -c bash -euo pipefail -s <<'BASH'
+          triple=$ARCH-unknown-linux-gnu
+          cargo build --locked --release --target "$triple" -p agentfox
+          install -m755 "target/$triple/release/agentfox" "$OUT/agentfox"
+          "$KANTO_LLVM_STRIP" -- "$OUT/agentfox"
+          if LC_ALL=C grep -aqF /nix/store/ "$OUT/agentfox"; then
+            echo "::error::AgentFox still contains a Nix store path"
+            exit 1
+          fi
+          tar -C "$OUT" -cf "$OUT/driver.tar" agentfox
+          BASH
+      - name: Upload the driver
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentfox-driver-${{ env.ARCH }}
+          path: /af/out/driver.tar
+          if-no-files-found: error
+
+  package-x86_64:
+    needs: drivers
+    if: ${{ !cancelled() && needs.drivers.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ARCH: x86_64
+      WRITER: ""
+      ENGINE_RUN: "48246015427"
+      REPORT: package-x86_64
+    steps: &package-steps
+      - *room
+      - *checkout
+      - *install-nix
+      - *nix-export
+      - *nix-use
       - name: The engine
         uses: actions/download-artifact@v4
         with:
@@ -90,6 +138,11 @@ jobs:
           path: /af/in
           run-id: "48227566257"
           github-token: ${{ github.token }}
+      - name: The rebuilt AgentFox driver
+        uses: actions/download-artifact@v4
+        with:
+          name: agentfox-driver-${{ env.ARCH }}
+          path: /af/driver
       - name: The x86_64 package, whose daemon writes this one's bundle.json
         if: env.WRITER != ''
         uses: actions/download-artifact@v4
@@ -101,6 +154,7 @@ jobs:
         run: for tar in /af/in/*.tar; do tar -C /af/in -xf "$tar"; done
       - name: The daemon package
         run: |
+          tar -xf /af/driver/driver.tar -C "/af/in/bins-$ARCH" agentfox
           bash scripts/linux-ci/round.sh package "$ARCH" "$OUT" "/af/in/engine/agentfox-engine-linux-$ARCH.tar.zst" \
             "/af/in/bins-$ARCH" /af/in/web ${WRITER:+"$WRITER"}
       - name: Upload it
