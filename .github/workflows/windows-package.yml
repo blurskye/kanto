@@ -41,6 +41,13 @@ jobs:
             --target x86_64-pc-windows-msvc -p kanto-browser-latency
           mkdir -p "$RUNNER_TEMP/kanto/bins"
           cp target/x86_64-pc-windows-msvc/daemon/kanto-browser-latency.exe "$RUNNER_TEMP/kanto/bins/"
+      - name: Save the repaired launch tool for further package checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: latency-tool-${{ matrix.target }}
+          path: ${{ runner.temp }}/kanto/bins/kanto-browser-latency.exe
+          if-no-files-found: error
+          retention-days: 7
       - name: The previously uploaded package
         uses: actions/download-artifact@v4
         with:
