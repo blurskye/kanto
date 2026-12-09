@@ -6,51 +6,59 @@ on:
 permissions:
   actions: read
 jobs:
-  capture-cadence:
+  ui:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Locate cadence gaps in the saved macOS picture traces
+      - name: Read both Linux GPUI and Chromium benchmark artifacts
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          for target in macos-x86_64 macos-arm64; do
-            gh run download 48310182929 -n "browser-benchmark-$target" -D "$reports/$target"
+          for arch in x86_64 aarch64; do
+            gh run download 48310654141 -n "browser-ui-benchmark-$arch" -D "$reports/$arch"
           done
           python3 - "$reports" <<'PY'
           import json
-          from math import ceil
           from pathlib import Path
+          import re
           import sys
 
-          def gaps(timestamps):
-              timestamps = sorted(timestamps)
-              gaps_ms = sorted((b - a) / 1000 for a, b in zip(timestamps, timestamps[1:]))
-              if not gaps_ms:
-                  return "no data"
-              return f"{gaps_ms[ceil(len(gaps_ms) * .95) - 1]:.1f}/{gaps_ms[-1]:.1f}"
-
           root = Path(sys.argv[1])
-          stamps = ("captured", "encoded", "received", "decoded")
-          for target in ("macos-x86_64", "macos-arm64"):
-              for mode in ("auto", "software"):
-                  folder = root / target / mode
-                  report = json.loads((folder / "report.json").read_text())
-                  pictures = [json.loads(line) for line in (folder / "pictures.jsonl").read_text().splitlines()]
-                  details = [line for line in report["notes"] if "animation callbacks" in line]
-                  for load in report["loads"]:
-                      if "60 Hz input" not in load["name"]:
-                          continue
-                      start, stop = load["input_window_us"]
-                      window = [p for p in pictures if start <= p["decoded"] < stop]
-                      gaps_by_stage = ", ".join(
-                          f"{stage} {gaps(p[stage] for p in window if p.get(stage))}" for stage in stamps
-                      )
-                      details.append(f"{load['name']}: {len(window)} frames; gaps p95/max ms: {gaps_by_stage}")
+          redacted = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
+          known = re.compile(r"failed|error|could not|timeout|apparmor|undefined symbol|not found|no such|thread [^ ]+ panicked|panic", re.I)
 
-                  body = "\n".join(details).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                  print(f"::notice title={target} {mode} capture cadence::{body}")
+          def note(title, lines):
+              body = "\n".join(redacted.sub("[redacted]", str(line))[:460] for line in lines)[:3500]
+              print(f"::notice title={title}::" + body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+
+          for arch in ("x86_64", "aarch64"):
+              folder = root / arch
+              codes = folder / "exit-codes.tsv"
+              for mode in ("1-gpui", "1-web", "2-web", "2-gpui"):
+                  path = folder / mode
+                  report = path / "report.json"
+                  if report.is_file():
+                      data = json.loads(report.read_text())
+                      rows = [f"Draw path: {data.get('copies', {}).get('viewer')}"]
+                      for load in data["loads"]:
+                          if "60 Hz input" not in load["name"]:
+                              continue
+                          rows.append({key: load.get(key) for key in (
+                              "name", "shown", "pictures_per_second", "p50_ms", "p95_ms",
+                              "frame_interval_ms", "skipped", "fixture_viewport",
+                          )})
+                      note(f"{arch} {mode}", rows + data["failures"][:4])
+                  else:
+                      lines = [f"No report; exit codes: {codes.read_text().strip() if codes.is_file() else 'missing'}"]
+                      for name in ("app.log", "chromium.log", "web-driver.log", "daemon.log"):
+                          log = path / name
+                          if log.is_file():
+                              last = log.read_text(errors="replace").splitlines()
+                              interesting = [line for line in last if known.search(line)
+                                             and "pkarr" not in line and "VideoToolbox" not in line]
+                              lines += [f"{name}: {line}" for line in (interesting or last)[-3:]]
+                      note(f"{arch} {mode}", lines)
           PY
