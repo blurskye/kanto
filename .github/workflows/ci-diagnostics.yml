@@ -18,7 +18,7 @@ jobs:
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
           for arch in x86_64 aarch64; do
-            gh run download 48310654141 -n "browser-ui-benchmark-$arch" -D "$reports/$arch"
+            gh run download 48320489473 -n "browser-ui-retry-$arch" -D "$reports/$arch"
           done
           python3 - "$reports" <<'PY'
           import json
@@ -42,7 +42,7 @@ jobs:
                   report = path / "report.json"
                   if report.is_file():
                       data = json.loads(report.read_text())
-                      rows = [f"Draw path: {data.get('copies', {}).get('viewer')}"]
+                      rows = [f"Draw path: {data.get('copies', {}).get('viewer')}; client={data['client']}"]
                       if mode.endswith("-web"):
                           note(f"{arch} {mode} setup", data["failures"][:12] + data["notes"][:8])
                       else:
@@ -60,7 +60,7 @@ jobs:
                               continue
                           rows.append({key: load.get(key) for key in (
                               "name", "shown", "pictures_per_second", "p50_ms", "p95_ms",
-                              "frame_interval_ms", "skipped", "fixture_viewport",
+                              "frame_interval_ms", "skipped", "fixture_viewport", "input_hz", "stream_frame_sizes",
                           )})
                       note(f"{arch} {mode}", rows + data["failures"][:4])
                   else:
@@ -73,4 +73,52 @@ jobs:
                                              and "pkarr" not in line and "VideoToolbox" not in line]
                               lines += [f"{name}: {line}" for line in (last[:8] if name == "web-driver.log" else (interesting or last)[-2:])]
                       note(f"{arch} {mode}", lines)
+          PY
+  intel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Read Intel launch timings, failures, and host load for each trial
+        run: |
+          set -euo pipefail
+          reports="$RUNNER_TEMP/kanto-intel"
+          gh run download 48313455222 -n intel-launch-width-benchmark -D "$reports/width"
+          gh run download 48310853492 -n intel-launch-benchmark -D "$reports/previous"
+          python3 - "$reports" <<'PY'
+          from collections import Counter
+          import json
+          from pathlib import Path
+          import re
+          from statistics import median
+          import sys
+
+          root = Path(sys.argv[1])
+          trials = [root / "width" / trial for trial in ("1-two", "2-four", "3-four", "4-two")]
+          codes = (root / "width" / "exit-codes.tsv").read_text().strip()
+          print("::notice title=Intel trial exit codes::" + codes.replace("\n", "%0A"))
+          for trial in [*trials, root / "previous"]:
+              report = json.loads((trial / "report.json").read_text())
+              summary = report["summary"]
+              rows = [
+                  f"width {report.get('parallel_width', 4)}; passed={report['passed']}; {summary}",
+                  f"launch stages: {report['launch_steps']}",
+                  f"failures: {report['failures']}",
+              ]
+              for case in report["scenarios"]:
+                  if case.get("na"):
+                      continue
+                  failures = Counter((item["step"], item["cause"]) for item in case["failures"])
+                  rows.append(f"{case['name']} {case['succeeded']}/{case['attempted']}; open {case['open_ms']}; "
+                              f"first picture {case['first_picture_ms']}; errors {dict(failures)}")
+              load = trial / "runner-load.log"
+              if load.is_file():
+                  samples = [float(one) for one in re.findall(r"\{\s*([\d.]+)", load.read_text())]
+                  if samples:
+                      rows.append(f"1-minute load ({len(samples)} samples): "
+                                  f"min {min(samples)}, median {median(samples)}, peak {max(samples)}")
+              detail = "\n".join(rows).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::notice title=Intel {trial.name}::{detail}")
           PY
