@@ -40,6 +40,12 @@ mkdir -p "$stage/engine"
 tar --zstd -xf "$archive" -C "$stage/engine"
 mv -- "$stage/engine/agentfox" "$browser/engine"
 test -x "$browser/engine/agentfox"
+# ClearKey lives under engine/gmp-clearkey/<version>; its NSS and SQLite
+# libraries are in engine/, two levels above the module.
+for module in "$browser/engine/gmp-clearkey/"*/libclearkey.so; do
+  [[ -f $module ]] || continue
+  "${PATCHELF:-patchelf}" --add-rpath '$ORIGIN/../..' "$module"
+done
 # The engine's licences join the others; its desktop entry, icon and installer
 # are for the standalone engine, not Kanto's.
 mkdir -p "$browser/share/licenses/agentfox-engine"
