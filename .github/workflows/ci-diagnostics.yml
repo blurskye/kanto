@@ -13,53 +13,23 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read the rebuilt Windows and Linux package reports
+      - name: Read the Apple Silicon engine smokes
         run: |
           set -euo pipefail
-          reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48269060400 -n launch-windows-2025 -D "$reports/windows"
-          gh run download 48268650624 -p 'report-host-*' -p 'report-proof-*' -D "$reports/linux"
-          python3 - "$reports" <<'PY'
-          from collections import Counter
-          import json
+          gh run view --job 148230998537 --log-failed > "$RUNNER_TEMP/macos-smokes.log"
+          python3 - "$RUNNER_TEMP/macos-smokes.log" <<'PY'
           from pathlib import Path
           import re
           import sys
 
-          root = Path(sys.argv[1])
+          lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
           secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
-
-          def load(path):
-              return json.loads(path.read_text()) if path.is_file() else {}
-
-          def note(title, items):
-              text = "\n".join(secret.sub("[redacted]", str(item))[:900] for item in items)[:3700]
-              print(f"::notice title={title}::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
-
-          def launch(data):
-              cases = []
-              for case in data.get("scenarios", []):
-                  failures = Counter((f["step"], f["cause"], f["detail"]) for f in case.get("failures", []))
-                  cases.append(f"{case['name']}: {case['succeeded']}/{case['attempted']} {failures.most_common(1)}")
-              return [data.get("summary"), data.get("failures"), "; ".join(cases), data.get("leaks")]
-
-          windows = load(root / "windows/report.json")
-          note("Windows rebuilt package", [*launch(windows), windows.get("encoder")])
-
-          for folder in sorted((root / "linux").iterdir()):
-              if folder.name.startswith("report-host-"):
-                  launch_dir = folder / "launch"
-                  data = load(launch_dir / "report.json")
-                  daemon = launch_dir / "daemon.log"
-                  selected = []
-                  if daemon.is_file():
-                      lines = daemon.read_text(errors="replace").splitlines()
-                      for line in lines:
-                          if re.search(r"browser (closed|stopped)|close_killed|signal: 9|unexpected end", line, re.I):
-                              selected.append(line)
-                  note(folder.name, [*launch(data), *selected[-4:]])
-              else:
-                  for proof in load(folder / "proof/report.json").get("runs", []):
-                      path = folder / "proof" / proof["label"] / "browser_launch_check/report.json"
-                      note(folder.name, [proof.get("failures"), proof.get("unexpected"), *launch(load(path))])
+          for name in ("bidi-pipe", "adblock", "ml-off"):
+              start = next((i for i, line in enumerate(lines) if f"=== smoke: {name} ===" in line), None)
+              if start is None:
+                  continue
+              end = next((i for i in range(start + 1, len(lines)) if f"SMOKE {name} EXIT=" in lines[i]), len(lines) - 1)
+              excerpt = [line.split("\t")[-1] for line in lines[max(start, end - 12):end + 1]]
+              message = "\n".join(secret.sub("[redacted]", line)[:340] for line in excerpt)[:3500]
+              print(f"::notice title=Apple Silicon {name} smoke::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
           PY
