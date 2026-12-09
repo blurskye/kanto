@@ -208,3 +208,27 @@ jobs:
       PREVIOUS: "2"
       REPORT: engine-x86_64-p3
     steps: *engine-steps
+
+  flutter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: frb
+          path: ${{ runner.temp }}/frb
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: Use the regenerated Flutter bridge
+        run: cp -R "$RUNNER_TEMP/frb/." .
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.41.9
+          channel: stable
+          cache: true
+      - name: Flutter tests
+        working-directory: frontends/native/mobile
+        run: |
+          flutter pub get
+          flutter test --reporter expanded

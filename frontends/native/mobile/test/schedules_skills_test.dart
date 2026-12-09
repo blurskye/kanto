@@ -994,20 +994,21 @@ void main() {
     await tester.pump();
     await tester.tap(find.text('Some days'));
     await tester.pumpAndSettle();
-    const names = [
-      'sunday',
-      'monday',
-      'tuesday',
-      'wednesday',
-      'thursday',
-      'friday',
-      'saturday',
-    ];
-    final expected = {DateTime.now().weekday % 7};
-    for (final (letter, day) in const [('W', 3), ('F', 5)]) {
-      await tester.tap(find.text(letter));
+    final days = find.byType(ScheduleSegment<int>);
+    final defaultDay = tester.widget<ScheduleSegment<int>>(days).chosen.single;
+    final buttons = find.descendant(of: days, matching: find.byType(TextButton));
+    await tester.ensureVisible(buttons.first);
+    await tester.pump();
+    const selectedDays = [3, 5];
+    for (final day in selectedDays) {
+      if (day == defaultDay) continue;
+      await tester.tap(buttons.at(day));
       await tester.pump();
-      if (!expected.remove(day)) expected.add(day);
+    }
+    // Some days keeps its last selection, so add the wanted days first.
+    if (!selectedDays.contains(defaultDay)) {
+      await tester.tap(buttons.at(defaultDay));
+      await tester.pump();
     }
 
     final alone = find.text('Run by itself');
@@ -1025,10 +1026,7 @@ void main() {
     final definition = jsonDecode(bridge.savedSchedules.single)['definition'];
     final timing = definition['timing'];
     expect(timing['kind'], 'weekly');
-    expect(timing['days'], [
-      for (var day = 0; day < 7; day++)
-        if (expected.contains(day)) names[day],
-    ]);
+    expect(timing['days'], ['wednesday', 'friday']);
     expect(timing['hour'], 9);
     expect(definition['approval'], 'run_by_itself');
     expect(
