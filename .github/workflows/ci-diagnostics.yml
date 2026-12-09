@@ -6,35 +6,38 @@ on:
 permissions:
   actions: read
 jobs:
-  chromium-exit:
+  chromium:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read the Chromium startup crash stack
+      - name: Verify canvas artifacts and read each Chromium smoke exit
         run: |
           set -euo pipefail
-          root="$RUNNER_TEMP/kanto-web"
+          root="$RUNNER_TEMP/kanto-chromium-smoke"
           for arch in x86_64 aarch64; do
-            gh run download 48324188998 -n "browser-ui-retry-$arch" -D "$root/$arch"
+            gh run download 48328175609 -n "chromium-startup-$arch" -D "$root/$arch"
           done
           python3 - "$root" <<'PY'
-          from pathlib import Path
+          import json
           import re
           import sys
+          from pathlib import Path
 
           root = Path(sys.argv[1])
-          fatal = re.compile(r"FATAL|Check failed|process did exit|exitCode=|signal=|[Ss]egmentation|SIG[A-Z]+|Received signal|[Pp]rotocol error|[Ll]ost (the )?connection|Wayland.*(failed|error)|[Ii]nvalid (argument|object)|XDG_RUNTIME_DIR|not found|has been closed|lib.*symbol", re.I)
-          for path in sorted(root.glob("*/*-web/web-driver.log")):
-              lines = path.read_text(errors="replace").splitlines()
-              relevant = []
-              for index, line in enumerate(lines):
-                  if "Received signal" in line:
-                      relevant.extend(lines[index:index + 15])
-              relevant += [line for line in lines if fatal.search(line)]
-              safe = [line[:460] for line in relevant if "<launching>" not in line and "/home/runner/work" not in line]
-              detail = "\n".join(safe)[:3600].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::notice title={path.parent.parent.name} {path.parent.name} Chromium exit::{detail}")
+          markers = re.compile(r'Received signal|exitCode=|did exit|Error:|FATAL|Check failed|did not start|could not set|timed out|TimeoutError|No such|not found', re.I)
+          for folder in sorted(root.glob("*/*")):
+              if not folder.is_dir():
+                  continue
+              log = (folder / "startup.log").read_text(errors="replace").splitlines()
+              result = next((json.loads(line) for line in log if line.startswith('{"painted":true,')), None)
+              lines = [f"canvas.png: {(folder / 'canvas.png').is_file()}; paint result: {result}"]
+              lines.extend(line[:400] for line in log
+                           if markers.search(line) and "<launching>" not in line
+                           and "ERROR:dbus/bus.cc" not in line)
+              lines += log[-7:]
+              detail = "\n".join(lines)[:3550].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::notice title={folder.parent.name} {folder.name} startup::{detail}")
           PY
