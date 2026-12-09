@@ -323,11 +323,13 @@ struct Watch {
     pipeline: Arc<Pipeline>,
     seen: Arc<Mutex<Seen>>,
     reader: tokio::task::JoinHandle<()>,
+    peer: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
         self.reader.abort();
+        self.peer.abort();
     }
 }
 
@@ -351,6 +353,21 @@ impl Watch {
             .browser_session_stream(profile.to_owned())
             .await
             .map_err(|error| Missed::new("stream", "request_failed", format!("{error:?}")))?;
+        // The event stream alone only receives stills. Use the viewer ID from
+        // its first status to open the same live peer as the browser panel.
+        let (session, viewer) = match tokio::time::timeout(COMMAND_LIMIT, events.next()).await {
+            Ok(Ok(Some(BrowserStreamEvent::Status {
+                view,
+                viewer: Some(viewer),
+            }))) if view.phase == BrowserPhase::Running => (view.session, viewer),
+            _ => {
+                return Err(Missed::new(
+                    "stream",
+                    "no_viewer",
+                    "no running viewer on the stream",
+                ))
+            }
+        };
         let runtime = tokio::runtime::Handle::current();
         let (key_connection, key_profile) = (connection.clone(), profile.to_owned());
         let want_key = move || {
@@ -396,6 +413,19 @@ impl Watch {
             }
             noted.lock().expect("watch").ended = true;
         });
+        let (channel, work) =
+            browser_live::open(connection.clone(), profile.to_owned(), session, viewer);
+        let watch = Self {
+            pipeline,
+            seen,
+            reader,
+            peer: tokio::spawn(work),
+        };
+        wait(COMMAND_LIMIT, || channel.is_open().then_some(()))
+            .await
+            .ok_or_else(|| {
+                Missed::new("stream", "no_input_channel", "the live peer did not open")
+            })?;
         let resize = BrowserSessionAction::Resize {
             width: WIDTH,
             height: HEIGHT,
@@ -403,11 +433,7 @@ impl Watch {
         };
         // A panel that cannot fit the page still shows it; the pictures decide.
         let _ = call(connection, profile, resize, COMMAND_LIMIT).await;
-        Ok(Self {
-            pipeline,
-            seen,
-            reader,
-        })
+        Ok(watch)
     }
 
     /// A picture decoded at or after `after`, waiting at most `limit`.

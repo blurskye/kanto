@@ -1,6 +1,6 @@
 name: windows-package
 
-# The original build's Windows artifacts are ready; package and check them independently.
+# Run the corrected browser check against the previously uploaded Windows package.
 on:
   push:
     branches: [windows-package-ci]
@@ -32,54 +32,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - uses: actions/download-artifact@v4
-        with:
-          name: kanto-${{ matrix.os }}
-          path: ${{ runner.temp }}/download/kanto
-          run-id: "48227810178"
-          github-token: ${{ github.token }}
-      - name: The engine
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the repaired launch test
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          RUSTFLAGS='-C target-feature=+crt-static' cargo build --locked --profile daemon \
+            --target x86_64-pc-windows-msvc -p kanto-browser-latency
+          mkdir -p "$RUNNER_TEMP/kanto/bins"
+          cp target/x86_64-pc-windows-msvc/daemon/kanto-browser-latency.exe "$RUNNER_TEMP/kanto/bins/"
+      - name: The previously uploaded package
         uses: actions/download-artifact@v4
         with:
-          name: engine-${{ matrix.os }}
-          path: ${{ runner.temp }}/download/engine
-          run-id: "48227810178"
+          name: package-${{ matrix.target }}
+          path: ${{ runner.temp }}/download/package
+          run-id: "48262043796"
           github-token: ${{ github.token }}
-      # The package as it ships (ZC7): the daemon's folder with browser/ next to the daemon,
-      # on Windows browser\agentfox.exe and browser\engine\ (the engine's own folder), on
-      # macOS browser/agentfox and browser/AgentFox.app. The daemon finds it from its own
-      # path. The latency tool is the check's, not the package's.
-      - name: The package
+      - name: Unpack the release archive
         run: |
           cd "$RUNNER_TEMP"
-          tar -xf download/kanto/kanto.tar
-          mkdir -p engine
-          tar -xzf download/engine/engine.tar.gz -C engine
-          exe=
-          if [[ $RUNNER_OS == Windows ]]; then exe=.exe; fi
+          mkdir -p package
+          tar -xzf "download/package/kanto-$TARGET.tar.gz" -C package
           pkg=$RUNNER_TEMP/package/kanto-$TARGET
-          mkdir -p "$RUNNER_TEMP/package"
-          if [[ $RUNNER_OS == Windows ]]; then engine_in=engine/agentfox; else engine_in=engine/AgentFox.app; fi
-          # The same layout as Linux's package-daemon.sh: share/licenses/,
-          # runtime-dependencies.txt and bundle.json (written last, listing browser/ too).
-          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle "$pkg" \
-            --agentfox "kanto/bins/agentfox$exe" --engine "$engine_in"
-          count() { find "$1" -type f | wc -l | tr -d ' '; }
-          daemon=$(count kanto/pkg) engine=$(count engine) total=$(count "$pkg")
-          echo "- $TARGET files: daemon package $daemon, agentfox 1, engine $engine; the package $total" |
-            tee -a "$GITHUB_STEP_SUMMARY"
-          ls -la "$pkg" "$pkg/browser"
-          # GNU tar treats a Windows drive letter in the archive name as a remote host.
-          tar -C package -czf "kanto-$TARGET.tar.gz" "kanto-$TARGET"
-          echo "- $TARGET archive (side note): $(( $(wc -c < "kanto-$TARGET.tar.gz") / 1048576 )) MiB" >> "$GITHUB_STEP_SUMMARY"
-          { echo "PACKAGE=$pkg"; echo "EXE=$exe"; echo "DRIVER=$pkg/browser/agentfox$exe"; } >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: package-${{ matrix.target }}
-          path: ${{ runner.temp }}/kanto-${{ matrix.target }}.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 7
+          { echo "PACKAGE=$pkg"; echo "EXE=.exe"; echo "DRIVER=$pkg/browser/agentfox.exe"; } >> "$GITHUB_ENV"
       - name: Machine
         run: |
           uname -a
