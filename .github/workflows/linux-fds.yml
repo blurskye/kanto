@@ -1,0 +1,39 @@
+name: linux-fds
+on:
+  push:
+    branches: [linux-fds-ci]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  descriptor-trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+      - name: The rebuilt Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-x86_64
+          path: artifacts
+          run-id: "48268650624"
+          github-token: ${{ github.token }}
+      - name: The existing launch tool
+        uses: actions/download-artifact@v4
+        with:
+          name: repaired-latency-tool-x86_64
+          path: artifacts
+          run-id: "48263067121"
+          github-token: ${{ github.token }}
+      - name: Trace open files through the browser launch scenarios
+        run: |
+          for archive in artifacts/*.tar; do tar -xf "$archive" -C artifacts; done
+          python3 -I scripts/tests/browser_launch_check.py artifacts/pkg-x86_64 \
+            artifacts/kanto-browser-latency "$RUNNER_TEMP/linux-fds" \
+            --label linux-fds --cycles 1 --rounds 2 --public-url none --time-limit 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-fds
+          path: ${{ runner.temp }}/linux-fds
+          if-no-files-found: warn

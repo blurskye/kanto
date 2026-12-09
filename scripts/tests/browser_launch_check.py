@@ -246,6 +246,47 @@ def main():
     return code
 
 
+def linux_descriptors(daemon_pid):
+    proc = Path("/proc") / str(daemon_pid)
+    descriptors = {}
+    try:
+        for fd in (proc / "fd").iterdir():
+            try:
+                descriptors[int(fd.name)] = os.readlink(fd)
+            except FileNotFoundError:
+                continue
+    except FileNotFoundError:
+        return {}
+
+    sockets = {}
+    for protocol in ("unix", "tcp", "tcp6", "udp", "udp6"):
+        inode_index = 6 if protocol == "unix" else 9
+        path = proc / "net" / protocol
+        for line in path.read_text().splitlines()[1:]:
+            fields = line.split(maxsplit=inode_index + 1)
+            if len(fields) <= inode_index:
+                continue
+            name = protocol
+            if protocol == "unix" and len(fields) > inode_index + 1:
+                name += " " + fields[inode_index + 1]
+            sockets[fields[inode_index]] = name
+
+    annotated = {}
+    for fd, target in sorted(descriptors.items()):
+        detail = ""
+        if target.startswith("socket:["):
+            detail = sockets.get(target[8:-1], "unnamed socket")
+        elif target == "anon_inode:[eventpoll]":
+            try:
+                info = (proc / "fdinfo" / str(fd)).read_text().splitlines()
+                detail = "polled fds: " + " ".join(
+                    line.split()[1] for line in info if line.startswith("tfd:"))
+            except FileNotFoundError:
+                pass
+        annotated[fd] = (target, detail)
+    return annotated
+
+
 def run(args, package, tool, output):
     # Short on Linux and macOS: the daemon's sockets live under it.
     state = Path(tempfile.mkdtemp(prefix="kl-", dir=None if WINDOWS else "/tmp"))
@@ -287,12 +328,31 @@ def run(args, package, tool, output):
 
         watchdog = threading.Timer(args.time_limit * 60, out_of_time)
         watchdog.start()
+        previous = {}
+        phases = ("sequential ", "parallel:", "same_profile:", "kill_engine:", "kill_cage:",
+                  "while_streaming:")
         try:
-            with (output / "tool.log").open("w", encoding="utf-8") as tool_log:
+            with (output / "tool.log").open("w", encoding="utf-8") as tool_log, \\
+                 (output / "descriptors.jsonl").open("w", encoding="utf-8") as fd_log:
                 for line in process.stdout:
                     print(line, end="", flush=True)
                     tool_log.write(line)
                     tool_log.flush()
+                    if line.startswith(phases) and "worked" in line:
+                        descriptors = linux_descriptors(daemons[0].pid)
+                        added = {fd: target for fd, target in descriptors.items()
+                                 if previous.get(fd) != target}
+                        removed = {fd: target for fd, target in previous.items()
+                                   if descriptors.get(fd) != target}
+                        phase = line.strip()
+                        fd_log.write(json.dumps({"phase": phase, "descriptors": descriptors}) + "\\n")
+                        fd_log.flush()
+                        data = {"phase": phase, "total": len(descriptors)}
+                        if previous:
+                            data.update(added=added, removed=removed)
+                        print("::notice title=Linux descriptor summary::" + json.dumps(data)[:3100],
+                              flush=True)
+                        previous = descriptors
                     if not line.startswith(RESTART):
                         continue
                     daemon = restart_daemon(daemons[-1], package, state, env, log)
