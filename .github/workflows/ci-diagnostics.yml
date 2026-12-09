@@ -13,44 +13,53 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read the two GPUI reports and the Apple Silicon engine checkpoint
+      - name: Read the rebuilt Windows and Linux package reports
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48272083548 -p 'report-desktop-*' -D "$reports/desktop"
-          gh run download 48227810178 -n engine-state-macos-26-p2 -D "$reports/mac"
-          gh run view 48227810178 --json jobs \
-            --jq '.jobs[] | select(.name | contains("macos-26, macos-arm64")) |
-                  [.databaseId, .name, .status, .conclusion] | @tsv' > "$reports/mac-jobs.tsv"
-          while IFS=$'\t' read -r id name status conclusion; do
-            if [[ $status == completed && $conclusion == failure && $name == engine-p2* ]]; then
-              gh run view --job "$id" --log-failed > "$reports/mac-build.log" || true
-            fi
-          done < "$reports/mac-jobs.tsv"
+          gh run download 48269060400 -n launch-windows-2025 -D "$reports/windows"
+          gh run download 48268650624 -p 'report-host-*' -p 'report-proof-*' -D "$reports/linux"
           python3 - "$reports" <<'PY'
+          from collections import Counter
           import json
           from pathlib import Path
           import re
           import sys
 
           root = Path(sys.argv[1])
-          ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
           secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
 
+          def load(path):
+              return json.loads(path.read_text()) if path.is_file() else {}
+
           def note(title, items):
-              text = ansi.sub("", "\n".join(secret.sub("[redacted]", str(item))[:440] for item in items)[:3100])
+              text = "\n".join(secret.sub("[redacted]", str(item))[:900] for item in items)[:3700]
               print(f"::notice title={title}::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
-          for path in sorted((root / "desktop").glob("*/report.json")):
-              data = json.loads(path.read_text())
-              note(path.parent.name, [data.get("checks"), data.get("decoder"), data.get("encoder"),
-                                      data.get("failures")])
-          state = (root / "mac/state").read_text().strip()
-          jobs = (root / "mac-jobs.tsv").read_text().splitlines()
-          log = root / "mac-build.log"
-          errors = []
-          if log.is_file():
-              errors = [line for line in log.read_text(errors="replace").splitlines()
-                        if re.search(r"fatal error:|error:|exception|traceback|failed to|step returned", line, re.I)]
-          note("Apple Silicon engine phase 2", [f"Checkpoint state: {state}", *jobs, *errors[-7:]])
+          def launch(data):
+              cases = []
+              for case in data.get("scenarios", []):
+                  failures = Counter((f["step"], f["cause"], f["detail"]) for f in case.get("failures", []))
+                  cases.append(f"{case['name']}: {case['succeeded']}/{case['attempted']} {failures.most_common(1)}")
+              return [data.get("summary"), data.get("failures"), "; ".join(cases), data.get("leaks")]
+
+          windows = load(root / "windows/report.json")
+          note("Windows rebuilt package", [*launch(windows), windows.get("encoder")])
+
+          for folder in sorted((root / "linux").iterdir()):
+              if folder.name.startswith("report-host-"):
+                  launch_dir = folder / "launch"
+                  data = load(launch_dir / "report.json")
+                  daemon = launch_dir / "daemon.log"
+                  selected = []
+                  if daemon.is_file():
+                      lines = daemon.read_text(errors="replace").splitlines()
+                      for line in lines:
+                          if re.search(r"browser (closed|stopped)|close_killed|signal: 9|unexpected end", line, re.I):
+                              selected.append(line)
+                  note(folder.name, [*launch(data), *selected[-4:]])
+              else:
+                  for proof in load(folder / "proof/report.json").get("runs", []):
+                      path = folder / "proof" / proof["label"] / "browser_launch_check/report.json"
+                      note(folder.name, [proof.get("failures"), proof.get("unexpected"), *launch(load(path))])
           PY
