@@ -311,20 +311,8 @@ jobs:
         with:
           path: ${{ env.WORK }}/sccache
           key: sccache-${{ matrix.os }}-${{ github.run_id }}-p${{ env.PHASE }}
-      - name: Package the engine
-        if: steps.build.outputs.state == 'done'
-        run: |
-          bash scripts/winmac/engine.sh "$WORK" package
-          bash scripts/winmac/engine.sh "$WORK" archive "$GITHUB_WORKSPACE/engine-out"
-      - uses: actions/upload-artifact@v4
-        if: steps.build.outputs.state == 'done'
-        with:
-          name: engine-${{ matrix.os }}
-          path: engine-out
-          if-no-files-found: error
-          retention-days: 7
-      # A finished tree is kept too, so the next run's resume_run_id rebuilds only changes;
-      # also when packaging or the compile failed, so a fix does not rebuild the whole engine.
+      # Keep the tree before packaging, so a packaging failure or timeout cannot
+      # discard a completed build that the next run can reuse with resume_run_id.
       # Later phases of this run go on only from "resume".
       - name: Pack source and objdir
         if: ${{ !cancelled() && contains(fromJSON('["done","resume","failed"]'), steps.build.outputs.state) }}
@@ -348,9 +336,22 @@ jobs:
           path: ${{ runner.temp }}/state
           if-no-files-found: error
           retention-days: 3
+      - name: Package the engine
+        id: package
+        if: ${{ !cancelled() && steps.build.outputs.state == 'done' }}
+        run: |
+          bash scripts/winmac/engine.sh "$WORK" package
+          bash scripts/winmac/engine.sh "$WORK" archive "$GITHUB_WORKSPACE/engine-out"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        with:
+          name: engine-${{ matrix.os }}
+          path: engine-out
+          if-no-files-found: error
+          retention-days: 7
       # Last, so a failing smoke still leaves the engine and its tree uploaded.
       - name: Engine smokes (BiDi pipe, adblock, ML off)
-        if: steps.build.outputs.state == 'done'
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: bash scripts/winmac/engine.sh "$WORK" smoke
 
   engine-p2:
