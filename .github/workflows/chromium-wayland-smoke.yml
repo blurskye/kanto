@@ -1,0 +1,61 @@
+name: chromium-wayland-smoke
+on:
+  push:
+    branches: [chromium-wayland-smoke-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          name: traced-package-${{ env.ARCH }}
+          path: inputs
+          run-id: "48310654141"
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-${{ env.ARCH }}
+          path: inputs
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: Install the same Chromium and display dependencies
+        run: |
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends dbus-daemon libegl1 libgles2 libgbm1 \
+            libegl-mesa0 libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
+          npm install --prefix "$RUNNER_TEMP/playwright" --no-audit --no-fund playwright@1.58.2
+          "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Check canvas painting before starting another scroll benchmark
+        run: |
+          mkdir -p release smoke
+          for archive in inputs/*.tar; do tar -xf "$archive" -C release; done
+          module="$RUNNER_TEMP/playwright/node_modules/playwright"
+          chromium=$(node -e 'console.log(require(process.argv[1]).chromium.executablePath())' "$module")
+          python3 -B scripts/tests/chromium_wayland_smoke.py "release/pkg-$ARCH" \
+            "release/bins-$ARCH/kanto-browser-input" "$chromium" "$module" smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chromium-startup-${{ env.ARCH }}
+          path: smoke
+          if-no-files-found: warn
+          retention-days: 7
