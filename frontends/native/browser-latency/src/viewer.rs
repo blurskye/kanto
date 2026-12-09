@@ -138,7 +138,7 @@ pub struct Viewer {
     app: Option<Mutex<Injector>>,
     /// What kind each input sent into the app was, by its stamp.
     kinds: Mutex<HashMap<u64, &'static str>>,
-    /// The web viewer's trace, where its driver counts the keys the page got.
+    /// The web viewer's trace, beside the address-bar driver's fixture request.
     web_trace: Option<std::path::PathBuf>,
     last_stamp: AtomicU64,
     pub dropped: AtomicU64,
@@ -401,19 +401,15 @@ impl Viewer {
 
     /// Opens `url` and waits until the active tab has loaded it and a picture arrived.
     pub async fn navigate(&self, url: &str) -> Result<()> {
-        if self.app.is_some() {
+        if self.app.is_some() && self.web_trace.is_none() {
             // Typed keys can land before the app's panel is ready for them: type again.
             for _ in 0..2 {
-                let keys = self.web_keys();
-                match self.navigate_once(url, Duration::from_secs(20)).await {
-                    Ok(()) => return Ok(()),
-                    // Typing again would not help a page no key reaches.
-                    Err(error) if keys.is_some() && self.web_keys() == keys => {
-                        return Err(error.context(
-                            "the web viewer's page got none of the keys typed into its display",
-                        ));
-                    }
-                    Err(_) => {}
+                if self
+                    .navigate_once(url, Duration::from_secs(20))
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
                 }
             }
         }
@@ -422,7 +418,12 @@ impl Viewer {
 
     async fn navigate_once(&self, url: &str, limit: Duration) -> Result<()> {
         let started = now_us();
-        if self.app.is_some() {
+        if let Some(trace) = &self.web_trace {
+            let request = trace.with_extension("navigate");
+            let pending = trace.with_extension("pending");
+            std::fs::write(&pending, url)?;
+            std::fs::rename(pending, request)?;
+        } else if self.app.is_some() {
             self.type_address(url).await?;
         } else {
             self.command(BrowserCommand::Navigate {
@@ -443,17 +444,12 @@ impl Viewer {
                 .find(|tab| tab.active)?
                 .clone();
             let shown = shared.pictures.last().is_some_and(|p| p.received > started);
-            // The app opens what was typed; this viewer's own command needs no check.
+            // Check that the address bar opened the intended fixture.
             let opened = !app || tab.url == url;
             (!tab.loading && shown && opened).then_some(())
         })
         .await
         .with_context(|| format!("{url} did not finish loading."))
-    }
-
-    /// The keys the web viewer's page got so far, as its driver counts them.
-    fn web_keys(&self) -> Option<u64> {
-        AppTrace::read(self.web_trace.as_ref()?, 0).keys
     }
 
     pub fn active_url(&self) -> String {

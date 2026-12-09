@@ -56,7 +56,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from browser_launch_check import WINDOWS, free_port, private_env, spawn_daemon, stop, wait_ready
+from browser_launch_check import WINDOWS, private_env, spawn_daemon, stop, wait_ready
 
 
 def resize_display(injector, display_dir, width, height, log):
@@ -185,7 +185,7 @@ def start_app(args, package, state, env, output):
 WEB_DRIVER = r"""
 import {createRequire} from 'node:module';
 import {createInterface} from 'node:readline';
-import {appendFileSync, writeFileSync} from 'node:fs';
+import {appendFileSync, readFileSync, unlinkSync, writeFileSync} from 'node:fs';
 const [modulePath, endpoint, origin, user, password, tracePath, out] = process.argv.slice(2);
 const {chromium} = createRequire(import.meta.url)(modulePath);
 const log = (...a) => console.error(...a);
@@ -201,6 +201,7 @@ await context.addInitScript(() => {
   addEventListener('keydown', () => { globalThis.__kantoKeys += 1; }, true);
 });
 const page = context.pages()[0] ?? await context.newPage();
+await page.bringToFront();
 const shot = name => page.screenshot({path: out + '/web-' + name + '.png'}).catch(e => log('shot', e.message));
 // Configuration support is diagnostic, not evidence of the active decoder or canvas path.
 const webcodecs = () => page.evaluate(async () => {
@@ -229,6 +230,8 @@ const webcodecs = () => page.evaluate(async () => {
 // none). Signing in leaves the focus on the page's body, where no app shortcut listens, so
 // the focus goes into the app first.
 const surface = page.locator('[aria-label="Browser page"]').first();
+const address = page.locator('input.kanto-browser-url').first();
+const navigation = tracePath.replace(/\.jsonl$/, '.navigate');
 const openBrowser = async () => {
   for (let attempt = 0; attempt < 3; attempt++) {
     if (await surface.isVisible()) return true;
@@ -269,6 +272,19 @@ let placed = '';
 let keys = -1;
 while (!done) {
   try {
+    let url;
+    try {
+      url = readFileSync(navigation, 'utf8');
+      unlinkSync(navigation);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    if (url) {
+      // Open each fixture through the viewer's own address bar. Navigation is setup;
+      // the measured wheel, touchpad, pointer and key workloads still go via Wayland.
+      await address.fill(url, {timeout: 10000});
+      await address.press('Enter', {timeout: 10000});
+    }
     const got = await page.evaluate(() => {
       const trace = globalThis.__kantoLiveTrace;
       const entries = Array.isArray(trace) ? trace.splice(0) : [];
@@ -333,12 +349,11 @@ def start_web(args, state, env, output, origin, password):
         "WLR_LIBINPUT_NO_DEVICES": "1",
         "WLR_RENDERER": "pixman" if args.web_software else "gles2",
     })
-    cdp = free_port()
     flags = [
         "--ozone-platform=wayland", f"--user-data-dir={profile}", "--no-first-run",
         "--no-default-browser-check", "--disable-extensions", "--password-store=basic",
         "--disable-background-networking", "--disable-component-update",
-        "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={cdp}", "--kiosk",
+        "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "--kiosk",
     ]
     if args.web_software:
         flags.append("--disable-gpu")
@@ -366,23 +381,35 @@ def start_web(args, state, env, output, origin, password):
             stop(cage)
             raise RuntimeError("could not set the Chromium display size and refresh")
         print("Chromium's display kept its first size.", flush=True)
-    endpoint = f"http://127.0.0.1:{cdp}"
+    port_file = profile / "DevToolsActivePort"
+    endpoint = None
     deadline = time.monotonic() + 30
-    while True:
+    while time.monotonic() < deadline:
+        if cage.poll() is not None:
+            raise RuntimeError("Chromium exited before its debugging socket was ready")
         try:
-            urllib.request.urlopen(endpoint + "/json/version", timeout=2).read()
-            break
-        except (urllib.error.URLError, OSError):
-            if time.monotonic() > deadline:
-                stop(cage)
-                raise RuntimeError("Chromium's debugging port never answered")
-            time.sleep(0.1)
+            published = port_file.read_text().splitlines()
+        except FileNotFoundError:
+            published = []
+        if len(published) >= 2:
+            port, websocket = published[:2]
+            if port.isdecimal() and websocket.startswith("/devtools/browser/"):
+                endpoint = f"ws://127.0.0.1:{port}{websocket}"
+                break
+        time.sleep(0.1)
+    if not endpoint:
+        stop(cage)
+        raise RuntimeError("Chromium did not publish its debugging socket")
     script = state / "web-driver.mjs"
     script.write_text(WEB_DRIVER)
     trace = state / "web-trace.jsonl"
+    driver_env = dict(env)
+    for key in ("no_proxy", "NO_PROXY"):
+        driver_env[key] = ",".join(filter(None, (driver_env.get(key), "127.0.0.1", "localhost")))
     driver = subprocess.Popen(
         ["node", str(script), str(args.playwright), endpoint, origin, "latency", password,
          str(trace), str(output)],
+        env=driver_env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=(output / "web-driver.log").open("w"),
         text=True, start_new_session=True)
     answer = json.loads(driver.stdout.readline() or "{}")
