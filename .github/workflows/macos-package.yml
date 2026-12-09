@@ -19,10 +19,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-26
-            target: macos-arm64
-            daemon_run: "48227810178"
-            engine_run: "48283221830"
+          - os: macos-26-intel
+            target: macos-x86_64
+            daemon_run: "48249141853"
+            engine_run: "48243462051"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     env:
@@ -53,7 +53,7 @@ jobs:
         with:
           name: latency-tool-${{ matrix.os }}
           path: ${{ runner.temp }}/download/tool
-          run-id: "48266252087"
+          run-id: "48288974823"
           github-token: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
