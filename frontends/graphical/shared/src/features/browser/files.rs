@@ -3,7 +3,7 @@
 mod upload;
 
 use super::{
-    state::State,
+    state::{SavedUpload, State},
     viewer::{self, Handles, Job},
 };
 use crate::{
@@ -24,6 +24,7 @@ struct Owner {
     generation: u64,
     profile: String,
     project: Option<String>,
+    scope: Option<Scope>,
     chat: Option<i64>,
 }
 
@@ -36,6 +37,7 @@ impl Owner {
             generation: *handles.generation.peek(),
             profile: handles.state.peek().profile.clone(),
             project: state.projects.selected_id.clone(),
+            scope: Scope::capture(&state),
             chat: (state.chat.selected_chat > 0).then_some(state.chat.selected_chat as i64),
         }
     }
@@ -113,7 +115,13 @@ fn refresh(owner: Owner, mut files: Signal<Files>) {
     });
 }
 
-fn change_download(owner: Owner, mut files: Signal<Files>, id: String, save: bool) {
+fn change_download(
+    app: Signal<AppState>,
+    owner: Owner,
+    mut files: Signal<Files>,
+    download: BrowserDownloadRef,
+    save: bool,
+) {
     if !owner.current() || files.peek().busy {
         return;
     }
@@ -126,26 +134,19 @@ fn change_download(owner: Owner, mut files: Signal<Files>, id: String, save: boo
                     .project
                     .clone()
                     .ok_or("Choose a project to save into.")?;
-                flatten(
-                    endpoint
-                        .save_browser_download(BrowserDownloadSaveRequest {
-                            profile: owner.profile.clone(),
-                            id,
-                            project_directory_id,
-                            chat_id: owner.chat,
-                        })
-                        .await,
-                )
-                .map(|_| ())
+                endpoint
+                    .save_browser_download(BrowserDownloadSaveRequest {
+                        profile: download.profile,
+                        id: download.id,
+                        project_directory_id,
+                        chat_id: owner.chat,
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.message_with_details())
+                    .map(|_| ())
             } else {
-                flatten(
-                    endpoint
-                        .discard_browser_download(BrowserDownloadRef {
-                            profile: owner.profile.clone(),
-                            id,
-                        })
-                        .await,
-                )
+                flatten(endpoint.discard_browser_download(download).await)
             }
         }
         .await;
@@ -155,7 +156,7 @@ fn change_download(owner: Owner, mut files: Signal<Files>, id: String, save: boo
         files.write().busy = false;
         match result {
             Ok(()) => refresh(owner, files),
-            Err(error) => files.write().error = Some(error),
+            Err(error) => crate::features::notice::show(app, error),
         }
     });
 }
@@ -323,6 +324,17 @@ fn FilePanel(app: Signal<AppState>, handles: Handles) -> Element {
         .view
         .as_ref()
         .and_then(|view| view.file_chooser.clone());
+    let upload_saved = handles
+        .state
+        .read()
+        .uploaded_files
+        .as_ref()
+        .is_some_and(|saved| {
+            let app = app.read();
+            saved.scope.current(&app)
+                && app.auth.owner_identity().as_ref() == Some(&saved.owner)
+                && owner.profile == saved.profile
+        });
     let effect_chooser = chooser.clone();
     use_effect(use_reactive!(|effect_chooser| {
         let changed = files
@@ -362,6 +374,7 @@ fn FilePanel(app: Signal<AppState>, handles: Handles) -> Element {
                     if !can_choose { span { "Take control and choose a project to send files to this page." } }
                 }
             }
+            if upload_saved { p { role: "status", "Uploaded files are in Saved files." } }
             if let Some(error) = shown.error { p { role: "alert", "{error}" } }
             if open() {
                 div { class: "kanto-browser-file-list", aria_label: "Browser downloads",
@@ -369,7 +382,11 @@ fn FilePanel(app: Signal<AppState>, handles: Handles) -> Element {
                     for download in shown.downloads {
                         {
                             let save_owner = owner.clone(); let discard_owner = owner.clone();
-                            let save_id = download.id.clone(); let discard_id = download.id.clone();
+                            let save_download = BrowserDownloadRef {
+                                profile: download.profile.clone(),
+                                id: download.id.clone(),
+                            };
+                            let discard_download = save_download.clone();
                             rsx! {
                                 div { class: "kanto-browser-file-row", key: "{download.id}",
                                     span { "{download.name}" }
@@ -378,11 +395,11 @@ fn FilePanel(app: Signal<AppState>, handles: Handles) -> Element {
                                     if let Some(detail) = download.detail { span { "{detail}" } }
                                     if download.state == BrowserDownloadState::Ready {
                                         button { r#type: "button", disabled: !project || shown.busy,
-                                            onclick: move |_| change_download(save_owner.clone(), files, save_id.clone(), true), "Save to project" }
+                                            onclick: move |_| change_download(app, save_owner.clone(), files, save_download.clone(), true), "Save to project" }
                                     }
                                     if download.state != BrowserDownloadState::Saved {
                                         button { r#type: "button", disabled: shown.busy,
-                                            onclick: move |_| change_download(discard_owner.clone(), files, discard_id.clone(), false), "Discard download" }
+                                            onclick: move |_| change_download(app, discard_owner.clone(), files, discard_download.clone(), false), "Discard download" }
                                     }
                                 }
                             }
@@ -434,6 +451,7 @@ mod tests {
     fn download(state: BrowserDownloadState) -> BrowserDownload {
         BrowserDownload {
             id: "dl_0123456789abcdef0123456789abcdef".into(),
+            profile: "sandbox".into(),
             name: "report.csv".into(),
             state,
             size: Some(24),

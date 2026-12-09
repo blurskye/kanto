@@ -1,6 +1,8 @@
 //! Save-flow ownership tests. Controlled completion is a unit seam, not OS
 //! persistence acceptance; storage tests and native/AgentFox runs cover that.
 use super::*;
+use crate::features::notice::{use_notices, Notices};
+use crate::models::AppState;
 use crate::primitives::controls::Button;
 use std::{cell::RefCell, rc::Rc};
 use tokio::sync::oneshot;
@@ -8,31 +10,37 @@ use tokio::sync::oneshot;
 #[derive(Default)]
 struct Control {
     appearance: Option<Appearance>,
-    feedback: Option<SaveFeedback>,
+    app: Option<Signal<AppState>>,
+    feedback: Option<Notices>,
     show: Option<Signal<bool>>,
     child: Option<ScopeId>,
 }
 
 fn root(control: Rc<RefCell<Control>>) -> Element {
+    let app = use_context_provider(|| Signal::new(AppState::default()));
     let appearance = use_appearance_state(crate::platform::appearance::boot::initial());
-    let feedback = use_signal(|| None);
     let show = use_signal(|| true);
     use_hook(|| {
         let mut control = control.borrow_mut();
         control.appearance = Some(appearance);
-        control.feedback = Some(feedback);
+        control.app = Some(app);
         control.show = Some(show);
     });
     rsx! {
         if show() {
-            Panel { on_scope: move |id| control.borrow_mut().child = Some(id) }
+            Panel { on_mount: move |(scope, feedback)| {
+                let mut control = control.borrow_mut();
+                control.child = Some(scope);
+                control.feedback = Some(feedback);
+            } }
         }
     }
 }
 
 #[component]
-fn Panel(on_scope: EventHandler<ScopeId>) -> Element {
-    use_hook(|| on_scope.call(current_scope_id()));
+fn Panel(on_mount: EventHandler<(ScopeId, Notices)>) -> Element {
+    let feedback = use_notices();
+    use_hook(|| on_mount.call((current_scope_id(), feedback)));
     rsx! { Button { "Transient settings panel" } }
 }
 
@@ -49,6 +57,7 @@ fn mount() -> (dioxus::core::VirtualDom, Rc<RefCell<Control>>) {
 fn pending_save_survives_panel_disposal_but_not_application_disposal() {
     let (mut dom, control) = mount();
     let appearance = control.borrow().appearance.unwrap();
+    let app = control.borrow().app.unwrap();
     let feedback = control.borrow().feedback.unwrap();
     let child = control.borrow().child.unwrap();
     let mut show = control.borrow().show.unwrap();
@@ -56,6 +65,7 @@ fn pending_save_survives_panel_disposal_but_not_application_disposal() {
         theme: Theme::Dark,
         ..Default::default()
     };
+    let previous = *appearance.value.peek();
     let (complete, pending) = oneshot::channel();
     dom.in_scope(child, || {
         appearance.persist(next, feedback, Setting::Scheme, async move {
@@ -64,20 +74,47 @@ fn pending_save_survives_panel_disposal_but_not_application_disposal() {
     });
     dom.render_immediate_to_vec();
     assert!(*appearance.saving.peek());
-    assert_eq!(*appearance.value.peek(), DeviceAppearance::default());
+    assert_eq!(*appearance.value.peek(), previous);
     show.set(false);
     dom.render_immediate_to_vec();
     assert!(dom.get_scope(child).is_none(), "panel really unmounted");
     complete
-        .send(Ok(()))
+        .send(Err(()))
         .expect("save must belong to the feature, not the panel");
     dom.render_immediate_to_vec();
-    assert_eq!(*appearance.value.peek(), next);
-    assert!(feedback.peek().is_none());
+    assert_eq!(*appearance.value.peek(), previous);
     assert!(!*appearance.saving.peek());
+    assert_eq!(
+        app.peek().ui.notice.text(),
+        Some(SAVE_ERROR),
+        "a closed panel still shows its failed save"
+    );
 
+    show.set(true);
+    dom.render_immediate_to_vec();
+    let feedback = control.borrow().feedback.unwrap();
+    let child = control.borrow().child.unwrap();
     let (complete, pending) = oneshot::channel();
-    dom.in_scope(appearance.owner, || {
+    dom.in_scope(child, || {
+        appearance.persist(next, feedback, Setting::Scheme, async move {
+            pending.await.unwrap()
+        })
+    });
+    dom.render_immediate_to_vec();
+    show.set(false);
+    dom.render_immediate_to_vec();
+    complete.send(Ok(())).unwrap();
+    dom.render_immediate_to_vec();
+    assert_eq!(*appearance.value.peek(), next);
+    assert!(!*appearance.saving.peek());
+    assert_eq!(app.peek().ui.notice.text(), None);
+
+    show.set(true);
+    dom.render_immediate_to_vec();
+    let feedback = control.borrow().feedback.unwrap();
+    let child = control.borrow().child.unwrap();
+    let (complete, pending) = oneshot::channel();
+    dom.in_scope(child, || {
         appearance.persist(
             DeviceAppearance::default(),
             feedback,
@@ -97,6 +134,7 @@ fn pending_save_survives_panel_disposal_but_not_application_disposal() {
 fn invalid_overlapping_and_failed_writes_cannot_replace_the_accepted_value() {
     let (mut dom, control) = mount();
     let appearance = control.borrow().appearance.unwrap();
+    let app = control.borrow().app.unwrap();
     let feedback = control.borrow().feedback.unwrap();
     let child = control.borrow().child.unwrap();
     let next = DeviceAppearance {
@@ -111,7 +149,7 @@ fn invalid_overlapping_and_failed_writes_cannot_replace_the_accepted_value() {
             async { panic!("invalid preferences reached storage") },
         )
     });
-    assert!(*feedback.peek() == Some(Setting::Size));
+    assert_eq!(app.peek().ui.notice.text(), Some(SAVE_ERROR));
     assert!(!*appearance.saving.peek());
     let (complete, pending) = oneshot::channel();
     dom.in_scope(child, || {
@@ -129,14 +167,14 @@ fn invalid_overlapping_and_failed_writes_cannot_replace_the_accepted_value() {
     complete.send(Err(())).unwrap();
     dom.render_immediate_to_vec();
     assert_eq!(*appearance.value.peek(), DeviceAppearance::default());
-    assert!(*feedback.peek() == Some(Setting::Scheme));
+    assert_eq!(app.peek().ui.notice.text(), Some(SAVE_ERROR));
     assert!(!*appearance.saving.peek());
     dom.in_scope(child, || {
         appearance.persist(next, feedback, Setting::Scheme, async { Ok(()) })
     });
     dom.render_immediate_to_vec();
     assert_eq!(*appearance.value.peek(), next);
-    assert!(feedback.peek().is_none());
+    assert_eq!(app.peek().ui.notice.text(), None);
     assert!(!*appearance.saving.peek());
 }
 
@@ -180,8 +218,8 @@ fn two_application_roots_do_not_share_pending_saves_or_disposal() {
 }
 
 #[test]
-fn unreadable_preferences_keep_the_boot_theme_without_save_feedback() {
-    let (_dom, control) = mount();
+fn unreadable_preferences_keep_the_boot_theme_without_a_notice() {
+    let (mut dom, control) = mount();
     let mut appearance = control.borrow().appearance.unwrap();
     appearance.ready.set(false);
     appearance.value.set(DeviceAppearance {
@@ -194,5 +232,20 @@ fn unreadable_preferences_keep_the_boot_theme_without_save_feedback() {
         !*appearance.ready.peek(),
         "do not overwrite an unreadable record"
     );
-    assert!(control.borrow().feedback.unwrap().peek().is_none());
+    assert!(*appearance.read_failed.peek());
+    let feedback = control.borrow().feedback.unwrap();
+    let app = control.borrow().app.unwrap();
+    assert_eq!(app.peek().ui.notice.text(), None);
+    dom.in_scope(control.borrow().child.unwrap(), || {
+        appearance.persist(
+            DeviceAppearance::default(),
+            feedback,
+            Setting::Reset,
+            async { Ok(()) },
+        )
+    });
+    dom.render_immediate_to_vec();
+    assert_eq!(*appearance.value.peek(), DeviceAppearance::default());
+    assert!(*appearance.ready.peek());
+    assert!(!*appearance.read_failed.peek());
 }

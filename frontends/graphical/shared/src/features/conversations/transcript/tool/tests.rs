@@ -29,7 +29,7 @@ fn render_file_edits(status: ToolStatus, details: &str) -> String {
             rsx! { ToolMessage { tool: ToolCallDisplay {
                 id:"partial".into(), name:"file_patch".into(), title:"Edit files".into(), target:Some("1 file".into()),
                 presentation_json:Some(serde_json::to_string(&presentation).unwrap()), arguments_json:String::new(),
-                details, success: status == ToolStatus::Succeeded, status, duration_ms:Some(4),
+                details, status, duration_ms:Some(4),
             } } }
         },
         (presentation, status, details.to_owned()),
@@ -105,7 +105,14 @@ fn render(
         )| {
             use_context_provider(crate::platform::clipboard::Clipboard::default);
             // The phone row: compact summary, error preview and the first links.
-            use_context_provider(|| crate::models::AppPlatform::Mobile);
+            let size = use_signal(|| (390.0, 844.0));
+            use_context_provider(|| crate::Viewport(size.into()));
+            // A narrow column: diffs stay unified.
+            use_context_provider(|| {
+                crate::features::conversations::transcript::TranscriptDiffLayout(
+                    Signal::new(false).into(),
+                )
+            });
             let app = use_context_provider(|| {
                 let mut state = AppState::default();
                 state.chat.tool_calls = if expanded {
@@ -134,7 +141,7 @@ fn render(
                 id: "result".into(), name: "provider__real_tool".into(), title:"Actual tool title".into(), target:Some("real-target".into()),
                 presentation_json: Some(serde_json::to_string(&presentation).unwrap()), arguments_json:String::new(),
                 details: if failed { "Permission denied by backend".into() } else { raw_body() },
-                success:!failed, status:if failed { ToolStatus::Failed } else { ToolStatus::Succeeded }, duration_ms:None,
+                status:if failed { ToolStatus::Failed } else { ToolStatus::Succeeded }, duration_ms:None,
             } } }
         },
         (expanded, kind, sources, failed, offset),
@@ -232,7 +239,6 @@ fn file_search_shows_its_pattern_instead_of_a_missing_query() {
         presentation_json: None,
         arguments_json: String::new(),
         details: String::new(),
-        success: true,
         status: ToolStatus::Succeeded,
         duration_ms: None,
     };
@@ -262,7 +268,6 @@ fn glob_rows_say_how_many_files_they_found() {
         presentation_json: None,
         arguments_json: String::new(),
         details: details.into(),
-        success: status == ToolStatus::Succeeded,
         status,
         duration_ms: None,
     };
@@ -408,7 +413,7 @@ fn stored_files_show_as_attachment_tiles() {
                     id:"media".into(), name:"generate_media".into(), title:"Generate media".into(), target:None,
                     presentation_json:Some(serde_json::to_string(&presentation).unwrap()), arguments_json:String::new(),
                     details:r#"{"attachment_id":"generated-1","kind":"image","model":"abc"}"#.into(),
-                    success:true, status:ToolStatus::Succeeded, duration_ms:None,
+                    status:ToolStatus::Succeeded, duration_ms:None,
                 } } }
             },
             (expanded, presentation),
@@ -427,12 +432,19 @@ fn render_stored(name: &str, presentation: &ToolPresentation, status: ToolStatus
     let mut dom = VirtualDom::new_with_props(
         |(name, json, status): (String, String, ToolStatus)| {
             use_context_provider(crate::platform::clipboard::Clipboard::default);
-            use_context_provider(|| crate::models::AppPlatform::Mobile);
+            // The phone row, in a narrow column: diffs stay unified.
+            let size = use_signal(|| (390.0, 844.0));
+            use_context_provider(|| crate::Viewport(size.into()));
+            use_context_provider(|| {
+                crate::features::conversations::transcript::TranscriptDiffLayout(
+                    Signal::new(false).into(),
+                )
+            });
             use_context_provider(|| Signal::new(AppState::default()));
             rsx! { ToolMessage { tool: ToolCallDisplay {
                 id:"call".into(), name:name.clone(), title:"Show".into(), target:None,
                 presentation_json:Some(json), arguments_json:String::new(),
-                details:if status == ToolStatus::Interrupted { "Daemon interrupted while waiting".into() } else { String::new() }, success:status == ToolStatus::Succeeded, status, duration_ms:None,
+                details:if status == ToolStatus::Interrupted { "Daemon interrupted while waiting".into() } else { String::new() }, status, duration_ms:None,
             } } }
         },
         (
@@ -524,7 +536,7 @@ fn render_wide(view: ToolCallView, status: ToolStatus, opened: Option<bool>) -> 
                 id: "read".into(), name: "file_read".into(), title: "Read".into(), target: Some("src/lib.rs".into()),
                 presentation_json: Some(serde_json::to_string(&presentation).unwrap()), arguments_json: String::new(),
                 details: if status == ToolStatus::Failed { "No such file\nsecond line".into() } else { raw_body() },
-                success: status == ToolStatus::Succeeded, status, duration_ms: Some(1400),
+                status, duration_ms: Some(1400),
             } } }
         },
         (view, status, opened),
@@ -626,7 +638,6 @@ fn presented_call(name: &str, presentation: &ToolPresentation, details: String) 
         presentation_json: Some(serde_json::to_string(presentation).unwrap()),
         arguments_json: String::new(),
         details,
-        success: true,
         status: ToolStatus::Succeeded,
         duration_ms: Some(120),
     }
@@ -705,6 +716,54 @@ fn full_read_view_is_a_file_card_with_line_numbers() {
 }
 
 #[test]
+fn attachment_text_that_looks_like_a_file_read_stays_raw() {
+    let presentation = ToolPresentation {
+        kind: ToolPresentationKind::Read,
+        title: "Read attachment".into(),
+        target: Some("notes.txt".into()),
+        ..Default::default()
+    };
+    let output = "Read file, lines 1-2. EOF.\n1: first\n2: last";
+    use crate::platform::clipboard::Clipboard;
+    use dioxus::core::Mutation;
+    use dioxus::html::{PlatformEventData, SerializedMouseData};
+    use std::{cell::RefCell, rc::Rc};
+
+    let tool = presented_call("read_attachment", &presentation, output.into());
+    let html = render_wide_full(tool.clone());
+    assert!(html.contains(output), "{html}");
+    assert!(html.contains("Copy tool content"), "{html}");
+    assert!(!html.contains("Copy exact source"), "{html}");
+
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let mut dom = VirtualDom::new_with_props(
+        |(tool, clipboard): (ToolCallDisplay, Clipboard)| {
+            use_context_provider(|| clipboard);
+            rsx! { ToolOutput { tool } }
+        },
+        (tool, Clipboard::recording(copied.clone())),
+    );
+    let initial = dom.rebuild_to_vec();
+    let button = initial
+        .edits
+        .iter()
+        .find_map(|edit| match edit {
+            Mutation::NewEventListener { name, id } if name == "click" => Some(*id),
+            _ => None,
+        })
+        .expect("raw output exposes a copy action");
+    let _converter =
+        crate::install_test_event_converter(dioxus::html::SerializedHtmlEventConverter);
+    let event: Rc<dyn std::any::Any> = Rc::new(PlatformEventData::new(Box::new(
+        SerializedMouseData::default(),
+    )));
+    dom.runtime()
+        .handle_event("click", Event::new(event, true), button);
+    dom.render_immediate_to_vec();
+    assert_eq!(copied.borrow().as_slice(), [output]);
+}
+
+#[test]
 fn spawned_agent_rows_hide_unknown_agent_ids_and_open_in_the_panel() {
     let presentation = ToolPresentation {
         kind: ToolPresentationKind::Delegate,
@@ -715,34 +774,50 @@ fn spawned_agent_rows_hide_unknown_agent_ids_and_open_in_the_panel() {
             "task": "Compare the source evidence\nThen report back.",
             "background": true,
         }),
+        project_details: Some(
+            kanto_contracts::tools::project::ProjectToolDetails::StartedWorker {
+                run_id: "run-7".into(),
+            },
+        ),
         ..Default::default()
     };
     let details = serde_json::json!({"run_id": "run-7", "agent_id": "atlas-internal", "status": "running", "delivery": "notify"})
         .to_string();
     let html = render_wide_full(presented_call("subagent_start", &presentation, details));
-    assert!(
-        html.contains("Spawned agent <span class=\"tool-dim\">·</span> <span class=\"tool-target\">Agent · Compare the source evidence</span>"),
-        "{html}"
-    );
+    assert!(html.contains("agent-lead"), "{html}");
+    assert!(html.contains("agent-transcript-role"), "{html}");
+    assert!(html.contains(" · Compare the source evidence"), "{html}");
+    assert!(!html.contains("Spawned agent"), "{html}");
     assert!(
         !html.contains("Then report back") && !html.contains("atlas-internal"),
         "{html}"
     );
-    assert!(
-        html.contains("<span class=\"tool-tag\">background</span>"),
-        "{html}"
-    );
     assert!(html.contains("tool-open"), "{html}");
     assert!(!html.contains("Delegat"), "{html}");
-    // A start that failed has nothing to open.
     let mut failed = presented_call(
         "subagent_start",
         &presentation,
-        "Unknown agent Atlas".into(),
+        "Worker failed; inspect retained results.".into(),
     );
     failed.status = ToolStatus::Failed;
-    failed.success = false;
     let html = render_wide_full(failed);
+    assert!(html.contains("tool-open"), "{html}");
+    assert!(
+        html.contains("Worker failed; inspect retained results."),
+        "{html}"
+    );
+
+    // A refusal before admission has no worker to open.
+    let mut refused = presented_call(
+        "subagent_start",
+        &ToolPresentation {
+            project_details: None,
+            ..presentation
+        },
+        "Unknown agent Atlas".into(),
+    );
+    refused.status = ToolStatus::Failed;
+    let html = render_wide_full(refused);
     assert!(
         !html.contains("tool-open") && !html.contains("work-note"),
         "{html}"

@@ -6,11 +6,10 @@ use super::choices::DrawerChoices;
 use crate::components::mobile::attachments::{IconFiles, IconImage};
 use crate::components::mobile::shell::ComposerGesture;
 use crate::features::attachments::SavedFilesLibrary;
-use crate::features::conversations::composer::{
-    context::AccessOptions, model_picker_value, parse_model_picker_value, RuntimePickerOption,
-};
+use crate::features::conversations::composer::{context::AccessOptions, RuntimePickerOption};
 use crate::features::provider_catalog::state::thinking_options_for_model;
 use crate::features::provider_catalog::state::ProviderAccountStatus;
+use crate::features::settings_controls::{model_picker_value, parse_model_picker_value};
 use crate::models::AppState;
 use crate::primitives::controls::{Button, Div};
 use dioxus::prelude::*;
@@ -20,7 +19,6 @@ use kanto_contracts::providers::ThinkingVariant;
 pub(crate) enum DrawerPage {
     Actions,
     Access,
-    AdvancedModelSettings,
     Agent,
     Model,
     Effort,
@@ -57,7 +55,7 @@ const SHEET_BASE: &str = "mobile-composer-drawer absolute inset-x-0 bottom-0 z-[
 const ROW: &str = "composer-drawer-row flex min-h-12 w-full items-center justify-between gap-3 rounded-[14px] border-0 bg-transparent px-2 text-left outline-none transition-colors duration-150 hover:bg-kanto-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-kanto-accent active:bg-kanto-hover";
 pub(super) const OPTION: &str = "flex min-h-12 w-full items-center justify-between gap-3 rounded-[14px] border-0 bg-transparent px-3 text-left text-[15px] font-semibold text-kanto-primary outline-none transition-colors duration-150 hover:bg-kanto-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-kanto-accent active:bg-kanto-hover";
 pub(super) const OPTION_SELECTED: &str = "flex min-h-12 w-full items-center justify-between gap-3 rounded-[14px] border-0 bg-kanto-selected px-3 text-left text-[15px] font-semibold text-kanto-primary outline-none";
-/// Measurements below this are collapsed/hidden WebView boxes, not content.
+/// Measurements below this are collapsed/hidden layout boxes, not content.
 const MIN_SHEET_HEIGHT: f64 = 48.0;
 const ACTION: &str = "composer-drawer-action flex min-h-12 flex-1 items-center justify-center gap-2 rounded-[14px] border-0 bg-kanto-raised text-[14px] font-semibold text-kanto-primary outline-none transition-[background-color,transform] duration-150 hover:bg-kanto-hover focus-visible:outline-2 focus-visible:outline-kanto-accent active:scale-[.98]";
 
@@ -73,13 +71,11 @@ pub(crate) fn ComposerDrawer(
     let mut app = app;
     let mut page = page;
     let mut owner = use_signal(|| None::<DrawerOwner>);
-    let mut advanced_error = use_signal(|| None::<String>);
     use_effect(use_reactive!(|open| {
         let state = app.read();
         let current = drawer_owner(&state);
         if !open {
             owner.set(None);
-            advanced_error.set(None);
         } else if state.chat.loading_chat
             || state.ui.active_modal.is_some()
             || owner.peek().as_ref().is_some_and(|old| *old != current)
@@ -135,9 +131,6 @@ pub(crate) fn ComposerDrawer(
         if previous != current || !open {
             project_view.set(crate::features::draft::Edit::default());
         }
-        if previous == DrawerPage::AdvancedModelSettings && (current != previous || !open) {
-            crate::features::model_settings::close();
-        }
         if open && current == DrawerPage::Actions && previous != DrawerPage::Actions {
             let id = if previous == DrawerPage::Access {
                 "mobile-composer-drawer".to_owned()
@@ -147,14 +140,6 @@ pub(crate) fn ComposerDrawer(
             crate::primitives::focus::current().request(&id);
         }
     }));
-    use_drop(move || {
-        if page
-            .try_peek()
-            .is_ok_and(|page| *page == DrawerPage::AdvancedModelSettings)
-        {
-            crate::features::model_settings::close();
-        }
-    });
     // The drawer owns Back, not the composer behind it: opening this modal
     // makes that background branch inert, correctly disabling its handlers.
     crate::features::back::use_back_handler(move || {
@@ -190,8 +175,6 @@ pub(crate) fn ComposerDrawer(
         models,
         thinking_label,
         thinking_options,
-        agent_default_thinking,
-        thinking_override,
         speed,
         project_label,
         project_options,
@@ -204,14 +187,7 @@ pub(crate) fn ComposerDrawer(
         let active_model = state
             .catalog_for(&effective_provider)
             .and_then(|models| models.iter().find(|model| model.id == effective_model));
-        let agent_name = state
-            .active_agent()
-            .map(|agent| agent.name.clone())
-            .unwrap_or_else(|| "Agent".to_owned());
-        let agent_default_thinking = state
-            .active_agent()
-            .map(|agent| agent.default_thinking_variant)
-            .unwrap_or(ThinkingVariant::Default);
+        let agent_name = state.chat_agent_label();
         // A saved pool alias is the real intent; the direct pin behind it is obsolete.
         let model_label = match &state.runtime.model_selection {
             Some(kanto_contracts::providers::pools::ModelSelection::PoolAlias { .. }) => state
@@ -265,19 +241,23 @@ pub(crate) fn ComposerDrawer(
                 .runtime
                 .speed_override
                 .map(|variant| variant.label().to_owned())
-                .unwrap_or_else(|| "Default".to_owned());
+                .unwrap_or_else(|| "Normal".to_owned());
             let speed_notice = active_model
                 .and_then(|model| model.capabilities.speed.value())
                 .and_then(|speed| speed.notice.clone());
             let options = speed_options(&speed_variants, speed_notice);
             (label, options)
         });
-        let usage = crate::features::conversations::composer::usage::project(
+        use kanto_frontend_shared::presentation::usage::{context_usage, ContextWindow};
+
+        let usage = context_usage(
             state.chat.context_usage.as_ref(),
             state.chat.selected_chat as i64,
             &effective_provider,
             &effective_model,
-            active_model.and_then(|model| model.capabilities.context_window.value().copied()),
+            ContextWindow::CatalogFirst(
+                active_model.and_then(|model| model.capabilities.context_window.value().copied()),
+            ),
         );
         let context_label = format!(
             "{} / {}",
@@ -296,8 +276,7 @@ pub(crate) fn ComposerDrawer(
             state.effective_agent_id(),
             if page() == DrawerPage::Agent {
                 state
-                    .agents
-                    .items
+                    .published_agents()
                     .iter()
                     .filter(|agent| agent.is_main_agent)
                     .cloned()
@@ -311,8 +290,6 @@ pub(crate) fn ComposerDrawer(
             models,
             state.effective_thinking().label().to_owned(),
             thinking_options,
-            agent_default_thinking,
-            state.runtime.thinking_override.is_some(),
             speed,
             crate::features::projects::selected_label(&state),
             if page() == DrawerPage::Project {
@@ -328,18 +305,12 @@ pub(crate) fn ComposerDrawer(
     let media = try_use_context::<crate::features::media_interaction::ForegroundMedia>();
     let access_store = try_use_context::<crate::features::conversations::composer::access::Store>();
     let access_label = access_store
-        .map(|store| {
-            let state = app.read();
-            if store.ready(&state) {
-                crate::features::conversations::composer::access::label(store.view(&state).0)
-            } else {
-                "Loading…"
-            }
-        })
-        .unwrap_or("Runtime policy");
+        .map(|store| store.trigger_label(&app.read()))
+        .unwrap_or(Some("Runtime policy"));
     let measured_page = page();
     let head_back = measured_page != DrawerPage::Actions;
-    let minimum = if measured_page == DrawerPage::Model {
+    let access_page = measured_page == DrawerPage::Access;
+    let minimum = if access_page || measured_page == DrawerPage::Model {
         0.0
     } else {
         actions_height()
@@ -358,7 +329,8 @@ pub(crate) fn ComposerDrawer(
                 class: "inline-flex min-h-9 items-center gap-1 rounded-full border-0 bg-transparent px-1 text-[13px] font-semibold text-kanto-secondary active:text-kanto-primary",
                 aria_label: "Back to composer actions",
                 onclick: move |_| page.set(parent_page(page())),
-                "‹ Back"
+                svg { width: "18", height: "18", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true", path { d: "m12 19-7-7 7-7" } path { d: "M19 12H5" } }
+                "Back"
             }
         }
     } else {
@@ -379,16 +351,16 @@ pub(crate) fn ComposerDrawer(
         }
         Div {
             id: "mobile-composer-drawer",
-            class: SHEET_BASE,
+            class: if access_page { format!("{SHEET_BASE} composer-access-sheet") } else { SHEET_BASE.to_owned() },
             role: "dialog",
-            aria_label: "Message options",
+            aria_label: if access_page { "Access" } else { "Message options" },
             aria_modal: if open { "true" } else { "false" },
             aria_hidden: (!open).to_string(), inert: if open { None } else { Some("true") },
             tabindex: "-1",
             onkeydown: move |event: KeyboardEvent| if !event.is_composing() && event.key() == Key::Escape && event.default_action_enabled() {
                 event.prevent_default();
                 event.stop_propagation();
-                if page() == DrawerPage::Actions {
+                if matches!(page(), DrawerPage::Actions | DrawerPage::Access) {
                     on_close.call(());
                 } else {
                     page.set(parent_page(page()));
@@ -427,9 +399,10 @@ pub(crate) fn ComposerDrawer(
                             }
                             Div { class: "mt-3 border-t border-kanto-border pt-1",
                                 DrawerPillRow {
-                                    label: "Access", value: access_label.to_owned(),
+                                    label: "Access", value: access_label.unwrap_or_default().to_owned(),
+                                    loading: access_label.is_none(),
                                     aria_label: "Choose access scope",
-                                    disabled: app.read().chat.loading_chat,
+                                    disabled: app.read().chat.loading_chat || app.read().chat.runtime_unread,
                                     onclick: move |_| page.set(DrawerPage::Access),
                                 }
                                 DrawerPillRow {
@@ -464,33 +437,19 @@ pub(crate) fn ComposerDrawer(
                                     aria_label: "Choose project",
                                     onclick: move |_| page.set(DrawerPage::Project),
                                 }
-                                Button { id: "mobile-drawer-AdvancedModelSettings", class: ROW, r#type: "button",
-                                    aria_label: "Advanced model settings", onclick: move |_| {
-                                        match crate::features::model_settings::open_nested(app) {
-                                            Ok(()) => { advanced_error.set(None); page.set(DrawerPage::AdvancedModelSettings); }
-                                            Err(error) => advanced_error.set(Some(format!("Could not open advanced model settings: {error}"))),
-                                        }
-                                    },
-                                    span { "Advanced model settings" }
-                                    crate::components::shared::icons::IconChevronDown {}
-                                }
                             }
                             if let Some(media) = media {
                                 Div { class: "phone-dictation-row",
                                     crate::features::media_interaction::DictationMic {
                                         app, media,
                                         class: "phone-dictation-button".to_string(),
-                                        on_insert: move |dictation| crate::features::conversations::composer::dictation::insert(app, dictation),
                                     }
-                                    span { "Dictate" }
+                                    span { if matches!(media.0.read().phase, crate::features::media_interaction::Phase::Listening { .. }) { "Stop" } else { "Dictate" } }
                                 }
                             }
                             Button { class: ROW, id: "mobile-drawer-Call", aria_label: "Start a voice call",
-                                onclick: move |_| { on_close.call(()); crate::features::voice_call::open_from_drawer(app); },
+                                onclick: move |_| { on_close.call(()); crate::features::voice_call::start_call(app); },
                                 span { "Call" }
-                            }
-                            if let Some(error) = advanced_error() {
-                                p { class: "px-2 py-1 text-xs text-kanto-danger", role: "alert", crate::features::errors::InlineError { message: error.to_string() } }
                             }
                             Div { class: "mt-2 grid grid-cols-2 gap-2 border-t border-kanto-border px-2 pt-3",
                                 Div { class: "grid gap-0.5",
@@ -500,6 +459,14 @@ pub(crate) fn ComposerDrawer(
                                 Div { class: "grid gap-0.5 text-right",
                                     span { class: "text-[10px] font-semibold uppercase tracking-[.06em] text-kanto-muted", "Cost" }
                                     span { class: "text-xs tabular-nums text-kanto-primary", "{cost_label}" }
+                                }
+                            }
+                            Div { class: "px-2",
+                                crate::features::recovered_drafts::RecoveryEntry { app,
+                                    on_open: move |_| {
+                                        on_close.call(());
+                                        crate::features::recovered_drafts::open(app);
+                                    },
                                 }
                             }
                 }
@@ -518,36 +485,47 @@ pub(crate) fn ComposerDrawer(
                             }
                         }
                     },
-                    DrawerHandle {}
-                    Div { class: "mb-1 flex items-center gap-3 pl-1", {back_or_title} }
+                    if access_page {
+                        header { class: "composer-access-sheet-head",
+                            h2 { "Access" }
+                            Button { class: "sk-modal-close", aria_label: "Close", onclick: move |_| on_close.call(()),
+                                crate::components::shared::icons::IconClose {}
+                            }
+                        }
+                    } else {
+                        DrawerHandle {}
+                        Div { class: "mb-1 flex items-center gap-3 pl-1", {back_or_title} }
+                    }
                     Div { class: "min-h-0 flex-1 overflow-y-auto pb-1",
                     match measured_page {
                         DrawerPage::Actions => rsx! {},
                         DrawerPage::Access => rsx! { AccessOptions { app } },
-                        DrawerPage::AdvancedModelSettings => rsx! {
-                            crate::features::model_settings::ModelSettingsPage { app, on_done: move |_| page.set(DrawerPage::Actions) }
-                        },
                         DrawerPage::Agent => rsx! {
                             DrawerChoices { label: "Agent", selected: selected_agent_id,
                                 disabled: crate::features::conversations::run::runtime_save_pending(&app.read()),
-                                options: agents.into_iter().map(|agent| RuntimePickerOption { value: agent.id, label: agent.name, detail: agent.provider, notice: None }).collect(),
-                                on_select: move |id| {
+                                options: agents.into_iter().map(|agent| RuntimePickerOption { group: None, provider_id: None, value: agent.id, label: agent.name, detail: agent.provider, notice: None }).collect(),
+                                on_select: move |id: String| {
                                     if crate::features::conversations::run::runtime_save_pending(&app.peek()) { return; }
-                                    app.with_mut(|state| {
-                                        if let Some(agent) = state.agents.items.iter().find(|agent| agent.id == id && agent.is_main_agent).cloned() {
-                                            state.select_agent_runtime(agent);
-                                        }
-                                    });
-                                    crate::features::conversations::run::persist_runtime(app);
+                                    if app.with_mut(|state| state.select_chat_agent(&id)) {
+                                        crate::features::conversations::run::persist_runtime(app);
+                                    }
                                     page.set(DrawerPage::Actions);
                                 },
                             }
                         },
                         DrawerPage::Model => rsx! {
                             DrawerChoices { label: "Model",
+                                pool_app: open.then_some(app),
+                                on_pool_selected: move |_| page.set(DrawerPage::Actions),
                                 disabled: crate::features::conversations::run::runtime_save_pending(&app.read()),
-                                selected: model_picker_value(&effective_provider, &effective_model),
+                                selected: if matches!(&app.read().runtime.model_selection, Some(kanto_contracts::providers::pools::ModelSelection::PoolAlias { .. })) {
+                                    String::new()
+                                } else {
+                                    model_picker_value(&effective_provider, &effective_model)
+                                },
                                 options: models.into_iter().map(|(provider, model)| RuntimePickerOption {
+                                    group: None,
+                                    provider_id: Some(provider.clone()),
                                     value: model_picker_value(&provider, &model.id), label: model.label,
                                     detail: super::choices::provider_label(&provider).to_owned(), notice: model.selection_notice,
                                 }).collect(),
@@ -566,15 +544,12 @@ pub(crate) fn ComposerDrawer(
                         },
                         DrawerPage::Effort => rsx! {
                             DrawerChoices { label: "Effort", disabled: thinking_options.is_empty() || crate::features::conversations::run::runtime_save_pending(&app.read()),
-                                selected: if thinking_override { app.read().effective_thinking().label().to_owned() } else { "__agent_default__".into() },
-                                options: if thinking_options.is_empty() { Vec::new() } else {
-                                    std::iter::once(RuntimePickerOption { value: "__agent_default__".into(), label: "Use agent default".into(), detail: agent_default_thinking.label().into(), notice: None })
-                                        .chain(thinking_options.into_iter().map(|option| RuntimePickerOption { value: option.variant.label().into(), label: option.label.into(), detail: String::new(), notice: None })).collect()
-                                },
+                                selected: app.read().effective_thinking().label().to_owned(),
+                                // Effort lists the model's real levels only; there is no "default" row.
+                                options: thinking_options.into_iter().map(|option| RuntimePickerOption { group: None, provider_id: None, value: option.variant.label().into(), label: option.label.into(), detail: String::new(), notice: None }).collect(),
                                 on_select: move |value: String| {
                                     if crate::features::conversations::run::runtime_save_pending(&app.peek()) { return; }
-                                    if value == "__agent_default__" { app.write().runtime.reset_thinking_to_agent(agent_default_thinking); }
-                                    else { app.write().runtime.set_thinking_override(ThinkingVariant::from_label(&value)); }
+                                    app.write().runtime.set_thinking_override(ThinkingVariant::from_label(&value));
                                     crate::features::conversations::run::persist_runtime(app);
                                     page.set(DrawerPage::Actions);
                                 },
@@ -583,13 +558,10 @@ pub(crate) fn ComposerDrawer(
                         DrawerPage::Speed => rsx! {
                             if let Some((_, options)) = speed.clone() {
                                 DrawerChoices { label: "Speed",
-                                    selected: app.read().runtime.speed_override.map(|v| v.label().to_owned()).unwrap_or_else(|| "__model_default__".into()),
+                                    selected: app.read().runtime.speed_override.map_or("Normal", |v| v.label()).to_owned(),
                                     options,
                                     on_select: move |value: String| {
-                                        app.with_mut(|state| {
-                                            if value == "__model_default__" { state.runtime.speed_override = None; }
-                                            else { state.runtime.set_speed_override(kanto_contracts::providers::SpeedVariant::from_label(&value)); }
-                                        });
+                                        app.write().runtime.set_speed_override(kanto_contracts::providers::SpeedVariant::from_label(&value));
                                         page.set(DrawerPage::Actions);
                                     },
                                 }
@@ -611,7 +583,6 @@ pub(crate) fn ComposerDrawer(
                                 },
                             }
                             if let Some(reason) = crate::features::projects::blocker(&app.read()) { p { class: "px-3 py-2 text-xs text-kanto-secondary", "{reason}" } }
-                            if let Some(error) = &app.read().projects.error { p { class: "px-3 py-2 text-xs text-kanto-danger", role: "alert", crate::features::errors::InlineError { message: error.to_string() } } }
                             Button { class: OPTION, r#type: "button", disabled: crate::features::projects::directory_locked(&app.read()),
                                 onclick: move |_| {
                                     on_close.call(());
@@ -673,7 +644,7 @@ pub(crate) fn page_height(
                 && *height >= MIN_SHEET_HEIGHT
         })
         .map_or(actions, |(_, height)| match page {
-            DrawerPage::Model => height,
+            DrawerPage::Access | DrawerPage::Model => height,
             _ => height.max(actions),
         })
 }
@@ -682,18 +653,15 @@ fn speed_options(
     variants: &[kanto_contracts::providers::SpeedVariant],
     notice: Option<String>,
 ) -> Vec<RuntimePickerOption> {
-    let mut options = vec![RuntimePickerOption {
-        value: "__model_default__".into(),
-        label: "Use model default".into(),
-        detail: String::new(),
-        notice: None,
-    }];
+    let mut options = Vec::new();
     for variant in variants
         .iter()
         .copied()
         .filter(|variant| *variant != kanto_contracts::providers::SpeedVariant::Default)
     {
         options.push(RuntimePickerOption {
+            group: None,
+            provider_id: None,
             value: variant.label().into(),
             label: variant.label().into(),
             detail: String::new(),
@@ -716,10 +684,16 @@ mod tests {
         use kanto_contracts::providers::SpeedVariant;
         let notice = "Fast mode uses more allowance. Acceleration is not guaranteed.";
         let options = speed_options(
-            &[SpeedVariant::Default, SpeedVariant::Fast],
+            &[
+                SpeedVariant::Default,
+                SpeedVariant::Normal,
+                SpeedVariant::Fast,
+            ],
             Some(notice.into()),
         );
+        // The model's own tiers only: no "Use model default" row.
         assert_eq!(options.len(), 2);
+        assert_eq!(options[0].value, SpeedVariant::Normal.label());
         assert_eq!(options[1].value, SpeedVariant::Fast.label());
         assert_eq!(options[1].notice.as_deref(), Some(notice));
         assert!(options[0].notice.is_none());
@@ -768,7 +742,10 @@ mod tests {
         rsx! {
             Div {
                 Div { inert: if open() { Some("") } else { None },
-                    super::super::MobileComposer { app, height, drawer_open: open, drawer_page: page, on_send: |_| -> () { panic!("Back must not send") } }
+                    crate::components::responsive::RetainedComposer {
+                        app, on_send: |_| -> () { panic!("Back must not send") }, has_messages: true, shell_sheet: true,
+                        phone: Some(crate::components::responsive::PhoneComposer { height, open, page }),
+                    }
                 }
                 ComposerDrawer { app, open: open(), page, sheet_height, actions_height, on_close: move |_| open.set(false) }
             }
@@ -832,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_model_picker_can_shrink_below_actions() {
+    fn only_model_and_access_can_shrink_below_actions() {
         let root = 378.0;
         assert_eq!(
             page_height(DrawerPage::Actions, root, Some((DrawerPage::Model, 800.0))),
@@ -863,6 +840,10 @@ mod tests {
             root
         );
         assert_eq!(page_height(DrawerPage::Model, root, None), root);
+        assert_eq!(
+            page_height(DrawerPage::Access, root, Some((DrawerPage::Access, 284.0))),
+            284.0
+        );
     }
 }
 
@@ -873,6 +854,9 @@ fn DrawerPillRow(
     aria_label: &'static str,
     onclick: EventHandler<()>,
     #[props(default)] disabled: bool,
+    /// The value is still on its way: the spinner stands where it goes.
+    #[props(default)]
+    loading: bool,
 ) -> Element {
     rsx! {
         Button {
@@ -881,7 +865,7 @@ fn DrawerPillRow(
             onclick: move |_| onclick.call(()),
             span { class: "shrink-0 text-[15px] font-semibold text-kanto-primary", "{label}" }
             span { class: PILL,
-                span { class: "min-w-0 truncate", "{value}" }
+                if loading { crate::components::shared::loading::LoadingMark { label: "Loading" } } else { span { class: "min-w-0 truncate", "{value}" } }
                 svg { style: crate::components::shared::icons::OUTLINE_ICON_STYLE, class: "size-3 shrink-0 text-kanto-muted", view_box: "0 0 24 24",
                     path { d: "m7 10 5 5 5-5" }
                 }

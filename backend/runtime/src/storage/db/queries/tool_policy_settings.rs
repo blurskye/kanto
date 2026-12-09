@@ -1,6 +1,19 @@
 use crate::storage::db::Transaction;
 use kanto_contracts::events::{AppEvent, ChangeDomain};
 use kanto_contracts::tools::policy::*;
+
+/// The policy was saved at a different revision.
+#[derive(Debug)]
+pub struct ToolPolicyRevisionConflict;
+
+impl std::fmt::Display for ToolPolicyRevisionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tool policy revision changed.")
+    }
+}
+
+impl std::error::Error for ToolPolicyRevisionConflict {}
+
 pub async fn load(tx: &mut Transaction<'_>, principal: &str) -> anyhow::Result<ToolPolicyView> {
     let row: Option<(i64, String)> =
         sqlx::query_as("select revision,policy from tool_policy_settings where principal_id=$1")
@@ -11,11 +24,7 @@ pub async fn load(tx: &mut Transaction<'_>, principal: &str) -> anyhow::Result<T
         Some((revision, json)) => Ok(ToolPolicyView {
             tools: Vec::new(),
             revision,
-            policy: {
-                let mut policy = serde_json::from_str(&json)?;
-                upgrade_rules(&mut policy);
-                serde_json::from_value(policy)?
-            },
+            policy: serde_json::from_str(&json)?,
         }),
         None => Ok(ToolPolicyView {
             tools: Vec::new(),
@@ -23,31 +32,6 @@ pub async fn load(tx: &mut Transaction<'_>, principal: &str) -> anyhow::Result<T
             policy: ToolPolicy::default(),
         }),
     }
-}
-/// Only persisted rules may use the old field. Unknown or mixed rules
-/// are left for the strict contract parser to reject.
-pub(crate) fn upgrade_rules(policy: &mut serde_json::Value) -> bool {
-    let Some(rules) = policy
-        .get_mut("rules")
-        .and_then(|rules| rules.as_array_mut())
-    else {
-        return false;
-    };
-    let mut changed = false;
-    for fields in rules.iter_mut().filter_map(|rule| rule.as_object_mut()) {
-        if fields.contains_key("rule") {
-            continue;
-        }
-        let choice = match fields.get("approval").and_then(|value| value.as_str()) {
-            Some("inherit") => "allow",
-            Some("deny" | "always_ask") => "block",
-            _ => continue,
-        };
-        fields.remove("approval");
-        fields.insert("rule".into(), choice.into());
-        changed = true;
-    }
-    changed
 }
 pub async fn save(
     tx: &mut Transaction<'_>,
@@ -57,7 +41,7 @@ pub async fn save(
     let current = load(tx, principal).await?;
     anyhow::ensure!(
         current.revision == request.expected_revision,
-        "Tool policy revision changed."
+        ToolPolicyRevisionConflict
     );
     let revision = request
         .expected_revision
@@ -78,11 +62,76 @@ pub async fn save(
         policy: request.policy.clone(),
     })
 }
+
+pub(crate) fn active_installed(policy: &ToolPolicy) -> Vec<&str> {
+    policy
+        .rules
+        .iter()
+        .filter(|rule| {
+            ToolApproval::for_tool(&rule.tool) == ToolApproval::Off && rule.approval.is_on()
+        })
+        .map(|rule| rule.tool.as_str())
+        .collect()
+}
+
+/// Match exact current tool keys, including tools from disabled installations.
+pub(crate) async fn installed_count(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    keys: &[&str],
+    only_enabled: bool,
+) -> anyhow::Result<usize> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let count: i64 = sqlx::query_scalar(
+        "select count(*) from json_each($2) g where exists (
+            select 1 from mcp_server_settings s, json_each(s.tools) t
+            where s.principal_id=$1 and (not $3 or s.enabled=true) and s.deleted=false
+            and g.value='mcp:'||s.id||':'||json_extract(t.value,'$.name')
+        ) or exists (
+            select 1 from installed_extension_settings s,
+                json_each(cast(s.bundle as text),'$.manifest.contributes.tools') t
+            where s.principal_id=$1 and (not $3 or s.enabled=true) and s.deleted=false
+            and g.value='extension:'||replace(s.id,':','~')||':'||replace(json_extract(t.value,'$.id'),':','~')
+        )",
+    )
+    .bind(principal).bind(serde_json::to_string(keys)?).bind(only_enabled)
+    .fetch_one(&mut **tx.transaction_mut()).await?;
+    Ok(usize::try_from(count)?)
+}
+
+/// Remove rules for deleted tools in the same transaction as the installation change.
+pub(crate) async fn prune_installed(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    prefix: &str,
+    keep: impl IntoIterator<Item = String>,
+) -> anyhow::Result<()> {
+    let mut view = load(tx, principal).await?;
+    let keep: std::collections::BTreeSet<_> = keep.into_iter().collect();
+    let before = view.policy.rules.len();
+    view.policy
+        .rules
+        .retain(|rule| !rule.tool.starts_with(prefix) || keep.contains(&rule.tool));
+    if view.policy.rules.len() != before {
+        save(
+            tx,
+            principal,
+            &SaveToolPolicy {
+                expected_revision: view.revision,
+                policy: view.policy,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn internet_defaults_on_for_old_rows_and_saves_under_the_policy_revision() {
+    async fn internet_saves_under_the_policy_revision() {
         let db = crate::storage::db::Database::connect("sqlite::memory:")
             .await
             .unwrap();
@@ -97,7 +146,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query("insert into tool_policy_settings values ('owner',7,$1)")
-            .bind(r#"{"rules":[]}"#)
+            .bind(r#"{"rules":[],"internet":true}"#)
             .execute(db.pool())
             .await
             .unwrap();
@@ -174,16 +223,17 @@ mod tests {
             .await
             .unwrap();
         }
-        assert!(save(
+        let conflict = save(
             &mut tx,
             "owner",
             &SaveToolPolicy {
                 expected_revision: 1,
-                policy: ToolPolicy::default()
-            }
+                policy: ToolPolicy::default(),
+            },
         )
         .await
-        .is_err());
+        .unwrap_err();
+        assert!(conflict.is::<ToolPolicyRevisionConflict>());
         tx.commit().await.unwrap();
     }
 }

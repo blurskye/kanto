@@ -1,4 +1,4 @@
-use crate::tui::{theme, views::shell::fit_text};
+use crate::tui::{theme, widgets::fit_text};
 use ratatui::{
     layout::Alignment,
     style::{Color, Modifier},
@@ -14,53 +14,53 @@ pub(in crate::tui) fn pane(
     focused: bool,
     no_color: bool,
 ) -> Block<'static> {
-    let base = theme::style(no_color, theme::TEXT, theme::BG);
-    let mut border = theme::style(
-        no_color,
-        if focused { theme::ACCENT } else { theme::LINE },
-        theme::BG,
-    );
-    if focused && no_color {
-        border = border.add_modifier(Modifier::BOLD);
-    }
-    let mut block = Block::new()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .style(base)
-        .border_style(border);
-    // Reserve two corners and three cells of framing around either title.
-    let room = usize::from(width.saturating_sub(2));
+    let room = title_room(width);
     let right = right
         .filter(|s| !s.is_empty() && room >= 9)
         .map(|s| fit_text(s, (room / 2).saturating_sub(3)));
-    let left_room = room.saturating_sub(right.as_ref().map_or(0, |s| s.width() + 4));
-    if !title.is_empty() && left_room >= 4 {
-        let title = fit_text(title, left_room - 3);
-        block = block.title(Line::from(vec![
-            Span::styled("─", border),
-            Span::styled(
-                format!(" {title} "),
-                theme::style(no_color, theme::ACCENT, theme::BG).bold(),
-            ),
-        ]));
-    }
-    if let Some(right) = right {
-        block = block.title(
-            Line::from(vec![
-                Span::styled(
-                    format!(" {right} "),
-                    theme::style(no_color, theme::MUTED, theme::BG),
-                ),
-                Span::styled("─", border),
-            ])
-            .alignment(Alignment::Right),
-        );
-    }
-    block
+    framed(
+        room,
+        title,
+        "",
+        right.as_deref(),
+        theme::BG,
+        theme::ACCENT,
+        focused,
+        no_color,
+    )
 }
 
 pub(in crate::tui) fn titled_pane(
     width: u16,
+    title: &str,
+    detail: &str,
+    right: Option<&str>,
+    background: Color,
+    title_color: Color,
+    focused: bool,
+    no_color: bool,
+) -> Block<'static> {
+    let room = title_room(width);
+    let right = right.filter(|s| !s.is_empty() && s.width() + 3 <= room / 2);
+    framed(
+        room,
+        title,
+        detail,
+        right,
+        background,
+        title_color,
+        focused,
+        no_color,
+    )
+}
+
+fn title_room(width: u16) -> usize {
+    // Reserve the corners before budgeting the titles.
+    usize::from(width.saturating_sub(2))
+}
+
+fn framed(
+    room: usize,
     title: &str,
     detail: &str,
     right: Option<&str>,
@@ -79,23 +79,23 @@ pub(in crate::tui) fn titled_pane(
         .border_type(BorderType::Rounded)
         .style(paint(theme::TEXT))
         .border_style(border);
-    let room = usize::from(width.saturating_sub(2));
-    let right = right.filter(|s| !s.is_empty() && s.width() + 3 <= room / 2);
     let left_room = room.saturating_sub(right.map_or(0, |s| s.width() + 4));
     if !title.is_empty() && left_room >= 4 {
         let budget = left_room - 3;
         let title = fit_text(title, budget);
         let detail_room = budget.saturating_sub(title.width());
-        let detail = if detail_room >= 5 {
-            fit_text(detail, detail_room)
+        let mut spans = vec![Span::styled("─", border)];
+        if !detail.is_empty() && detail_room >= 5 {
+            spans.push(Span::styled(format!(" {title}"), paint(title_color).bold()));
+            let detail = fit_text(detail, detail_room);
+            spans.push(Span::styled(format!("{detail} "), paint(theme::MUTED)));
         } else {
-            String::new()
-        };
-        block = block.title(Line::from(vec![
-            Span::styled("─", border),
-            Span::styled(format!(" {title}"), paint(title_color).bold()),
-            Span::styled(format!("{detail} "), paint(theme::MUTED)),
-        ]));
+            spans.push(Span::styled(
+                format!(" {title} "),
+                paint(title_color).bold(),
+            ));
+        }
+        block = block.title(Line::from(spans));
     }
     if let Some(right) = right {
         block = block.title(

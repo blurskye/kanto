@@ -7,7 +7,7 @@ use crate::providers::adapter::{
 };
 use crate::providers::adapters::custom::ADAPTER as CUSTOM;
 use crate::providers::protocols::ProviderStreamParser;
-use kanto_contracts::providers::metadata::{Model, Provider};
+use kanto_contracts::providers::metadata::{Model, Provider, ProviderExportedTool};
 use kanto_contracts::providers::wire::{ChatRequest, ChatResponse, ToolDefinition};
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +21,7 @@ pub(super) struct InFlightExport {
     pub(super) release: Semaphore,
     /// When set, the n-th finished call returns the rotated credential `{prefix}{n}`.
     rotate_with: Option<&'static str>,
+    zai_discovery: bool,
     finished: AtomicUsize,
     /// The stored credential each call received, in call order.
     pub(super) seen: Mutex<Vec<String>>,
@@ -28,18 +29,23 @@ pub(super) struct InFlightExport {
 
 impl InFlightExport {
     pub(super) const fn new() -> Self {
-        Self::build(None)
+        Self::build(None, false)
     }
 
     pub(super) const fn rotating(prefix: &'static str) -> Self {
-        Self::build(Some(prefix))
+        Self::build(Some(prefix), false)
     }
 
-    const fn build(rotate_with: Option<&'static str>) -> Self {
+    pub(super) const fn zai_discovery() -> Self {
+        Self::build(None, true)
+    }
+
+    const fn build(rotate_with: Option<&'static str>, zai_discovery: bool) -> Self {
         Self {
             entered: Semaphore::const_new(0),
             release: Semaphore::const_new(0),
             rotate_with,
+            zai_discovery,
             finished: AtomicUsize::new(0),
             seen: Mutex::new(Vec::new()),
         }
@@ -48,7 +54,39 @@ impl InFlightExport {
 
 impl ProviderAdapter for InFlightExport {
     fn spec(&self) -> &'static Provider {
-        CUSTOM.spec()
+        if self.zai_discovery {
+            crate::providers::adapters::find_adapter("zai", "coding_plan")
+                .unwrap()
+                .spec()
+        } else {
+            CUSTOM.spec()
+        }
+    }
+
+    fn discover_exported_tools<'a>(
+        &'a self,
+        client: &'a crate::providers::data::AdapterClient,
+        credential: &'a str,
+        _deadline: tokio::time::Instant,
+    ) -> ProviderFuture<'a, crate::providers::adapter::ExportedToolDiscovery> {
+        Box::pin(async move {
+            assert!(self.zai_discovery);
+            assert_eq!(credential, "fixture-only");
+            client.authorize_dispatch().await?;
+            let mut tool = crate::providers::adapters::find_adapter("google", "gemini_signin")
+                .unwrap()
+                .exported_tools()
+                .into_iter()
+                .find(|tool| {
+                    tool.presentation == kanto_contracts::tools::ToolPresentationKind::Search
+                })
+                .unwrap();
+            tool.definition.name = "zai__web_search".into();
+            Ok(crate::providers::adapter::ExportedToolDiscovery {
+                tools: vec![tool],
+                timed_out: false,
+            })
+        })
     }
 
     fn prepare_request(

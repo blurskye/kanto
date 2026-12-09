@@ -40,6 +40,10 @@ pub(super) enum FenceLine {
     Close,
 }
 
+// Keep the open line cheap to repaint. Newlines and completion parse the full
+// source, and copy never uses this display limit.
+const OPEN_LINE_BYTES: usize = 4096;
+
 #[derive(Default)]
 pub(super) struct Markdown {
     pub source: String,
@@ -62,13 +66,22 @@ impl Markdown {
         self.before.clear();
         self.parse_from(0, Fence::default(), reasoning, no_color);
     }
-    pub fn append(&mut self, delta: &str, reasoning: bool, no_color: bool) {
+    pub fn append(&mut self, delta: &str, reasoning: bool, no_color: bool) -> bool {
         if delta.is_empty() {
-            return;
+            return false;
         }
+        let capped = !self.settled
+            && self
+                .starts
+                .last()
+                .is_some_and(|start| self.source.len() - start > OPEN_LINE_BYTES);
         self.source.push_str(delta);
         self.settled = false;
+        if capped && !delta.contains('\n') {
+            return false;
+        }
         self.reparse_tail(reasoning, no_color);
+        true
     }
     /// Completion settles only the last line. No history-wide token reparse.
     pub fn finish(&mut self, reasoning: bool, no_color: bool) {
@@ -99,15 +112,35 @@ impl Markdown {
         for raw in self.source[start..].split('\n') {
             self.starts.push(offset);
             self.before.push(fence);
-            let complete = self.settled || offset + raw.len() < self.source.len();
-            self.lines.push(parse_line(
-                raw,
+            let has_newline = offset + raw.len() < self.source.len();
+            let display = if has_newline {
+                raw.strip_suffix('\r').unwrap_or(raw)
+            } else {
+                raw
+            };
+            let complete = self.settled || has_newline;
+            let capped = !complete && display.len() > OPEN_LINE_BYTES;
+            let display = if capped {
+                let mut end = OPEN_LINE_BYTES;
+                while !display.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &display[..end]
+            } else {
+                display
+            };
+            let mut line = parse_line(
+                display,
                 &mut fence,
                 self.starts.len() - 1,
                 reasoning,
                 no_color,
                 complete,
-            ));
+            );
+            if capped {
+                line.spans.push(Span::styled("…", style(MUTED, no_color)));
+            }
+            self.lines.push(line);
             self.parsed_lines += 1;
             offset += raw.len() + 1;
         }
@@ -255,7 +288,7 @@ mod tests {
         assert_eq!(text(&md.lines[0]), "Heading");
         assert_eq!(text(&md.lines[1]), "• café code 文 (https://example.test)");
         assert_eq!(text(&md.lines[2]), "");
-        assert_eq!(text(&md.lines[3]), " let x = 1;?");
+        assert_eq!(text(&md.lines[3]), " let x = 1;");
         assert_eq!(text(&md.lines[4]), "");
         assert_eq!(text(md.lines.last().unwrap()), "");
     }

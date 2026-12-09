@@ -19,6 +19,15 @@ pub fn body_for_model(
     stream: bool,
 ) -> anyhow::Result<Value> {
     validate_request_tool_names(request)?;
+    match &request.tool_choice {
+        ToolChoice::Required if request.tools.is_empty() => {
+            anyhow::bail!("Required tool choice needs at least one offered tool.")
+        }
+        ToolChoice::Tool(name) if !request.tools.iter().any(|tool| &tool.name == name) => {
+            anyhow::bail!("Named tool choice must select an offered tool.")
+        }
+        _ => {}
+    }
     anyhow::ensure!(
         model.supports_forced_tool_choice
             || !matches!(
@@ -33,13 +42,6 @@ pub fn body_for_model(
             ),
         "Selected model does not support required or named tool choice."
     );
-    crate::providers::model_settings::validate_selection(
-        &request.provider_id,
-        method,
-        model,
-        &request.model_settings,
-        request.thinking_variant,
-    )?;
     for message in &request.messages {
         if replay::items(message, request, model).is_none()
             && message
@@ -205,29 +207,40 @@ pub fn body_for_model(
             })
         }
     };
-    if model.protocol == ModelProtocol::OpenAiCompatible
-        && (request.provider_id == "mistral"
-            || model.id.to_ascii_lowercase().contains("mistral")
-            || model.id.to_ascii_lowercase().contains("mixtral"))
-    {
-        crate::providers::adapters::mistral::lower_tool_history(request, &mut body)?;
-    }
     apply_reasoning(model, request, &mut body)?;
-    crate::providers::model_settings::apply(
+    if model.protocol == ModelProtocol::AnthropicMessages
+        && matches!(
+            request.tool_choice,
+            ToolChoice::Required | ToolChoice::Tool(_)
+        )
+        && matches!(
+            body.pointer("/thinking/type").and_then(Value::as_str),
+            Some("enabled" | "adaptive")
+        )
+    {
+        return Err(ThinkingWithForcedTools.into());
+    }
+    crate::providers::response_budget::fit_output_limit(
         &request.provider_id,
         method,
         model,
-        &request.model_settings,
-        &mut body,
-    )?;
-    crate::providers::model_settings::fit_output_limit(
-        &request.provider_id,
-        method,
-        model,
+        request.operation_output_budget,
         &mut body,
     )?;
     Ok(body)
 }
+
+/// The selected Anthropic settings cannot be sent in the same request.
+#[derive(Debug)]
+pub struct ThinkingWithForcedTools;
+
+impl std::fmt::Display for ThinkingWithForcedTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Forced tool choice cannot be combined with Anthropic thinking.")
+    }
+}
+
+impl std::error::Error for ThinkingWithForcedTools {}
 
 pub fn reasoning_effort(
     model: &Model,
@@ -239,6 +252,14 @@ pub fn reasoning_effort(
     else {
         return Ok(None);
     };
+    if variant == ThinkingVariant::None
+        && model
+            .thinking_variants
+            .iter()
+            .all(|v| *v == ThinkingVariant::Default)
+    {
+        return Ok(None);
+    }
     let reasoning = model
         .capabilities
         .reasoning
@@ -288,12 +309,18 @@ fn apply_reasoning(model: &Model, request: &ChatRequest, body: &mut Value) -> an
                 body["output_config"] = json!({"effort":effort});
             }
         }
+        ReasoningWireFormat::AnthropicAdaptiveEffort if effort == "none" => {
+            body["thinking"] = json!({"type":"disabled"});
+        }
         ReasoningWireFormat::AnthropicAdaptiveEffort => {
             body["thinking"] = json!({ "type": "adaptive" });
             body["output_config"] = json!({ "effort": effort });
         }
         ReasoningWireFormat::GeminiThinkingLevel | ReasoningWireFormat::GeminiThinkingBudget => {
             anyhow::bail!("Gemini reasoning must be lowered by its native adapter")
+        }
+        ReasoningWireFormat::ClaudeCodeEffort => {
+            anyhow::bail!("Claude Code takes its effort on the command line")
         }
     }
     Ok(())
@@ -642,18 +669,19 @@ fn responses_tool_choice(model: &Model, choice: &ToolChoice) -> Value {
 
 pub(super) fn anthropic_message(message: &ChatMessage) -> Value {
     if message.role == ChatRole::Tool {
-        return json!({
-            "role": "user",
-            "content": [{
-                "type": "tool_result",
-                "tool_use_id": message.tool_call_id.as_deref().map(anthropic_call_id),
-                "content": if message.content_parts.is_empty() {
-                    Value::String(message.content.clone())
-                } else {
-                    Value::Array(anthropic_content(message))
-                },
-            }],
+        let mut result = json!({
+            "type": "tool_result",
+            "tool_use_id": message.tool_call_id.as_deref().map(anthropic_call_id),
+            "content": if message.content_parts.is_empty() {
+                Value::String(message.content.clone())
+            } else {
+                Value::Array(anthropic_content(message))
+            },
         });
+        if let Some(is_error) = message.tool_result_is_error {
+            result["is_error"] = Value::Bool(is_error);
+        }
+        return json!({"role": "user", "content": [result]});
     }
 
     let role = match message.role {

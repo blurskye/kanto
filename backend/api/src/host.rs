@@ -16,14 +16,15 @@ use dioxus::server::{
     },
     DioxusRouterExt, FullstackState, ServeConfig,
 };
+use kanto_contracts::daemon::MAX_APPLICATION_BODY;
 use std::{net::SocketAddr, path::Path};
 
 mod admission;
 #[cfg(target_os = "linux")]
 pub(crate) mod harness_mcp;
+pub mod model_serving;
 /// Route an external engine uses to reach Kanto's tools.
-pub use harness_mcp::MCP as ENGINE_MCP_PATH;
-const MAX_APPLICATION_BODY: usize = 40 * 1024 * 1024;
+pub const ENGINE_MCP_PATH: &str = "/api/harness_mcp/mcp";
 
 #[cfg(unix)]
 mod language;
@@ -39,7 +40,9 @@ pub struct Frontend {
 
 pub fn ssr_frontend(app: fn() -> dioxus::prelude::Element) -> Frontend {
     Frontend {
-        application: Router::new().serve_api_application(ServeConfig::new(), app),
+        application: Router::new()
+            .serve_api_application(ServeConfig::new(), app)
+            .route_layer(middleware::from_fn(admission::decode)),
         assets: Router::new()
             .serve_static_assets()
             .with_state(FullstackState::headless()),
@@ -50,6 +53,7 @@ pub fn headless_frontend() -> Frontend {
     Frontend {
         application: Router::new()
             .register_server_functions()
+            .route_layer(middleware::from_fn(admission::decode))
             .with_state(FullstackState::headless())
             .route(
                 "/",
@@ -79,6 +83,10 @@ pub fn router_with(
         .merge(crate::compatibility::router(resources.store.clone()))
         .merge(services)
         .route(
+            "/api/settings/mcp/save",
+            post(crate::mcp_settings::save_mcp_settings),
+        )
+        .route(
             "/media/attachments/{runtime}/{session}/{project}/{id}",
             get(crate::attachments::media::serve),
         )
@@ -88,12 +96,24 @@ pub fn router_with(
         )
         .route("/health", get(|| async { "ok" }))
         .route(
-            "/api/chats/{id}/seen",
-            put(crate::conversations::seen::mark_seen),
+            "/api/chats/{id}/read",
+            put(crate::conversations::read::mark_read),
+        )
+        .route(
+            "/api/projects/access",
+            get(crate::projects::access::read).put(crate::projects::access::save),
         )
         .route(
             "/api/chats/{id}/steer",
             post(crate::conversations::steering::steer_chat),
+        )
+        .route(
+            kanto_contracts::daemon::admission::SUBMIT_COMPOSER,
+            post(crate::agent_runtime::submissions::submit_original_composer),
+        )
+        .route(
+            kanto_contracts::daemon::admission::SEND_UNSENT,
+            post(crate::agent_runtime::submissions::send_unsent_message),
         )
         .route(
             "/api/agent/run/question/dismiss",
@@ -115,7 +135,6 @@ pub fn router_with(
             any(|| async { StatusCode::NOT_FOUND }),
         )
         .layer(DefaultBodyLimit::max(MAX_APPLICATION_BODY))
-        .layer(middleware::from_fn(admission::decode))
         .layer(middleware::from_fn_with_state(
             security.clone(),
             crate::auth::http::gate,

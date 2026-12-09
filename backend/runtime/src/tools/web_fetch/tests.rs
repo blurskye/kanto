@@ -2,19 +2,30 @@ use super::*;
 
 #[test]
 fn web_fetch_rejects_unsupported_encodings_instead_of_corrupting_text() {
+    let url = Url::parse("https://example.com").unwrap();
+    let convert = |body, content_type| super::convert(body, content_type, &url, || Ok(()));
     assert_eq!(
-        decode("日本語 café".as_bytes(), "text/html; charset=\"utf-8\"").unwrap(),
+        convert("日本語 café".as_bytes(), "text/html; charset=\"utf-8\"").unwrap(),
         "日本語 café"
     );
-    assert!(decode(&[0xcf, 0xf0], "text/html; charset=windows-1251").is_err());
-    assert!(decode(&[0x82, 0xa0], "text/html").is_err());
-    let url = Url::parse("https://example.com").unwrap();
+    assert!(convert(&[0xcf, 0xf0], "text/html; charset=windows-1251").is_err());
+    assert!(convert(&[0x82, 0xa0], "text/html").is_err());
     for metadata in [
         "<meta charset='shift_jis'>",
         "<meta http-equiv='Content-Type' content='text/html; charset=windows-1251'>",
     ] {
-        assert!(html::text(metadata, &url).is_err());
+        let page = format!("{metadata}<p>日本語 café</p>");
+        assert!(super::convert(page.as_bytes(), "text/html", &url, || Ok(())).is_err());
+        assert_eq!(
+            super::convert(page.as_bytes(), "text/html; charset=utf-8", &url, || Ok(())).unwrap(),
+            "日本語 café"
+        );
     }
+    let page = "<meta name='description' content='example; charset=shift_jis'><meta charset='utf-8'><p>日本語 café</p>";
+    assert_eq!(
+        convert(page.as_bytes(), "text/html").unwrap(),
+        "日本語 café"
+    );
 }
 
 #[test]
@@ -84,7 +95,13 @@ async fn web_fetch_resolves_and_denies_private_and_invalid_urls() {
 #[test]
 fn web_fetch_html_preserves_structure_links_code_and_entities() {
     let input = "<h2>Hi &amp; 世界</h2><p>Read <a href='/next?a=1&amp;b=2'>this</a>.</p><ul><li>one<li>two</ul><pre><code> a &lt; b\n  c()</code></pre><script>if (a < b) { bad(); }</script><style>x { bad: 1 }</style><p>end</p>";
-    let output = html::text(input, &Url::parse("https://example.com/base").unwrap()).unwrap();
+    let output = html::text(
+        input,
+        &Url::parse("https://example.com/base").unwrap(),
+        || Ok(()),
+    )
+    .unwrap()
+    .0;
     assert_eq!(output, "## Hi & 世界\nRead this (https://example.com/next?a=1&b=2).\n- one\n- two\n```\n a < b\n  c()\n```\nend");
 }
 
@@ -113,8 +130,10 @@ fn web_fetch_html_uses_first_valid_base() {
         let output = html::text(
             &format!("{base}<a href='guide'>Guide</a><a href='javascript:bad()'>Bad</a>"),
             &url,
+            || Ok(()),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(output, format!("Guide ({expected})Bad"));
     }
 }
@@ -123,13 +142,18 @@ fn web_fetch_html_uses_first_valid_base() {
 fn web_fetch_html_expansion_is_bounded_with_an_explicit_error() {
     // Each empty link adds the page URL to the converted text: about 14 MB in total.
     let input = "<a href=''>x</a>".repeat(500_000);
-    let error = html::text(&input, &Url::parse("https://example.com/base").unwrap()).unwrap_err();
+    let error = html::text(
+        &input,
+        &Url::parse("https://example.com/base").unwrap(),
+        || Ok(()),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("exceeds 10 MiB"), "{error}");
 }
 
 #[test]
 fn selected_provider_fetch_replaces_web_fetch_only_for_that_provider() {
-    use crate::tools::registry::provider_fetch_offered;
+    use crate::tools::registry::default_web_tools;
     use kanto_contracts::tools::ToolPresentationKind;
     let mut replacing = 0;
     for adapter in crate::providers::adapters::all_provider_adapters() {
@@ -141,12 +165,15 @@ fn selected_provider_fetch_replaces_web_fetch_only_for_that_provider() {
         let offered: Vec<_> = exported.into_iter().map(|tool| (adapter, tool)).collect();
         replacing += usize::from(fetches);
         assert_eq!(
-            provider_fetch_offered(Some(provider), &offered),
-            fetches,
+            default_web_tools(Some(provider), &offered).is_empty(),
+            !fetches,
             "{provider}"
         );
-        assert!(!provider_fetch_offered(None, &offered), "{provider}");
-        assert!(!provider_fetch_offered(Some(provider), &[]), "{provider}");
+        assert!(default_web_tools(None, &offered).is_empty(), "{provider}");
+        assert!(
+            default_web_tools(Some(provider), &[]).is_empty(),
+            "{provider}"
+        );
     }
     assert!(
         replacing >= 2,

@@ -1,5 +1,5 @@
 //! Scoped animation clock. Browser rAF is owned and canceled on disposal;
-//! native WebView uses the existing Rust timer, never an application script.
+//! other builds use the existing Rust timer, never an application script.
 pub(crate) fn now() -> f64 {
     #[cfg(target_arch = "wasm32")]
     {

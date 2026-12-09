@@ -1,13 +1,24 @@
 //! Typed asynchronous replies and their application to captured TUI owners.
 use super::*;
-use kanto_contracts::conversations::sessions::DefaultRuntimeSelection;
 
 /// Typed completions preserve origin BEFORE awaiting, including errors/EOF.
 pub(super) enum Completion {
     Runtime(RuntimeEnvelope),
+    Occurrence(
+        RequestOwner,
+        String,
+        String,
+        Result<kanto_contracts::schedules::OccurrencePage, ClientError>,
+    ),
     Retry(RequestOwner, retry::Reply),
     UsageLimit(RequestOwner, BlockId, usage_limit::Reply),
     RunChanged(crate::connection::Session, i64, String),
+    RunTodos {
+        owner: RequestOwner,
+        ticket: RunTicket,
+        through: i64,
+        todos: Vec<kanto_contracts::todos::Todo>,
+    },
     BotAskAnswer(RequestOwner, String, Result<(), ClientError>),
     QuestionAnswer(
         RequestOwner,
@@ -26,10 +37,11 @@ pub(super) enum Completion {
         Option<kanto_contracts::attention::AttentionFeed>,
         Option<kanto_contracts::runs::history::RunPage>,
     ),
+    Seen(sidebar::SeenReply),
     Agents(Result<Vec<kanto_contracts::configuration::StoredAgent>, ClientError>),
     SidebarBot(RequestOwner, u64, Result<Option<i64>, ClientError>),
-    Settings(settings::Outcome),
     Hub(settings::hub::Outcome),
+    TerminalMotion(Option<device_preferences::MotionChoice>),
     LeaderSaved(TabId, leader::SaveResult),
     Backup(RequestOwner, settings::hub::backup::Reply),
     BrowserProfiles(RequestOwner, settings::hub::browser::Reply),
@@ -38,9 +50,12 @@ pub(super) enum Completion {
     SkillsSettings(settings::skills::Outcome),
     MemorySettings(settings::memory::Outcome),
     EditorPreferences(editor_preferences::Outcome),
-    Snapshot(RequestOwner, Result<sessions::ChatSnapshot, ClientError>),
-    Project(RequestOwner, Result<ProjectSelection, ClientError>),
-    Folder(RequestOwner, Result<ProjectSelection, ClientError>),
+    Snapshot(
+        RequestOwner,
+        Result<sessions::ValidatedChatSnapshot, ClientError>,
+    ),
+    Project(RequestOwner, picker::ProjectReply),
+    Folder(RequestOwner, picker::ProjectReply),
     Binding(RequestOwner, Result<Option<ProjectSelection>, ClientError>),
     BindingRetry(
         RequestOwner,
@@ -51,13 +66,6 @@ pub(super) enum Completion {
         RequestOwner,
         TranscriptRequest,
         Result<TranscriptPage, ClientError>,
-    ),
-    CopyContent(
-        RequestOwner,
-        transcript::BlockTarget,
-        &'static str,
-        ContentRequest,
-        Result<ContentPage, ClientError>,
     ),
     Content(
         RequestOwner,
@@ -82,14 +90,16 @@ pub(super) enum Completion {
     Workbench(RequestOwner, WorkbenchOutcome<NativeConnection>),
     Machine(machines::Reply),
     MachineCheck(machines::Check),
-    DefaultRuntime(String, Result<Option<DefaultRuntimeSelection>, ClientError>),
     ChatTitles(
         crate::connection::Session,
         Result<Vec<kanto_contracts::conversations::sessions::StoredChatSummary>, ClientError>,
     ),
-    WorkersChanged(crate::connection::Session, i64),
+    WorkersChanged(crate::connection::Session, Option<i64>),
     Subagents(RequestOwner, SubagentCompletion<RunEvents>),
-    SubagentFeedEnded(RequestOwner),
+    SubagentFeedEnded(
+        RequestOwner,
+        subagents::RunFeed<RunEvents, NativeConnection>,
+    ),
     SubagentUpdate(
         RequestOwner,
         subagents::RunUpdate,
@@ -106,6 +116,7 @@ impl TuiApp {
         attempt: u8,
         result: Result<Option<ProjectSelection>, ClientError>,
     ) {
+        let mut cleanup = Vec::new();
         let retry = self.sessions.with_request(&owner, |chat| {
             let project = match result {
                 Ok(Some(project)) => project,
@@ -118,30 +129,18 @@ impl TuiApp {
                 }
                 let session = chat.session().clone();
                 let chat_id = chat.chat_id();
-                // mount may replace a clean pane before rejecting its new context.
-                // Retain the old pane until the replacement actually mounts.
-                let replace = chat
-                    .workbench
-                    .pane
-                    .as_ref()
-                    .is_some_and(|pane| pane.project_id() != directory.id && pane.can_retire());
-                let previous = (replace || chat.workbench.pane.is_none())
-                    .then(|| (chat.workbench.pane.take(), chat.workbench.scope.take()));
-                if chat
+                match chat
                     .workbench
                     .mount(&session, chat_id, &directory.id, owner.tab)
-                    .is_err()
                 {
-                    if let Some((pane, scope)) = previous {
-                        chat.workbench.pane = pane;
-                        chat.workbench.scope = scope;
-                    }
-                    return true;
+                    Ok(jobs) => cleanup = jobs,
+                    Err(_) => return true,
                 }
             }
             chat.chat_project = Some(project);
             false
         });
+        self.close_retired_language(cleanup);
         if retry == Some(true) && attempt < 2 {
             if let Some(runtime) = self.state.runtime.clone() {
                 let sender = self.sender.clone();
@@ -219,8 +218,8 @@ impl TuiApp {
                 });
                 let _ = self.sessions.finish_request(&owner);
             }
-            Completion::Settings(outcome) => self.settings_completion(outcome),
             Completion::Hub(outcome) => self.hub_completion(outcome),
+            Completion::TerminalMotion(choice) => self.terminal_motion_reply(choice),
             Completion::LeaderSaved(tab, result) => self.leader_saved(tab, result),
             Completion::Backup(owner, reply) => self.backup_reply(owner, reply),
             Completion::BrowserProfiles(owner, reply) => self.browser_profiles_reply(owner, reply),
@@ -230,9 +229,16 @@ impl TuiApp {
             Completion::MemorySettings(outcome) => self.memory_settings_completion(outcome),
             Completion::EditorPreferences(outcome) => self.editor_preferences_completion(outcome),
             Completion::Sidebar(reply, feed) => self.sidebar_completion(reply, feed),
+            Completion::RunTodos {
+                owner,
+                ticket,
+                through,
+                todos,
+            } => self.run_todos_reply(&owner, &ticket, through, todos),
             Completion::RowStatuses(session, chats, feed, runs) => {
                 self.row_status_reply(session, chats, feed, runs)
             }
+            Completion::Seen(reply) => self.seen_reply(reply),
             Completion::Machine(reply) => self.machine_completion(reply)?,
             Completion::MachineCheck(check) => self.machine_check_completion(check),
             Completion::ChatTitles(session, Ok(chats)) => {
@@ -255,12 +261,6 @@ impl TuiApp {
                 }
             }
             Completion::ChatTitles(_, Err(_)) => {}
-            Completion::DefaultRuntime(runtime, result) => {
-                // A failed read leaves the composer showing "Select model".
-                if self.default_runtime.0.as_deref() == Some(runtime.as_str()) {
-                    self.default_runtime.1 = result.ok().flatten();
-                }
-            }
             Completion::SidebarBot(owner, generation, result) => {
                 self.sidebar_bot_completion(owner, generation, result)?
             }
@@ -290,43 +290,53 @@ impl TuiApp {
             Completion::UsageLimit(owner, block, reply) => {
                 self.usage_limit_reply(owner, block, reply)?
             }
+            Completion::Occurrence(owner, schedule, occurrence, result) => {
+                self.occurrence_completion(owner, schedule, occurrence, result)?;
+            }
             Completion::RunChanged(session, chat_id, run) => {
+                self.refresh_changed_workers(&session, Some(chat_id))?;
                 let chat = self.selected();
                 if chat.chat_id() == chat_id
-                    && !chat.transcript.running
-                    && chat.pending().is_none()
                     && session.reply(Ok(())).into_current(chat.session()).is_ok()
                     && chat
                         .run()
-                        .is_none_or(|current| current.ticket.run_id != run)
+                        .is_none_or(|current| !current.unresolved() && current.ticket.run_id != run)
                 {
-                    self.read_usage_limit(chat.id(), true)?;
+                    let id = chat.id();
+                    if chat.transcript.transcript.current_limit_block().is_some() {
+                        self.read_usage_limit(id, true)?;
+                    }
+                    self.refresh_run_history(id)?;
                 }
             }
             Completion::Snapshot(owner, result) => {
                 if self.sessions.with_request(&owner, |chat| {
-                    chat.transcript.history_read.0 <= owner.request_generation
+                    if chat.transcript.history_read.0 > owner.request_generation {
+                        return false;
+                    }
+                    if chat.transcript.transcript.retry_pending() {
+                        // Canonical history can replace the failed turn the retry reply needs.
+                        chat.transcript.history_pending = false;
+                        chat.transcript.history_refresh_queued = true;
+                        return false;
+                    }
+                    true
                 }) != Some(true)
                 {
+                    let _ = self.sessions.finish_request(&owner);
                     return Ok(());
                 }
                 match result {
-                    Ok(snapshot) => {
-                        if snapshot.history.entries.iter().any(|entry| {
-                            entry.message.content.chars().count() as u64 > entry.content_chars
-                        }) {
-                            self.retry_chat_snapshot(owner);
-                            return Ok(());
-                        }
+                    Ok(validated) => {
+                        let snapshot = validated.snapshot();
                         let project = snapshot
-                            .history
+                            .history()
                             .project
                             .as_ref()
                             .and_then(|project| project.directory.as_ref())
                             .map(|directory| directory.id.clone());
                         let through = snapshot
-                            .active
-                            .as_ref()
+                            .active()
                             .map_or(i64::MAX, |run| run.transcript_message_id);
                         let settled = self.sessions.get(owner.tab).and_then(|chat| {
                             chat.run()
@@ -335,7 +345,7 @@ impl TuiApp {
                         });
                         let preflight = self.sessions.with_request(&owner, |chat| {
                             chat.transcript.transcript.validate_settled_chat_page(
-                                &snapshot.history,
+                                snapshot.history(),
                                 through,
                                 settled.as_deref(),
                             )
@@ -343,7 +353,8 @@ impl TuiApp {
                         match preflight {
                             Some(Ok(())) => {}
                             Some(Err(_)) => {
-                                self.retry_chat_snapshot(owner);
+                                self.retry_chat_snapshot(owner.clone());
+                                self.flush_run_history_refresh(owner.tab)?;
                                 return Ok(());
                             }
                             None => return Ok(()),
@@ -351,15 +362,20 @@ impl TuiApp {
                         let mut rejected = false;
                         if self
                             .sessions
-                            .install_snapshot(snapshot, |view, snapshot| {
+                            .install_snapshot(validated, |view, snapshot| {
                                 view.history_pending = false;
+                                if view.snapshot_failed && view.status == chat::SNAPSHOT_FAILED {
+                                    view.status.clear();
+                                }
+                                view.snapshot_failed = false;
+                                view.cancel_requested = false;
                                 let mut limit = view
                                     .transcript
-                                    .retire_settled_run(settled.as_deref(), &snapshot.history);
+                                    .retire_settled_run(settled.as_deref(), snapshot.history());
                                 view.through = through;
-                                view.next_before = snapshot.history.next_before;
-                                view.transcript.load_todos(snapshot.todos.clone());
-                                for entry in &snapshot.history.entries {
+                                view.next_before = snapshot.history().next_before;
+                                view.transcript.load_todos(snapshot.todos().to_vec());
+                                for entry in &snapshot.history().entries {
                                     match view.transcript.upsert_entry(entry.clone()) {
                                         Ok(id) => {
                                             view.content.insert(entry.message.id, id);
@@ -376,76 +392,55 @@ impl TuiApp {
                                         }
                                     }
                                 }
+                                refresh_inspector(view);
                             })
                             .is_err()
                         {
-                            self.retry_chat_snapshot(owner);
+                            self.retry_chat_snapshot(owner.clone());
+                            self.flush_run_history_refresh(owner.tab)?;
                             return Ok(());
                         }
                         // Preflight checks every retained entry before any upsert.
                         debug_assert!(!rejected);
                         let chat = self.sessions.get_mut(owner.tab).unwrap();
-                        if let Some(project) = project {
+                        let cleanup = if let Some(project) = project {
                             let session = chat.session().clone();
                             let chat_id = chat.chat_id();
                             chat.workbench
-                                .mount(&session, chat_id, &project, owner.tab)?;
-                        }
+                                .mount(&session, chat_id, &project, owner.tab)?
+                        } else {
+                            Vec::new()
+                        };
+                        let checked_limit = Self::usage_limit_snapshot(
+                            &mut chat.transcript.transcript,
+                            owner.request_generation,
+                        );
                         let active = chat.run().is_some();
                         if active {
                             chat.transcript.running = true;
+                        }
+                        self.close_retired_language(cleanup);
+                        if active {
                             self.subscribe(owner.tab)?;
                         }
                         self.prefetch_content(owner.tab)?;
-                        if !active {
+                        if !active && !checked_limit {
                             self.read_usage_limit(owner.tab, false)?;
                         }
                     }
-                    Err(_) => self.retry_chat_snapshot(owner),
+                    Err(_) => self.retry_chat_snapshot(owner.clone()),
                 }
+                self.flush_run_history_refresh(owner.tab)?;
             }
             Completion::Binding(owner, result) => self.binding_completion(owner, 0, result),
             Completion::BindingRetry(owner, attempt, result) => {
                 self.binding_completion(owner, attempt, result)
             }
-            Completion::Folder(owner, result) => self.folder_completion(owner, result),
-            Completion::Project(owner, result) => {
-                let mut picker_owner = None;
-                let settled = result
-                    .as_ref()
-                    .map_or_else(|error| error.definitely_rejected(), |_| true);
-                self.sessions.with_request(&owner, |chat| match result {
-                    Ok(project) => {
-                        chat.context.project = project
-                            .directory
-                            .as_ref()
-                            .map_or(ContextPin::Auto, |directory| {
-                                ContextPin::Pinned(directory.id.clone())
-                            });
-                        chat.chat_project = Some(project);
-                        if chat
-                            .transcript
-                            .palette
-                            .finish_project_change(owner.request_generation, true)
-                        {
-                            chat.transcript.focus = chat.transcript.restore_focus;
-                            picker_owner = chat.transcript.picker_owner.take();
-                        }
-                    }
-                    Err(error) if error.definitely_rejected() => {
-                        chat.transcript
-                            .palette
-                            .finish_project_change(owner.request_generation, false);
-                    }
-                    // An uncertain write keeps its custody and is never replayed.
-                    Err(_) => {}
-                });
-                if settled {
-                    let _ = self.sessions.finish_request(&owner);
-                }
-                if let Some(picker_owner) = picker_owner {
-                    let _ = self.sessions.finish_request(&picker_owner);
-                }
+            Completion::Folder(owner, reply) => {
+                self.project_completion(owner, reply, picker::ProjectSurface::Folder);
+            }
+            Completion::Project(owner, reply) => {
+                self.project_completion(owner, reply, picker::ProjectSurface::Picker);
             }
             Completion::History(owner, request, result) => {
                 let mut loaded = false;
@@ -498,25 +493,7 @@ impl TuiApp {
                 }
                 let _ = self.sessions.finish_request(&owner);
                 self.prefetch_content(owner.tab)?;
-            }
-            Completion::CopyContent(owner, target, label, request, result) => {
-                let mut updated = None;
-                self.sessions.with_request(&owner, |chat| {
-                    let transcript = &mut chat.transcript.transcript;
-                    if transcript.block_target(target.block).as_ref() == Some(&target) {
-                        if let Ok(page) = result {
-                            if transcript.append_content(&request, page).is_ok() {
-                                updated = transcript.block_target(target.block);
-                            }
-                        }
-                    }
-                });
-                let _ = self.sessions.finish_request(&owner);
-                if owner.tab == self.selected_id() {
-                    if let Some(target) = updated {
-                        self.copy_block(target, label)?;
-                    }
-                }
+                self.flush_run_history_refresh(owner.tab)?;
             }
             Completion::Content(owner, request, result) => {
                 let menu = self
@@ -525,6 +502,7 @@ impl TuiApp {
                     .and_then(|menu| menu.capture(owner.tab));
                 let mut refreshed_menu = None;
                 let mut more = false;
+                let mut copy_for_page = false;
                 let attempt = self
                     .sessions
                     .with_request(&owner, |chat| {
@@ -533,13 +511,23 @@ impl TuiApp {
                         }
                         chat.transcript.content_pending = false;
                         chat.transcript.content_error = false;
+                        let transcript = &mut chat.transcript.transcript;
+                        let copy = chat.transcript.block_copy.as_mut();
+                        if let Some((target, _)) = copy.as_ref() {
+                            copy_for_page = transcript.block_target(target.block).as_ref()
+                                == Some(target)
+                                && transcript.next_content_request(target.block).as_ref()
+                                    == Some(&request);
+                        }
                         if let Ok(page) = result {
-                            let transcript = &mut chat.transcript.transcript;
                             let captured = menu.filter(|(target, _)| {
                                 transcript.tool_target(target.block).as_ref() == Some(target)
                             });
                             if transcript.append_content(&request, page).is_ok() {
                                 more = true;
+                                if let Some((target, _)) = copy.filter(|_| copy_for_page) {
+                                    *target = transcript.block_target(target.block).unwrap();
+                                }
                                 if let Some((target, source)) = captured {
                                     refreshed_menu = transcript
                                         .tool_target(target.block)
@@ -554,18 +542,39 @@ impl TuiApp {
                     .flatten();
                 if !more
                     && attempt.is_some_and(|attempt| {
-                        self.read_message_content(owner.clone(), request, attempt)
+                        self.read_message_content(owner.clone(), request.clone(), attempt)
                     })
                 {
                     return Ok(());
                 }
+                if !more && attempt.is_some_and(|attempt| attempt > 2) {
+                    self.sessions.with_request(&owner, |chat| {
+                        chat.transcript
+                            .content_errors
+                            .insert(request.message_id, request.offset);
+                    });
+                }
+                let copy = attempt.and_then(|_| {
+                    self.sessions
+                        .get_mut(owner.tab)?
+                        .transcript
+                        .block_copy
+                        .take()
+                });
                 let _ = self.sessions.finish_request(&owner);
                 if owner.tab == self.selected_id() {
+                    if let Some((target, label)) = copy {
+                        if copy_for_page && !more {
+                            self.block_copy_failed(owner.tab, tool_copy::COPY_PARTIAL);
+                        } else {
+                            self.copy_block(target, label)?;
+                        }
+                    }
                     if let Some((target, source)) = refreshed_menu {
                         self.open_tool_copy(target, Some(source))?;
                     }
                 }
-                if more {
+                if attempt.is_some() {
                     self.prefetch_content(owner.tab)?;
                 }
             }
@@ -633,29 +642,23 @@ impl TuiApp {
                 }
             }
             Completion::Workbench(owner, outcome) => {
-                let _ = self.sessions.with_request(&owner, |chat| {
-                    let scope = chat
-                        .workbench
-                        .scope
-                        .as_ref()
-                        .ok_or(ClientError::StaleContext)?;
-                    chat.workbench
-                        .pane
-                        .as_mut()
-                        .ok_or(ClientError::InvalidRequest)?
-                        .apply(outcome, scope)
+                let mut outcome = Some(outcome);
+                self.sessions.with_request(&owner, |chat| {
+                    if let (Some(scope), Some(pane)) =
+                        (&chat.workbench.scope, &mut chat.workbench.pane)
+                    {
+                        if pane.owns_outcome(outcome.as_ref().unwrap(), scope) {
+                            let _ = pane.apply(outcome.take().unwrap(), scope);
+                        }
+                    }
                 });
+                // A document may have opened or changed just as its pane retired.
+                self.close_retired_language(outcome.and_then(WorkbenchOutcome::retired_language));
                 // The leaf retains uncertain mutation custody independently.
                 let _ = self.sessions.finish_request(&owner);
             }
             Completion::WorkersChanged(session, chat_id) => {
-                if session
-                    .reply(Ok(()))
-                    .into_current(self.selected().session())
-                    .is_ok()
-                {
-                    self.refresh_subagent_bar(Some(chat_id))?;
-                }
+                self.refresh_changed_workers(&session, chat_id)?;
             }
             Completion::Subagents(owner, outcome) => {
                 let feed = self.sessions.with_request(&owner, |chat| {
@@ -688,6 +691,14 @@ impl TuiApp {
                         }
                         _ => None,
                     };
+                    if !matches!(result, Ok(true)) && retry.is_none() {
+                        let failed = matches!(
+                            &result,
+                            Err(error)
+                                if !matches!(error, ClientError::Offline | ClientError::StaleContext)
+                        );
+                        pane.end_feed(&feed, failed);
+                    }
                     (result, retry)
                 });
                 let advance = matches!(result, Some((Ok(true), _)));
@@ -701,7 +712,7 @@ impl TuiApp {
                             }
                             if let Some(cursor) = retry {
                                 if !feed.reconnect(cursor).await {
-                                    let _ = sender.send(Completion::SubagentFeedEnded(owner));
+                                    let _ = sender.send(Completion::SubagentFeedEnded(owner, feed));
                                     return;
                                 }
                             }
@@ -713,7 +724,14 @@ impl TuiApp {
                     let _ = self.sessions.finish_request(&owner);
                 }
             }
-            Completion::SubagentFeedEnded(owner) => {
+            Completion::SubagentFeedEnded(owner, feed) => {
+                self.sessions.with_request(&owner, |chat| {
+                    chat.workbench
+                        .subagents
+                        .as_mut()
+                        .unwrap()
+                        .end_feed(&feed, true);
+                });
                 let _ = self.sessions.finish_request(&owner);
             }
         }

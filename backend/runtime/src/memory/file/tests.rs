@@ -1,53 +1,63 @@
 use super::*;
+use crate::storage::db::test_support::TestDirectory;
 
-/// A fresh folder under the system temp directory, holding one memory file.
-fn scratch(name: &str) -> (PathBuf, PathBuf) {
-    let root =
-        std::env::temp_dir().join(format!("kanto-memory-file-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let file = root.join("memory").join("user-1").join(FILE_NAME);
+fn scratch() -> (TestDirectory, PathBuf) {
+    let root = TestDirectory::new();
+    let file = path(&root, "user-1").unwrap();
     (root, file)
 }
 
 #[test]
-fn edits_recheck_authority_after_waiting_for_the_lock() {
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
-    let (root, file) = scratch("revoked-writer");
+fn edits_check_authority_with_the_lock_held_and_the_replacement_staged() {
+    let (_root, file) = scratch();
     save(&file, "original", || Ok(())).unwrap();
-    for operation in ["save", "update", "forget", "replace"] {
-        let held = edit_lock();
-        let live = Arc::new(AtomicBool::new(true));
-        let authority = live.clone();
-        let path = file.clone();
-        let (entered, waiting) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            entered.send(()).unwrap();
-            let check = || {
-                anyhow::ensure!(authority.load(Ordering::Acquire), "revoked");
-                Ok(())
-            };
-            match operation {
-                "save" => save(&path, "new", check),
-                "update" => update(&path, "original", "new", check),
-                "forget" => forget(&path, "original", check),
-                _ => replace_if_unchanged(&path, "- original\n", "new", check),
+    for (operation, staged) in [
+        ("save", "- original\n- new\n"),
+        ("update", "- new\n"),
+        ("forget", ""),
+    ] {
+        let calls = std::cell::Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            assert!(matches!(
+                EDIT_LOCK.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            assert_eq!(read(&file).unwrap(), "- original\n");
+            if calls.get() == 1 {
+                assert_eq!(
+                    std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+                    1
+                );
+                return Ok(());
             }
-        });
-        waiting.recv().unwrap();
-        live.store(false, Ordering::Release);
-        drop(held);
-        assert!(worker.join().unwrap().is_err());
+            let temporary = std::fs::read_dir(file.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path != &file)
+                .expect("replacement staged before the caller check");
+            assert_eq!(std::fs::read_to_string(temporary).unwrap(), staged);
+            anyhow::bail!("revoked");
+        };
+        let result = match operation {
+            "save" => save(&file, "new", check),
+            "update" => update(&file, "original", "new", check),
+            "forget" => forget(&file, "original", check),
+            _ => unreachable!("known file operation"),
+        };
+        assert_eq!(result.unwrap_err().to_string(), "revoked");
+        assert_eq!(calls.get(), 2);
         assert_eq!(read(&file).unwrap(), "- original\n");
+        assert_eq!(
+            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn save_creates_the_file_and_appends_bullet_lines() {
-    let (root, file) = scratch("save");
+    let (_root, file) = scratch();
     assert_eq!(read(&file).unwrap(), "");
     save(&file, "Prefers tabs over spaces", || Ok(())).unwrap();
     save(&file, "- Lives in Oslo\n", || Ok(())).unwrap();
@@ -55,15 +65,14 @@ fn save_creates_the_file_and_appends_bullet_lines() {
         read(&file).unwrap(),
         "- Prefers tabs over spaces\n- Lives in Oslo\n"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn growing_edits_respect_the_editor_limit_but_oversized_files_can_shrink() {
-    let (root, file) = scratch("size-limit");
+    let (_root, file) = scratch();
     let boundary = format!("{}\n- unique\n", "x".repeat(MAX_FILE_BYTES - 10));
     assert_eq!(boundary.len(), MAX_FILE_BYTES);
-    replace_if_unchanged(&file, "", &boundary, || Ok(())).unwrap();
+    write_atomically(&file, &boundary, || Ok(())).unwrap();
     assert!(save(&file, "overflow", || Ok(())).is_err());
     assert!(update(&file, "unique", "longer unique", || Ok(())).is_err());
     assert_eq!(read(&file).unwrap(), boundary);
@@ -75,27 +84,22 @@ fn growing_edits_respect_the_editor_limit_but_oversized_files_can_shrink() {
         read(&file).unwrap(),
         oversized.replacen("unique", "short", 1)
     );
-    let before = read(&file).unwrap();
-    let shorter = before.replacen(&"x".repeat(10), "x", 1);
-    replace_if_unchanged(&file, &before, &shorter, || Ok(())).unwrap();
     forget(&file, "extra", || Ok(())).unwrap();
     assert!(read(&file).unwrap().len() < MAX_FILE_BYTES);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn save_rejects_empty_and_multi_line_text() {
-    let (root, file) = scratch("save-invalid");
+    let (_root, file) = scratch();
     assert!(save(&file, "   ", || Ok(())).is_err());
     assert!(save(&file, "one\ntwo", || Ok(())).is_err());
     assert!(save(&file, "tab\there\0", || Ok(())).is_err());
     assert!(!file.exists(), "a rejected save must not create the file");
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn update_replaces_the_one_exact_occurrence() {
-    let (root, file) = scratch("update");
+    let (_root, file) = scratch();
     save(&file, "Lives in Oslo", || Ok(())).unwrap();
     save(&file, "Works on Kanto", || Ok(())).unwrap();
     update(&file, "Oslo", "Bergen", || Ok(())).unwrap();
@@ -103,12 +107,11 @@ fn update_replaces_the_one_exact_occurrence() {
         read(&file).unwrap(),
         "- Lives in Bergen\n- Works on Kanto\n"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn update_fails_without_writing_when_text_is_missing_or_repeated() {
-    let (root, file) = scratch("update-refused");
+    let (_root, file) = scratch();
     save(&file, "Drinks tea", || Ok(())).unwrap();
     save(&file, "Brews tea at four", || Ok(())).unwrap();
     let before = read(&file).unwrap();
@@ -121,22 +124,20 @@ fn update_fails_without_writing_when_text_is_missing_or_repeated() {
         .to_string();
     assert!(repeated.contains("appears 2 times"));
     assert_eq!(read(&file).unwrap(), before);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn forget_removes_the_one_line_that_contains_the_text() {
-    let (root, file) = scratch("forget");
+    let (_root, file) = scratch();
     save(&file, "Owns a bicycle", || Ok(())).unwrap();
     save(&file, "Prefers dark mode", || Ok(())).unwrap();
     forget(&file, "bicycle", || Ok(())).unwrap();
     assert_eq!(read(&file).unwrap(), "- Prefers dark mode\n");
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn forget_fails_without_writing_when_no_line_or_several_lines_match() {
-    let (root, file) = scratch("forget-refused");
+    let (_root, file) = scratch();
     save(&file, "Drinks tea", || Ok(())).unwrap();
     save(&file, "Brews tea at four", || Ok(())).unwrap();
     let before = read(&file).unwrap();
@@ -145,7 +146,30 @@ fn forget_fails_without_writing_when_no_line_or_several_lines_match() {
     let ambiguous = forget(&file, "tea", || Ok(())).unwrap_err().to_string();
     assert!(ambiguous.contains("appears 2 times"));
     assert_eq!(read(&file).unwrap(), before);
-    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn folder_prompt_shares_one_budget_across_note_files() {
+    let (root, global) = scratch();
+    let project = project_path(&root, 7);
+    let global_note = "- Global note in 日本語\n";
+    let project_note = "- Project note in 日本語\n";
+    for (file, text) in [(&global, global_note), (&project, project_note)] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text.repeat(220)).unwrap();
+    }
+    let global_heading = format!("Memory folder: {}\n", global.parent().unwrap().display());
+    let project_heading = format!("Memory folder: {}\n", project.parent().unwrap().display());
+    let body = prompt(&[global, project]);
+
+    assert!(
+        body.len() <= 8_000,
+        "folder context used {} bytes",
+        body.len()
+    );
+    assert!(body.starts_with(&format!("{global_heading}{global_note}")));
+    assert!(body.contains(&format!("{project_heading}{project_note}")));
+    assert!(body.contains(OVER_BUDGET_NOTICE));
 }
 
 #[test]
@@ -173,7 +197,7 @@ fn prompt_body_gives_the_whole_file_when_it_fits_and_cuts_whole_lines_otherwise(
 
 #[test]
 fn prompt_read_is_bounded_and_keeps_utf8_and_truncation_notice() {
-    let (root, file) = scratch("bounded-read");
+    let (_root, file) = scratch();
     save(&file, "日本語", || Ok(())).unwrap();
     std::fs::write(&file, "日本語".repeat(MAX_FILE_BYTES)).unwrap();
     let room = 301;
@@ -183,7 +207,6 @@ fn prompt_read_is_bounded_and_keeps_utf8_and_truncation_notice() {
     assert!(prompt_body(&text, room)
         .unwrap()
         .ends_with(OVER_BUDGET_NOTICE));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -210,24 +233,8 @@ fn path_is_one_folder_per_user_and_rejects_traversal() {
 }
 
 #[test]
-fn replace_if_unchanged_refuses_a_stale_editor_buffer() {
-    let (root, file) = scratch("replace");
-    save(&file, "Drinks tea", || Ok(())).unwrap();
-    let loaded = read(&file).unwrap();
-    save(&file, "Owns a bicycle", || Ok(())).unwrap();
-    let stale = replace_if_unchanged(&file, &loaded, "- Edited\n", || Ok(()))
-        .unwrap_err()
-        .to_string();
-    assert!(stale.contains("changed since it was loaded"));
-    let current = read(&file).unwrap();
-    replace_if_unchanged(&file, &current, "- Edited\n", || Ok(())).unwrap();
-    assert_eq!(read(&file).unwrap(), "- Edited\n");
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
 fn writes_leave_only_the_memory_file_in_its_folder() {
-    let (root, file) = scratch("atomic");
+    let (_root, file) = scratch();
     save(&file, "Drinks tea", || Ok(())).unwrap();
     update(&file, "tea", "coffee", || Ok(())).unwrap();
     forget(&file, "coffee", || Ok(())).unwrap();
@@ -236,7 +243,6 @@ fn writes_leave_only_the_memory_file_in_its_folder() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     assert_eq!(names, vec![FILE_NAME.to_owned()]);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -256,11 +262,10 @@ fn prompt_body_keeps_the_start_of_an_overlong_first_line() {
 
 #[test]
 fn forget_refuses_text_that_repeats_within_one_line() {
-    let (root, file) = scratch("forget-repeat");
+    let (_root, file) = scratch();
     save(&file, "Drinks tea and tea", || Ok(())).unwrap();
     let before = read(&file).unwrap();
     let refused = forget(&file, "tea", || Ok(())).unwrap_err().to_string();
     assert!(refused.contains("appears 2 times"));
     assert_eq!(read(&file).unwrap(), before);
-    let _ = std::fs::remove_dir_all(root);
 }

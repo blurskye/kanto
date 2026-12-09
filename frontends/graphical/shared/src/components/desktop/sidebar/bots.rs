@@ -1,28 +1,99 @@
-//! The wide sidebar's Bots view: one 60px row per bot (face, name, when its
-//! chat last moved, the last thing said), then the group chats, then New bot.
+//! The wide sidebar's Bots view, like a chat app's list (the mock's Bots pane):
+//! bots and group chats in one list, each a 64px row with the face, the name
+//! and when its chat last moved, then the last words and the unread count. A
+//! glowing dot after the name means it needs you. The ⋯ button (or a right
+//! click) opens Edit and Delete for a bot, the chat menu for a group.
 use super::icons::Icon;
 use crate::components::shared::avatar::{AvatarHost, BotAvatar, BotCluster};
-use crate::components::shared::sidebar::StatusGlyph;
+use crate::components::shared::sidebar::organize::Mark;
+use crate::components::shared::sidebar::rise::Move;
+use crate::components::shared::sidebar::row_time;
+use crate::components::shared::sidebar::unread::UnreadPill;
 use crate::features::attention::{sidebar_status, Live};
-use crate::features::bots::latest::Thread;
+use crate::features::bots::latest::{row_detail, Latest, Thread};
+use crate::features::conversations::menu::{Anchor, Menu};
 use crate::models::AppState;
 use crate::primitives::controls::Button;
 use dioxus::prelude::*;
+use kanto_contracts::attention::AttentionFeed;
 use kanto_contracts::bots::Bot;
-use kanto_frontend_shared::presentation::{
-    relative_time::relative_time,
-    row_status::{waiting_first, RowStatus},
-};
+use kanto_frontend_shared::presentation::row_status::RowStatus;
 
-/// A bot or group row's second line.
-fn detail(thread: Option<&Thread>, working: bool) -> String {
-    if working {
-        return "Working…".into();
+/// What a Bots row is: one bot (with its own newest chat) or a group chat.
+#[derive(Clone, PartialEq)]
+pub(crate) enum Subject {
+    Bot { id: String },
+    Group { ids: Vec<String> },
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Row {
+    pub subject: Subject,
+    pub name: String,
+    pub thread: Option<Thread>,
+    pub status: RowStatus,
+    pub selected: bool,
+}
+
+impl Row {
+    pub(crate) fn key(&self) -> String {
+        match &self.subject {
+            Subject::Bot { id } => format!("bot:{id}"),
+            Subject::Group { .. } => {
+                format!("group:{}", self.thread.as_ref().map_or(0, |t| t.chat.id))
+            }
+        }
     }
-    thread
-        .map(|thread| thread.preview.clone())
-        .filter(|preview| !preview.is_empty())
-        .unwrap_or_else(|| "No chats yet".into())
+}
+
+/// The list's order: rows with a chat first, the one you last wrote to first;
+/// ties keep the bots' own order, groups after them.
+pub(crate) fn bot_rows(
+    state: &AppState,
+    latest: &Latest,
+    live: Option<Live>,
+    feed: Option<&AttentionFeed>,
+    selected_chat: usize,
+) -> Vec<Row> {
+    let pending = state.bots.pending_chat_bot.as_deref();
+    let bots = state.bots.items.iter().map(|bot: &Bot| {
+        let thread = latest.threads.get(&bot.id).cloned();
+        let chat = thread.as_ref().map_or(0, |thread| thread.chat.id);
+        Row {
+            subject: Subject::Bot { id: bot.id.clone() },
+            name: bot.name.clone(),
+            status: sidebar_status(state, live, feed, chat, Some(&bot.id)),
+            selected: pending == Some(bot.id.as_str()) || (chat > 0 && chat == selected_chat),
+            thread,
+        }
+    });
+    let groups = latest.groups.iter().map(|group| Row {
+        subject: Subject::Group {
+            ids: group.bot_ids.clone(),
+        },
+        name: group.chat.title.clone(),
+        status: sidebar_status(state, live, feed, group.chat.id, None),
+        selected: group.chat.id == selected_chat,
+        thread: Some(group.clone()),
+    });
+    let mut rows: Vec<Row> = bots.chain(groups).collect();
+    if !crate::features::settings::general_preferences::bots_in_place() {
+        sort_rows(&mut rows, &latest.asked);
+    } else {
+        rows.sort_by_key(|row| row.thread.is_none());
+    }
+    rows
+}
+
+/// Rows with a chat first, the one you last wrote to first (what a bot does on
+/// its own never moves it). The sort is stable, so ties keep the bots' own
+/// order with the groups after them. "Keep bots in place" skips the second
+/// key: bots stay in their own order, groups after them.
+fn sort_rows(rows: &mut [Row], asked: &std::collections::BTreeMap<String, i64>) {
+    rows.sort_by_key(|row| {
+        let at = asked.get(&row.key()).copied().unwrap_or(0);
+        (row.thread.is_none(), std::cmp::Reverse(at))
+    });
 }
 
 #[component]
@@ -32,135 +103,123 @@ pub(super) fn BotsPane(
     selected_chat: usize,
     on_load_chat: EventHandler<usize>,
 ) -> Element {
-    let connection = try_consume_context::<crate::features::session::Connection>();
     let latest = crate::features::bots::latest::use_latest(app);
-    let state = app.read();
-    let mut bots = state.bots.items.clone();
-    let pending_bot = state.bots.pending_chat_bot.clone();
-    let running = state.chat.pending_run_chat_id;
-    let loading = bots.is_empty() && state.bots.loading && !state.bots.read_failed;
-    let empty = bots.is_empty() && !state.bots.loading && !state.bots.read_failed;
     let latest = latest();
     let live = try_consume_context::<Live>();
-    let feed = live.as_ref().map(|live| live.feed.read());
-    let feed = feed.as_deref().and_then(Option::as_ref);
-    let mut bots: Vec<_> = bots
-        .drain(..)
-        .map(|bot| {
-            let id = latest
-                .threads
-                .get(&bot.id)
-                .map_or(0, |thread| thread.chat.id);
-            let raw = sidebar_status(&state, live, feed, id, Some(&bot.id));
-            (bot, raw)
-        })
-        .collect();
-    waiting_first(&mut bots, |(_, raw)| *raw);
-    let groups = latest.groups.clone();
+    let feed = live.as_ref().and_then(|live| live.feed.read().clone());
+    let state = app.read();
+    let failed = state.bots.items.is_empty() && state.bots.read_failed;
+    let loading = state.bots.items.is_empty() && state.bots.loading && !failed;
+    let rows = bot_rows(&state, &latest, live, feed.as_ref(), selected_chat);
+    drop(state);
+    let empty = rows.is_empty() && !loading && !failed;
+    let moving =
+        crate::components::shared::sidebar::rise::use_rise(rows.iter().map(Row::key).collect());
     let now = now();
     rsx! {
         if loading { crate::components::shared::sidebar::browse::LoadingRows {} }
-        if empty { p { class: "sidebar-empty", "No bots yet." } }
-        for (bot, raw) in bots {
-            BotItem {
-                key: "{bot.id}",
-                thread: latest.threads.get(&bot.id).cloned(),
-                selected: pending_bot.as_deref() == Some(bot.id.as_str())
-                    || latest.threads.get(&bot.id).is_some_and(|thread| thread.chat.id == selected_chat),
-                raw,
-                now,
-                on_open: { let bot = bot.clone(); let connection = connection.clone(); move |_| crate::features::bots::open_thread(app, connection.as_ref(), &bot) },
-                on_edit: { let id = bot.id.clone(); move |_| crate::features::bots::open_settings(dioxus::router::navigator(), Some(&id)) },
-                on_remove: { let id = bot.id.clone(); let connection = connection.clone(); move |_| crate::features::bots::remove(app, connection.as_ref(), id.clone()) },
-                bot,
-            }
+        for row in rows {
+            BotRow { key: "{row.key()}", step: moving.get(&row.key()).copied(), row, now, on_load_chat }
         }
-        // Group chats: more than one bot in the conversation, shown as their faces together.
-        for group in groups {
-            AvatarHost { key: "group-{group.chat.id}", class: if group.chat.id == selected_chat { "sidebar-bot-row selected" } else { "sidebar-bot-row" },
-                Button { class: "sidebar-bot-open", r#type: "button", aria_label: "Open {group.chat.title}",
-                    onclick: { let chat = group.chat.clone(); move |_| crate::features::conversations::navigation::select(app, chat.clone(), on_load_chat) },
-                    BotCluster { ids: group.bot_ids.clone(), size: 44 }
-                    span { class: "sidebar-bot-text",
-                        span { class: "sidebar-bot-line",
-                            span { class: "sidebar-bot-name ellipsis", "{group.chat.title}" }
-                            StatusGlyph { raw: sidebar_status(&state, live, feed, group.chat.id, None) }
-                            {time(group.updated_at, now)}
-                        }
-                        span { class: "sidebar-bot-detail ellipsis", {detail(Some(&group), running == Some(group.chat.id as i64))} }
-                    }
-                }
-            }
-        }
-        Button { class: "nav-row sidebar-pane-action", r#type: "button", aria_label: "Create bot",
+        if empty { div { class: "sidebar-empty", "No bots yet" } }
+        Button { class: "new-bot-row", r#type: "button",
             onclick: move |_| crate::features::bots::open_settings(dioxus::router::navigator(), None),
             Icon { name: "plus" }
-            "New bot"
+            span { class: "nav-label", "New bot" }
         }
     }
 }
 
-fn time(at: Option<i64>, now: i64) -> Element {
-    let when = relative_time(at, now);
-    rsx! { if !when.is_empty() { span { class: "sidebar-bot-time", "{when}" } } }
-}
-
 #[component]
-fn BotItem(
-    bot: Bot,
-    thread: Option<Thread>,
-    selected: bool,
-    raw: RowStatus,
-    now: i64,
-    on_open: EventHandler<()>,
-    on_edit: EventHandler<()>,
-    on_remove: EventHandler<()>,
-) -> Element {
-    let mut confirm = use_signal(|| false);
-    let working = raw == RowStatus::Working;
-    let attention = matches!(
-        raw,
-        RowStatus::Ask | RowStatus::Question | RowStatus::Failed
-    ) || (!working
-        && try_consume_context::<Live>().is_some_and(|live| {
-            crate::features::attention::bot_needs_you(
-                live.feed.read().as_ref(),
-                &live.changes.read(),
-                &bot.id,
-            )
-        }));
-    let name = bot.name.clone();
-    rsx! {
-        AvatarHost { class: if selected { "sidebar-bot-row selected" } else { "sidebar-bot-row" },
-            Button { class: "sidebar-bot-open", r#type: "button", aria_label: "Open {name}", onclick: move |_| on_open.call(()),
-                BotAvatar { id: bot.id.clone(), size: 44, working, attention }
-                span { class: "sidebar-bot-text",
-                    span { class: "sidebar-bot-line",
-                        span { class: "sidebar-bot-name ellipsis", "{name}" }
-                        StatusGlyph { raw }
-                        {time(thread.as_ref().and_then(|thread| thread.updated_at), now)}
-                    }
-                    span { class: "sidebar-bot-detail ellipsis", {detail(thread.as_ref(), working)} }
+fn BotRow(row: Row, step: Option<Move>, now: i64, on_load_chat: EventHandler<usize>) -> Element {
+    let app = use_context::<Signal<AppState>>();
+    let menu = try_consume_context::<Menu>();
+    let working = row.status == RowStatus::Working;
+    let attention = Mark::of(row.status) == Mark::Needs;
+    let unread = if row.selected {
+        0
+    } else {
+        row.thread.as_ref().map_or(0, |thread| thread.unread)
+    };
+    let when = row_time(
+        row.thread.as_ref().and_then(|thread| thread.updated_at),
+        now,
+    );
+    let bot = matches!(row.subject, Subject::Bot { .. });
+    let detail = row_detail(row.thread.as_ref(), bot && working);
+    let name = row.name.clone();
+    let class = match (row.selected, unread > 0) {
+        (true, _) => "sidebar-bot-row selected",
+        (false, true) => "sidebar-bot-row unread",
+        (false, false) => "sidebar-bot-row",
+    };
+    let class = format!("{class}{}", step.map_or("", |step| step.class()));
+    let mut open_label = format!("Open {name}");
+    if attention {
+        open_label.push_str(", needs you");
+    }
+    if unread > 0 {
+        open_label.push_str(&format!(", {unread} unread"));
+    }
+    let options = {
+        let row = row.clone();
+        move |anchor: Anchor| {
+            let Some(menu) = menu else { return };
+            match (&row.subject, &row.thread) {
+                (Subject::Bot { id }, _) => {
+                    menu.open_bot(id.clone(), row.name.clone(), false, anchor)
                 }
-            }
-            span { class: "sidebar-bot-actions",
-                Button { class: "sidebar-bot-action", r#type: "button", aria_label: "Edit {name}", title: "Edit bot",
-                    onclick: move |_| on_edit.call(()), Icon { name: "settings" } }
-                Button { class: "sidebar-bot-action", r#type: "button", aria_label: "Remove {name}", title: "Remove bot",
-                    onclick: move |_| confirm.set(true), Icon { name: "x" } }
+                (Subject::Group { .. }, Some(thread)) => {
+                    menu.open(thread.chat.clone(), false, anchor)
+                }
+                (Subject::Group { .. }, None) => {}
             }
         }
-        if confirm() {
-            crate::features::dialogs::ConfirmSettingsActionDialog {
-                title: format!("Remove {name}?"),
-                description: "Its chats stay. It stops answering.",
-                action: "Remove",
-                on_cancel: move |_| confirm.set(false),
-                on_confirm: move |_| {
-                    if !*confirm.peek() { return; }
-                    confirm.set(false);
-                    on_remove.call(());
+    };
+    let on_menu = options.clone();
+    let open = row.clone();
+    rsx! {
+        AvatarHost { class, role: "group", label: name.clone(), style: step.map(|step| step.style()),
+            oncontextmenu: move |event: MouseEvent| {
+                event.prevent_default();
+                let point = event.client_coordinates();
+                options(Anchor::Point(point.x, point.y));
+            },
+            Button { class: "sidebar-bot-open", r#type: "button", aria_current: row.selected.then_some("page"), aria_label: open_label,
+                onclick: move |_| match (&open.subject, &open.thread) {
+                    (Subject::Bot { id }, _) => crate::features::bots::open_thread(app, id.clone()),
+                    (Subject::Group { .. }, Some(thread)) => crate::features::conversations::navigation::select(app, thread.chat.clone(), on_load_chat),
+                    (Subject::Group { .. }, None) => {}
                 },
+                match &row.subject {
+                    Subject::Bot { id } => rsx! { BotAvatar { id: id.clone(), size: 44, row: true, working, attention, badge: false } },
+                    Subject::Group { ids } => rsx! { BotCluster { ids: ids.clone(), size: 44, working, badge: false } },
+                }
+                span { class: "sidebar-bot-text",
+                    span { class: "sidebar-bot-line",
+                        span { class: "sidebar-bot-title",
+                            span { class: "sidebar-bot-who",
+                                span { class: "sidebar-bot-name ellipsis", "{name}" }
+                                if attention { i { class: "sidebar-bot-needs", aria_hidden: "true" } }
+                            }
+                        }
+                        if !when.is_empty() { span { class: "sidebar-bot-time", "{when}" } }
+                    }
+                    span { class: "sidebar-bot-line",
+                        span { class: "sidebar-bot-detail ellipsis", "{detail}" }
+                        UnreadPill { count: unread }
+                    }
+                }
+            }
+            if menu.is_some() {
+                Button { class: "icon-button row-options", r#type: "button", aria_label: "Options for {name}", title: "Options", aria_haspopup: "dialog",
+                    onclick: move |event: MouseEvent| {
+                        event.stop_propagation();
+                        let point = event.client_coordinates();
+                        on_menu(Anchor::Point(point.x, point.y));
+                    },
+                    Icon { name: "more" }
+                }
             }
         }
     }
@@ -170,31 +229,97 @@ fn BotItem(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_bot_row_says_working_then_its_last_words_then_no_chats() {
-        let thread = Thread {
+    fn thread(id: usize, at: i64) -> Thread {
+        Thread {
             chat: crate::features::conversations::state::SidebarChat {
-                id: 4,
-                title: "T".into(),
+                id,
+                title: format!("Chat {id}"),
                 project_id: None,
             },
-            bot_ids: vec!["a".into()],
-            updated_at: Some(10),
-            preview: "Done".into(),
-        };
-        assert_eq!(detail(Some(&thread), true), "Working…");
-        assert_eq!(detail(Some(&thread), false), "Done");
-        let silent = Thread {
+            bot_ids: vec!["a".into(), "b".into()],
+            updated_at: Some(at),
             preview: String::new(),
-            ..thread
-        };
-        assert_eq!(detail(Some(&silent), false), "No chats yet");
-        assert_eq!(detail(None, false), "No chats yet");
+            unread: 0,
+        }
     }
 
     #[test]
-    fn a_bot_avatar_lifts_its_eyes_when_its_chat_needs_you_but_not_while_running() {
-        use kanto_contracts::attention::{AttentionFeed, AttentionKind, AttentionRow};
+    fn bots_and_groups_share_one_list_the_last_asked_first() {
+        let bot = |id: &str, thread: Option<Thread>| Row {
+            subject: Subject::Bot { id: id.into() },
+            name: id.into(),
+            thread,
+            status: RowStatus::Idle,
+            selected: false,
+        };
+        let mut rows = vec![
+            bot("ada", Some(thread(1, 10))),
+            bot("bo", Some(thread(2, 30))),
+            bot("cy", None),
+            Row {
+                subject: Subject::Group {
+                    ids: vec!["ada".into(), "bo".into()],
+                },
+                name: "Chat 3".into(),
+                thread: Some(thread(3, 20)),
+                status: RowStatus::Idle,
+                selected: false,
+            },
+        ];
+        let asked = [("bot:ada", 10), ("bot:bo", 30), ("group:3", 20)]
+            .into_iter()
+            .map(|(key, at)| (key.to_owned(), at))
+            .collect();
+        sort_rows(&mut rows, &asked);
+        let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["bo", "Chat 3", "ada", "cy"]);
+        assert_eq!(rows[1].key(), "group:3");
+    }
+
+    #[test]
+    fn keep_bots_in_place_skips_the_last_moved_first_order() {
+        use crate::features::settings::general_preferences::{provide_for_test, Choices};
+        fn names(in_place: bool) -> Vec<String> {
+            thread_local! { static NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+            fn scene(in_place: bool) -> Element {
+                provide_for_test(Choices {
+                    bots_in_place: in_place,
+                    ..Choices::default()
+                });
+                let mut state = AppState::default();
+                state.bots.items = ["ada", "bo"]
+                    .into_iter()
+                    .map(|id| {
+                        serde_json::from_value(serde_json::json!({
+                            "id": id, "name": id, "icon": "", "instructions": "", "agent_id": "main",
+                            "provider": "p", "model": "m", "thinking_variant": "High", "created_at": 1,
+                        }))
+                        .unwrap()
+                    })
+                    .collect();
+                let mut latest = Latest::default();
+                for (id, chat) in [("ada", 1), ("bo", 2)] {
+                    let mut own = thread(chat, 30);
+                    own.bot_ids = vec![id.into()];
+                    latest.threads.insert(id.into(), own);
+                }
+                latest.asked.insert("bot:bo".into(), 30);
+                let rows = bot_rows(&state, &latest, None, None, 0);
+                NAMES.with(|names| {
+                    *names.borrow_mut() = rows.into_iter().map(|row| row.name).collect()
+                });
+                rsx! {}
+            }
+            VirtualDom::new_with_props(scene, in_place).rebuild_in_place();
+            NAMES.with(|names| names.borrow().clone())
+        }
+        assert_eq!(names(false), ["bo", "ada"]);
+        assert_eq!(names(true), ["ada", "bo"]);
+    }
+
+    #[test]
+    fn a_bot_row_says_failed_when_its_chat_needs_you_but_not_while_running() {
+        use kanto_contracts::attention::{AttentionKind, AttentionRow};
         let row = |chat_id: i64, kind: AttentionKind| AttentionRow {
             event_id: format!("e:{chat_id}"),
             kind,

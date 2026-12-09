@@ -45,6 +45,35 @@ impl Todo {
 
 /// Parse and check the list the agent sent.
 pub fn parse(value: &serde_json::Value) -> Result<Vec<Todo>, String> {
+    let todos = parse_saved(value)?;
+    for item in value["todos"].as_array().into_iter().flatten() {
+        for field in ["activeForm", "reason"] {
+            if item.get(field).is_some_and(serde_json::Value::is_null) {
+                return Err(format!("Todo {field} must be text when supplied."));
+            }
+        }
+    }
+    for todo in &todos {
+        for (field, text) in [
+            ("activeForm", todo.active_form.as_deref()),
+            ("reason", todo.reason.as_deref()),
+        ] {
+            if text.is_some_and(invalid_text) {
+                return Err(format!(
+                    "Todo {field} must contain nonblank text of at most {MAX_TEXT_BYTES} UTF-8 bytes."
+                ));
+            }
+        }
+    }
+    Ok(todos)
+}
+
+fn invalid_text(text: &str) -> bool {
+    text.trim().is_empty() || text.len() > MAX_TEXT_BYTES
+}
+
+// Replay retains the validation that applied when older lists were saved.
+fn parse_saved(value: &serde_json::Value) -> Result<Vec<Todo>, String> {
     let list = value
         .get("todos")
         .ok_or_else(|| "Send the complete list as `todos`.".to_owned())?;
@@ -61,27 +90,17 @@ pub fn parse(value: &serde_json::Value) -> Result<Vec<Todo>, String> {
         return Err(format!("A todo list holds at most {MAX_TODOS} items."));
     }
     for todo in &todos {
-        let blank = |text: &str| text.trim().is_empty() || text.len() > MAX_TEXT_BYTES;
-        if blank(&todo.content) {
+        if invalid_text(&todo.content) {
             return Err(format!("Each todo needs 1-{MAX_TEXT_BYTES} bytes of text."));
         }
-        if todo.status == TodoStatus::Blocked && todo.reason.as_deref().is_none_or(blank) {
+        if todo.status == TodoStatus::Blocked && todo.reason.as_deref().is_none_or(invalid_text) {
             return Err(format!("Blocked todo \"{}\" needs a reason.", todo.content));
         }
     }
     Ok(todos)
 }
 
-/// `text` cut at a character boundary within `max` bytes.
-fn truncate_bytes(text: &str, max: usize) -> &str {
-    let mut end = text.len().min(max);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-/// The plan's steps as a pending todo list, so approving the plan starts the work with a list.
+/// The plan's steps as a pending todo list, if all presented actions fit.
 pub fn from_plan(arguments: &serde_json::Value) -> Option<Vec<Todo>> {
     if arguments.to_string().len() > MAX_PLAN_BYTES {
         return None;
@@ -89,24 +108,26 @@ pub fn from_plan(arguments: &serde_json::Value) -> Option<Vec<Todo>> {
     arguments
         .get("objective")
         .and_then(serde_json::Value::as_str)?;
-    let todos = arguments
+    let mut todos = Vec::new();
+    let steps = arguments
         .get("steps")
-        .and_then(serde_json::Value::as_array)?
+        .and_then(serde_json::Value::as_array)?;
+    for action in steps
         .iter()
-        .filter_map(|step| {
-            let action = step
-                .get("action")
-                .and_then(serde_json::Value::as_str)?
-                .trim();
-            (!action.is_empty()).then(|| Todo {
-                content: truncate_bytes(action, MAX_TEXT_BYTES).to_owned(),
-                status: TodoStatus::Pending,
-                active_form: None,
-                reason: None,
-            })
-        })
-        .take(MAX_TODOS)
-        .collect::<Vec<_>>();
+        .filter_map(|step| step.get("action")?.as_str())
+        .map(str::trim)
+        .filter(|action| !action.is_empty())
+    {
+        if todos.len() == MAX_TODOS || action.len() > MAX_TEXT_BYTES {
+            return None;
+        }
+        todos.push(Todo {
+            content: action.to_owned(),
+            status: TodoStatus::Pending,
+            active_form: None,
+            reason: None,
+        });
+    }
     (!todos.is_empty()).then_some(todos)
 }
 
@@ -121,27 +142,24 @@ pub fn current<'a>(calls: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<T
     list
 }
 
-/// Apply one successful tool call without retaining the preceding transcript.
-pub fn apply(list: &mut Vec<Todo>, name: &str, arguments: &str) {
+/// Apply one successful tool call, returning whether it wrote a list.
+pub fn apply(list: &mut Vec<Todo>, name: &str, arguments: &str) -> bool {
     if !matches!(name, "todo_write" | "propose_plan") {
-        return;
+        return false;
     }
     let Ok(arguments) = serde_json::from_str::<serde_json::Value>(arguments) else {
-        return;
+        return false;
     };
-    match name {
-        "todo_write" => {
-            if let Ok(todos) = parse(&arguments) {
-                *list = todos;
-            }
-        }
-        _ if !list.iter().any(Todo::is_open) => {
-            if let Some(todos) = from_plan(&arguments) {
-                *list = todos;
-            }
-        }
-        _ => {}
-    }
+    let todos = match name {
+        "todo_write" => parse_saved(&arguments).ok(),
+        _ if !list.iter().any(Todo::is_open) => from_plan(&arguments),
+        _ => None,
+    };
+    let Some(todos) = todos else {
+        return false;
+    };
+    *list = todos;
+    true
 }
 
 /// "2 todos are still open: a; b." for the line sent back to the agent.
@@ -215,7 +233,9 @@ mod tests {
         assert!(todos.iter().all(|todo| todo.status == TodoStatus::Pending));
         assert!(from_plan(&json!({"objective": "x", "steps": []})).is_none());
         let wide = json!({"objective": "x", "steps": [{"action": "界".repeat(200)}]});
-        assert!(parse(&json!({"todos": from_plan(&wide).unwrap()})).is_ok());
+        assert!(from_plan(&wide).is_none());
+        let many = json!({"objective": "x", "steps": vec![json!({"action": "a"}); MAX_TODOS + 1]});
+        assert!(from_plan(&many).is_none());
         let huge = json!({"objective": "x".repeat(MAX_PLAN_BYTES), "steps": [{"action": "a"}]});
         assert!(from_plan(&huge).is_none());
     }

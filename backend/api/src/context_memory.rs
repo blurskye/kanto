@@ -1,4 +1,4 @@
-//! Exposes scoped memory inspection, file editing and embedding setup.
+//! Exposes scoped memory inspection and embedding setup.
 //! Typed settings and record mutations are in `original`.
 //! It does not implement memory storage, search or embedding jobs;
 //! `kanto_runtime::memory` owns those operations and their access checks.
@@ -31,9 +31,9 @@ pub async fn context_memory_settings() -> Result<MemorySettingsSnapshot, ServerF
     #[cfg(not(feature = "server"))]
     unreachable!("generated authenticated transport")
 }
-/// The user's memory file for the File-mode editor. Only File mode reads it.
-#[post("/api/settings/context/memory/file/load", principal: Extension<Principal>)]
-pub async fn load_memory_file() -> Result<String, ServerFnError> {
+/// Count learned facts without exposing the memory tree or any folder contents.
+#[post("/api/settings/context/memory/knowledge-count", principal: Extension<Principal>)]
+pub async fn memory_knowledge_count() -> Result<u64, ServerFnError> {
     #[cfg(feature = "server")]
     {
         let r = crate::resources::current().map_err(|_| unavailable())?;
@@ -46,28 +46,22 @@ pub async fn load_memory_file() -> Result<String, ServerFnError> {
         )
         .await
         .map_err(|_| denied())?;
-        s.memory_file_text().await.map_err(|_| unavailable())
+        s.knowledge_count().await.map_err(|_| unavailable())
     }
     #[cfg(not(feature = "server"))]
     unreachable!("generated authenticated transport")
 }
 
-/// Replaces the memory file with the editor's text, only while it still holds the
-/// text the editor loaded; a stale buffer is refused, never written over.
-#[post("/api/settings/context/memory/file/save", principal: Extension<Principal>, live: Extension<AuthenticatedCaller>)]
-pub async fn save_memory_file(expected: String, text: String) -> Result<(), ServerFnError> {
+#[post("/api/settings/context/memory/search", principal: Extension<Principal>)]
+pub async fn search_memory_facts(
+    scope: Option<String>,
+    query: String,
+    after: Option<String>,
+) -> Result<kanto_contracts::memory::MemoryFactPage, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        if text.len() > kanto_contracts::memory::MAX_FILE_BYTES || text.contains('\0') {
-            return Err(ServerFnError::ServerError {
-                code: 400,
-                message: "Memory file must be at most 256 KiB and contain no NUL characters."
-                    .into(),
-                details: None,
-            });
-        }
         let r = crate::resources::current().map_err(|_| unavailable())?;
-        let s = kanto_runtime::memory::service::MemoryService::for_principal(
+        let service = kanto_runtime::memory::service::MemoryService::for_principal(
             &r.store.database,
             &r.data_dir,
             &r.credential_store,
@@ -76,19 +70,14 @@ pub async fn save_memory_file(expected: String, text: String) -> Result<(), Serv
         )
         .await
         .map_err(|_| denied())?;
-        s.replace_memory_file(&expected, &text, &live, &r.handles.lifecycle)
+        service
+            .search_knowledge(scope.as_deref(), &query, after.as_deref())
             .await
-            .map_err(|error| {
-                if error.is::<kanto_runtime::memory::file::FileChanged>() {
-                    conflict()
-                } else {
-                    unavailable()
-                }
-            })
+            .map_err(|_| unavailable())
     }
     #[cfg(not(feature = "server"))]
     {
-        let _ = (expected, text);
+        let _ = (scope, query, after);
         unreachable!("generated authenticated transport")
     }
 }
@@ -121,8 +110,133 @@ pub async fn inspect_context_memories(
         unreachable!("generated authenticated transport")
     }
 }
+#[post("/api/settings/context/memory/meaning", principal: Extension<Principal>, caller: Extension<AuthenticatedCaller>)]
+pub async fn search_context_memories_by_meaning(
+    chat_id: i64,
+    query: String,
+) -> Result<kanto_contracts::memory::MemoryMeaningMatches, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        caller.verify().await.map_err(|_| denied())?;
+        let r = crate::resources::current().map_err(|_| unavailable())?;
+        let service = kanto_runtime::memory::service::MemoryService::for_principal(
+            &r.store.database,
+            &r.data_dir,
+            &r.credential_store,
+            &principal,
+            Some(chat_id),
+        )
+        .await
+        .map_err(|_| denied())?;
+        let result = service
+            .search_by_meaning(&query, &r.handles.lifecycle)
+            .await
+            .map_err(|_| unavailable())?;
+        caller.verify().await.map_err(|_| denied())?;
+        Ok(result)
+    }
+    #[cfg(not(feature = "server"))]
+    {
+        let _ = (chat_id, query);
+        unreachable!("generated authenticated transport")
+    }
+}
+
+/// Search by meaning without choosing or creating a chat.
+#[post("/api/settings/context/memory/search-meaning", caller: Extension<AuthenticatedCaller>)]
+pub async fn search_memory_by_meaning(
+    scope: Option<String>,
+    query: String,
+    after: Option<String>,
+) -> Result<kanto_contracts::memory::MemoryFactPage, ServerFnError> {
+    kanto_runtime::memory::service::MemoryService::search_knowledge_by_meaning(
+        &caller,
+        scope.as_deref(),
+        &query,
+        after.as_deref(),
+    )
+    .await
+    .map_err(|_| {
+        ServerFnError::new(
+            "Couldn't search by meaning. Check the local embedding model in Memory settings.",
+        )
+    })
+}
+
+/// Ask the configured memory agent in Settings rather than in a chat.
+#[post("/api/settings/context/memory/ask-scoped", caller: Extension<AuthenticatedCaller>)]
+pub async fn ask_scoped_memory_agent(
+    scope: Option<String>,
+    question: String,
+) -> Result<kanto_contracts::memory::ScopedMemoryAnswer, ServerFnError> {
+    kanto_runtime::memory::service::MemoryService::ask_scoped_memory_agent(
+        &caller,
+        scope.as_deref(),
+        &question,
+    )
+    .await
+    .map_err(|_| {
+        ServerFnError::new("Couldn't ask the memory agent. Check the memory mode and model.")
+    })
+}
+
+/// Forget the current saved fact in the named Settings scope.
+#[post("/api/settings/context/memory/forget", caller: Extension<AuthenticatedCaller>)]
+pub async fn forget_scoped_memory(
+    scope: String,
+    id: String,
+) -> Result<kanto_contracts::memory::ForgetMemoryResult, ServerFnError> {
+    let forgotten =
+        kanto_runtime::memory::service::MemoryService::forget_knowledge(&caller, &scope, &id)
+            .await
+            .map_err(|_| ServerFnError::new("Couldn't forget that memory."))?;
+    Ok(kanto_contracts::memory::ForgetMemoryResult { forgotten })
+}
+
+/// Read scrubbed memory.md text, with no write or chat side effects.
+#[post("/api/settings/context/memory/file/read", caller: Extension<AuthenticatedCaller>)]
+pub async fn read_memory_file(
+    scope: String,
+) -> Result<kanto_contracts::memory::MemoryFileContents, ServerFnError> {
+    let content = kanto_runtime::memory::service::MemoryService::read_memory_file(&caller, &scope)
+        .await
+        .map_err(|_| ServerFnError::new("Couldn't open that memory file."))?;
+    Ok(kanto_contracts::memory::MemoryFileContents { content })
+}
+
+#[post("/api/settings/context/memory/ask", caller: Extension<AuthenticatedCaller>)]
+pub async fn ask_memory_agent(
+    chat_id: i64,
+    question: String,
+) -> Result<kanto_contracts::memory::MemoryAgentAnswer, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        if chat_id < 0
+            || question.trim().is_empty()
+            || question.trim().len() > kanto_contracts::memory::MAX_QUERY_BYTES
+        {
+            return Err(ServerFnError::ServerError {
+                code: 400,
+                message: "Choose a valid memory question.".into(),
+                details: None,
+            });
+        }
+        caller.verify().await.map_err(|_| denied())?;
+        kanto_runtime::memory::service::MemoryService::ask_memory_agent(&caller, chat_id, &question)
+            .await
+            .map_err(|_| {
+                ServerFnError::new(
+                    "Couldn't ask the memory agent. Check the memory mode, chat and model.",
+                )
+            })
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("generated transport")
+}
+
+/// Index status for one chat's memories, or every memory the user owns without a chat.
 #[post("/api/settings/context/memory/index", principal: Extension<Principal>)]
-pub async fn context_memory_index(chat_id: i64) -> Result<MemoryIndexState, ServerFnError> {
+pub async fn context_memory_index(chat_id: Option<i64>) -> Result<MemoryIndexState, ServerFnError> {
     #[cfg(feature = "server")]
     {
         let r = crate::resources::current().map_err(|_| unavailable())?;
@@ -131,7 +245,7 @@ pub async fn context_memory_index(chat_id: i64) -> Result<MemoryIndexState, Serv
             &r.data_dir,
             &r.credential_store,
             &principal,
-            Some(chat_id),
+            chat_id,
         )
         .await
         .map_err(|_| denied())?;
@@ -147,7 +261,7 @@ pub async fn context_memory_index(chat_id: i64) -> Result<MemoryIndexState, Serv
 pub async fn export_context_memory(
     chat_id: i64,
     after: Option<String>,
-) -> Result<String, ServerFnError> {
+) -> Result<MemoryPage, ServerFnError> {
     #[cfg(feature = "server")]
     {
         let r = crate::resources::current().map_err(|_| unavailable())?;
@@ -207,6 +321,28 @@ pub async fn initialize_context_embedding(
         unreachable!("generated authenticated transport")
     }
 }
+/// Rebuild only the selected local embedding space for the given visible memory scope.
+#[post("/api/settings/context/memory/reembed", caller: Extension<AuthenticatedCaller>)]
+pub async fn reembed_context_memory(
+    request: kanto_contracts::memory::ReembedMemory,
+) -> Result<kanto_contracts::memory::ReembeddedMemory, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        caller.verify().await.map_err(|_| denied())?;
+        kanto_runtime::memory::embedding::reembed_for_settings(&caller, request)
+            .await
+            .map_err(|error| {
+                if error.is::<kanto_runtime::memory::embedding::EmbeddingRevisionConflict>() {
+                    conflict()
+                } else {
+                    unavailable()
+                }
+            })
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("generated authenticated transport")
+}
+
 #[post("/api/settings/context/memory/embedding-status", principal: Extension<Principal>)]
 pub async fn inspect_context_embedding(
     operation_id: String,
@@ -216,10 +352,8 @@ pub async fn inspect_context_embedding(
         let r = crate::resources::current().map_err(|_| unavailable())?;
         kanto_runtime::memory::embedding::inspect_initialization(
             &r.store.database,
-            &r.data_dir,
             &principal,
             &operation_id,
-            &r.handles.lifecycle,
         )
         .await
         .map_err(|_| unavailable())
@@ -240,11 +374,15 @@ fn denied() -> ServerFnError {
 }
 #[cfg(feature = "server")]
 fn conflict() -> ServerFnError {
+    let message =
+        "Couldn't confirm the memory change. Your edits were kept; reload before trying again.";
+    dioxus::fullstack::FullstackContext::commit_http_status(
+        dioxus::fullstack::StatusCode::CONFLICT,
+        Some(message.to_owned()),
+    );
     ServerFnError::ServerError {
         code: 409,
-        message:
-            "Couldn't confirm the memory change. Your edits were kept; reload before trying again."
-                .into(),
+        message: message.into(),
         details: None,
     }
 }

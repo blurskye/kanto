@@ -2,7 +2,11 @@
 use crate::connection::ClientError;
 use kanto_contracts::device_notifications::*;
 use std::future::Future;
+/// A saved cursor no longer exists; read a fresh baseline without replaying history.
+pub const NOTIFICATION_CURSOR_RESET: ClientError = ClientError::Rejected(410);
+
 pub trait DeviceNotificationConnection {
+    /// A cursor reset means the cursor is ahead of the feed; reread without a cursor.
     fn notification_page(
         &self,
         after: Option<u64>,
@@ -46,6 +50,7 @@ mod tests {
                 serde_json::json!({"request":{"after":null,"limit":32}})
             );
             let bytes = serde_json::to_vec(&NotificationPage {
+                open_requests: vec![],
                 runtime_id: "r".into(),
                 baseline: 8,
                 next: 8,

@@ -1,5 +1,5 @@
 //! Observed repository identity, not a path-based grant or mutation preview.
-use super::GitScope;
+use super::{GitRef, GitScope};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +114,9 @@ pub struct GitRepositoryContext {
     pub installed_git: String,
     pub version_policy: GitVersionPolicy,
     pub head: GitHeadState,
+    /// Local branch references from the HEAD observation, or None if unavailable
+    /// or too large to include. An empty list means no local branches exist.
+    pub local_branches: Option<Vec<GitRef>>,
     /// None on an unsupported Git protocol, not fabricated SHA-1/clean facts.
     pub facts: Option<GitRepositoryFacts>,
     pub active_operations: Vec<String>,

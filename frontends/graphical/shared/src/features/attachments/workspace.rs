@@ -47,6 +47,24 @@ pub(crate) fn location(state: &AppState) -> Option<String> {
         .map(|binding| binding.view.path.clone())
 }
 
+/// The chat's own temp folder once the runtime made it (a chat with no project).
+pub(crate) fn scratch_path(state: &AppState) -> Option<String> {
+    if state.projects.selected_id.is_some() {
+        return None;
+    }
+    state
+        .attachment_state
+        .workspace
+        .as_ref()
+        .filter(|binding| binding.target.current(state) && !binding.view.path.is_empty())
+        .map(|binding| binding.view.path.clone())
+}
+
+/// Reads the chat's folder once, for the place panel's Temp row.
+pub(crate) fn read(app: Signal<AppState>) {
+    load(app);
+}
+
 /// Allocate correlation synchronously before opening a picker/capturing bytes.
 /// All files from that same unsent chat share one stable workspace acceptance.
 pub(crate) fn request(state: &mut AppState) -> Option<PrepareChatWorkspace> {
@@ -73,16 +91,6 @@ pub(crate) fn request(state: &mut AppState) -> Option<PrepareChatWorkspace> {
         accepted_chat: None,
     });
     Some(request)
-}
-
-/// The chat that first use accepted for this exact unsent-chat request, if any.
-pub(crate) fn accepted_chat(state: &AppState, request: &PrepareChatWorkspace) -> Option<i64> {
-    state
-        .attachment_state
-        .workspace_request
-        .as_ref()
-        .filter(|old| old.request == *request)
-        .and_then(|old| old.accepted_chat)
 }
 
 /// Adopt only a matching first-use response, retaining original authority. A
@@ -157,6 +165,9 @@ pub(crate) async fn prepare(
     };
     // Already accepted siblings continue under the original epoch, without
     // issuing a new admission from a stale chat-zero source.
+    if source.file_current() {
+        source.revalidate_retained().await?;
+    }
     if !source.file_current() {
         let view = source
             .app
@@ -164,62 +175,15 @@ pub(crate) async fn prepare(
             .attachment_state
             .workspace
             .as_ref()
-            .map(|binding| binding.view.clone());
-        return accept(&source, &request, &view.ok_or(ClientError::StaleContext)?);
-    }
-    source.revalidate_retained().await?;
-    if !source.file_current() {
-        return Err(ClientError::StaleContext);
+            .map(|binding| binding.view.clone())
+            .ok_or(ClientError::StaleContext)?;
+        return accept(&source, &request, &view);
     }
     let view = source
         .retained_endpoint()?
         .prepare_chat_workspace(request.clone())
         .await?;
     accept(&source, &request, &view)
-}
-
-/// Media acceptance already carries the canonical directory ID. Cache that
-/// binding immediately; the ordinary authorized read fills its display path.
-pub(crate) fn media_accepted(
-    source: &run_view::Source,
-    view: &kanto_contracts::media_settings::MediaOperationView,
-) -> Result<run_view::Source, ClientError> {
-    if source
-        .project_directory_id()
-        .is_some_and(|id| id != view.project_id)
-        || (source.chat_id > 0 && view.chat_id != Some(source.chat_id))
-        || (source.project_directory_id().is_none() && view.chat_id.is_none_or(|chat| chat <= 0))
-    {
-        return Err(ClientError::InvalidResponse);
-    }
-    if !source.current() {
-        return Ok(source.clone());
-    }
-    let admitted = if source.chat_id == 0 && source.project_directory_id().is_none() {
-        crate::features::conversations::materialize_pending(
-            source,
-            view.chat_id.ok_or(ClientError::InvalidResponse)?,
-            view.kind.label(),
-        )
-        .ok_or(ClientError::StaleContext)?
-    } else {
-        source.clone()
-    };
-    if admitted.project_directory_id().is_none() {
-        let mut app = admitted.app;
-        app.with_mut(|state| {
-            state.attachment_state.workspace = Some(Binding {
-                target: Target::capture(state),
-                view: ChatWorkspace {
-                    chat_id: admitted.chat_id,
-                    directory_id: view.project_id.clone(),
-                    path: String::new(),
-                },
-            });
-            state.attachment_state.workspace_read = None;
-        });
-    }
-    Ok(admitted)
 }
 
 pub(crate) fn use_workspace(app: Signal<AppState>) {

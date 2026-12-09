@@ -1,10 +1,4 @@
 //! Window-local focus ownership. Mounted handles, never DOM indices or scripts.
-// These mocks require the WebView renderer's serialized event feature.
-// Browser fixture builds do not enable that feature.
-#[cfg(all(test, target_os = "linux", feature = "webview"))]
-mod queued_tests;
-#[cfg(all(test, target_os = "linux", feature = "webview"))]
-mod tests;
 use dioxus::core::AttributeValue;
 use dioxus::prelude::*;
 use std::{
@@ -15,7 +9,7 @@ use std::{
 
 type Id = u64;
 #[derive(Clone, Default)]
-pub(crate) struct Focus(Rc<RefCell<State>>, Signal<u64>, Signal<u64>);
+pub(crate) struct Focus(Rc<RefCell<State>>, Signal<u64>, Signal<u64>, Signal<bool>);
 #[derive(Default)]
 struct State {
     next: Id,
@@ -26,6 +20,8 @@ struct State {
     generation: u64,
     pending: Option<Pending>,
     shortcut: Option<(Id, EventHandler<KeyboardEvent>)>,
+    /// Where each pane was left, so coming back lands in the same place.
+    left: BTreeMap<Id, Id>,
     #[cfg(test)]
     observer: Option<EventHandler<String>>,
 }
@@ -66,6 +62,142 @@ impl State {
                 .all(|ancestor| self.nodes.get(ancestor).is_none_or(|n| !n.disabled))
         })
     }
+
+    /// The pane holding a control: its nearest region, itself included.
+    fn region_of(&self, id: Id) -> Option<Id> {
+        let node = self.nodes.get(&id)?;
+        node.chain
+            .iter()
+            .rev()
+            .find(|ancestor| self.nodes.get(ancestor).is_some_and(|n| n.region.is_some()))
+            .copied()
+    }
+
+    /// What to focus inside a pane (mock `entryOf`): its fixed entry, else
+    /// where it was left, else the pane itself, else its selected or first control.
+    fn entry_of(&self, region: Id) -> Option<Id> {
+        let node = self.nodes.get(&region)?;
+        let config = node.region.as_ref()?;
+        let inside = |id: Id| {
+            self.nodes.get(&id).is_some_and(|n| {
+                n.chain.contains(&region) && n.element.is_some() && self.can_focus(id)
+            })
+        };
+        let mut controls: Vec<(Id, &Node)> = self
+            .nodes
+            .iter()
+            .filter(|(id, n)| **id != region && n.tab && inside(**id))
+            .map(|(id, n)| (*id, n))
+            .collect();
+        controls.sort_by(|(_, a), (_, b)| a.chain.cmp(&b.chain));
+        let selected = || {
+            controls
+                .iter()
+                .find(|(_, n)| n.current)
+                .or(controls.first())
+                .map(|(id, _)| *id)
+        };
+        match config.entry.as_deref() {
+            Some("selected") => return selected(),
+            Some(entry) => {
+                return self
+                    .nodes
+                    .iter()
+                    .find(|(id, n)| **id != region && n.matches(entry) && inside(**id))
+                    .map(|(id, _)| *id)
+            }
+            None => {}
+        }
+        if let Some(left) = self.left.get(&region).copied().filter(|id| inside(*id)) {
+            return Some(left);
+        }
+        if node.tab && node.element.is_some() {
+            return Some(region);
+        }
+        selected()
+    }
+}
+
+/// A direction for Ctrl+H, J, K and L.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Left,
+    Down,
+    Up,
+    Right,
+}
+
+/// A box on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Area {
+    pub(crate) left: f64,
+    pub(crate) top: f64,
+    pub(crate) right: f64,
+    pub(crate) bottom: f64,
+}
+
+/// A pane: any control with `data-focus-region`. `data-focus-entry` names what
+/// to focus inside it (an id or label, a `.class`, or `selected` for its
+/// selected tab), `data-focus-main` marks what a view is mainly for, and
+/// left and right skip a `data-focus-stack` pane and treat a `data-focus-span`
+/// pane as filling that ancestor (going sideways into a chat lands on its
+/// composer, wherever the cursor is).
+#[derive(Clone, Default)]
+struct Region {
+    entry: Option<String>,
+    main: bool,
+    stack: bool,
+    span: Option<String>,
+}
+
+const SLOP: f64 = 2.0;
+
+/// The pane in a direction (mock `nextPane`): one crossing the line from the
+/// cursor wins, then the closest.
+pub(crate) fn next_pane<T: Copy>(
+    panes: &[(T, Area)],
+    from: Area,
+    point: (f64, f64),
+    direction: Direction,
+) -> Option<T> {
+    let across = matches!(direction, Direction::Left | Direction::Right);
+    let gap = |b: &Area| match direction {
+        Direction::Left => from.left - b.right,
+        Direction::Right => b.left - from.right,
+        Direction::Up => from.top - b.bottom,
+        Direction::Down => b.top - from.bottom,
+    };
+    // How far the pane is from the cursor's row (or column); 0 when it crosses it.
+    let off = |b: &Area| {
+        let (start, end, at) = if across {
+            (b.top, b.bottom, point.1)
+        } else {
+            (b.left, b.right, point.0)
+        };
+        if at < start {
+            start - at
+        } else if at > end {
+            at - end
+        } else {
+            0.0
+        }
+    };
+    panes
+        .iter()
+        .filter(|(_, b)| gap(b) >= -SLOP)
+        .min_by(|(_, a), (_, b)| off(a).total_cmp(&off(b)).then(gap(a).total_cmp(&gap(b))))
+        .map(|(pane, _)| *pane)
+}
+
+/// A shown element's box; nothing for one with no size.
+async fn area(element: &MountedEvent) -> Option<Area> {
+    let rect = element.get_client_rect().await.ok()?;
+    (rect.size.width > 0.0 && rect.size.height > 0.0).then(|| Area {
+        left: rect.origin.x,
+        top: rect.origin.y,
+        right: rect.origin.x + rect.size.width,
+        bottom: rect.origin.y + rect.size.height,
+    })
 }
 #[derive(Clone)]
 struct Node {
@@ -73,10 +205,23 @@ struct Node {
     chain: Vec<Id>,
     name: String,
     label: String,
+    classes: String,
     editable: bool,
     autofocus: bool,
     disabled: bool,
     tab: bool,
+    /// A selected tab or the current row: a pane's entry when it has no other.
+    current: bool,
+    region: Option<Region>,
+}
+impl Node {
+    /// `.class`, or an id or label.
+    fn matches(&self, selector: &str) -> bool {
+        match selector.strip_prefix('.') {
+            Some(class) => self.classes.split_whitespace().any(|c| c == class),
+            None => self.name == selector || self.label == selector,
+        }
+    }
 }
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Branch(Vec<Id>);
@@ -193,10 +338,6 @@ impl Focus {
                 .iter()
                 .any(|id| s.nodes.get(id).is_some_and(|ancestor| ancestor.editable))
         })
-    }
-    #[cfg(all(test, feature = "webview", target_os = "linux"))]
-    pub(crate) fn observe(&self, observer: EventHandler<String>) {
-        self.0.borrow_mut().observer = Some(observer);
     }
     pub(crate) fn initial_focus(&self) {
         let needs_focus = {
@@ -350,6 +491,125 @@ impl Focus {
         };
         (self.0.borrow().nodes.contains_key(&id) && rect.valid()).then_some(rect)
     }
+    /// Focus rings show once the keyboard moves focus (Tab or a pane key) and
+    /// hide again after a click.
+    pub(crate) fn rings(&self) -> bool {
+        (self.3)()
+    }
+    pub(crate) fn show_rings(&self, on: bool) {
+        if *self.3.peek() != on {
+            let mut rings = self.3;
+            rings.set(on);
+        }
+    }
+    /// Move to the pane in a direction by where panes sit on screen, so it
+    /// works however the sidebar, panel and bottom terminal are arranged.
+    pub(crate) fn move_pane(&self, direction: Direction) {
+        if modal_open() {
+            return;
+        }
+        self.show_rings(true);
+        let this = self.clone();
+        spawn(async move { this.step(direction).await });
+    }
+    async fn step(&self, direction: Direction) {
+        let sideways = matches!(direction, Direction::Left | Direction::Right);
+        let (generation, active, current, panes) = {
+            let mut s = self.0.borrow_mut();
+            let active = s
+                .active
+                .filter(|id| s.can_focus(*id))
+                .and_then(|id| s.nodes.get(&id)?.element.clone().map(|e| (id, e)));
+            let region = active.as_ref().and_then(|(id, _)| s.region_of(*id));
+            if let (Some(region), Some((id, _))) = (region, &active) {
+                s.left.insert(region, *id);
+            }
+            let panes: Vec<(Id, MountedEvent)> = s
+                .nodes
+                .iter()
+                .filter(|(id, n)| {
+                    Some(**id) != region
+                        && n.region.as_ref().is_some_and(|r| !(sideways && r.stack))
+                        && s.can_focus(**id)
+                })
+                .filter_map(|(id, n)| {
+                    let span = n
+                        .region
+                        .as_ref()
+                        .and_then(|r| r.span.as_deref())
+                        .filter(|_| sideways)
+                        .and_then(|span| {
+                            n.chain.iter().rev().find_map(|ancestor| {
+                                s.nodes
+                                    .get(ancestor)
+                                    .filter(|a| a.matches(span))?
+                                    .element
+                                    .clone()
+                            })
+                        });
+                    Some((*id, span.or_else(|| n.element.clone())?))
+                })
+                .collect();
+            let current = region.and_then(|id| s.nodes.get(&id)?.element.clone());
+            (s.generation, active, current, panes)
+        };
+        let Some((_, at)) = active else {
+            self.focus_main(panes).await;
+            return;
+        };
+        let Some(at) = area(&at).await else { return };
+        let from = match &current {
+            Some(element) => area(element).await.unwrap_or(at),
+            None => at,
+        };
+        let point = (
+            ((at.left + at.right) / 2.0).clamp(from.left, from.right),
+            ((at.top + at.bottom) / 2.0).clamp(from.top, from.bottom),
+        );
+        let mut boxes = Vec::with_capacity(panes.len());
+        for (id, element) in panes {
+            if let Some(b) = area(&element).await {
+                boxes.push((id, b));
+            }
+        }
+        // Something else took focus meanwhile: it wins.
+        if self.0.borrow().generation != generation {
+            return;
+        }
+        if let Some(next) = next_pane(&boxes, from, point, direction) {
+            self.enter(next);
+        }
+    }
+    /// Nothing focused: what the screen is mainly for, else the first pane.
+    async fn focus_main(&self, panes: Vec<(Id, MountedEvent)>) {
+        let mut first = None;
+        for (id, element) in panes {
+            if area(&element).await.is_none() {
+                continue;
+            }
+            let main = self
+                .0
+                .borrow()
+                .nodes
+                .get(&id)
+                .and_then(|n| n.region.as_ref())
+                .is_some_and(|r| r.main);
+            if main {
+                self.enter(id);
+                return;
+            }
+            first.get_or_insert(id);
+        }
+        if let Some(id) = first {
+            self.enter(id);
+        }
+    }
+    fn enter(&self, region: Id) {
+        let target = self.0.borrow().entry_of(region);
+        if let Some(id) = target {
+            self.focus(id);
+        }
+    }
     pub(crate) fn listen(&self, handler: EventHandler<KeyboardEvent>) -> Id {
         let id = self.next();
         self.0.borrow_mut().shortcut = Some((id, handler));
@@ -381,6 +641,10 @@ pub(crate) fn request(name: &str) {
 }
 pub(crate) fn modal_open() -> bool {
     try_consume_context::<Modals>().is_some_and(|m| !m.0.peek().is_empty())
+}
+
+pub(crate) fn use_modal_open() -> bool {
+    try_use_context::<Modals>().is_some_and(|m| !m.0.read().is_empty())
 }
 
 #[derive(Clone)]
@@ -519,6 +783,14 @@ pub(crate) fn use_control(attributes: &[Attribute], tag: &str) -> Control {
             || (tag == "a" && text(attributes, "href").is_some()));
     let label = text(attributes, "aria-label").unwrap_or("").to_owned();
     let name = text(attributes, "id").unwrap_or(&label).to_owned();
+    let region = flag(attributes, "data-focus-region").then(|| Region {
+        entry: text(attributes, "data-focus-entry").map(str::to_owned),
+        main: flag(attributes, "data-focus-main"),
+        stack: flag(attributes, "data-focus-stack"),
+        span: text(attributes, "data-focus-span").map(str::to_owned),
+    });
+    let current = text(attributes, "aria-selected") == Some("true")
+        || text(attributes, "aria-current").is_some_and(|value| value != "false");
     {
         let mut s = focus.0.borrow_mut();
         let element = s.nodes.get(&id).and_then(|n| n.element.clone());
@@ -529,10 +801,13 @@ pub(crate) fn use_control(attributes: &[Attribute], tag: &str) -> Control {
                 chain: branch.0,
                 name,
                 label,
+                classes: text(attributes, "class").unwrap_or("").to_owned(),
                 editable,
                 autofocus: flag(attributes, "autofocus"),
                 disabled,
                 tab,
+                current,
+                region,
             },
         );
     }
@@ -569,6 +844,7 @@ pub(crate) fn use_control(attributes: &[Attribute], tag: &str) -> Control {
             s.saved = None;
         }
         s.history.retain(|old| *old != id);
+        s.left.retain(|region, at| *region != id && *at != id);
     });
     Control {
         blocked,
@@ -682,8 +958,8 @@ impl Control {
             event.default_action_enabled(),
             event.modifiers().contains(Modifiers::SHIFT)
         ));
-        // WebKitGTK reports Shift+Tab as an unidentified logical key while
-        // retaining the physical Tab code (real-window regression fixture).
+        // WebKitGTK browsers report Shift+Tab as an unidentified logical key
+        // while retaining the physical Tab code.
         let tab = event.key() == Key::Tab
             || (event.key() == Key::Unidentified && event.code() == Code::Tab);
         if !tab || event.is_composing() || !event.default_action_enabled() {

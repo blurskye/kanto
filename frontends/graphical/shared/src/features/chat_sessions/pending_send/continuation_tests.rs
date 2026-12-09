@@ -100,7 +100,7 @@ fn endpoint(probe: Rc<RefCell<Probe>>) -> InProcessConnection {
                         let entry = |id, content: &str| {
                             json!({"message":{"id":id,"chat_id":7,"role":"assistant",
                             "content":content,"attachments":[],"tool_name":null,"tool_title":null,
-                            "tool_target":null,"tool_success":null,"provider_payload_json":null,"tool_presentation_json":null},
+                            "tool_target":null,"tool_success":null,"tool_presentation_json":null},
                             "content_chars":content.chars().count(),"tool_call_id":null,"presentation_deferred":false})
                         };
                         let mut entries = vec![entry(10, "Root finished")];
@@ -196,6 +196,7 @@ async fn retain_paged_history_through_idle_polls(dom: &mut VirtualDom, probe: &R
                 content: "Loaded older row".into(),
                 tool: None,
                 persisted: true,
+                reminder_names: Vec::new(),
             },
         );
         state.chat.history.entries.insert(1, (16, false));

@@ -2,6 +2,9 @@
 use crate::attachments::StoredAttachment;
 use serde::{Deserialize, Serialize};
 
+pub const MAX_READ_OFFSET: u64 = 8 * 1024 * 1024;
+pub const MAX_READ_LINES: u32 = 2_000;
+
 /// Line offsets are one-based; a page never changes source text or line endings.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,11 +15,16 @@ pub struct ReadFile {
     #[serde(default = "read_lines")]
     pub limit: u32,
 }
+impl ReadFile {
+    pub const MAX_OFFSET: u64 = 8 * 1024 * 1024;
+    pub const MAX_LINES: u32 = 2000;
+}
+
 fn first_line() -> u64 {
     1
 }
 fn read_lines() -> u32 {
-    2000
+    ReadFile::MAX_LINES
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,6 +76,12 @@ pub enum FileChangeKind {
     Deleted,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EditCheckout {
+    pub project_directory_id: String,
+    pub worktree: Option<String>,
+}
+
 /// Only confirmed published changes belong in this list, not planned edits.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileChange {
@@ -109,6 +123,9 @@ pub enum JobNotify {
     Lines,
 }
 
+/// The maximum number of finished commands in one listing page.
+pub const BACKGROUND_JOB_HISTORY_PAGE_SIZE: usize = 24;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackgroundJob {
     pub id: String,
@@ -121,6 +138,24 @@ pub struct BackgroundJob {
     pub exit_code: Option<i32>,
     pub started_at: i64,
     pub ended_at: Option<i64>,
+}
+
+/// An owner-only stream from the retained tail or the last observed byte offset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobOutputRequest {
+    pub chat_id: i64,
+    pub job_id: String,
+    pub after_offset: Option<i64>,
+}
+
+impl JobOutputRequest {
+    pub fn is_valid(&self) -> bool {
+        self.chat_id > 0
+            && self.job_id.strip_prefix("job-").is_some_and(|suffix| {
+                suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            && self.after_offset.is_none_or(|offset| offset >= 0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -154,13 +189,38 @@ pub struct CommandOutcome {
     /// Known signal terminating the supervised launcher itself; not inferred
     /// from a 128+n exit code, which could also be an explicit shell exit.
     pub signal: Option<i32>,
-    /// Retained byte counts, not a guess at bytes emitted after stopping capture.
+    /// Byte lengths of the retained streams as rendered in the output.
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
     pub output_lossy: bool,
     pub output_truncated: bool,
     /// False means process-tree settlement could not be confirmed.
     pub cleanup_confirmed: bool,
+}
+
+impl CommandOutcome {
+    /// Render the same command transcript on all targets.
+    #[must_use]
+    pub fn render_streams(&self, note: &str, stdout: &str, stderr: &str) -> String {
+        let header =
+            serde_json::to_string(self).expect("Command outcome contains primitive values");
+        format!("{header}\n{note}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    }
+
+    /// Split the supervisor's rendered output only when its header and both
+    /// displayed byte lengths match, including for lossily decoded streams.
+    #[must_use]
+    pub fn rendered_streams<'a>(&self, raw: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+        let (header, rest) = raw.split_once('\n')?;
+        if serde_json::from_str::<Self>(header).ok().as_ref() != Some(self) {
+            return None;
+        }
+        let (note, streams) = rest.split_once("\nstdout:\n")?;
+        let split = usize::try_from(self.stdout_bytes).ok()?;
+        let stdout = streams.get(..split)?;
+        let stderr = streams.get(split..)?.strip_prefix("\nstderr:\n")?;
+        (stderr.len() as u64 == self.stderr_bytes).then_some((note, stdout, stderr))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,6 +249,10 @@ pub enum ProjectToolDetails {
         omitted_files: usize,
     },
     Command(CommandOutcome),
+    /// The worker started by a delegation call, including calls that awaited its report.
+    StartedWorker {
+        run_id: String,
+    },
     /// Files a tool stored as attachments of the project, such as generated media.
     Attachments {
         files: Vec<StoredAttachment>,

@@ -2,9 +2,9 @@
 mod conversation;
 use super::state::{Scope, Stamp};
 use crate::{
-    components::shared::avatar::AgentFace,
+    features::conversations::subagent_bar::{self, short_time, stop_workers, AgentRow, StopTarget},
     models::AppState,
-    primitives::controls::{Button, Div, Input, Section},
+    primitives::controls::{Button, Div, Section},
 };
 use dioxus::prelude::*;
 use kanto_client::connection::{ClientError, RunEvents, RuntimeConnection};
@@ -12,8 +12,14 @@ use kanto_contracts::runs::{
     workers::{Worker, WorkerTree},
     AgentEvent, AgentRunInspection, RunLifecycleState, SequencedAgentEvent,
 };
-use kanto_frontend_shared::conversations::run_projection::{child_run_label, UNKNOWN_CHILD_NAME};
+use kanto_frontend_shared::conversations::run_projection::{
+    child_display_name, child_run_label, worker_start_refresh, UNKNOWN_CHILD_NAME,
+};
 use std::collections::VecDeque;
+
+const REVALIDATE_MS: f64 = 2_000.0;
+/// What the Subagents tab says when the chat has started none.
+pub(crate) const NO_SUBAGENTS: &str = "No subagents in this chat";
 
 fn delegated(worker: &Worker) -> bool {
     worker.parent_run_id.is_some()
@@ -27,37 +33,15 @@ fn navigation_blocked(app: &AppState) -> bool {
 fn row_id(view: u64, run: &str) -> String {
     format!("workspace-{view}-subagent-{run}")
 }
-/// A phone row reads at a glance: running, done, failed or stopped.
-fn phone_state(value: RunLifecycleState) -> (&'static str, &'static str) {
-    match value {
-        RunLifecycleState::Queued | RunLifecycleState::Running | RunLifecycleState::Cancelling => {
-            ("running", "Running")
-        }
-        RunLifecycleState::Completed => ("done", "Done"),
-        RunLifecycleState::Failed => ("failed", "Failed"),
-        RunLifecycleState::Cancelled | RunLifecycleState::Interrupted => ("stopped", "Stopped"),
-    }
-}
-fn worker_label(worker: &Worker) -> String {
-    let mut label = child_run_label(Some(&worker.name), Some(&worker.assignment));
-    if worker.assignment_truncated {
-        label.push('…');
-    }
-    label
-}
-fn phone_purpose(worker: &Worker) -> String {
+/// A row's task: the first line of the assignment.
+fn worker_task(worker: &Worker) -> String {
     worker
         .assignment
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or(&worker.name)
+        .unwrap_or_default()
         .to_owned()
-}
-
-fn worker_duration(worker: &Worker) -> Option<String> {
-    let seconds = worker.ended_at?.saturating_sub(worker.started_at?).max(0);
-    Some(format!("{}:{:02}", seconds / 60, seconds % 60))
 }
 
 fn model_label(app: Signal<AppState>, worker: &Worker) -> Option<String> {
@@ -70,20 +54,21 @@ fn model_label(app: Signal<AppState>, worker: &Worker) -> Option<String> {
         .map(|item| item.label.clone())
 }
 
-fn back_id(view: u64) -> String {
+pub(super) fn back_id(view: u64) -> String {
     format!("workspace-{view}-subagents-back")
 }
-fn back_to_list(
-    app: Signal<AppState>,
-    scope: &Scope,
-    view: u64,
-    mut selected: Signal<Option<Worker>>,
-    composing: bool,
-) -> bool {
-    if composing || !scope.current(&app.peek()) || super::state::blocked(&app.peek()) {
+fn back_to_list(mut app: Signal<AppState>, scope: &Scope, view: u64, composing: bool) -> bool {
+    let snapshot = app.peek();
+    if composing || !scope.current(&snapshot) || super::state::blocked(&snapshot) {
         return false;
     }
-    let Some(worker) = selected.take() else {
+    drop(snapshot);
+    let Some(worker) = app
+        .write()
+        .workspace
+        .get_mut(scope)
+        .and_then(|entry| entry.phone_worker.take())
+    else {
         return false;
     };
     crate::primitives::focus::current().request(&row_id(view, &worker.run_id));
@@ -101,6 +86,29 @@ fn status(value: RunLifecycleState) -> &'static str {
     }
 }
 
+struct WorkerSnapshot {
+    rows: Vec<Worker>,
+    more: bool,
+}
+
+impl From<WorkerTree> for WorkerSnapshot {
+    fn from(tree: WorkerTree) -> Self {
+        Self {
+            rows: tree.workers.into_iter().filter(delegated).collect(),
+            more: tree.more,
+        }
+    }
+}
+
+/// "Previous" counts the finished agents read; past the first page it says so.
+fn previous_count(count: usize, more: bool) -> String {
+    if more {
+        format!("{count}+")
+    } else {
+        count.to_string()
+    }
+}
+
 #[component]
 pub(super) fn Subagents(
     app: Signal<AppState>,
@@ -110,28 +118,29 @@ pub(super) fn Subagents(
     #[props(default)] phone: bool,
     on_load_chat: EventHandler<usize>,
     #[props(default)] on_open_worker: Option<EventHandler<Worker>>,
-    #[props(default = true)] can_open: bool,
 ) -> Element {
     let composition = consume_context::<super::Composition>();
-    let mut query = use_signal(String::new);
-    let mut selected = use_signal(|| None::<Worker>);
+    let now = crate::components::desktop::sidebar::use_clock();
+    let stopping = use_signal(|| None::<StopTarget>);
     let mut refresh = use_signal(|| 0u64);
-    let mut cache = use_signal(|| None::<(Stamp, WorkerTree)>);
-    let mut access_denied = use_signal(|| false);
+    let mut cache = use_signal(|| None::<(Stamp, WorkerSnapshot)>);
+    let mut failure = use_signal(|| None::<(Stamp, ClientError)>);
     let shown = use_memo(use_reactive!(|active| active));
     let identity = use_memo(move || Stamp::capture(&app.read()));
     let live = crate::features::attention::use_live(app);
+    let chat = scope.chat_id;
+    let revision = use_memo(move || live.worker_revision(chat));
     let read_scope = scope.clone();
-    let tree = use_resource(move || {
+    let _tree = use_resource(move || {
         let stamp = identity();
         let visible = shown();
         let _ = refresh();
-        let _ = (live.runs)();
+        let _ = revision();
         let scope = read_scope.clone();
         let source = crate::features::run_view::capture(app);
         async move {
             if !visible || scope.chat_id <= 0 || !scope.current(&app.peek()) {
-                return (stamp, None);
+                return;
             }
             let result = async {
                 source.revalidate().await?;
@@ -140,190 +149,133 @@ pub(super) fn Subagents(
                 Ok::<_, ClientError>(tree)
             }
             .await;
-            (
-                stamp,
-                Some(if source.current() {
-                    result
-                } else {
-                    Err(ClientError::StaleContext)
-                }),
-            )
-        }
-    });
-    use_effect(move || {
-        if let Some((stamp, Some(result))) = tree.read().as_ref() {
-            if !stamp.current(&app.peek()) {
+            if !*shown.peek() || !source.current() || !stamp.current(&app.peek()) {
                 return;
             }
             match result {
                 Ok(tree) => {
-                    cache.set(Some((stamp.clone(), tree.clone())));
-                    access_denied.set(false);
+                    cache.set(Some((stamp, tree.into())));
+                    failure.set(None);
                 }
-                Err(ClientError::Unauthorized | ClientError::Forbidden) => {
-                    cache.set(None);
-                    access_denied.set(true);
+                Err(ClientError::StaleContext) => {}
+                Err(error) => {
+                    if !matches!(
+                        error,
+                        ClientError::Offline | ClientError::Rejected(500..=599)
+                    ) {
+                        cache.set(None);
+                    }
+                    failure.set(Some((stamp, error)));
                 }
-                Err(_) => {}
             }
         }
     });
     let back_scope = scope.clone();
     crate::features::back::use_back_handler(move || {
-        *shown.peek() && back_to_list(app, &back_scope, view, selected, *composition.0.peek())
+        phone && *shown.peek() && back_to_list(app, &back_scope, view, *composition.0.peek())
     });
-    let current = tree
-        .read()
+    let stamp = identity();
+    let failure = failure.read();
+    let error = failure
         .as_ref()
-        .filter(|(stamp, _)| stamp == &identity())
-        .and_then(|(_, result)| result.clone());
-    let denied = access_denied()
-        || matches!(
-            current.as_ref(),
-            Some(Err(ClientError::Unauthorized | ClientError::Forbidden))
-        );
+        .filter(|(at, _)| at == &stamp)
+        .map(|(_, error)| error);
+    let denied = matches!(
+        error,
+        Some(ClientError::Unauthorized | ClientError::Forbidden)
+    );
     let projection = super::use_verified_source(app, active && scope.current(&app.read()));
-    let cached =
-        cache().filter(|(stamp, _)| !denied && projection.is_some() && stamp.current(&app.peek()));
-    let fresh = cached
+    let cache = cache.read();
+    let cached = cache
         .as_ref()
-        .is_some_and(|(stamp, _)| stamp == &identity());
-    let workers = cached
-        .as_ref()
-        .map(|(_, tree)| {
-            tree.workers
-                .iter()
-                .filter(|worker| delegated(worker))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let search = query().to_lowercase();
-    let matches = workers
-        .iter()
-        .filter(|worker| {
-            format!(
-                "{} {} {}",
-                worker.name,
-                worker.assignment,
-                status(worker.status)
-            )
-            .to_lowercase()
-            .contains(&search)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let detail = selected();
+        .filter(|(at, _)| at == &stamp && !denied && projection.is_some())
+        .map(|(_, tree)| tree);
+    let workers = cached.map_or(&[][..], |tree| tree.rows.as_slice());
+    let more = cached.is_some_and(|tree| tree.more);
+    // Working agents first, then the finished ones under "Previous"; an
+    // unread finished agent keeps its place there and shows a dot.
+    let unread = {
+        let state = app.read();
+        let summaries = subagent_bar::summaries();
+        workers
+            .iter()
+            .filter(|worker| subagent_bar::unread_in(&state, &summaries, worker.chat_id))
+            .map(|worker| worker.chat_id)
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let (ahead, previous): (Vec<&Worker>, Vec<&Worker>) =
+        workers.iter().partition(|worker| worker.status.is_active());
+    let owner = usize::try_from(scope.chat_id).unwrap_or_default();
+    let source = crate::features::run_view::capture(app);
+    let workspace = app.read();
+    let entry = workspace.workspace.get(&scope);
+    let detail = entry
+        .filter(|_| phone)
+        .and_then(|entry| entry.phone_worker.clone());
+    let row = |worker: &Worker| -> Element {
+        let source = source.clone();
+        let item = worker.clone();
+        let working = worker.status.is_active();
+        let run_id = worker.run_id.clone();
+        let target = StopTarget::Worker(run_id.clone());
+        rsx! {
+            AgentRow { key: "{worker.run_id}", id: row_id(view, &worker.run_id),
+                name: worker.name.clone(), task: worker_task(worker),
+                when: short_time(worker.started_at.or(worker.created_at), worker.ended_at.filter(|_| !working), now()),
+                working, unread: unread.contains(&worker.chat_id),
+                stopping: stopping().is_some(),
+                spinning: stopping().as_ref() == Some(&target),
+                on_pick: move |_| {
+                    if active && source.current() {
+                        if let Some(open) = on_open_worker { open.call(item.clone()); }
+                    }
+                },
+                on_stop: move |_| stop_workers(app, owner, StopTarget::Worker(run_id.clone()), vec![run_id.clone()], stopping),
+            }
+        }
+    };
+    let has_detail = detail.is_some();
     let key_scope = scope.clone();
     let detail_scope = scope.clone();
     rsx! {
+        style { dangerous_inner_html: subagent_bar::ROW_STYLE }
         Section { class: "kanto-subagents", aria_label: "Subagent activity",
             onkeydown: move |event: KeyboardEvent| {
                 if active && !event.is_composing() && event.default_action_enabled() && !event.is_auto_repeating()
-                    && event.key() == Key::Escape && selected.peek().is_some() {
-                    event.prevent_default(); event.stop_propagation(); back_to_list(app, &key_scope, view, selected, *composition.0.peek());
+                    && event.key() == Key::Escape && has_detail {
+                    event.prevent_default(); event.stop_propagation(); back_to_list(app, &key_scope, view, *composition.0.peek());
                 }
             },
             Div { hidden: detail.is_some(), inert: if active && detail.is_none() { None } else { Some("") },
-                Div { class: "kanto-subagents-toolbar", hidden: workers.len() <= 10 && query().is_empty(),
-                    Input { class: "kanto-subagent-search", aria_label: "Search subagents", placeholder: "Search names, assignments or status",
-                        value: query(), oninput: move |event: FormEvent| query.set(event.value()) }
-                    Button { class: "kanto-workspace-text-button", r#type: "button", onclick: move |_| refresh += 1, "Refresh" }
+                if scope.chat_id > 0 && error.is_some() {
+                    p { class: "kanto-workspace-error", role: "status", "Couldn’t load subagents."
+                        Button { class: "kanto-workspace-text-button", r#type: "button", onclick: move |_| refresh += 1, "Retry" }
+                    }
                 }
-
                 if scope.chat_id <= 0 {
-                    p { class: "kanto-workspace-notice",
-                        if phone { "Agents this chat starts appear here." } else { "No subagents yet." }
-                    }
+                    p { class: "kanto-workspace-notice", "{NO_SUBAGENTS}" }
                 } else {
-                    if phone {
-                        ul { class: "phone-work-list",
-                            for worker in matches.iter().cloned() {
-                                {
-                                    let source = crate::features::run_view::capture(app);
-                                    let item = worker.clone();
-                                    let (state, label) = phone_state(worker.status);
-                                    let title = phone_purpose(&worker);
-                                    let duration = worker_duration(&worker);
-                                    let agent = worker.name.clone();
-                                    rsx! {
-                                        li { key: "{worker.run_id}",
-                                            Button { id: row_id(view, &worker.run_id), class: "phone-work-row", r#type: "button", "data-state": state,
-                                                onclick: move |_| {
-                                                    if active && source.current() {
-                                                        selected.set(Some(item.clone()));
-                                                        crate::primitives::focus::current().request(&back_id(view));
-                                                    }
-                                                },
-                                                if state == "done" {
-                                                    span { class: "phone-work-check", aria_hidden: "true",
-                                                        svg { view_box: "0 0 24 24", path { d: "m5 12 4 4L19 6" } }
-                                                    }
-                                                } else {
-                                                    AgentFace { name: worker.name.clone(), agent_id: worker.agent_id.clone(), size: 29 }
-                                                }
-                                                span { class: "phone-work-text",
-                                                    span { class: "phone-work-title", "{title}" }
-                                                    span { class: "phone-work-meta",
-                                                        "{agent} · " span { class: "phone-work-state", "{label}" }
-                                                        if let Some(duration) = duration { " · {duration}" }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                    Div { class: if phone { "kanto-subagent-list agent-rows phone" } else { "kanto-subagent-list agent-rows" },
+                        if !ahead.is_empty() {
+                            h3 { class: "agent-rows-label", "Working" }
+                        }
+                        for worker in ahead.iter().copied() { {row(worker)} }
+                        if !previous.is_empty() {
+                            h3 { class: "agent-rows-label",
+                                span { "Previous" }
+                                span { class: "agent-rows-count", {previous_count(previous.len(), more)} }
                             }
                         }
-                    } else {
-                        for worker in matches.iter().cloned() {
-                            {
-                                let source = crate::features::run_view::capture(app);
-                                let item = worker.clone();
-                                let title = worker_label(&worker);
-                                rsx! {
-                                    Button { key: "{worker.run_id}", id: row_id(view, &worker.run_id), class: "kanto-subagent-row", r#type: "button", "data-state": worker.status.as_str(),
-                                        disabled: !can_open,
-                                        title: if !can_open { "Close a workspace tab to open this conversation" } else { "Open conversation" },
-                                        onclick: move |_| {
-                                            if active && source.current() {
-                                                if let Some(open) = on_open_worker {
-                                                    open.call(item.clone());
-                                                } else {
-                                                    selected.set(Some(item.clone()));
-                                                    crate::primitives::focus::current().request(&back_id(view));
-                                                }
-                                            }
-                                        },
-                                        AgentFace { name: worker.name.clone(), agent_id: worker.agent_id.clone(), size: 20, done: worker.status == RunLifecycleState::Completed }
-                                        span { class: "kanto-subagent-label",
-                                            strong { "{title}" }
-                                            if let Some(model) = model_label(app, &worker) {
-                                                span { class: "kanto-workspace-meta", "{model}" }
-                                            }
-                                        }
-                                        span { class: "kanto-subagent-status", if worker.status == RunLifecycleState::Completed { "Done" } else { "{status(worker.status)}" } }
-                                        span { aria_hidden: "true", "›" }
-                                    }
-                                }
-                            }
-                        }
+                        for worker in previous.iter().copied() { {row(worker)} }
                     }
-                    if workers.is_empty() && fresh && matches!(current, Some(Ok(_))) {
-                        p { class: "kanto-workspace-notice",
-                            "No subagents in this conversation yet."
-                        }
-                    } else if !workers.is_empty() && matches.is_empty() {
-                        p { class: "kanto-workspace-notice", "No matching subagents." }
-                    }
-                    if cached.as_ref().is_some_and(|(_, tree)| tree.more) {
-                        p { class: "kanto-workspace-meta", "Showing the first 256 runs." }
+                    if workers.is_empty() && cached.is_some() && error.is_none() {
+                        p { class: "kanto-workspace-notice", "{NO_SUBAGENTS}" }
                     }
                 }
             }
             if let Some(worker) = detail {
                 Detail { key: "{worker.run_id}", app, worker, scope: scope.clone(), view, denied, active: active && !denied, on_load_chat, phone,
-                    on_back: move |_| { back_to_list(app, &detail_scope, view, selected, *composition.0.peek()); } }
+                    on_back: move |_| { back_to_list(app, &detail_scope, view, *composition.0.peek()); } }
             }
         }
     }
@@ -339,10 +291,7 @@ struct Activity {
     closed: bool,
 }
 impl Activity {
-    fn accept(&mut self, event: SequencedAgentEvent) -> Result<(), ClientError> {
-        if event.sequence <= self.cursor {
-            return Err(ClientError::InvalidResponse);
-        }
+    fn accept(&mut self, event: SequencedAgentEvent) {
         self.cursor = event.sequence;
         if let Some(text) = self.describe(event.event) {
             self.rows.push_back((event.sequence, text));
@@ -351,7 +300,6 @@ impl Activity {
                 self.omitted += 1;
             }
         }
-        Ok(())
     }
 
     fn child_name(&self, run_id: &str) -> &str {
@@ -370,12 +318,11 @@ impl Activity {
                 task,
                 ..
             } => {
-                let label = child_run_label(agent_name.as_deref(), task.as_deref());
-                if let Some(name) = agent_name {
-                    self.child_names.push_back((run_id, name));
-                    if self.child_names.len() > 128 {
-                        self.child_names.pop_front();
-                    }
+                let name = child_display_name(&agent_name);
+                let label = child_run_label(Some(name), Some(&task));
+                self.child_names.push_back((run_id, name.to_owned()));
+                if self.child_names.len() > 128 {
+                    self.child_names.pop_front();
                 }
                 label
             }
@@ -422,10 +369,20 @@ fn describe(event: AgentEvent) -> Option<String> {
             model_id,
             ..
         } => format!("Model: {provider_id} / {model_id}"),
-        AgentEvent::ToolStarted { name, target, .. } => format!(
-            "Tool started: {name}{}",
-            target.map(|t| format!(" · {t}")).unwrap_or_default()
-        ),
+        AgentEvent::ToolStarted {
+            name,
+            target,
+            presentation_json,
+            ..
+        } => {
+            if worker_start_refresh(&name, presentation_json.as_deref()) {
+                return None;
+            }
+            format!(
+                "Tool started: {name}{}",
+                target.map(|t| format!(" · {t}")).unwrap_or_default()
+            )
+        }
         AgentEvent::ToolResult {
             name, ok, outcome, ..
         } => {
@@ -468,7 +425,6 @@ pub(super) fn Detail(
     let mut reconnect = use_signal(|| 0u64);
     let mut activity = use_signal(Activity::default);
     let mut busy = use_signal(|| None::<Stamp>);
-    let mut notice = use_signal(|| None::<(String, bool)>);
     let mut access_denied = use_signal(|| false);
     let shown = use_memo(use_reactive!(|active| active));
     let identity = use_memo(move || Stamp::capture(&app.read()));
@@ -476,7 +432,6 @@ pub(super) fn Detail(
         let current = identity();
         if busy.peek().as_ref().is_some_and(|stamp| stamp != &current) {
             busy.set(None);
-            notice.set(None);
         }
     });
     let inspect_id = worker.run_id.clone();
@@ -561,12 +516,12 @@ pub(super) fn Detail(
             let result = async {
                 source.revalidate().await?;
                 let mut events = source.endpoint()?.subscribe_run(&id, cursor).await?;
-                let mut checked_at = std::time::Instant::now();
+                let mut checked_at = crate::platform::frame::now();
                 loop {
                     let event = events.next().await?;
-                    if checked_at.elapsed() >= std::time::Duration::from_secs(2) {
+                    if crate::platform::frame::now() - checked_at >= REVALIDATE_MS {
                         source.revalidate().await?;
-                        checked_at = std::time::Instant::now();
+                        checked_at = crate::platform::frame::now();
                     }
                     if !source.current() || !stamp.current(&app.peek()) {
                         return Err(ClientError::StaleContext);
@@ -575,7 +530,7 @@ pub(super) fn Detail(
                         activity.write().closed = true;
                         return Ok(());
                     };
-                    activity.write().accept(event)?;
+                    activity.write().accept(event);
                 }
             }
             .await;
@@ -618,7 +573,7 @@ pub(super) fn Detail(
             Button { id: if phone { back_id(view) } else { format!("workspace-{view}-subagent-{}-back", worker.run_id) }, class: "kanto-workspace-text-button", r#type: "button", onclick: move |_| on_back.call(()), "← Subagents" }
             if exposed { Div { inert: if active { None } else { Some("") },
             if !phone && record.is_some() {
-                conversation::Conversation { app, scope: scope.clone(), chat: worker_chat, active: active && exposed }
+                conversation::Conversation { key: "{worker_chat}", app, scope: scope.clone(), chat: worker_chat, active: active && exposed }
             }
             details { class: "kanto-subagent-inspection", open: phone,
             summary { hidden: phone, "Run details" }
@@ -638,7 +593,7 @@ pub(super) fn Detail(
                         let source = crate::features::run_view::capture(app);
                         if !source.current() || !active || !navigation_scope.current(&app.peek()) { return; }
                         if navigation_blocked(&app.peek()) {
-                            notice.set(Some(("Send or clear your draft before opening the subagent chat.".into(), true)));
+                            crate::features::notice::show(app, "Send or clear your draft before opening the subagent chat.");
                             return;
                         }
                         if worker_chat > 0 { on_load_chat.call(worker_chat as usize); }
@@ -649,7 +604,7 @@ pub(super) fn Detail(
                             let source = crate::features::run_view::capture(app);
                             if !active || !source.current() || !stop_scope.current(&app.peek()) || busy.peek().is_some() { return; }
                             let stamp = Stamp::capture(&app.peek());
-                            let id = stop_id.clone(); busy.set(Some(stamp.clone())); notice.set(None);
+                            let id = stop_id.clone(); busy.set(Some(stamp.clone()));
                             spawn(async move {
                                 let result = async {
                                     source.revalidate().await?;
@@ -658,17 +613,13 @@ pub(super) fn Detail(
                                 }.await;
                                 if !source.current() || !stamp.current(&app.peek()) || *busy.peek() != Some(stamp) { return; }
                                 busy.set(None);
-                                notice.set(Some(match result {
-                                    Ok(()) => ("Stopping…".into(), false),
-                                    Err(_) => ("Couldn't stop the agent. Try again.".into(), true),
-                                }));
+                                if result.is_err() {
+                                    crate::features::notice::show(app, "Couldn't stop the agent.");
+                                }
                                 refresh += 1;
                             });
                         }, "Stop subtree" }
                 }
-            }
-            if let Some((message, failed)) = notice() {
-                p { class: if failed { "kanto-workspace-error" } else { "kanto-workspace-meta" }, role: if failed { "alert" } else { "status" }, "{message}" }
             }
             }
             details { class: "kanto-subagent-recorded", open: phone,
@@ -691,15 +642,11 @@ pub(super) fn Detail(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(all(
-        target_os = "linux",
-        not(feature = "device-store"),
-        any(feature = "server", not(feature = "desktop-client"))
-    ))]
+    #[cfg(target_os = "linux")]
     mod compact {
         use super::*;
         use crate::features::{attention::Live, session};
-        use kanto_contracts::events::AppEvent;
+        use kanto_contracts::events::{AppEvent, ChangeDomain};
         use std::{cell::RefCell, rc::Rc};
 
         #[derive(Default)]
@@ -769,29 +716,25 @@ mod tests {
         async fn compact_empty_labels_require_a_successful_existing_chat_read() {
             let probe = Rc::new(RefCell::new(Probe::default()));
             let mut dom = mount(probe.clone()).await;
-            assert!(dioxus::ssr::render(&dom).contains("Agents this chat starts appear here."));
+            assert!(dioxus::ssr::render(&dom).contains(NO_SUBAGENTS));
             assert_eq!(probe.borrow().reads, 0);
             probe.borrow_mut().reply = Some(Err(ClientError::Offline));
             probe.borrow().app.unwrap().write().chat.selected_chat = 7;
             crate::features::workspace::paired_fixtures::settle(&mut dom).await;
             let html = dioxus::ssr::render(&dom);
-            assert!(
-                !html.contains("No subagents")
-                    && !html.contains("Loading subagents")
-                    && !html.contains("Subagents unavailable")
-            );
+            assert!(!html.contains("No subagents"));
+            assert!(!html.contains("Loading subagents"));
+            assert!(html.contains("Couldn’t load subagents."));
+            assert!(html.contains(">Retry</button>"));
             probe.borrow_mut().reply = Some(Ok(WorkerTree::default()));
-            probe.borrow().live.unwrap().changed(AppEvent::RunSettled {
-                run_id: "root".into(),
-            });
+            probe
+                .borrow()
+                .live
+                .unwrap()
+                .changed(AppEvent::WorkersChanged { chat_id: 7 });
             crate::features::workspace::paired_fixtures::settle(&mut dom).await;
             let html = dioxus::ssr::render(&dom);
-            assert_eq!(
-                html.matches("No subagents in this conversation yet.")
-                    .count(),
-                1
-            );
-            assert!(!html.contains("Agents this chat starts appear here."));
+            assert_eq!(html.matches(NO_SUBAGENTS).count(), 1);
         }
 
         #[tokio::test]
@@ -801,24 +744,23 @@ mod tests {
             probe.borrow().app.unwrap().write().chat.selected_chat = 7;
             crate::features::workspace::paired_fixtures::settle(&mut dom).await;
             let initial = probe.borrow().reads;
-            for event in [
-                AppEvent::RunChanged {
-                    run_id: "child".into(),
-                    chat_id: 7,
-                    status: RunLifecycleState::Running,
-                    step: None,
-                },
-                AppEvent::RunSettled {
-                    run_id: "child".into(),
-                },
-            ] {
-                probe.borrow().live.unwrap().changed(event);
+            let live = probe.borrow().live.unwrap();
+            live.changed(AppEvent::WorkersChanged { chat_id: 8 });
+            crate::features::workspace::paired_fixtures::settle(&mut dom).await;
+            assert_eq!(probe.borrow().reads, initial);
+            for _ in 0..2 {
+                live.changed(AppEvent::WorkersChanged { chat_id: 7 });
                 crate::features::workspace::paired_fixtures::settle(&mut dom).await;
             }
             assert_eq!(probe.borrow().reads, initial + 2);
+            live.changed(AppEvent::DataChanged {
+                domain: ChangeDomain::All,
+            });
+            crate::features::workspace::paired_fixtures::settle(&mut dom).await;
+            assert_eq!(probe.borrow().reads, initial + 3);
             tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
             crate::features::workspace::paired_fixtures::settle(&mut dom).await;
-            assert_eq!(probe.borrow().reads, initial + 2);
+            assert_eq!(probe.borrow().reads, initial + 3);
         }
     }
     #[test]
@@ -902,35 +844,24 @@ mod tests {
         }
     }
     #[test]
-    fn activity_is_bounded_and_reconnect_rejects_duplicate_sequences() {
+    fn activity_is_bounded_and_keeps_the_last_sequence() {
         let mut activity = Activity::default();
         for sequence in 1..=140 {
-            activity
-                .accept(SequencedAgentEvent {
-                    sequence,
-                    event: AgentEvent::TurnCompleted {
-                        turn: sequence as usize,
-                    },
-                })
-                .unwrap();
+            activity.accept(SequencedAgentEvent {
+                sequence,
+                event: AgentEvent::TurnCompleted {
+                    turn: sequence as usize,
+                },
+            });
         }
         assert_eq!(activity.rows.len(), 128);
         assert_eq!(activity.omitted, 12);
         assert_eq!(activity.rows.front().unwrap().0, 13);
         assert_eq!(activity.cursor, 140);
-        assert_eq!(
-            activity.accept(SequencedAgentEvent {
-                sequence: 140,
-                event: AgentEvent::Done
-            }),
-            Err(ClientError::InvalidResponse)
-        );
-        activity
-            .accept(SequencedAgentEvent {
-                sequence: 141,
-                event: AgentEvent::Done,
-            })
-            .unwrap();
+        activity.accept(SequencedAgentEvent {
+            sequence: 141,
+            event: AgentEvent::Done,
+        });
         assert_eq!(activity.cursor, 141);
         assert_eq!(activity.rows.len(), 128);
         assert_eq!(status(RunLifecycleState::Interrupted), "Interrupted");

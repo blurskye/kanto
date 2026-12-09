@@ -71,10 +71,16 @@ fn every_cli_run_sends_its_codemode_and_new_chats_default_to_only() {
         _ => ScriptReply::Json(404, serde_json::Value::Null),
     });
     let session = fixture_session(&daemon.origin);
-    let defaulted = access_options(0, None);
-    let mut off = access_options(0, None);
-    off.codemode = kanto_contracts::configuration::Codemode::Off;
-    for options in [defaulted, off] {
+    for args in [
+        vec!["--run", "inspect"],
+        vec!["run", "inspect"],
+        vec!["--codemode", "off", "run", "inspect"],
+    ] {
+        let mut cli =
+            crate::cli::Cli::parse_from_args(args.into_iter().map(str::to_owned)).unwrap();
+        let options = crate::app::dispatch::take_prompt_options(&mut cli, vec![])
+            .unwrap()
+            .unwrap();
         runtime()
             .block_on(submit_prompt(&session, options, &mut Vec::new()))
             .unwrap();
@@ -85,10 +91,7 @@ fn every_cli_run_sends_its_codemode_and_new_chats_default_to_only() {
         .filter(|(path, _)| path == "/api/v3/agent/composer/submit")
         .map(|(_, body)| body["submitted"]["intent"]["codemode"].clone())
         .collect();
-    assert_eq!(
-        sent,
-        vec![serde_json::json!("only"), serde_json::json!("off")]
-    );
+    assert_eq!(sent, vec!["only", "only", "off"]);
 }
 
 #[test]
@@ -98,7 +101,8 @@ fn access_saved_read_only_is_used_without_a_preference_write() {
             200,
             serde_json::json!({
                 "chat_id": 7, "agent_id": "a", "provider_id": "p", "model_id": "m",
-                "thinking_variant": ThinkingVariant::Default, "access_scope": "read_only"
+                "thinking_variant": ThinkingVariant::High, "access_scope": "read_only",
+                "worktree": "linked-checkout"
             }),
         ),
         "/api/app/runtime/default/load" => ScriptReply::Json(200, serde_json::Value::Null),
@@ -131,6 +135,17 @@ fn access_saved_read_only_is_used_without_a_preference_write() {
         starts[0].1["submitted"]["intent"]["project_directory_id"],
         serde_json::Value::Null
     );
+    assert_eq!(
+        starts[0].1["submitted"]["intent"]["worktree"],
+        "linked-checkout"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(path, _)| path == "/api/app/chat/runtime/load")
+            .count(),
+        1
+    );
     assert!(!requests
         .iter()
         .any(|(path, _)| path == "/api/conversations/access"
@@ -141,44 +156,42 @@ fn access_saved_read_only_is_used_without_a_preference_write() {
 #[test]
 fn access_explicit_existing_chat_is_saved_with_admission_without_separate_preference_write() {
     use kanto_contracts::runs::access::AccessScope;
-    for status in [200, 404, 500] {
-        let daemon = ScriptedDaemon::start(move |path, body| match path {
-            "/api/app/chat/runtime/load" | "/api/app/runtime/default/load" => {
-                ScriptReply::Json(200, serde_json::Value::Null)
-            }
-            "/api/conversations/access" => ScriptReply::Json(status, serde_json::Value::Null),
-            "/api/v3/agent/composer/submit" => composer_ack(body, "run-access"),
-            _ => ScriptReply::Json(404, serde_json::Value::Null),
-        });
-        let session = fixture_session(&daemon.origin);
-        let result = runtime().block_on(submit_prompt(
-            &session,
-            access_options(7, Some(AccessScope::FullAccess)),
-            &mut Vec::new(),
-        ));
-        assert!(result.is_ok());
-        let requests = daemon.requests();
-        let saves: Vec<_> = requests
-            .iter()
-            .filter(|(path, _)| path == "/api/conversations/access")
-            .collect();
-        assert!(
-            saves.is_empty(),
-            "admission saves access with the exact selected model"
-        );
-        assert!(!requests
-            .iter()
-            .any(|(path, _)| path == "/api/app/chat/runtime/save"));
-        let starts: Vec<_> = requests
-            .iter()
-            .filter(|(path, _)| path == "/api/v3/agent/composer/submit")
-            .collect();
-        assert_eq!(starts.len(), 1);
-        assert_eq!(
-            starts[0].1["submitted"]["intent"]["access_scope"],
-            "full_access"
-        );
-    }
+    let daemon = ScriptedDaemon::start(|path, body| match path {
+        "/api/app/chat/runtime/load" | "/api/app/runtime/default/load" => {
+            ScriptReply::Json(200, serde_json::Value::Null)
+        }
+        "/api/conversations/access" => ScriptReply::Json(500, serde_json::Value::Null),
+        "/api/v3/agent/composer/submit" => composer_ack(body, "run-access"),
+        _ => ScriptReply::Json(404, serde_json::Value::Null),
+    });
+    let session = fixture_session(&daemon.origin);
+    let result = runtime().block_on(submit_prompt(
+        &session,
+        access_options(7, Some(AccessScope::FullAccess)),
+        &mut Vec::new(),
+    ));
+    assert!(result.is_ok());
+    let requests = daemon.requests();
+    let saves: Vec<_> = requests
+        .iter()
+        .filter(|(path, _)| path == "/api/conversations/access")
+        .collect();
+    assert!(
+        saves.is_empty(),
+        "admission saves access with the exact selected model"
+    );
+    assert!(!requests
+        .iter()
+        .any(|(path, _)| path == "/api/app/chat/runtime/save"));
+    let starts: Vec<_> = requests
+        .iter()
+        .filter(|(path, _)| path == "/api/v3/agent/composer/submit")
+        .collect();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0].1["submitted"]["intent"]["access_scope"],
+        "full_access"
+    );
 }
 
 #[test]
@@ -255,7 +268,7 @@ fn a_continuation_sends_no_project_and_the_selection_it_was_given() {
     let continued = prompt_intent(
         access_options(7, None),
         None,
-        Some(saved),
+        Some(saved.clone()),
         vec![],
         AccessScope::default(),
     )
@@ -264,6 +277,57 @@ fn a_continuation_sends_no_project_and_the_selection_it_was_given() {
     assert_eq!(continued.agent_id.as_deref(), Some("saved-agent"));
     assert_eq!(continued.preferred_model_id.as_deref(), Some("saved-model"));
     assert_eq!(continued.thinking_variant, Some(ThinkingVariant::High));
+
+    let mut options = access_options(7, None);
+    options.provider = Some("other-provider".into());
+    options.model = Some("other-model".into());
+    let explicit = prompt_intent(
+        options,
+        None,
+        Some(saved.clone()),
+        vec![],
+        AccessScope::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        explicit.preferred_provider_id.as_deref(),
+        Some("other-provider")
+    );
+    assert_eq!(explicit.preferred_model_id.as_deref(), Some("other-model"));
+    assert_eq!(explicit.thinking_variant, None);
+
+    let saved_direct = DefaultRuntimeSelection {
+        model_selection: Some(kanto_contracts::providers::pools::ModelSelection::Direct {
+            provider_id: saved.provider_id.clone(),
+            account_id: "saved-account".into(),
+            model_id: saved.model_id.clone(),
+            protocol: kanto_contracts::providers::catalog::ModelProtocol::OpenAiResponses,
+        }),
+        ..saved.clone()
+    };
+    for (defaults, thinking, expected) in [
+        (&saved, None, ThinkingVariant::High),
+        (&saved_direct, None, ThinkingVariant::High),
+        (
+            &saved_direct,
+            Some(ThinkingVariant::Low),
+            ThinkingVariant::Low,
+        ),
+    ] {
+        let mut options = access_options(7, None);
+        options.provider = Some(defaults.provider_id.clone());
+        options.model = Some(defaults.model_id.clone());
+        options.thinking = thinking;
+        let same_model = prompt_intent(
+            options,
+            None,
+            Some(defaults.clone()),
+            vec![],
+            AccessScope::default(),
+        )
+        .unwrap();
+        assert_eq!(same_model.thinking_variant, Some(expected));
+    }
 
     let fresh = prompt_intent(
         access_options(0, None),

@@ -71,7 +71,7 @@ async fn save_sends_the_expected_revision_and_definition() {
             revision: 1,
         },
         definition: request.definition.clone(),
-        retired: true,
+        retired: false,
     };
     let connection = fixture(serde_json::to_value(&accepted).unwrap());
     assert_eq!(
@@ -82,8 +82,22 @@ async fn save_sends_the_expected_revision_and_definition() {
         accepted
     );
     assert_eq!(
-        connection.0.requests.borrow()[0].1,
-        json!({"request": request})
+        *connection.0.requests.borrow(),
+        vec![(
+            "/api/workflows/definitions/save".to_owned(),
+            json!({"request": request}),
+        )]
+    );
+
+    let retired = WorkflowView {
+        retired: true,
+        ..accepted
+    };
+    assert_eq!(
+        fixture(json!(retired))
+            .save_workflow_definition(request)
+            .await,
+        Err(ClientError::InvalidResponse)
     );
 }
 
@@ -94,7 +108,7 @@ async fn pause_reports_completion_if_the_run_finished_before_the_reply() {
     view["args"] = json!({});
     view["error"] = serde_json::Value::Null;
     view["result"] = serde_json::Value::Null;
-    let connection = fixture(view);
+    let connection = fixture(view.clone());
     let completed = connection
         .pause_workflow_run("run-a".into(), true)
         .await
@@ -104,6 +118,17 @@ async fn pause_reports_completion_if_the_run_finished_before_the_reply() {
         kanto_contracts::runs::RunLifecycleState::Completed
     );
     assert!(!completed.paused);
+    assert_eq!(
+        *connection.0.requests.borrow(),
+        vec![(
+            "/api/workflows/runs/pause".to_owned(),
+            json!({"run_id": "run-a", "paused": true}),
+        )]
+    );
+    assert_eq!(
+        fixture(view).pause_workflow_run("run-b".into(), true).await,
+        Err(ClientError::InvalidResponse)
+    );
 }
 
 #[tokio::test]
@@ -133,11 +158,22 @@ async fn stop_allows_the_backend_cleanup_window_and_returns_its_result() {
     view["args"] = json!({});
     view["error"] = serde_json::Value::Null;
     view["result"] = serde_json::Value::Null;
-    let connection = fixture(view);
+    let connection = fixture(view.clone());
     let stopped = connection.stop_workflow_run("run-a".into()).await.unwrap();
     assert_eq!(stopped.run_id, "run-a");
     assert_eq!(
         stopped.status,
         kanto_contracts::runs::RunLifecycleState::Completed
+    );
+    assert_eq!(
+        *connection.0.requests.borrow(),
+        vec![(
+            "/api/workflows/runs/stop".to_owned(),
+            json!({"run_id": "run-a"}),
+        )]
+    );
+    assert_eq!(
+        fixture(view).stop_workflow_run("run-b".into()).await,
+        Err(ClientError::InvalidResponse)
     );
 }

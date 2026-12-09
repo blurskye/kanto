@@ -4,9 +4,10 @@
 //! the owning runtime is a separate cooperative interrupt: it never rewrites
 //! durable cancellation state and settles ambiguous work through the normal
 //! interruption path.
+use crate::identity::caller::AuthenticatedCaller;
 use crate::resources::RuntimeLifecycle;
-use crate::runs::{events, lifecycle, service};
-use crate::storage::db::{queries::runs as repo, Database};
+use crate::runs::{children, lifecycle, service};
+use crate::storage::db::{queries::runs as repo, Database, Transaction};
 use kanto_contracts::runs::{AgentEvent, RunLifecycleState};
 use std::time::Duration;
 
@@ -41,8 +42,49 @@ impl std::error::Error for RuntimeStopping {}
 
 /// Returns whether this call moved the run into `cancelling`.
 pub async fn request_cancellation(database: &Database, run_id: &str) -> anyhow::Result<bool> {
+    Ok(request_cancellation_count(database, run_id, None).await? > 0)
+}
+
+pub(crate) async fn request_cancellation_count(
+    database: &Database,
+    run_id: &str,
+    caller: Option<&AuthenticatedCaller>,
+) -> anyhow::Result<u64> {
+    let mut tx = database.write_transaction().await?;
+    if let Some(caller) = caller {
+        anyhow::ensure!(caller.resources().store.database.same_instance(database));
+        caller.verify_in_transaction(&mut tx).await?;
+    }
+    let changed = request_cancellation_in(&mut tx, run_id).await?;
+    tx.commit().await?;
+    Ok(changed)
+}
+
+/// Stop a run as the current caller, or refuse without writing stop intent.
+pub async fn request_cancellation_by(
+    caller: &crate::identity::caller::AuthenticatedCaller,
+    run_id: &str,
+) -> anyhow::Result<bool> {
+    let database = &caller.resources().store.database;
+    let mut tx = database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    anyhow::ensure!(
+        repo::observation::scoped_state_in(&mut tx, caller.principal().user_id(), run_id)
+            .await?
+            .is_some(),
+        "Run is unavailable."
+    );
+    let changed = request_cancellation_in(&mut tx, run_id).await?;
+    tx.commit().await?;
+    Ok(changed > 0)
+}
+
+pub(crate) async fn request_cancellation_in(
+    tx: &mut Transaction<'_>,
+    run_id: &str,
+) -> anyhow::Result<u64> {
     let event = serde_json::to_string(&AgentEvent::CancellationRequested)?;
-    Ok(repo::request_agent_run_cancellation(database, run_id, &event).await? > 0)
+    repo::request_agent_run_cancellation_in(tx, run_id, &event).await
 }
 
 /// Interrupt every descendant: reconcile the child's received public reasoning
@@ -75,37 +117,7 @@ pub async fn interrupt_descendants(
         else {
             continue;
         };
-        // Re-read the durable state under the claim: the child may have been
-        // settled or moved to cancelling while this loop waited for the lock.
-        // A stale snapshot must not drive a projection or a competing
-        // terminal write.
-        let child = service::inspect(database, &child_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Child run disappeared during recovery."))?;
-        if lifecycle::is_terminal(child.status) {
-            continue;
-        }
-        // Received child reasoning must be durable before the child is
-        // terminalized. A failed write propagates so this descendant stays
-        // nonterminal and the next recovery retries instead of turning the
-        // text into a permanent terminal skip.
-        crate::runs::events::materialize_received_text(database, &child_id, true).await?;
-        // A child with a durable cancellation request settles cancelled through
-        // `lifecycle::settle`; its unfinished tools must report cancellation,
-        // not the competing interruption.
-        let message = if child.status == RunLifecycleState::Cancelling {
-            "Run cancelled."
-        } else {
-            message
-        };
-        events::persist_unfinished_tools(database, child.chat_id, &child_id, message).await?;
-        lifecycle::settle(
-            database,
-            &child_id,
-            lifecycle::TerminalStatus::Interrupted,
-            Some(message),
-        )
-        .await?;
+        children::settle_unowned_child(database, &child_id, message).await?;
     }
     Ok(())
 }

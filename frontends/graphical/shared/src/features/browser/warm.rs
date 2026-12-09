@@ -1,10 +1,9 @@
 //! Starts the default browser profile as soon as a desktop app is signed in, so the first
-//! page a person opens does not wait for Chromium to start.
+//! page a person opens does not wait for the browser to start.
 use super::operations::{self, Identity, Sessions, Ticket};
 use crate::{features::workspace::Scope, models::AppState};
 use dioxus::prelude::*;
-use kanto_client::browser_sessions::BrowserSessionConnection;
-use kanto_contracts::browser::{BrowserSessionAction, DEFAULT_PROFILE};
+use kanto_contracts::browser::BrowserSessionAction;
 use std::rc::Rc;
 
 #[component]
@@ -23,21 +22,13 @@ pub(crate) fn WarmBrowser(app: Signal<AppState>) -> Element {
             return;
         };
         spawn(async move {
-            let ticket = Ticket {
-                client,
-                generation: 0,
-            };
-            let profile = ticket
-                .client
-                .connection()
-                .browser_profiles()
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .map(|roster| roster.default_profile)
-                .unwrap_or_else(|| DEFAULT_PROFILE.to_owned());
             if scope.current(&app.peek()) && Identity::capture(&app.peek()) == identity {
-                let _ = operations::session(&ticket, profile, BrowserSessionAction::Open).await;
+                let ticket = Ticket {
+                    client,
+                    generation: 0,
+                };
+                let _ =
+                    operations::session(&ticket, String::new(), BrowserSessionAction::Open).await;
             }
         });
     });

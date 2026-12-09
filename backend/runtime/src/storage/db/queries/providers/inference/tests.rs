@@ -16,11 +16,13 @@ async fn database() -> Database {
     .unwrap();
     db
 }
-fn intent<'a>(id: &'a str, _bytes: &'a str) -> AcceptedIntent<'a> {
+const FIXTURE_HASH: &str = "bounded-fixture-hash";
+
+fn intent<'a>(id: &'a str, hash: &'a str) -> AcceptedIntent<'a> {
     AcceptedIntent {
         principal: "owner",
         operation: id,
-        hash: "bounded-fixture-hash",
+        hash,
         provider: "custom",
         account: "account",
         model: "fixture",
@@ -39,7 +41,7 @@ async fn acceptance_rollback_unique_identity_and_exact_received_bytes() {
     let db = database().await;
     let exact = "Ω\r\n你好🙂\n\n";
     let mut tx = db.write_transaction().await.unwrap();
-    accept(&mut tx, &intent("rolled-back", exact))
+    accept(&mut tx, &intent("rolled-back", FIXTURE_HASH))
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -48,14 +50,19 @@ async fn acceptance_rollback_unique_identity_and_exact_received_bytes() {
         .await
         .unwrap()
         .is_none());
-    accept(&mut tx, &intent("accepted", exact)).await.unwrap();
+    accept(&mut tx, &intent("accepted", FIXTURE_HASH))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let mut tx = db.write_transaction().await.unwrap();
-    assert!(accept(&mut tx, &intent("accepted", "different"))
-        .await
-        .is_err());
+    assert!(
+        accept(&mut tx, &intent("accepted", "different-fixture-hash"))
+            .await
+            .is_err()
+    );
     tx.rollback().await.unwrap();
-    receive(&db, "owner", "accepted", exact).await.unwrap();
+    sqlx::query("insert into single_provider_received_events(principal_id,operation_id,event_json) values('owner','accepted',$1)")
+        .bind(exact).execute(db.pool()).await.unwrap();
     let row: (String, String) = sqlx::query_as("select o.request_json,e.event_json from accepted_single_provider_operations o join single_provider_received_events e on e.principal_id=o.principal_id and e.operation_id=o.operation_id where o.operation_id='accepted'")
         .fetch_one(db.pool()).await.unwrap();
     assert_eq!(row, ("{}".into(), exact.into()));
@@ -74,7 +81,7 @@ async fn acceptance_rollback_unique_identity_and_exact_received_bytes() {
     )
     .await
     .unwrap();
-    assert!(accept(&mut tx, &intent("accepted", "replay"))
+    assert!(accept(&mut tx, &intent("accepted", FIXTURE_HASH))
         .await
         .is_err());
     tx.rollback().await.unwrap();
@@ -102,17 +109,17 @@ async fn acceptance_rollback_unique_identity_and_exact_received_bytes() {
 async fn ambiguous_dispatch_keeps_usage_and_never_becomes_not_sent() {
     let db = database().await;
     let mut tx = db.write_transaction().await.unwrap();
-    accept(&mut tx, &intent("unknown", "exact")).await.unwrap();
+    accept(&mut tx, &intent("unknown", FIXTURE_HASH))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
-    begin_generation(&db, "owner", "unknown", "bounded-fixture-hash", 2)
+    begin_generation(&db, "owner", "unknown", FIXTURE_HASH, 2)
         .await
         .unwrap();
     settle(&db, "owner", "unknown", false, 3).await.unwrap();
-    assert!(
-        begin_generation(&db, "owner", "unknown", "bounded-fixture-hash", 4)
-            .await
-            .is_err()
-    );
+    assert!(begin_generation(&db, "owner", "unknown", FIXTURE_HASH, 4)
+        .await
+        .is_err());
     settle(&db, "owner", "unknown", true, 5).await.unwrap();
     let mut tx = db.transaction().await.unwrap();
     assert_eq!(
@@ -131,6 +138,11 @@ async fn ambiguous_dispatch_keeps_usage_and_never_becomes_not_sent() {
         (0, 1, 1100)
     );
 }
+pub(crate) async fn direct_operation_ids(db: &Database, account: &str) -> Vec<String> {
+    sqlx::query_scalar("select operation_id from accepted_single_provider_operations where account_id=$1 order by rowid")
+        .bind(account).fetch_all(db.pool()).await.unwrap()
+}
+
 pub(crate) async fn received_events(db: &Database, operation: &str) -> Vec<String> {
     sqlx::query_scalar("select event_json from single_provider_received_events where operation_id=$1 order by sequence")
         .bind(operation).fetch_all(db.pool()).await.unwrap()
@@ -153,23 +165,23 @@ async fn startup_closes_abandoned_direct_operations_by_dispatch_state() {
         );
     }
     let mut tx = db.write_transaction().await.unwrap();
-    accept(&mut tx, &intent("never-sent", "exact"))
+    accept(&mut tx, &intent("never-sent", FIXTURE_HASH))
         .await
         .unwrap();
-    accept(&mut tx, &intent("maybe-sent", "exact"))
+    accept(&mut tx, &intent("maybe-sent", FIXTURE_HASH))
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    begin_generation(&db, "owner", "maybe-sent", "bounded-fixture-hash", 2)
+    begin_generation(&db, "owner", "maybe-sent", FIXTURE_HASH, 2)
         .await
         .unwrap();
     let received = kanto_contracts::providers::wire::ChatStreamEvent::Usage {
         input_tokens: Some(100),
         output_tokens: Some(20),
         cache_read_tokens: Some(0),
-        cache_write_tokens: None,
+        cache_write_tokens: Some(u64::MAX),
     };
-    receive(
+    receive_usage(
         &db,
         "owner",
         "maybe-sent",
@@ -234,6 +246,7 @@ async fn startup_closes_abandoned_direct_operations_by_dispatch_state() {
             assert_eq!(usage.tokens.input, Some(100));
             assert_eq!(usage.tokens.output, Some(20));
             assert_eq!(usage.tokens.cached_input, Some(0));
+            assert_eq!(usage.tokens.cache_write, None);
             assert_eq!(usage.tokens.total, None);
         } else {
             assert_eq!(
@@ -249,7 +262,7 @@ async fn startup_closes_abandoned_direct_operations_by_dispatch_state() {
         super::super::usage_reporting::requests(&db, "owner", &query)
             .await
             .unwrap()
-            .0
+            .requests
             .is_empty()
     );
 }
@@ -260,16 +273,14 @@ async fn cancellation_and_missing_historical_budget_refuse_new_effects() {
         .await
         .unwrap());
     let mut tx = db.write_transaction().await.unwrap();
-    accept(&mut tx, &intent("cancelled", "exact"))
+    accept(&mut tx, &intent("cancelled", FIXTURE_HASH))
         .await
         .unwrap();
     tx.commit().await.unwrap();
     cancel(&db, "owner", "cancelled", 2).await.unwrap();
-    assert!(
-        begin_generation(&db, "owner", "cancelled", "bounded-fixture-hash", 3)
-            .await
-            .is_err()
-    );
+    assert!(begin_generation(&db, "owner", "cancelled", FIXTURE_HASH, 3)
+        .await
+        .is_err());
     settle(&db, "owner", "cancelled", false, 4).await.unwrap();
     let mut tx = db.transaction().await.unwrap();
     assert_eq!(
@@ -293,23 +304,20 @@ async fn cancellation_and_missing_historical_budget_refuse_new_effects() {
 async fn original_generation_claim_is_once_only_but_current_checks_and_settlement_remain() {
     let db = database().await;
     let mut tx = db.write_transaction().await.unwrap();
-    accept(
-        &mut tx,
-        &intent("one-generation", "original exact bytes\r\n"),
-    )
-    .await
-    .unwrap();
+    accept(&mut tx, &intent("one-generation", FIXTURE_HASH))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let (first, second) = tokio::join!(
-        begin_generation(&db, "owner", "one-generation", "bounded-fixture-hash", 2),
-        begin_generation(&db, "owner", "one-generation", "bounded-fixture-hash", 2),
+        begin_generation(&db, "owner", "one-generation", FIXTURE_HASH, 2),
+        begin_generation(&db, "owner", "one-generation", FIXTURE_HASH, 2),
     );
     assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
-    check_current(&db, "owner", "one-generation", "bounded-fixture-hash", 3)
+    check_current(&db, "owner", "one-generation", FIXTURE_HASH, 3)
         .await
         .unwrap();
     assert!(
-        begin_generation(&db, "owner", "one-generation", "bounded-fixture-hash", 3)
+        begin_generation(&db, "owner", "one-generation", FIXTURE_HASH, 3)
             .await
             .is_err()
     );
@@ -317,7 +325,7 @@ async fn original_generation_claim_is_once_only_but_current_checks_and_settlemen
         .await
         .unwrap();
     assert!(
-        check_current(&db, "owner", "one-generation", "bounded-fixture-hash", 5)
+        check_current(&db, "owner", "one-generation", FIXTURE_HASH, 5)
             .await
             .is_err()
     );
@@ -343,23 +351,14 @@ async fn original_generation_claim_is_once_only_but_current_checks_and_settlemen
 async fn rolled_back_generation_claim_does_not_publish_dispatch_custody() {
     let db = database().await;
     let mut tx = db.write_transaction().await.unwrap();
-    accept(
-        &mut tx,
-        &intent("writer-rollback", "original exact bytes\r\n"),
-    )
-    .await
-    .unwrap();
+    accept(&mut tx, &intent("writer-rollback", FIXTURE_HASH))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let mut tx = db.write_transaction().await.unwrap();
-    begin_generation_in(
-        &mut tx,
-        "owner",
-        "writer-rollback",
-        "bounded-fixture-hash",
-        2,
-    )
-    .await
-    .unwrap();
+    begin_generation_in(&mut tx, "owner", "writer-rollback", FIXTURE_HASH, 2)
+        .await
+        .unwrap();
     tx.rollback().await.unwrap(); // No physical effect was authorized/published.
     let mut tx = db.transaction().await.unwrap();
     assert_eq!(
@@ -371,11 +370,11 @@ async fn rolled_back_generation_claim_does_not_publish_dispatch_custody() {
         "accepted"
     );
     tx.rollback().await.unwrap();
-    begin_generation(&db, "owner", "writer-rollback", "bounded-fixture-hash", 3)
+    begin_generation(&db, "owner", "writer-rollback", FIXTURE_HASH, 3)
         .await
         .unwrap();
     assert!(
-        begin_generation(&db, "owner", "writer-rollback", "bounded-fixture-hash", 3)
+        begin_generation(&db, "owner", "writer-rollback", FIXTURE_HASH, 3)
             .await
             .is_err()
     );
@@ -453,10 +452,12 @@ pub(crate) async fn native_evidence(
 async fn no_generation_probe_retains_one_identity_one_commitment_until_post_or_not_sent() {
     let db = database().await;
     let mut tx = db.write_transaction().await.unwrap();
-    accept(&mut tx, &intent("fallback", "exact")).await.unwrap();
+    accept(&mut tx, &intent("fallback", FIXTURE_HASH))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     for now in [2, 3] {
-        check_current(&db, "owner", "fallback", "bounded-fixture-hash", now)
+        check_current(&db, "owner", "fallback", FIXTURE_HASH, now)
             .await
             .unwrap();
     }
@@ -477,15 +478,13 @@ async fn no_generation_probe_retains_one_identity_one_commitment_until_post_or_n
         (1, 1, 1100)
     );
     drop(tx);
-    begin_generation(&db, "owner", "fallback", "bounded-fixture-hash", 4)
+    begin_generation(&db, "owner", "fallback", FIXTURE_HASH, 4)
         .await
         .unwrap();
     settle(&db, "owner", "fallback", false, 5).await.unwrap();
-    assert!(
-        check_current(&db, "owner", "fallback", "bounded-fixture-hash", 6)
-            .await
-            .is_err()
-    );
+    assert!(check_current(&db, "owner", "fallback", FIXTURE_HASH, 6)
+        .await
+        .is_err());
     let mut tx = db.transaction().await.unwrap();
     assert_eq!(
         additional_pressure(&mut tx, Some("account"), None)
@@ -500,33 +499,29 @@ async fn probes_check_exact_identity_deadline_cancel_and_positive_storage_bounds
     let db = database().await;
     for (input, output) in [(0, 100), (100, 0), (u64::MAX, 1), (i64::MAX as u64, 1)] {
         let mut tx = db.write_transaction().await.unwrap();
-        let mut invalid = intent("invalid", "exact");
+        let mut invalid = intent("invalid", FIXTURE_HASH);
         invalid.input_ceiling = input;
         invalid.output_ceiling = output;
         assert!(accept(&mut tx, &invalid).await.is_err());
         tx.rollback().await.unwrap();
     }
     let mut tx = db.write_transaction().await.unwrap();
-    let mut accepted = intent("probe", "exact");
+    let mut accepted = intent("probe", FIXTURE_HASH);
     accepted.deadline = 10;
     accept(&mut tx, &accepted).await.unwrap();
     tx.commit().await.unwrap();
     assert!(check_current(&db, "owner", "probe", "wrong-hash", 2)
         .await
         .is_err());
-    assert!(
-        check_current(&db, "owner", "probe", "bounded-fixture-hash", 10)
-            .await
-            .is_err()
-    );
-    check_current(&db, "owner", "probe", "bounded-fixture-hash", 2)
+    assert!(check_current(&db, "owner", "probe", FIXTURE_HASH, 10)
+        .await
+        .is_err());
+    check_current(&db, "owner", "probe", FIXTURE_HASH, 2)
         .await
         .unwrap();
     cancel(&db, "owner", "probe", 3).await.unwrap();
-    assert!(
-        check_current(&db, "owner", "probe", "bounded-fixture-hash", 4)
-            .await
-            .is_err()
-    );
+    assert!(check_current(&db, "owner", "probe", FIXTURE_HASH, 4)
+        .await
+        .is_err());
     settle(&db, "owner", "probe", false, 5).await.unwrap();
 }

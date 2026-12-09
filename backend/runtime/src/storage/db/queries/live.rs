@@ -57,6 +57,7 @@ async fn publish_run_in(
         .bind(run_id)
         .fetch_optional(&mut **tx.transaction_mut())
         .await?;
+    tx.wake_run(run_id);
     let Some((principal, chat_id, status, phase, is_root)) = row else {
         return Ok(());
     };
@@ -72,10 +73,12 @@ async fn publish_run_in(
         tx.publish(&principal, run_change(run_id, chat_id, status, phase));
     }
     if include_settlement && !status.is_active() {
+        let schedule_outcome = super::schedules::outcome_for_run_in(tx, run_id).await?;
         tx.publish(
             &principal,
             AppEvent::RunSettled {
                 run_id: run_id.to_owned(),
+                schedule_outcome,
             },
         );
         if is_root {
@@ -91,6 +94,7 @@ pub(crate) async fn announce_run(database: &Database, run_id: &str) -> anyhow::R
         .bind(run_id)
         .fetch_optional(database.pool())
         .await?;
+    database.signals().wake_run(run_id);
     match row {
         Some((Some(principal), chat_id, status, phase, true)) => {
             if let Ok(status) = status.parse() {
@@ -119,19 +123,6 @@ pub(crate) async fn run_owner_in(
         .fetch_optional(&mut **tx.transaction_mut())
         .await?;
     Ok(owner.flatten())
-}
-
-/// Mark the owner of a connection: its state decides a "connector down" row.
-pub(crate) async fn touch_connection(database: &Database, id: &str) -> anyhow::Result<()> {
-    let owner: Option<String> =
-        sqlx::query_scalar("select principal_id from connector_connections where id=$1")
-            .bind(id)
-            .fetch_optional(database.pool())
-            .await?;
-    if let Some(owner) = owner {
-        database.signals().touch(&owner);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

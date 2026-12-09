@@ -113,16 +113,16 @@ impl SyntaxDocument {
                 text.len() - (end - start) + edit.text.len() <= MAX_CONTENT,
                 "Language buffer exceeds 256 KiB."
             );
-            let input = InputEdit {
-                start_byte: start,
-                old_end_byte: end,
-                new_end_byte: start + edit.text.len(),
-                start_position: point(&text, start),
-                old_end_position: point(&text, end),
-                new_end_position: inserted_end(point(&text, start), &edit.text),
-            };
             if let Some(tree) = &mut tree {
-                tree.edit(&input);
+                let start_position = point(&text, start);
+                tree.edit(&InputEdit {
+                    start_byte: start,
+                    old_end_byte: end,
+                    new_end_byte: start + edit.text.len(),
+                    start_position,
+                    old_end_position: point(&text, end),
+                    new_end_position: inserted_end(start_position, &edit.text),
+                });
             }
             text.replace_range(start..end, &edit.text);
         }
@@ -137,29 +137,36 @@ impl SyntaxDocument {
     }
     pub fn query(&self, document: DocumentVersion, range: ByteRange) -> Result<SyntaxView> {
         ensure!(document.revision == self.revision, "Stale syntax request.");
+        let highlights = self.highlights(range)?;
+        let folds = match (&self.tree, &self.grammar) {
+            (Some(tree), Some(grammar)) if range.start != range.end => {
+                captures(&grammar.folds, tree, &self.text, range, true)?
+                    .into_iter()
+                    .map(|s| s.range)
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        Ok(SyntaxView {
+            document,
+            queried_range: range,
+            support: self.support(),
+            highlights,
+            folds,
+        })
+    }
+    pub(super) fn highlights(&self, range: ByteRange) -> Result<Vec<SyntaxSpan>> {
         validate_range(&self.text, range)?;
         ensure!(
             range.end - range.start <= MAX_WINDOW,
             "Syntax query exceeds 64 KiB."
         );
-        let mut view = SyntaxView {
-            document,
-            queried_range: range,
-            support: self.support(),
-            highlights: vec![],
-            folds: vec![],
-        };
-        if range.start == range.end {
-            return Ok(view);
+        match (&self.tree, &self.grammar) {
+            (Some(tree), Some(grammar)) if range.start != range.end => {
+                captures(&grammar.highlights, tree, &self.text, range, false)
+            }
+            _ => Ok(Vec::new()),
         }
-        if let (Some(tree), Some(grammar)) = (&self.tree, &self.grammar) {
-            view.highlights = captures(&grammar.highlights, tree, &self.text, range, false)?;
-            view.folds = captures(&grammar.folds, tree, &self.text, range, true)?
-                .into_iter()
-                .map(|s| s.range)
-                .collect();
-        }
-        Ok(view)
     }
 }
 fn parse(parser: &mut Parser, text: &str, old: Option<&Tree>) -> Result<Tree> {

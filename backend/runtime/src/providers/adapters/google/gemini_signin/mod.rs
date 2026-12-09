@@ -11,7 +11,7 @@ mod exported_tools;
 mod quota;
 
 use super::{
-    google, ChatRequest, ChatResponse, HeaderPair, Model, PreparedRequest, Provider,
+    code_assist, google, ChatRequest, ChatResponse, HeaderPair, Model, PreparedRequest, Provider,
     ProviderAdapter, ProviderCapability, ProviderStreamParser, ToolDefinition,
 };
 use serde_json::Value;
@@ -30,17 +30,17 @@ use {
     serde_json::json,
     sha2::{Digest, Sha256},
     std::{
-        collections::{HashMap, HashSet},
+        collections::HashMap,
         sync::{Mutex, OnceLock},
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, SystemTime, UNIX_EPOCH},
     },
     tokio::{net::TcpListener, sync::oneshot},
 };
 
 const CODE_ASSIST_BASE: &str = "https://cloudcode-pa.googleapis.com/v1internal";
 const OAUTH_CLIENT_ID: &str =
-    "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
-const OAUTH_CLIENT_SECRET: &str = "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";
+    "ci-placeholder.apps.googleusercontent.com";
+const OAUTH_CLIENT_SECRET: &str = "GOCSPX-ci-placeholder";
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const OAUTH_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
 
@@ -393,7 +393,11 @@ async fn refresh_access_token(
         anyhow::bail!("Gemini OAuth refresh returned HTTP {status}")
     }
     credential.access_token = required_string(&raw, "access_token")?;
-    if let Some(refresh_token) = raw.get("refresh_token").and_then(Value::as_str) {
+    if let Some(refresh_token) = raw
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.trim().is_empty())
+    {
         credential.refresh_token = refresh_token.to_owned();
     }
     credential.expires_at = now().saturating_add(
@@ -420,13 +424,14 @@ async fn discover_remote(
     )
     .await?;
     if credential.project_id.is_empty() {
-        credential.project_id = load
-            .get("cloudaicompanionProject")
-            .and_then(Value::as_str)
+        credential.project_id = load["cloudaicompanionProject"]
+            .as_str()
+            .filter(|project| !project.trim().is_empty())
             .unwrap_or_default()
             .to_owned();
     }
-    if credential.project_id.is_empty() && load.get("currentTier").is_none() {
+    let current_tier = &load["currentTier"];
+    if credential.project_id.is_empty() && current_tier.is_null() {
         credential.project_id = onboard_user(client, &credential.access_token, &load).await?;
     }
     if credential.project_id.is_empty() {
@@ -440,10 +445,8 @@ async fn discover_remote(
         json!({"project": credential.project_id, "userAgent": "gemini-cli"}),
     )
     .await?;
-    let mut ids = Vec::new();
-    collect_model_ids(&quota_raw, &mut ids);
-    let mut seen = HashSet::new();
-    ids.retain(|id| !id.trim().is_empty() && seen.insert(id.clone()));
+    let buckets = quota::parse(&quota_raw)?;
+    let ids = quota::model_ids(&buckets);
     if ids.is_empty() {
         anyhow::bail!("Gemini Code Assist quota returned no account model identifiers")
     }
@@ -486,25 +489,25 @@ async fn discover_remote(
     Ok((
         ProviderRemoteState {
             models,
-            subscription_quota: quota::parse(&quota_raw, code_assist_plan(&load))
+            subscription_quota: quota::snapshot(buckets, code_assist_plan(current_tier))
                 .map(quota_contract::Status::Available)
                 .unwrap_or(quota_contract::Status::Unavailable),
             payg: super::payg::Status::Unavailable,
             account_label: (!credential.email.is_empty()).then(|| credential.email.clone()),
             updated_credential: None,
+            codex_usage: None,
         },
         label,
         saved,
     ))
 }
 
-fn code_assist_plan(load: &Value) -> Option<String> {
-    let tier = load.get("currentTier")?;
-    tier.as_str()
-        .or_else(|| tier.get("name").and_then(Value::as_str))
-        .or_else(|| tier.get("id").and_then(Value::as_str))
+fn code_assist_plan(tier: &Value) -> Option<String> {
+    [tier.as_str(), tier["name"].as_str(), tier["id"].as_str()]
+        .into_iter()
+        .flatten()
         .map(str::trim)
-        .filter(|tier| !tier.is_empty())
+        .find(|label| !label.is_empty())
         .map(str::to_owned)
 }
 
@@ -513,45 +516,23 @@ async fn onboard_user(
     token: &str,
     load: &Value,
 ) -> anyhow::Result<String> {
-    let tiers = load
-        .get("allowedTiers")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            anyhow::anyhow!("Gemini Code Assist returned no eligible subscription tier")
-        })?;
-    let tier = tiers
-        .iter()
-        .find(|tier| tier.get("isDefault").and_then(Value::as_bool) == Some(true))
-        .or_else(|| tiers.first())
-        .ok_or_else(|| {
-            anyhow::anyhow!("Gemini Code Assist returned no eligible subscription tier")
-        })?;
-    let tier_id = tier
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("Gemini Code Assist tier has no id"))?;
-    let mut operation = post_code_assist(
+    let tier = code_assist::offered_tier(load)?;
+    let operation = post_code_assist(
         client,
         token,
         "onboardUser",
-        json!({"tierId": tier_id, "metadata": metadata(None)}),
+        json!({"tierId": tier, "metadata": metadata(None)}),
     )
     .await?;
-    for _ in 0..60 {
-        if operation.get("done").and_then(Value::as_bool) == Some(true) {
-            break;
-        }
-        let Some(name) = operation.get("name").and_then(Value::as_str) else {
-            break;
-        };
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        operation = get_code_assist_operation(client, token, name).await?;
-    }
-    operation
-        .pointer("/response/cloudaicompanionProject/id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow::anyhow!("Gemini Code Assist onboarding returned no project"))
+    code_assist::wait_for_project(
+        client,
+        CODE_ASSIST_BASE,
+        bearer_headers(token),
+        operation,
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+    )
+    .await
 }
 
 async fn post_code_assist(
@@ -576,26 +557,6 @@ async fn post_code_assist(
     Ok(raw)
 }
 
-async fn get_code_assist_operation(
-    client: &crate::providers::data::AdapterClient,
-    token: &str,
-    name: &str,
-) -> anyhow::Result<Value> {
-    let response = client
-        .get(format!("{CODE_ASSIST_BASE}/{name}"))
-        .headers(crate::providers::inference::headers_from_pairs(
-            bearer_headers(token),
-        )?)
-        .send()
-        .await?;
-    let status = response.status();
-    let raw = read_bounded_json(response).await?;
-    if !status.is_success() {
-        anyhow::bail!("Gemini Code Assist onboarding poll returned HTTP {status}")
-    }
-    Ok(raw)
-}
-
 async fn fetch_email(
     client: &crate::providers::data::AdapterClient,
     token: &str,
@@ -615,28 +576,6 @@ async fn fetch_email(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned())
-}
-
-fn collect_model_ids(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::Object(object) => {
-            for (key, value) in object {
-                if matches!(key.as_str(), "modelId" | "model_id") {
-                    if let Some(id) = value.as_str() {
-                        out.push(id.to_owned());
-                    }
-                } else {
-                    collect_model_ids(value, out);
-                }
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                collect_model_ids(value, out);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn metadata(project: Option<&str>) -> Value {
@@ -713,10 +652,12 @@ mod tests {
             {"modelId": "gemini-account-flash", "remainingFraction": 1.0},
             {"modelId": "gemini-account-pro", "remainingFraction": 0.4}
         ]});
-        let mut ids = Vec::new();
-        collect_model_ids(&raw, &mut ids);
-        assert_eq!(ids[0], "gemini-account-pro");
-        assert!(ids.contains(&"gemini-account-flash".to_owned()));
+        let buckets = quota::parse(&raw).unwrap();
+        let ids = quota::model_ids(&buckets);
+        assert_eq!(
+            ids,
+            vec!["gemini-account-pro".to_owned(), "gemini-account-flash".to_owned()]
+        );
     }
 
     #[tokio::test]
@@ -842,7 +783,7 @@ mod tests {
     fn parses_nested_code_assist_stream() {
         let mut parser = google::stream::GeminiStreamParser::code_assist("gemini-cli-call");
         let events = parser
-            .push("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}}\n")
+            .push("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}}\n\n")
             .unwrap();
         assert_eq!(
             events,
@@ -856,7 +797,7 @@ mod tests {
     fn truncated_text_without_a_finish_reason_is_not_completion() {
         let mut parser = google::stream::GeminiStreamParser::code_assist("gemini-cli-call");
         let events = parser
-            .push("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial answer\"}]}}]}}\n")
+            .push("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial answer\"}]}}]}}\n\n")
             .unwrap();
         assert_eq!(
             events,
@@ -872,17 +813,16 @@ mod tests {
     }
 
     #[test]
-    fn truncated_function_call_on_the_last_line_does_not_complete() {
+    fn function_call_without_a_finish_reason_does_not_complete() {
         let mut parser = google::stream::GeminiStreamParser::code_assist("gemini-cli-call");
-        // No trailing newline: the final frame must be flushed but is still
-        // not an accepted turn without an explicit finish reason.
         let input = "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"write_file\",\"args\":{\"path\":\"proof\"}}}]}}]}}";
         assert!(parser.push(input).unwrap().is_empty());
-        let events = parser.finish().unwrap();
+        let mut events = parser.push("\n\n").unwrap();
         assert!(
             matches!(&events[0], ChatStreamEvent::ToolCall { call } if call.name == "write_file" && call.id.starts_with("gemini-cli-call-")),
             "the observed call is surfaced: {events:?}"
         );
+        events.extend(parser.finish().unwrap());
         assert!(
             events.iter().all(|event| !matches!(
                 event,
@@ -893,22 +833,11 @@ mod tests {
     }
 
     #[test]
-    fn flushes_the_last_line_with_an_explicit_finish_reason() {
+    fn finish_reason_requires_a_complete_sse_event() {
         let mut parser = google::stream::GeminiStreamParser::code_assist("gemini-cli-call");
         let input = "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}]},\"finishReason\":\"STOP\"}]}}";
         assert!(parser.push(input).unwrap().is_empty());
-        let events = parser.finish().unwrap();
-        assert_eq!(
-            events,
-            vec![
-                ChatStreamEvent::Delta {
-                    text: "answer".into()
-                },
-                ChatStreamEvent::Finish {
-                    reason: crate::providers::FinishReason::Stop
-                },
-                ChatStreamEvent::Done
-            ]
-        );
+        assert!(parser.push("\n").unwrap().is_empty());
+        assert!(parser.finish().unwrap().is_empty());
     }
 }

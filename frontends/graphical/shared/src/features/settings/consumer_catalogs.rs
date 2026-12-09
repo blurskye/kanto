@@ -17,11 +17,12 @@ use kanto_client::{
     network_settings::NetworkSettingsConnection, providers::ProviderAccountsConnection,
 };
 use kanto_contracts::{
-    extension_settings::{ExtensionKind, ExtensionView},
+    extension_settings::{tool_key, ExtensionKind, ExtensionView},
     mcp_settings::{McpServerView, McpTransport},
     network_settings::{NetworkScope, NetworkSettingsView},
-    secrets::{SecretConsumer, SecretConsumerKind},
 };
+
+use kanto_frontend_shared::presentation::secrets::{hook_uses, mcp_uses, proxy_use, ConfiguredUse};
 
 const MAX_PAGES: usize = 20;
 
@@ -90,7 +91,11 @@ pub(super) async fn load(
     validate(captured, &current).await?;
     let source = &captured.source;
     let endpoint = source.endpoint()?;
-    let (mut secrets, mut network, mut tools) = (Vec::new(), Vec::new(), Vec::new());
+    let mut secrets = vec![SecretConsumerOption {
+        choice: kanto_frontend_shared::presentation::secrets::shell_use(),
+        unavailable_reason: None,
+    }];
+    let (mut network, mut tools) = (Vec::new(), Vec::new());
     let mut complete = true;
     let result = endpoint.load_network_settings().await;
     validate(captured, &current).await?;
@@ -141,8 +146,8 @@ pub(super) async fn load(
     complete &= after.is_none();
     tools.sort_by(|a, b| a.0.cmp(&b.0));
     tools.dedup_by(|a, b| a.0 == b.0);
-    secrets.sort_by(|a, b| a.consumer.cmp(&b.consumer));
-    secrets.dedup_by(|a, b| a.consumer == b.consumer);
+    secrets.sort_by(|a, b| a.choice.consumer.cmp(&b.choice.consumer));
+    secrets.dedup_by(|a, b| a.choice.consumer == b.choice.consumer);
     Ok(Catalogs {
         secrets,
         network,
@@ -255,7 +260,7 @@ fn project_provider(
     for account in accounts {
         network.push(NetworkScopeOption {
             scope: NetworkScope::Account(account.id.clone()),
-            label: format!("{label} · {}", account.label),
+            label: format!("{label}, {}", account.label),
             unavailable_reason: account_unavailable(&account.method),
         });
     }
@@ -268,89 +273,51 @@ fn account_unavailable(method: &str) -> Option<String> {
     })
 }
 
+fn secret_option(choice: ConfiguredUse) -> SecretConsumerOption {
+    SecretConsumerOption {
+        choice,
+        unavailable_reason: None,
+    }
+}
+
 fn project_hook(
     hook: &kanto_contracts::hooks::HookDefinition,
     secrets: &mut Vec<SecretConsumerOption>,
 ) {
-    use kanto_contracts::hooks::{HookAction, HookCheck};
-    let command = match &hook.draft.action {
-        HookAction::Command { command }
-        | HookAction::ManagedFormatter { command }
-        | HookAction::Check {
-            check: HookCheck::Command { command },
-        } => command,
-        _ => return,
-    };
-    for binding in &command.secrets {
-        secrets.push(SecretConsumerOption {
-            consumer: SecretConsumer {
-                kind: SecretConsumerKind::HookEnvironment,
-                id: hook.id.clone(),
-                slot: binding.environment_name.clone(),
-            },
-            label: format!(
-                "Hook {} · {} (this machine)",
-                hook.draft.name, binding.environment_name
-            ),
-            unavailable_reason: None,
-        });
-    }
+    secrets.extend(hook_uses(hook).map(secret_option));
 }
 
 fn project_proxies(view: &NetworkSettingsView, secrets: &mut Vec<SecretConsumerOption>) {
-    for proxy in &view.configuration.proxies {
-        secrets.push(SecretConsumerOption {
-            consumer: SecretConsumer {
-                kind: SecretConsumerKind::ProxyPassword,
-                id: proxy.id.clone(),
-                slot: "password".into(),
-            },
-            label: format!("Proxy {} · password (this machine)", proxy.label),
-            unavailable_reason: None,
-        });
-    }
+    secrets.extend(
+        view.configuration
+            .proxies
+            .iter()
+            .map(proxy_use)
+            .map(secret_option),
+    );
 }
+
 fn project_mcp(
     row: &McpServerView,
     secrets: &mut Vec<SecretConsumerOption>,
     network: &mut Vec<NetworkScopeOption>,
     tools: &mut Vec<(String, String)>,
 ) {
-    match &row.definition.transport {
-        McpTransport::StreamableHttp { .. } => {
-            secrets.push(SecretConsumerOption {
-                consumer: SecretConsumer {
-                    kind: SecretConsumerKind::McpEnvironment,
-                    id: row.reference.id.clone(),
-                    slot: "BEARER_TOKEN".into(),
-                },
-                label: format!("MCP {} · bearer token (this machine)", row.definition.label),
-                unavailable_reason: None,
-            });
-            network.push(NetworkScopeOption {
-                scope: NetworkScope::Mcp(row.reference.id.clone()),
-                label: format!("MCP {} · HTTPS", row.definition.label),
-                unavailable_reason: None,
-            });
-        }
-        McpTransport::Stdio { environment, .. } => {
-            for binding in environment {
-                secrets.push(SecretConsumerOption {
-                    consumer: SecretConsumer {
-                        kind: SecretConsumerKind::McpEnvironment,
-                        id: row.reference.id.clone(),
-                        slot: binding.name.clone(),
-                    },
-                    label: format!("MCP {} · {}", row.definition.label, binding.name),
-                    unavailable_reason: None,
-                });
-            }
-        }
+    secrets.extend(mcp_uses(row).into_iter().map(secret_option));
+    if matches!(
+        &row.definition.transport,
+        McpTransport::StreamableHttp { .. }
+    ) {
+        network.push(NetworkScopeOption {
+            scope: NetworkScope::Mcp(row.reference.id.clone()),
+            label: format!("MCP {}, HTTPS", row.definition.label),
+            unavailable_reason: None,
+        });
     }
     for tool in &row.tools {
         tools.push((
-            format!("mcp:{}:{}", row.reference.id, tool.name),
-            format!("MCP {} · {}", row.definition.label, tool.name),
+            row.reference.tool_policy_key(&tool.name),
+            format!("MCP {}, {}", row.definition.label, tool.name),
         ));
     }
 }
@@ -358,8 +325,8 @@ fn project_extension(row: &ExtensionView, tools: &mut Vec<(String, String)>) {
     if row.kind == ExtensionKind::Wasm {
         for tool in &row.available_tools {
             tools.push((
-                format!("extension:{}:{tool}", row.reference.id),
-                format!("{} · {tool}", row.name),
+                tool_key(&row.reference.id, tool),
+                format!("{}, {tool}", row.name),
             ));
         }
     }
@@ -368,6 +335,7 @@ fn project_extension(row: &ExtensionView, tools: &mut Vec<(String, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kanto_contracts::secrets::{SecretConsumer, SecretConsumerKind};
     #[test]
     fn provider_and_account_targets_do_not_require_an_mcp_server() {
         let accounts =
@@ -432,14 +400,16 @@ mod tests {
                 schema_version: HOOK_SCHEMA_VERSION,
                 name: "Build".into(),
                 event: HookEventKind::BeforeRun,
-                scope: HookScope::Machine,
+                // Secrets are for a hook made for one project.
+                scope: HookScope::Project {
+                    directory_id: "project".into(),
+                },
                 filter: HookFilter::default(),
                 timeout_seconds: 30,
                 failure_policy: HookFailurePolicy::Required,
                 order: 0,
                 action: HookAction::Command {
                     command: HookCommand {
-                        directory_id: "project".into(),
                         executable: "/bin/build".into(),
                         arguments: vec![],
                         cwd: ".".into(),
@@ -456,7 +426,7 @@ mod tests {
         project_hook(&hook, &mut options);
         assert_eq!(options.len(), 1);
         assert_eq!(
-            options[0].consumer,
+            options[0].choice.consumer,
             SecretConsumer {
                 kind: SecretConsumerKind::HookEnvironment,
                 id: "hook-id".into(),
@@ -464,10 +434,15 @@ mod tests {
             }
         );
         assert!(options[0].unavailable_reason.is_none());
+        assert!(options[0].choice.permits(None));
+        assert!(options[0].choice.permits(Some("project")));
+        assert!(!options[0].choice.permits(Some("other")));
     }
     #[test]
-    fn configured_mcp_ids_not_labels_define_exact_machine_secret_and_tool_choices() {
-        let row = McpServerView {
+    fn configured_mcp_ids_not_labels_define_exact_secret_and_tool_choices() {
+        use kanto_contracts::{mcp_settings::McpEnvironmentRef, secrets::SecretRef};
+
+        let mut row = McpServerView {
             reference: kanto_contracts::mcp_settings::McpRef {
                 id: "saved-id".into(),
                 revision: 7,
@@ -481,7 +456,8 @@ mod tests {
                 },
             },
             enabled: false,
-            granted_tools: vec![],
+            policy_revision: 0,
+            allowed_tools: vec![],
             tools: vec![kanto_contracts::mcp::McpToolSummary {
                 server_id: "saved-id".into(),
                 name: "read".into(),
@@ -493,18 +469,38 @@ mod tests {
         let (mut secrets, mut network, mut tools) = (Vec::new(), Vec::new(), Vec::new());
         project_mcp(&row, &mut secrets, &mut network, &mut tools);
         assert_eq!(
-            secrets[0].consumer,
+            secrets[0].choice.consumer,
             SecretConsumer {
                 kind: SecretConsumerKind::McpEnvironment,
                 id: "saved-id".into(),
                 slot: "BEARER_TOKEN".into()
             }
         );
+        assert!(secrets[0].choice.permits(None));
+        assert!(!secrets[0].choice.permits(Some("project")));
         assert_eq!(network[0].scope, NetworkScope::Mcp("saved-id".into()));
         assert_eq!(tools[0].0, "mcp:saved-id:read");
         assert!(
-            row.granted_tools.is_empty(),
+            row.allowed_tools.is_empty(),
             "catalog projection does not grant or enable anything"
         );
+
+        row.definition.transport = McpTransport::Stdio {
+            executable: "program".into(),
+            arguments: vec![],
+            project_id: "project".into(),
+            environment: vec![McpEnvironmentRef {
+                name: "BEARER_TOKEN".into(),
+                secret: SecretRef {
+                    id: "secret".into(),
+                    revision: 1,
+                },
+            }],
+        };
+        let choices = mcp_uses(&row);
+        assert_eq!(choices[0].consumer, secrets[0].choice.consumer);
+        assert!(choices[0].permits(None));
+        assert!(choices[0].permits(Some("project")));
+        assert!(!choices[0].permits(Some("other")));
     }
 }

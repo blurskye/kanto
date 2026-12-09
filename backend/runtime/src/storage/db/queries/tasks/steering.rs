@@ -39,6 +39,16 @@ pub async fn target_for_run(
     }))
 }
 
+/// Resolve the task's current attempt in the writer that queues steering.
+pub async fn task_run(
+    tx: &mut Transaction<'_>,
+    task: i64,
+    principal: &str,
+) -> anyhow::Result<Option<(String, String)>> {
+    Ok(sqlx::query_as("select r.id,r.request_json from task_executions t join agent_runs r on r.id=t.run_id join users u on u.id=t.principal_id where t.task_id=$1 and t.principal_id=$2 and u.enabled=true and u.role='admin'")
+        .bind(task).bind(principal).fetch_optional(&mut **tx.transaction_mut()).await?)
+}
+
 pub async fn active_chat_run(
     tx: &mut Transaction<'_>,
     chat: i64,
@@ -54,7 +64,7 @@ pub async fn chat_submission(
     principal: &str,
     operation: &str,
 ) -> anyhow::Result<Option<(String, String)>> {
-    Ok(sqlx::query_as("select s.message,s.attachments_json from worker_steering s join agent_runs r on r.id=s.run_id where r.chat_id=$1 and s.principal_id=$2 and s.operation_id=$3 union all select s.message,s.attachments_json from task_steering s join task_executions t on t.task_id=s.task_id where t.chat_id=$1 and s.principal_id=$2 and s.operation_id=$3 limit 1")
+    Ok(sqlx::query_as("select s.message,s.attachments_json from worker_steering s join agent_runs r on r.id=s.run_id where r.chat_id=$1 and s.principal_id=$2 and s.operation_id=$3 union all select s.message,s.attachments_json from task_steering s join task_executions t on t.task_id=s.task_id join agent_runs r on r.id=t.run_id where r.chat_id=$1 and s.principal_id=$2 and s.operation_id=$3 limit 1")
         .bind(chat).bind(principal).bind(operation).fetch_optional(&mut **tx.transaction_mut()).await?)
 }
 
@@ -125,22 +135,32 @@ pub async fn find_by_operation(
         .await?)
 }
 
+// Tasks may continue under a different run; chat steering stays with its run.
+macro_rules! task_pending {
+    () => {
+        "where task_id=$1 and applied_message_id is null
+           and (substr(operation_id,1,5)<>'chat:' or substr(operation_id,1,length($2))=$2)"
+    };
+}
+
 pub async fn pending_count(
     tx: &mut Transaction<'_>,
     target: &SteeringTarget,
+    run: &str,
 ) -> anyhow::Result<i64> {
     let query = match target {
-        SteeringTarget::Task(_) => {
-            "select count(*) from task_steering where task_id=$1 and applied_message_id is null"
-        }
-        SteeringTarget::Run(_) => {
-            "select count(*) from worker_steering where run_id=$1 and applied_message_id is null"
-        }
-    };
-    Ok(sqlx::query_scalar(query)
+        SteeringTarget::Task(_) => sqlx::query_scalar(concat!(
+            "select count(*) from task_steering ",
+            task_pending!()
+        ))
         .bind(target.key())
-        .fetch_one(&mut **tx.transaction_mut())
-        .await?)
+        .bind(format!("chat:{run}:")),
+        SteeringTarget::Run(_) => sqlx::query_scalar(
+            "select count(*) from worker_steering where run_id=$1 and applied_message_id is null",
+        )
+        .bind(target.key()),
+    };
+    Ok(query.fetch_one(&mut **tx.transaction_mut()).await?)
 }
 
 pub async fn next_sequence(
@@ -209,15 +229,20 @@ pub async fn run_chat(tx: &mut Transaction<'_>, run: &str) -> anyhow::Result<Opt
 pub async fn pending_rows(
     tx: &mut Transaction<'_>,
     target: &SteeringTarget,
+    run: &str,
 ) -> anyhow::Result<Vec<(i64, String, Option<String>)>> {
     let query = match target {
-        SteeringTarget::Task(_) => "select sequence,message,attachments_json from task_steering where task_id=$1 and applied_message_id is null order by sequence limit 64",
-        SteeringTarget::Run(_) => "select sequence,message,attachments_json from worker_steering where run_id=$1 and applied_message_id is null order by sequence limit 64",
-    };
-    Ok(sqlx::query_as(query)
+        SteeringTarget::Task(_) => sqlx::query_as(concat!(
+            "select sequence,message,attachments_json from task_steering ",
+            task_pending!(),
+            " order by sequence limit 64"
+        ))
         .bind(target.key())
-        .fetch_all(&mut **tx.transaction_mut())
-        .await?)
+        .bind(format!("chat:{run}:")),
+        SteeringTarget::Run(_) => sqlx::query_as("select sequence,message,attachments_json from worker_steering where run_id=$1 and applied_message_id is null order by sequence limit 64")
+            .bind(target.key()),
+    };
+    Ok(query.fetch_all(&mut **tx.transaction_mut()).await?)
 }
 
 pub async fn mark_applied(

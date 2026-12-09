@@ -7,14 +7,14 @@ edition = "2021"
 kanto-contracts = { workspace = true }
 kanto-client = { workspace = true }
 kanto-frontend-shared = { workspace = true }
+# The live browser picture's input rules, channel messages and stream rules; the web
+# decodes with WebCodecs, so without the native decoding thread and peer.
+kanto-live = { workspace = true }
 kanto-platform = { workspace = true }
 dioxus = { workspace = true, features = ["router", "fullstack"] }
-qrcodegen = "1.8"
-# Native camera frames need a real decoder; the existing qrcodegen only encodes.
-quircs = { version = "=0.10.3", optional = true }
 base64 = { workspace = true }
-# SVG avatar projection: pure Rust, MIT/Apache-2.0; Android's image decoder
-# cannot read SVG. Reuses the locked usvg/tiny-skia stack; no embedded images.
+# SVG avatar projection: pure Rust, MIT/Apache-2.0, so SVG never reaches a
+# browser document. Reuses the locked usvg/tiny-skia stack; no embedded images.
 resvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -27,32 +27,13 @@ futures-util = { workspace = true }
 # Existing lockfile dependency: queue selections without limiting file count.
 async-lock = "=3.4.2"
 pulldown-cmark = { workspace = true }
-dioxus-desktop = { workspace = true, optional = true }
-arboard = { workspace = true, optional = true }
+# Already locked for the daemon's pairing QR; setup shows the same ticket.
+qrcodegen = "=1.8.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Native host rendering fixtures and the non-network host fallback use this typed
-# adapter. Real desktop/Android mounts inject their native transport; wasm must
+# Server rendering and host rendering fixtures use this typed adapter; wasm must
 # not enable the in-process adapter through this fallback.
 kanto-client = { workspace = true, features = ["in-process-client"] }
-dirs = { workspace = true, optional = true }
-blocking = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "android")'.dependencies]
-# The Android platform modules consume the pinned 0.7.10 `dioxus::mobile`
-# facade (a re-export of the same dioxus-desktop WebView runtime). Declaring
-# it here keeps Android wiring with the code that uses it; the Linux desktop
-# graph keeps dioxus/desktop without pulling this facade.
-dioxus = { workspace = true, features = ["mobile"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-zbus = { workspace = true, optional = true }
-# Existing WebView platform libraries, used for bounded local thumbnails.
-gio = { version = "=0.18.4", optional = true }
-gdk-pixbuf = { version = "=0.18.5", optional = true }
-webkit2gtk = { version = "=2.0.1", optional = true, features = ["v2_28"] }
-# Typed insert request shared with the WebKit web process extension.
-kanto-webkit-extension = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 dioxus = { workspace = true, features = ["web"] }
@@ -60,7 +41,7 @@ kanto-client = { workspace = true, features = ["browser-client"] }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 js-sys = "0.3"
-web-sys = { workspace = true, features = ["AbortController", "AbortSignal", "Blob", "File", "Url", "HtmlImageElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "Window", "Crypto", "Performance", "CssStyleDeclaration", "Navigator", "Clipboard", "ClipboardEvent", "DataTransfer", "FileList", "FocusEvent", "Storage", "MediaQueryList", "Notification", "NotificationOptions", "NotificationPermission", "Document", "Selection", "Range", "HtmlDocument", "VisualViewport", "Event", "EventTarget", "HtmlElement", "HtmlInputElement", "HtmlTextAreaElement", "Location", "Element", "DomRect", "Node", "NodeList", "ResizeObserver", "MutationObserver", "MutationObserverInit", "AudioContext", "AudioContextState", "AudioBuffer", "AudioBufferSourceNode", "AudioDestinationNode", "AudioNode", "AudioParam", "GainNode", "OscillatorNode", "OscillatorType", "AudioProcessingEvent", "MediaDevices", "MediaDeviceInfo", "MediaDeviceKind", "MediaTrackConstraints", "ConstrainDomStringParameters", "MediaStream", "MediaStreamAudioSourceNode", "MediaStreamConstraints", "MediaStreamTrack", "ScriptProcessorNode", "RtcConfiguration", "RtcDataChannel", "RtcDataChannelState", "RtcIceGatheringState", "RtcPeerConnection", "RtcPeerConnectionState", "RtcSdpType", "RtcSessionDescription", "RtcSessionDescriptionInit"] }
+web-sys = { workspace = true, features = ["AbortController", "AbortSignal", "Blob", "File", "Url", "HtmlImageElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "Window", "Crypto", "Performance", "CssStyleDeclaration", "Navigator", "Clipboard", "ClipboardEvent", "DataTransfer", "FileList", "FocusEvent", "Storage", "MediaQueryList", "Notification", "NotificationOptions", "NotificationPermission", "Document", "Selection", "Range", "CharacterData", "HtmlDocument", "VisualViewport", "Event", "EventTarget", "StorageEvent", "HtmlElement", "HtmlInputElement", "HtmlTextAreaElement", "Location", "Element", "DomRect", "Node", "NodeList", "ResizeObserver", "MutationObserver", "MutationObserverInit", "AudioContext", "AudioContextState", "AudioBuffer", "AudioBufferSourceNode", "AudioDestinationNode", "AudioNode", "AudioParam", "GainNode", "OscillatorNode", "OscillatorType", "AudioProcessingEvent", "MediaDevices", "MediaDeviceInfo", "MediaDeviceKind", "MediaTrackConstraints", "ConstrainDomStringParameters", "MediaStream", "MediaStreamAudioSourceNode", "MediaStreamConstraints", "MediaStreamTrack", "ScriptProcessorNode", "RtcConfiguration", "RtcDataChannel", "RtcDataChannelState", "RtcIceGatheringState", "RtcPeerConnection", "RtcPeerConnectionState", "RtcSdpType", "RtcSessionDescription", "RtcSessionDescriptionInit", "WebGlRenderingContext", "WebGlTexture", "WebGlProgram", "WebGlShader", "WebGlBuffer", "WebGlUniformLocation"] }
 
 # This custom test executable compiles the same crate root, so fixtures can use
 # private shared components without exposing a production bootstrap bypass.
@@ -71,8 +52,9 @@ harness = false
 test = false
 
 [dev-dependencies]
-quircs = "=0.10.3"
 dioxus = { workspace = true, features = ["ssr"] }
+# DOM event fixtures also run without a web renderer.
+dioxus-html = { version = "=0.7.10", default-features = false, features = ["serialize"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tokio = { workspace = true }
@@ -81,13 +63,6 @@ tokio = { workspace = true }
 dioxus = { workspace = true, features = ["server"] }
 
 [features]
-# Pair directly with a machine over Iroh and run the app against it.
-remote-client = ["kanto-client/iroh-client", "dep:quircs"]
-# File-backed device-local records (cache, preferences) for native shells
-# such as the Linux WebView desktop and the Android remote client.
-device-store = ["dep:dirs", "dep:blocking"]
-desktop-client = ["kanto-client/local-client", "kanto-client/iroh-client", "dep:dirs", "dep:blocking", "dep:zbus"]
-webview = ["dioxus/desktop", "desktop-client", "dep:dioxus-desktop", "dep:arboard", "dep:gio", "dep:gdk-pixbuf", "dep:webkit2gtk", "dep:kanto-webkit-extension"]
 # Server rendering is composed by the daemon; the UI only needs the injected
 # in-process client, never backend ingress.
 server = ["kanto-client/in-process-client"]

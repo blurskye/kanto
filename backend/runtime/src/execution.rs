@@ -6,16 +6,19 @@
 use kanto_contracts::tools::ToolCancellation;
 use std::future::Future;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(unix, windows))]
 pub(crate) mod browser;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod command;
 pub(crate) mod command_platform;
 #[cfg(unix)]
 pub(crate) mod engine;
-#[cfg(target_os = "linux")]
-pub mod git;
+#[cfg(windows)]
+#[path = "execution/engine/windows.rs"]
+pub(crate) mod engine;
 #[cfg(unix)]
+pub mod git;
+#[cfg(any(unix, windows))]
 pub(crate) mod json_process;
 #[cfg(target_os = "linux")]
 pub mod terminal;
@@ -39,6 +42,23 @@ pub async fn settle_tool<T>(
         biased;
         result = operation => Ok(ToolCompletion::Settled(result)),
         cancelled = cancellation => { cancelled?; Ok(ToolCompletion::Cancelled) },
+    }
+}
+
+/// Settle the background command jobs a run and its descendants own. A system
+/// without the command supervisor never starts any.
+pub(crate) async fn settle_command_jobs(
+    database: &crate::storage::db::Database,
+    handles: &crate::resources::RuntimeHandles,
+    run: &str,
+    stop: bool,
+) -> anyhow::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return command::jobs::settle_subtree(database, handles, run, stop).await;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (database, handles, run, stop);
+        Ok(())
     }
 }
 
@@ -97,54 +117,58 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_plan_waits_for_sqlite_write_and_returns_the_saved_outcome() {
-        use crate::storage::db::{queries::todos, test_support::Fixture};
-        let fixture = Fixture::sqlite().await;
+        use crate::storage::db::queries::todos;
+        let fixture = crate::runs::admission::original_authority::tests::fixture().await;
+        let accepted = fixture.queue("cancelled-plan").await;
+        let database = &fixture.resources.store.database;
+        let run = &accepted.run_id;
+        let chat = accepted.chat_id;
+        assert!(crate::runs::lifecycle::mark_running(database, run)
+            .await
+            .unwrap());
         let call = kanto_contracts::providers::wire::ToolCall {
             id: "plan".into(),
             name: "propose_plan".into(),
             arguments: serde_json::json!({"objective":"Fix it", "steps":[{"action":"Test it"}]}),
         };
         let plan = kanto_contracts::todos::from_plan(&call.arguments).unwrap();
-        let mut writer = fixture
-            .database
-            .sqlite_pool()
-            .unwrap()
-            .begin()
+        let (_, request, _, _, _) = crate::runs::service::load_execution(database, run)
             .await
+            .unwrap()
             .unwrap();
+        let mut writer = database.sqlite_pool().unwrap().begin().await.unwrap();
         // Hold a real SQLite write lock, not just the application's writer mutex.
-        sqlx::query("update chats set title='locked' where id=1")
+        sqlx::query("update chats set title='locked' where id=$1")
+            .bind(chat)
             .execute(&mut *writer)
             .await
             .unwrap();
-        let database = fixture.database.clone();
-        let expected = plan.clone();
-        let policy = crate::policy::cancellation_policy(&call).await;
-        let task = tokio::spawn(async move {
-            settle_tool(
+        {
+            let policy = crate::policy::cancellation_policy(&call).await;
+            let task = settle_tool(
                 policy,
-                async move { todos::save_todos(&database, 1, &plan).await },
+                crate::todos::save_plan(
+                    database,
+                    &fixture.resources.handles.lifecycle,
+                    &request,
+                    run,
+                    &plan,
+                ),
                 async { Ok(()) },
-            )
-            .await
-            .unwrap()
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(
-            !task.is_finished(),
-            "A cancelled plan must settle its write"
-        );
-        writer.commit().await.unwrap();
-        assert!(matches!(
-            task.await.unwrap(),
-            ToolCompletion::Settled(Ok(()))
-        ));
-        assert_eq!(
-            todos::load_todos(&fixture.database, 1).await.unwrap(),
-            expected
-        );
-        drop(fixture.database);
-        std::fs::remove_dir_all(fixture.root).unwrap();
+            );
+            tokio::pin!(task);
+            assert!(
+                futures_util::poll!(task.as_mut()).is_pending(),
+                "A cancelled plan must settle its write"
+            );
+            writer.commit().await.unwrap();
+            assert!(matches!(
+                task.await.unwrap(),
+                ToolCompletion::Settled(Ok(true))
+            ));
+        }
+        assert_eq!(todos::load_todos(database, chat).await.unwrap(), plan);
+        fixture.close().await;
     }
 
     #[tokio::test]

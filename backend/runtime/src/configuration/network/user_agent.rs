@@ -1,8 +1,8 @@
 //! Saved scoped Kanto HTTP identity. No native-client impersonation, arbitrary
 //! header editor, browser identity override or cross-account shared fingerprint.
-use super::super::network::Failure;
+use super::{caller_failure, Failure};
 use crate::{
-    identity::Principal,
+    identity::{caller::AuthenticatedCaller, Principal},
     storage::db::{queries::credentials::named as queries, Database},
 };
 pub use kanto_contracts::network_settings::{AccountUserAgent, UserAgentSettings, UserAgentView};
@@ -56,8 +56,7 @@ pub async fn load(database: &Database, principal: &Principal) -> Result<UserAgen
     Ok(UserAgentView { revision, settings })
 }
 pub async fn save(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     expected_revision: i64,
     settings: UserAgentSettings,
     now: i64,
@@ -66,23 +65,17 @@ pub async fn save(
         return Err(Failure::Invalid);
     }
     validate(&settings)?;
-    for (id, identity) in &settings.accounts {
-        crate::providers::accounts::service::own_account(
-            database,
-            principal.user_id(),
-            &identity.provider_id,
-            id,
-        )
-        .await
-        .map_err(|_| Failure::Forbidden)?;
-    }
+    let database = &caller.resources().store.database;
+    let principal = caller.principal();
+    // Account ownership is checked by http_identity::save in this same writer.
     let mut tx = database
         .write_transaction()
         .await
         .map_err(crate::credentials::named::query_failure)?;
-    queries::authorize(&mut tx, principal.user_id(), None, true)
+    caller
+        .verify_in_transaction(&mut tx)
         .await
-        .map_err(crate::credentials::named::query_failure)?;
+        .map_err(caller_failure)?;
     let revision = queries::http_identity::save(
         &mut tx,
         principal.user_id(),

@@ -31,6 +31,108 @@ fn request(token: Option<&str>, body: serde_json::Value) -> Request<Body> {
     builder.body(Body::from(body.to_string())).unwrap()
 }
 
+#[cfg(feature = "iroh")]
+async fn paired_chat_writes(
+    app: &dioxus::server::axum::Router,
+    store: &DurableStore,
+    token: &str,
+    now: i64,
+    chat_id: i64,
+    access: serde_json::Value,
+) {
+    use kanto_iroh_transport::{
+        application::{ApplicationRequest, ApplicationService},
+        ControlRequest, SecretKey, PROTOCOL_VERSION,
+    };
+
+    let owner = store
+        .identity()
+        .authenticate(token, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let machines = store.machines();
+    let endpoint = SecretKey::from_bytes(&[4; 32]).public();
+    let invite = "invite_ACCESSAAAAAAAAAAAA";
+    let device = "dev_ACCESSAAAAAAAAAAAAAA";
+    let (_pairing_root, pairing_caller) = crate::test_directory::pairing_caller(&store).await;
+    machines
+        .create_pairing_invitation(
+            &pairing_caller,
+            invite,
+            &kanto_runtime::machines::secret_hash(&[1; 32]),
+            now + 60,
+            now,
+        )
+        .await
+        .unwrap();
+    machines
+        .pair_device(
+            invite,
+            &[1; 32],
+            &endpoint.to_string(),
+            device,
+            "Access fixture",
+            &[2; 32],
+            now,
+        )
+        .await
+        .unwrap();
+    let rpc = crate::application_rpc::ApplicationRpc::new(
+        app.clone(),
+        crate::machines::MachineIngress {
+            service: machines.clone(),
+            endpoint: std::sync::Arc::new(std::sync::OnceLock::new()),
+        },
+        "https://access.test",
+    )
+    .unwrap();
+    let paired = |path: &str, body: serde_json::Value| ApplicationRequest {
+        auth: ControlRequest {
+            protocol_version: PROTOCOL_VERSION,
+            device_id: device.into(),
+            device_secret: [2; 32],
+        },
+        method: "POST".into(),
+        path: path.into(),
+        content_type: "application/json".into(),
+        body: body.to_string().into_bytes(),
+    };
+    let response = rpc
+        .handle(endpoint, paired("/api/conversations/access", access))
+        .await;
+    assert_eq!(response.head.status, 200);
+    let response = rpc
+        .handle(
+            endpoint,
+            paired(
+                "/api/conversations/goal/create",
+                json!({"value": "Paired goal"}),
+            ),
+        )
+        .await;
+    assert_eq!(response.head.status, 200);
+    let response = rpc
+        .handle(
+            endpoint,
+            paired(
+                "/api/conversations/goal/save",
+                json!({
+                    "chat_id": chat_id,
+                    "expected_revision": 0,
+                    "value": "Updated paired goal",
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(response.head.status, 200);
+    let updated = kanto_runtime::conversations::goals::load_chat_goal(&store.database, chat_id)
+        .await
+        .unwrap();
+    assert_eq!(updated.value.as_deref(), Some("Updated paired goal"));
+    assert_eq!(updated.revision, 1);
+}
+
 #[tokio::test]
 async fn access_requests_preserve_model_agent_effort_and_reject_foreign_revoked_or_forged_choices()
 {
@@ -66,17 +168,43 @@ async fn access_requests_preserve_model_agent_effort_and_reject_foreign_revoked_
         access_scope: None,
         worktree: None,
     };
-    kanto_runtime::conversations::service::save_chat_runtime(&store.database, &selection)
-        .await
-        .unwrap();
     let now = crate::auth::http::now().unwrap();
     let owner = store.identity().issue_session("owner", now).await.unwrap();
     let other = store.identity().issue_session("other", now).await.unwrap();
     let member = store.identity().issue_session("member", now).await.unwrap();
+    let owner_principal = store
+        .identity()
+        .authenticate(&owner.token, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let other_principal = store
+        .identity()
+        .authenticate(&other.token, now)
+        .await
+        .unwrap()
+        .unwrap();
+    authorize_chat(&store.database, &owner_principal, chat_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        authorize_chat(&store.database, &other_principal, chat_id).await,
+        Err(ServerFnError::ServerError { code: 404, message, details: None })
+            if message == "Chat is unavailable."
+    ));
     let resources =
         RuntimeResources::from_store(store.clone(), &root.0.join("installation")).unwrap();
+    let caller = kanto_runtime::identity::caller::AuthenticatedCaller::from_session(
+        resources.clone(),
+        owner.token.clone(),
+    )
+    .await
+    .unwrap();
+    kanto_runtime::conversations::service::save_chat_runtime(&caller, &selection)
+        .await
+        .unwrap();
     let state = HttpState::new(&store, resources.data_dir.clone(), "https://access.test").unwrap();
-    let app = host::router(host::headless_frontend(), resources, state);
+    let app = host::router(host::headless_frontend(), resources.clone(), state);
     let body =
         json!({"request": ChatAccessChoice { chat_id, access_scope: AccessScope::ReadOnly }});
     assert_eq!(
@@ -116,6 +244,10 @@ async fn access_requests_preserve_model_agent_effort_and_reject_foreign_revoked_
         .unwrap();
     selection.access_scope = Some(AccessScope::ReadOnly);
     assert_eq!(saved, selection, "only access_scope changed");
+
+    #[cfg(feature = "iroh")]
+    paired_chat_writes(&app, &store, &owner.token, now, chat_id, body.clone()).await;
+
     for forged in [
         json!({"request": {"chat_id": chat_id, "access_scope": "full_access", "principal": "owner"}}),
         json!({"request": {"chat_id": chat_id, "access_scope": "full_access", "model_id": "stale-model"}}),
@@ -138,7 +270,22 @@ async fn access_requests_preserve_model_agent_effort_and_reject_foreign_revoked_
             .unwrap()
             .is_none()
     );
+    // Keep the proof held by a request that authenticated before revocation.
+    let in_flight = kanto_runtime::identity::caller::AuthenticatedCaller::from_session(
+        resources.clone(),
+        owner.token.clone(),
+    )
+    .await
+    .unwrap();
     store.identity().revoke_session(&owner.token).await.unwrap();
+    assert!(kanto_runtime::policy::access::save_chat_access(
+        &resources,
+        &in_flight,
+        chat_id,
+        AccessScope::FullAccess,
+    )
+    .await
+    .is_err());
     assert_eq!(
         app.clone()
             .oneshot(request(Some(&owner.token), body.clone()))
@@ -166,4 +313,11 @@ async fn access_requests_preserve_model_agent_effort_and_reject_foreign_revoked_
             .unwrap(),
         saved
     );
+    // Keep authentication out of this check so it exercises the failed scope read.
+    pool.close().await;
+    assert!(matches!(
+        authorize_chat(&store.database, &owner_principal, chat_id).await,
+        Err(ServerFnError::ServerError { code: 503, message, details: None })
+            if message == "Chat storage is temporarily unavailable."
+    ));
 }

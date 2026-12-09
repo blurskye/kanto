@@ -105,7 +105,7 @@ fn builds_alibaba_payload() {
 
 fn smoke_request(model_id: &str) -> ChatRequest {
     ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: None,
         realtime_text_only: false,
@@ -126,7 +126,7 @@ fn smoke_request(model_id: &str) -> ChatRequest {
 
 fn tool_request(model_id: &str) -> ChatRequest {
     ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: None,
         realtime_text_only: false,

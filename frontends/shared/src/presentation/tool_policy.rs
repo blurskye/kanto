@@ -1,7 +1,9 @@
 //! The settings words for tool rules: the approval a rule asks for, the restrictions a rule can
 //! hold, and the built-in tools a rule can name. The graphical and native settings both use these.
 
-use kanto_contracts::tools::policy::{RuleChoice, ToolRule};
+use kanto_contracts::tools::policy::{
+    parse_restriction, Restriction, RestrictionError, ToolApproval, ToolRule,
+};
 
 /// The tools Kanto itself offers, in the order the settings list them.
 pub const BUILTIN_TOOLS: &[&str] = &[
@@ -30,39 +32,50 @@ pub const BUILTIN_TOOLS: &[&str] = &[
     "show",
 ];
 
-/// The label for a saved tool rule choice.
-pub fn rule_label(choice: RuleChoice) -> &'static str {
-    match choice {
-        RuleChoice::Allow => "Allow",
-        RuleChoice::Block => "Block",
+/// The order of the prominent built-in rules. Other rules follow them.
+pub fn tool_order(id: &str) -> u8 {
+    match id {
+        "command_run" => 0,
+        "file_patch" => 1,
+        "web_search" | "web_fetch" => 2,
+        "browser" => 3,
+        "subagent_start" => 4,
+        "todo_write" => 5,
+        _ => 6,
     }
 }
 
-/// The four kinds of restriction a tool rule can hold, in the order the settings list them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Restriction {
-    Projects,
-    Paths,
-    Programs,
-    Hosts,
+/// Display text for built-ins with a named row in Settings.
+pub fn tool_display(id: &str) -> Option<(&'static str, &'static str)> {
+    Some(match id {
+        "command_run" => ("Run commands", "Shell commands on this machine"),
+        "file_patch" => ("Edit files", "Create, change and delete files"),
+        "file_write" => ("Write files", "Create or replace files"),
+        "web_search" => ("Web search", "Search and read web pages"),
+        "web_fetch" => ("Read web pages", "Fetch and read web pages"),
+        "browser" => ("Browser", "Loads the browser skill to open and use pages"),
+        "subagent_start" => ("Subagents", "Hand separate work to another agent"),
+        "todo_write" => ("Todo list", "Track steps for longer work"),
+        _ => return None,
+    })
 }
 
-impl Restriction {
-    pub const ALL: [Restriction; 4] = [
-        Restriction::Projects,
-        Restriction::Paths,
-        Restriction::Programs,
-        Restriction::Hosts,
-    ];
+/// The label for a saved tool rule choice.
+pub fn rule_label(choice: ToolApproval) -> &'static str {
+    match choice {
+        ToolApproval::Default => "Default",
+        ToolApproval::AlwaysAllow => "Always allow",
+        ToolApproval::Off => "Off",
+    }
+}
 
-    /// The words a restriction shows.
-    pub fn label(self) -> &'static str {
-        match self {
-            Restriction::Projects => "Project directory IDs",
-            Restriction::Paths => "Project-relative path prefixes",
-            Restriction::Programs => "Exact executor program identities",
-            Restriction::Hosts => "Exact network hosts",
-        }
+/// The words a restriction shows.
+pub fn restriction_label(restriction: Restriction) -> &'static str {
+    match restriction {
+        Restriction::Projects => "Project directory IDs",
+        Restriction::Paths => "Project-relative path prefixes",
+        Restriction::Programs => "Exact executor program identities",
+        Restriction::Hosts => "Exact network hosts",
     }
 }
 
@@ -87,75 +100,17 @@ pub fn set_restriction(rule: &mut ToolRule, restriction: Restriction, values: Op
     }
 }
 
-/// The most entries one restriction can hold, as the daemon checks it.
-pub const MAX_RESTRICTION_ENTRIES: usize = 128;
-
-/// The entries a restriction keeps when saved: surrounding space and blank lines go, and a path
-/// prefix loses any trailing slash, so `src/` saves as `src`.
-pub fn clean_entries(
+/// Parse an editor's lines, ignoring rows that are blank before normalization.
+pub fn parse_entries(
     restriction: Restriction,
-    typed: impl IntoIterator<Item = String>,
-) -> Vec<String> {
-    typed
-        .into_iter()
-        .map(|entry| {
-            let entry = entry.trim();
-            match restriction {
-                Restriction::Paths => entry.trim_end_matches('/').to_owned(),
-                _ => entry.to_owned(),
-            }
-        })
-        .filter(|entry| !entry.is_empty())
-        .collect()
-}
-
-/// Why the entries of a restriction cannot be saved, in words the form can show. `None` when they
-/// can. The daemon checks the same rules, but its refusal does not say which entry failed.
-pub fn entries_problem(restriction: Restriction, entries: &[String]) -> Option<String> {
-    if entries.len() > MAX_RESTRICTION_ENTRIES {
-        return Some(format!(
-            "A restriction holds at most {MAX_RESTRICTION_ENTRIES} entries."
-        ));
-    }
-    if entries
-        .iter()
-        .any(|entry| entry.len() > 4096 || entry.contains('\0'))
-    {
-        return Some(
-            "An entry is too long or contains a character that is not allowed.".to_owned(),
-        );
-    }
-    match restriction {
-        Restriction::Paths => entries
-            .iter()
-            .find(|entry| !is_relative_path(entry))
-            .map(|entry| {
-                format!(
-                    "\"{entry}\" is not a path inside the project. Use a relative path such as src/lib, with no leading /, no backslash, and no . or .. parts."
-                )
-            }),
-        Restriction::Hosts => entries
-            .iter()
-            .find(|host| !is_exact_host(host))
-            .map(|host| format!("\"{host}\" is not an exact lower-case host name, such as api.example.com.")),
-        Restriction::Projects | Restriction::Programs => None,
-    }
-}
-
-fn is_relative_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
-}
-
-fn is_exact_host(host: &str) -> bool {
-    !host.is_empty()
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    text: &str,
+) -> Result<Vec<String>, RestrictionError> {
+    parse_restriction(
+        restriction,
+        text.lines()
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty()),
+    )
 }
 
 #[cfg(test)]
@@ -165,9 +120,8 @@ mod tests {
     fn rule() -> ToolRule {
         ToolRule {
             tool: "file_read".into(),
-            enabled: true,
-            granted: false,
-            rule: RuleChoice::Allow,
+            approval: ToolApproval::Off,
+            previous_approval: None,
             projects: None,
             paths: None,
             programs: None,
@@ -189,31 +143,27 @@ mod tests {
 
     #[test]
     fn a_trailing_slash_and_blank_lines_are_not_saved() {
-        let cleaned = clean_entries(
-            Restriction::Paths,
-            ["  src/  ".to_owned(), String::new(), "lib".to_owned()],
-        );
-        assert_eq!(cleaned, vec!["src".to_owned(), "lib".to_owned()]);
-        assert_eq!(entries_problem(Restriction::Paths, &cleaned), None);
+        let cleaned = parse_entries(Restriction::Paths, "  src/  \n\nlib").unwrap();
+        assert_eq!(cleaned, ["src", "lib"]);
     }
 
     #[test]
     fn paths_must_stay_inside_the_project() {
-        assert!(entries_problem(Restriction::Paths, &["/etc".to_owned()]).is_some());
-        assert!(entries_problem(Restriction::Paths, &["src/../x".to_owned()]).is_some());
-        assert!(entries_problem(Restriction::Paths, &["src//x".to_owned()]).is_some());
+        for path in ["/", "///", "/etc", "src/../x", "src//x"] {
+            assert!(parse_entries(Restriction::Paths, path).is_err());
+        }
         assert_eq!(
-            entries_problem(Restriction::Paths, &["src/lib".to_owned()]),
-            None
+            parse_entries(Restriction::Paths, "src/lib").unwrap(),
+            ["src/lib"]
         );
     }
 
     #[test]
     fn hosts_are_exact_lower_case_names() {
-        assert!(entries_problem(Restriction::Hosts, &["API.example.com".to_owned()]).is_some());
+        assert!(parse_entries(Restriction::Hosts, "API.example.com").is_err());
         assert_eq!(
-            entries_problem(Restriction::Hosts, &["api.example.com".to_owned()]),
-            None
+            parse_entries(Restriction::Hosts, "api.example.com").unwrap(),
+            ["api.example.com"]
         );
     }
 

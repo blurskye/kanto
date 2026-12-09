@@ -143,7 +143,7 @@ impl ProviderAdapter for XaiSubscriptionAdapter {
                     Some("slow_down") => interval = interval.saturating_add(5),
                     Some("access_denied") => anyhow::bail!("xAI device authorization was denied"),
                     Some("expired_token") => anyhow::bail!("xAI device authorization expired"),
-                    Some(error) => anyhow::bail!("xAI device authorization failed: {error}"),
+                    Some(_) => anyhow::bail!("xAI device authorization failed"),
                     None if status.is_success() => break raw,
                     None => anyhow::bail!("xAI token endpoint returned HTTP {status}"),
                 }
@@ -206,7 +206,7 @@ impl ProviderAdapter for XaiSubscriptionAdapter {
     }
 
     fn output_limit_field(&self, model: &Model) -> Option<&'static str> {
-        crate::providers::model_settings::protocol_output_field(self.spec().id, model.protocol)
+        crate::providers::response_budget::protocol_output_field(self.spec().id, model.protocol)
     }
 
     fn prepare_request(
@@ -336,6 +336,7 @@ fn credential_from_token(
     let refresh_token = raw
         .get("refresh_token")
         .and_then(Value::as_str)
+        .filter(|token| !token.trim().is_empty())
         .map(str::to_owned)
         .or_else(|| old.map(|value| value.refresh_token.clone()))
         .ok_or_else(|| anyhow::anyhow!("xAI token response has no refresh token"))?;
@@ -391,6 +392,7 @@ async fn discover_remote(
         payg: crate::providers::payg::Status::Unavailable,
         account_label: credential.email.clone().filter(|value| !value.is_empty()),
         updated_credential: None,
+        codex_usage: None,
     })
 }
 

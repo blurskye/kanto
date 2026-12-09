@@ -1,9 +1,5 @@
 //! Pending sends, matching answers and retained drafts.
-#[cfg(all(
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 mod paired;
 use super::*;
 use crate::features::chat_sessions::state;
@@ -147,7 +143,7 @@ pub(crate) fn retain_pending_for_test(
             send: Rc::new(send.clone()),
             prepared: true,
             dispatched: true,
-            failed: false,
+            retry: Retry::Observe,
         })
     });
     (send, reference)
@@ -441,7 +437,7 @@ fn auth_aba_and_reconnect_cannot_publish_old_response_or_clear_new_ime() {
                 .submission_notice
                 .as_ref()
                 .unwrap()
-                .contains("run didn’t start"));
+                .contains("run is waiting to start"));
         });
         rsx! {}
     }
@@ -455,7 +451,7 @@ fn pending_send(send: &Send) -> PendingSend {
         send: Rc::new(send.clone()),
         prepared: true,
         dispatched: false,
-        failed: false,
+        retry: Retry::Observe,
     }
 }
 
@@ -518,10 +514,126 @@ fn known_unsent_failure_releases_the_pending_identity_and_keeps_text_for_another
             );
             assert_eq!(state.chat.input, prompt_text());
             assert_eq!(state.chat.attachments.len(), 1);
-            assert_eq!(
-                state.chat.submission_notice.as_deref(),
-                Some("Couldn't send the message. Try again.")
+            assert_eq!(state.chat.submission_notice, None, "no line in the layout");
+            assert!(state.ui.notice.text().is_some(), "one toast says why");
+        });
+        rsx! {}
+    }
+    VirtualDom::new(root).rebuild_in_place();
+}
+
+#[test]
+fn a_signed_out_refusal_the_runtime_kept_opens_its_chat_without_a_toast() {
+    fn root() -> Element {
+        let relay = crate::features::authority_retirement::provide();
+        crate::features::authority_retirement::provide_root_authority(&relay.capture());
+        let mut app = use_signal(initial);
+        use_hook(move || {
+            let send = capture(app);
+            app.write()
+                .chat_sessions
+                .pending_sends
+                .items
+                .push(pending_send(&send));
+            let refusal = ClientError::ProviderSignInRequired(
+                kanto_client::connection::ProviderSignInRequired {
+                    provider_id: "openai".into(),
+                    account_id: "acct-1".into(),
+                    provider_label: "OpenAI".into(),
+                    saved: Some(UnsentMessage {
+                        chat_id: 7,
+                        message_id: 9,
+                    }),
+                },
             );
+            rejected(app, &pending_send(&send), refusal);
+            let state = app.peek();
+            assert!(pending_message(&state).is_none());
+            assert!(state.chat.pending_submission.is_none());
+            assert_eq!(
+                state.ui.notice.text(),
+                None,
+                "the chat shows the line, no toast"
+            );
+            assert_eq!(state.chat.submission_notice, None, "no line in the layout");
+            assert_eq!(
+                state.chat.selected_chat, 7,
+                "the new chat the runtime made opens"
+            );
+            assert!(state.projects.chats.iter().any(|chat| chat.id == 7));
+            if send.clears {
+                assert!(state.chat.input.is_empty(), "the message left the composer");
+            }
+        });
+        rsx! {}
+    }
+    VirtualDom::new(root).rebuild_in_place();
+}
+
+#[test]
+fn a_signed_out_refusal_with_files_stays_in_the_composer_with_one_toast() {
+    fn root() -> Element {
+        let relay = crate::features::authority_retirement::provide();
+        crate::features::authority_retirement::provide_root_authority(&relay.capture());
+        let mut app = use_signal(initial);
+        use_hook(move || {
+            let send = capture(app);
+            app.write()
+                .chat_sessions
+                .pending_sends
+                .items
+                .push(pending_send(&send));
+            let refusal = ClientError::ProviderSignInRequired(
+                kanto_client::connection::ProviderSignInRequired {
+                    provider_id: "openai".into(),
+                    account_id: "acct-1".into(),
+                    provider_label: "OpenAI".into(),
+                    saved: None,
+                },
+            );
+            rejected(app, &pending_send(&send), refusal);
+            let state = app.peek();
+            assert!(pending_message(&state).is_none());
+            assert!(state.chat.pending_submission.is_none());
+            assert_eq!(state.chat.input, prompt_text());
+            assert_eq!(state.chat.attachments.len(), 1);
+            assert_eq!(state.chat.selected_chat, 0);
+            assert!(state
+                .ui
+                .notice
+                .text()
+                .is_some_and(|text| text.contains("OpenAI is signed out")));
+        });
+        rsx! {}
+    }
+    VirtualDom::new(root).rebuild_in_place();
+}
+
+#[test]
+fn unavailable_model_releases_only_the_original_editor() {
+    fn root() -> Element {
+        let mut app = use_signal(initial);
+        use_hook(move || {
+            let send = capture(app);
+            let item = pending_send(&send);
+            app.with_mut(|s| {
+                s.chat.pending_run_chat_id = Some(0);
+                s.chat.run_activity = Some("Thinking".into());
+                s.chat_sessions.pending_sends.items.push(item.clone());
+                state::activate(s, 7).unwrap();
+            });
+            rejected(app, &item, MODEL_UNAVAILABLE);
+            assert!(app.peek().chat.model_unavailable.is_none());
+            app.with_mut(|s| state::activate(s, 0).unwrap());
+            let state = app.peek();
+            assert!(state.chat.pending_submission.is_none());
+            assert!(state.chat.pending_run_chat_id.is_none());
+            assert!(state.chat.run_activity.is_none());
+            assert_eq!(
+                state.chat.model_unavailable,
+                Some(("exact-provider".into(), "exact-model".into()))
+            );
+            assert_eq!(state.chat.input, prompt_text());
         });
         rsx! {}
     }

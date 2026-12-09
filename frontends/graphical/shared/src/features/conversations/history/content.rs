@@ -2,12 +2,11 @@
 use super::*;
 use crate::features::conversations::state::MessageRole;
 use crate::platform::clipboard::Clipboard;
-use kanto_client::connection::ClientError;
 
 // Clipboard/platform bridges require one string. Fail explicitly rather than copy
 // a prefix for bodies above this allocation bound. Reading uses separate chunks.
 const COPY_MAX_BYTES: usize = 4 * 1024 * 1024;
-const COPY_FAILURE: &str = "Couldn't copy the message. Try again.";
+const COPY_FAILURE: &str = "Couldn't copy the message.";
 
 fn valid_chunk(page: &ContentPage, offset: u64, total: u64) -> bool {
     page.total_chars == total
@@ -67,23 +66,37 @@ pub(crate) fn ContinueMessage(
     let mut visible = use_signal(|| false);
     let mut pending = use_signal(|| false);
     let mut stopped = use_signal(|| None);
-    use_effect(use_reactive!(|message_id, total, loaded, epoch| {
+    let root_epoch = transcript_root_epoch();
+    use_effect(use_reactive!(|(
+        message_id,
+        total,
+        loaded,
+        epoch,
+        root_epoch,
+    )| {
+        let _ = root_epoch;
         let request = (message_id, total, loaded, epoch);
         if !visible() || pending() || stopped() == Some(request) || loaded >= total {
+            return;
+        }
+        let source = run_view::capture(app);
+        let current = move |source: &run_view::Source| {
+            source.transcript_current() && app.peek().chat.history.epoch == epoch
+        };
+        if !current(&source) {
             return;
         }
         let Ok(offset) = u32::try_from(loaded) else {
             stopped.set(Some(request));
             return;
         };
-        let source = run_view::capture(app);
         pending.set(true);
         spawn(async move {
             let result = quiet_read(
-                || source.current() && source.app.peek().chat.history.epoch == epoch,
+                || current(&source),
                 || async {
                     source
-                        .endpoint()?
+                        .transcript_endpoint()?
                         .content_page(ContentRequest {
                             chat_id: source.chat_id,
                             message_id: message_id as i64,
@@ -93,67 +106,64 @@ pub(crate) fn ContinueMessage(
                 },
             )
             .await;
-            if !source.current() || source.app.peek().chat.history.epoch != epoch {
-                if let Ok(mut value) = stopped.try_write() {
-                    *value = Some(request);
-                }
-                if let Ok(mut value) = pending.try_write() {
-                    *value = false;
-                }
-                return;
-            }
-            let mut app = source.app;
-            if let Some(page) = result {
-                if !app.with_mut(|state| append_content(state, message_id, offset, total, page)) {
+            if current(&source) {
+                let mut app = source.app;
+                let appended = result.is_ok_and(|page| {
+                    app.with_mut(|state| append_content(state, message_id, offset, total, page))
+                });
+                if appended {
+                    // Give intersection/layout notifications ownership of the new end.
+                    crate::platform::frame::next().await;
+                } else {
                     stopped.set(Some(request));
                 }
             }
-            // Give intersection/layout notifications ownership of the new end.
-            crate::platform::frame::next().await;
             pending.set(false);
         });
     }));
     rsx! {
         if loaded < total {
-            Div { key: "end-{loaded}", class: "message-continuation", aria_label: "Message continuation",
-                onvisible: move |event: VisibleEvent| visible.set(event.is_intersecting().unwrap_or(false)),
+            if stopped() == Some((message_id, total, loaded, epoch)) {
+                Button { class: "kanto-button", onclick: move |_| stopped.set(None), "Retry loading text" }
+            } else {
+                Div { key: "end-{loaded}", class: "message-continuation", aria_label: "Message continuation",
+                    onvisible: move |event: VisibleEvent| visible.set(event.is_intersecting().unwrap_or(false)),
+                }
             }
         }
     }
 }
 
 /// Build from the canonical ID, not any streamed row/prefix/length heuristic.
-async fn whole_content(
+pub(crate) async fn whole_content(
     source: &run_view::Source,
     id: usize,
     total: u64,
     epoch: u64,
-) -> Result<String, String> {
+) -> Result<String, ClientError> {
     if total > COPY_MAX_BYTES as u64 {
-        return Err("This message is over 4 MiB, too large to copy.".into());
+        return Err(ClientError::ResponseTooLarge);
     }
     let mut text = String::new();
     let mut offset = 0_u64;
     while offset < total {
-        if !source.current() || source.app.peek().chat.history.epoch != epoch {
-            return Err("Conversation changed. Nothing was copied.".into());
+        if !source.transcript_current() || source.app.peek().chat.history.epoch != epoch {
+            return Err(ClientError::StaleContext);
         }
         let page = source
-            .endpoint()
-            .map_err(|_| COPY_FAILURE.to_owned())?
+            .transcript_endpoint()?
             .content_page(ContentRequest {
                 chat_id: source.chat_id,
                 message_id: id as i64,
                 offset: offset as u32,
             })
-            .await
-            .map_err(|_| COPY_FAILURE.to_owned())?;
+            .await?;
         if !valid_chunk(&page, offset, total) {
-            return Err("This message changed. Nothing was copied.".into());
+            return Err(ClientError::InvalidResponse);
         }
         offset += page.text.chars().count() as u64;
         if text.len().saturating_add(page.text.len()) > COPY_MAX_BYTES {
-            return Err("This message is over 4 MiB, too large to copy.".into());
+            return Err(ClientError::ResponseTooLarge);
         }
         text.push_str(&page.text);
     }
@@ -172,13 +182,20 @@ pub(crate) async fn copy_message(
     let text = if let Some((total, _)) =
         metadata.filter(|(total, _)| offset != 0 || content.chars().count() as u64 != *total)
     {
-        whole_content(source, message_id, total, epoch).await?
+        whole_content(source, message_id, total, epoch)
+            .await
+            .map_err(|error| match error {
+                ClientError::ResponseTooLarge => "This message is over 4 MiB, too large to copy.",
+                ClientError::StaleContext => "Conversation changed. Nothing was copied.",
+                ClientError::InvalidResponse => "This message changed. Nothing was copied.",
+                _ => COPY_FAILURE,
+            })?
     } else if content.len() > COPY_MAX_BYTES {
         return Err("This message is over 4 MiB, too large to copy.".into());
     } else {
         content
     };
-    if !source.current() || source.app.peek().chat.history.epoch != epoch {
+    if !source.transcript_current() || source.app.peek().chat.history.epoch != epoch {
         return Err("Conversation changed. Nothing was copied.".into());
     }
     clipboard
@@ -211,20 +228,17 @@ pub(crate) fn MessageCopy(
                 generation += 1;
                 let request = *generation.peek();
                 pending.set(true); copied.set(false);
-                if app.peek().ui.shortcut_status.as_deref() == Some(COPY_FAILURE) {
-                    app.write().ui.shortcut_status = None;
-                }
+                crate::features::notice::withdraw(app, COPY_FAILURE);
                 spawn(async move {
                     let result = copy_message(&source, message_id, content, metadata, epoch, offset, &clipboard).await;
-                    if !source.current() || source.app.peek().chat.history.epoch != epoch {
+                    if !source.transcript_current() || source.app.peek().chat.history.epoch != epoch {
                         if let Ok(mut value) = pending.try_write() { *value = false; }
                         return;
                     }
                     match result {
                         Ok(()) => copied.set(true),
                         Err(failure) => {
-                            app.write().ui.shortcut_status = Some(failure);
-                            crate::features::shortcuts::clear_shortcut_status(app);
+                            crate::features::notice::show(app, failure);
                         },
                     }
                     pending.set(false);
@@ -249,10 +263,8 @@ pub(super) async fn hydrate_replacement(
     source: &run_view::Source,
     mut page: TranscriptPage,
     epoch: u64,
-) -> Result<TranscriptPage, String> {
-    restore_question_cards(source, &mut page)
-        .await
-        .map_err(|e| e.to_string())?;
+) -> Result<TranscriptPage, ClientError> {
+    restore_question_cards(source, &mut page).await?;
     for entry in &mut page.entries {
         if matches!(
             entry.message.role.as_str(),
@@ -268,8 +280,8 @@ pub(super) async fn hydrate_replacement(
             .await?;
         }
     }
-    if !source.current() {
-        return Err(ClientError::StaleContext.to_string());
+    if !source.transcript_current() {
+        return Err(ClientError::StaleContext);
     }
     Ok(page)
 }
@@ -286,7 +298,7 @@ pub(super) async fn restore_question_cards(
             )
         {
             entry.message.tool_presentation_json = source
-                .endpoint()?
+                .transcript_endpoint()?
                 .tool_presentation(source.chat_id, entry.message.id)
                 .await?;
             entry.presentation_deferred = entry.message.tool_presentation_json.is_none();
@@ -316,6 +328,7 @@ mod tests {
                 plan_request: false,
                 attachments: vec![],
                 tool: None,
+                reminder_names: Vec::new(),
             });
         let mut calls = 0;
         let page = quiet_read(
@@ -340,7 +353,7 @@ mod tests {
         assert_eq!(state.chat.messages[0].content, "中文🙂é尾");
     }
 
-    #[cfg(all(target_os = "linux", not(feature = "desktop-client")))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn copy_read_and_clipboard_failures_are_safe_and_whole_text_still_loads() {
         fn fixture() -> Element {
@@ -358,7 +371,7 @@ mod tests {
                 let mut source = run_view::capture(app);
                 assert_eq!(
                     whole_content(&source, 4, 5, 0).now_or_never().unwrap(),
-                    Err(COPY_FAILURE.into())
+                    Err(ClientError::Unauthorized)
                 );
                 source.connection.endpoint = Ok(
                     kanto_client::in_process::InProcessConnection::from_dispatch(|_, body, _| {
@@ -407,7 +420,7 @@ mod tests {
         VirtualDom::new(fixture).rebuild_in_place();
     }
 
-    #[cfg(all(target_os = "linux", not(feature = "desktop-client")))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn missing_optional_preview_keeps_tool_text() {
         fn fixture() -> Element {
@@ -444,7 +457,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(page.entries[0].message.content, "text");
                 assert!(page.entries[0].message.tool_presentation_json.is_none());
-                assert!(app.peek().ui.shortcut_status.is_none());
+                assert!(app.peek().ui.notice.text().is_none());
             });
             rsx! {}
         }
@@ -466,7 +479,8 @@ mod tests {
                 "content": prompt.chars().take(4096).collect::<String>()
             }))
             .unwrap();
-            let message = crate::features::conversations::state::chat_message_from_store(stored);
+            let message =
+                crate::features::conversations::state::chat_message_from_store(stored, None);
             assert!(message.plan_request);
             let mut state = AppState::default();
             state.chat.selected_chat = 7;
@@ -514,6 +528,7 @@ mod tests {
                 content: "中文🙂".into(),
                 tool: None,
                 persisted: true,
+                reminder_names: Vec::new(),
             });
         assert!(!append_content(
             &mut state,
@@ -583,6 +598,7 @@ mod tests {
                 content: "received".into(),
                 tool: None,
                 persisted: true,
+                reminder_names: Vec::new(),
             });
         assert!(!append_content(
             &mut state,

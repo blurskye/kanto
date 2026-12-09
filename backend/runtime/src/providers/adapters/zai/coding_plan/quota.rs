@@ -8,6 +8,7 @@ use crate::providers::quota::{
     reset_from_unix_milliseconds, Breakdown, Period, Snapshot, Window, WindowKind,
 };
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 
 pub(crate) fn parse(raw: &Value) -> anyhow::Result<Snapshot> {
     if raw.get("success").and_then(Value::as_bool) == Some(false) {
@@ -30,6 +31,11 @@ pub(crate) fn parse(raw: &Value) -> anyhow::Result<Snapshot> {
     if windows.is_empty() {
         anyhow::bail!("Z.AI quota response has no usable limit windows")
     }
+    let mut seen = BTreeSet::new();
+    anyhow::ensure!(
+        windows.iter().all(|window| seen.insert(&window.id)),
+        "Z.AI quota response has ambiguous limit windows"
+    );
 
     Ok(Snapshot {
         plan: payload
@@ -64,7 +70,7 @@ fn parse_window(value: &Value) -> Option<Window> {
     let capacity = number_value(limit, "usage");
     let consumed = number_value(limit, "currentValue");
     let remaining = number_value(limit, "remaining");
-    let used_percent = number_value(limit, "percentage");
+    let used_percent = percentage(limit);
     if capacity.is_none() && consumed.is_none() && remaining.is_none() && used_percent.is_none() {
         return None;
     }
@@ -117,11 +123,17 @@ fn parse_breakdown(value: Option<&Value>) -> Vec<Breakdown> {
         .filter_map(|entry| {
             let entry = entry.as_object()?;
             let model = string(entry, "modelCode").or_else(|| string(entry, "model"))?;
+            let used =
+                number_value(entry, "currentValue").or_else(|| number_value(entry, "usage"));
+            let used_percent = percentage(entry);
+            if used.is_none() && used_percent.is_none() {
+                return None;
+            }
             Some(Breakdown {
                 id: model.to_owned(),
                 label: model.to_owned(),
-                used: number_value(entry, "currentValue").or_else(|| number_value(entry, "usage")),
-                used_percent: number_value(entry, "percentage"),
+                used,
+                used_percent,
             })
         })
         .collect()
@@ -144,7 +156,14 @@ fn integer(value: &Map<String, Value>, key: &str) -> Option<i64> {
 }
 
 fn number_value(value: &Map<String, Value>, key: &str) -> Option<f64> {
-    value.get(key)?.as_f64().filter(|number| number.is_finite())
+    value
+        .get(key)?
+        .as_f64()
+        .filter(|number| number.is_finite() && *number >= 0.0)
+}
+
+fn percentage(value: &Map<String, Value>) -> Option<f64> {
+    number_value(value, "percentage").filter(|number| *number <= 100.0)
 }
 
 #[cfg(test)]

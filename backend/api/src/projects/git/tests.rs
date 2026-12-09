@@ -1,19 +1,14 @@
 use super::*;
-
-fn private_root(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir(path).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-}
+use crate::auth::http::VerifiedDevice;
+use crate::projects::tests::Root;
 
 #[tokio::test]
 async fn git_authority_requires_the_current_revocable_session_not_request_labels() {
-    let root = std::env::temp_dir().join(format!("kanto-git-api-{}", uuid::Uuid::new_v4()));
-    private_root(&root);
-    let store = kanto_runtime::storage::installed::DurableStore::connect("sqlite::memory:")
-        .await
-        .unwrap();
-    store.migrate().await.unwrap();
+    let root = Root::new("git-api");
+    let store =
+        kanto_runtime::storage::installed::DurableStore::connect_at("sqlite::memory:", &root.0)
+            .await
+            .unwrap();
     let identity = store.identity();
     identity
         .create_initial_admin("owner", "Owner", "unused-test-hash", 1)
@@ -26,37 +21,30 @@ async fn git_authority_requires_the_current_revocable_session_not_request_labels
         .await
         .unwrap()
         .unwrap();
-    let state = HttpState::new(&store, root.clone(), "http://localhost:3000").unwrap();
-    assert!(
-        authority(state.clone(), HeaderMap::new(), owner.clone(), None)()
-            .await
-            .is_err()
-    );
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "authorization",
-        format!("Bearer {}", session.token).parse().unwrap(),
-    );
-    let guard = authority(state, headers, owner, None);
+    let state = HttpState::new(&store, root.0.clone(), "http://localhost:3000").unwrap();
+    let no_proof = ContinuationAuthority::capture(state.clone(), None, owner.clone(), None);
+    assert!(authority(no_proof)().await.is_err());
+    let guard = authority(ContinuationAuthority::capture(
+        state,
+        Some(session.token.clone()),
+        owner,
+        None,
+    ));
     guard().await.unwrap();
     identity.revoke_session(&session.token).await.unwrap();
     assert!(
         guard().await.is_err(),
         "the same captured principal does not survive session revocation"
     );
-    drop(guard);
-    drop(store);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn git_device_guard_rechecks_exact_proof_revocation_and_current_principal() {
-    let root = std::env::temp_dir().join(format!("kanto-git-device-{}", uuid::Uuid::new_v4()));
-    private_root(&root);
-    let store = kanto_runtime::storage::installed::DurableStore::connect("sqlite::memory:")
-        .await
-        .unwrap();
-    store.migrate().await.unwrap();
+    let root = Root::new("git-device");
+    let store =
+        kanto_runtime::storage::installed::DurableStore::connect_at("sqlite::memory:", &root.0)
+            .await
+            .unwrap();
     store
         .identity()
         .create_initial_admin("owner", "Owner", "unused-fixture-hash", 1)
@@ -71,15 +59,16 @@ async fn git_device_guard_rechecks_exact_proof_revocation_and_current_principal(
         .unwrap()
         .unwrap();
     let machines = store.machines();
+    let (_pairing_root, pairing_caller) = crate::test_directory::pairing_caller(&store).await;
     let endpoint = "a".repeat(64);
     let other_endpoint = "b".repeat(64);
-    let own = "device_AAAAAAAAAAAAAAAAAAAA";
-    let other = "device_BBBBBBBBBBBBBBBBBBBB";
+    let own = "dev_AAAAAAAAAAAAAAAAAAAA";
+    let other = "dev_BBBBBBBBBBBBBBBBBBBB";
     for (id, peer) in [(own, &endpoint), (other, &other_endpoint)] {
         let invitation = format!("invite_{id}");
         machines
             .create_pairing_invitation(
-                &owner,
+                &pairing_caller,
                 &invitation,
                 &kanto_runtime::machines::secret_hash(&[1; 32]),
                 now + 60,
@@ -108,26 +97,26 @@ async fn git_device_guard_rechecks_exact_proof_revocation_and_current_principal(
         .authenticate_device_authority(&endpoint, "missing", &[3; 32], now)
         .await
         .is_err());
-    let state = HttpState::new(&store, root.clone(), "https://git.test").unwrap();
+    let state = HttpState::new(&store, root.0.clone(), "https://git.test").unwrap();
     // A principal without a live session does not become a device auth bypass.
-    assert!(
-        authority(state.clone(), HeaderMap::new(), owner.clone(), None)()
-            .await
-            .is_err()
-    );
+    let no_proof = ContinuationAuthority::capture(state.clone(), None, owner.clone(), None);
+    assert!(authority(no_proof)().await.is_err());
     let proof = machines
         .authenticate_device_authority(&endpoint, own, &[3; 32], now)
         .await
         .unwrap();
     let verified = VerifiedDevice::from_device(proof);
-    let guard = authority(
+    let guard = authority(ContinuationAuthority::capture(
         state.clone(),
-        HeaderMap::new(),
+        None,
         owner.clone(),
         Some(verified.clone()),
-    );
+    ));
     guard().await.unwrap();
-    machines.revoke_device(&owner, other, now).await.unwrap();
+    machines
+        .revoke_device(&pairing_caller, other)
+        .await
+        .unwrap();
     guard().await.unwrap(); // Revocation of a different device cannot change captured identity.
     let pool = store.database.sqlite_pool().unwrap();
     sqlx::query("insert into users(id,username,role,enabled,created_at,updated_at) values('other','other','admin',true,1,1)").execute(pool).await.unwrap();
@@ -138,15 +127,9 @@ async fn git_device_guard_rechecks_exact_proof_revocation_and_current_principal(
         .await
         .unwrap()
         .unwrap();
+    let mismatched = ContinuationAuthority::capture(state, None, other_principal, Some(verified));
     assert!(
-        authority(
-            state.clone(),
-            HeaderMap::new(),
-            other_principal,
-            Some(verified)
-        )()
-        .await
-        .is_err(),
+        authority(mismatched)().await.is_err(),
         "device proof cannot change principals"
     );
     sqlx::query("update iroh_devices set auth_secret_hash=$1 where id=$2")
@@ -181,7 +164,8 @@ async fn git_device_guard_rechecks_exact_proof_revocation_and_current_principal(
         .await
         .unwrap();
     guard().await.unwrap();
-    machines.revoke_device(&owner, own, now).await.unwrap();
+    let (_pairing_root, pairing_caller) = crate::test_directory::pairing_caller(&store).await;
+    machines.revoke_device(&pairing_caller, own).await.unwrap();
     assert!(
         guard().await.is_err(),
         "the same captured device principal cannot survive revocation"
@@ -190,9 +174,6 @@ async fn git_device_guard_rechecks_exact_proof_revocation_and_current_principal(
         .authenticate_device_authority(&endpoint, own, &[3; 32], now)
         .await
         .is_err());
-    drop(guard);
-    drop(store);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(feature = "iroh")]
@@ -215,45 +196,34 @@ async fn application_rpc_installs_only_actual_peer_bound_continuation_authority(
     use tower::ServiceExt;
     type Captured = Arc<Mutex<Option<ContinuationAuthority>>>;
     async fn capture(
-        Extension(principal): Extension<Principal>,
-        Extension(state): Extension<HttpState>,
-        device: Option<Extension<VerifiedDevice>>,
-        headers: HeaderMap,
+        Extension(proof): Extension<ContinuationAuthority>,
         Extension(captured): Extension<Captured>,
     ) -> StatusCode {
-        let proof = ContinuationAuthority::capture(state, headers, principal, device.map(|d| d.0));
         if proof.revalidate().await.is_err() {
             return StatusCode::FORBIDDEN;
         }
         *captured.lock().unwrap() = Some(proof);
         StatusCode::OK
     }
-    let root = std::env::temp_dir().join(format!("kanto-rpc-git-{}", uuid::Uuid::new_v4()));
-    private_root(&root);
-    let store = kanto_runtime::storage::installed::DurableStore::connect("sqlite::memory:")
-        .await
-        .unwrap();
-    store.migrate().await.unwrap();
+    let root = Root::new("rpc-git");
+    let store =
+        kanto_runtime::storage::installed::DurableStore::connect_at("sqlite::memory:", &root.0)
+            .await
+            .unwrap();
     store
         .identity()
         .create_initial_admin("owner", "Owner", "unused-fixture-hash", 1)
         .await
         .unwrap();
     let now = crate::auth::http::now().unwrap();
-    let session = store.identity().issue_session("owner", now).await.unwrap();
-    let owner = store
-        .identity()
-        .authenticate(&session.token, now)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_pairing_root, pairing_caller) = crate::test_directory::pairing_caller(&store).await;
     let peer = SecretKey::from_bytes(&[5; 32]).public();
     let foreign = SecretKey::from_bytes(&[6; 32]).public();
-    let id = "device_AAAAAAAAAAAAAAAAAAAA";
+    let id = "dev_AAAAAAAAAAAAAAAAAAAA";
     store
         .machines()
         .create_pairing_invitation(
-            &owner,
+            &pairing_caller,
             "invite_AAAAAAAAAAAAAAAAAAAA",
             &kanto_runtime::machines::secret_hash(&[1; 32]),
             now + 60,
@@ -274,8 +244,8 @@ async fn application_rpc_installs_only_actual_peer_bound_continuation_authority(
         )
         .await
         .unwrap();
-    let resources = RuntimeResources::from_store(store.clone(), &root).unwrap();
-    let state = HttpState::new(&store, root.clone(), "https://git.test").unwrap();
+    let resources = RuntimeResources::from_store(store.clone(), &root.0).unwrap();
+    let state = HttpState::new(&store, root.0.clone(), "https://git.test").unwrap();
     let captured: Captured = Arc::new(Mutex::new(None));
     let services = Router::new()
         .route("/api/test/git-continuation", post(capture))
@@ -290,7 +260,7 @@ async fn application_rpc_installs_only_actual_peer_bound_continuation_authority(
         .header("x-kanto-device-id", id)
         .header("x-kanto-principal", "owner")
         .body(Body::from(
-            "{\"device_id\":\"device_AAAAAAAAAAAAAAAAAAAA\",\"principal\":\"owner\"}",
+            "{\"device_id\":\"dev_AAAAAAAAAAAAAAAAAAAA\",\"principal\":\"owner\"}",
         ))
         .unwrap();
     assert_eq!(
@@ -318,23 +288,20 @@ async fn application_rpc_installs_only_actual_peer_bound_continuation_authority(
         content_type: "application/json".into(),
         body: b"{}".to_vec(),
     };
-    assert_eq!(rpc.handle(foreign, request()).await.head.status, 403);
+    assert_eq!(rpc.handle(foreign, request()).await.head.status, 401);
     let mut bad = request();
     bad.auth.device_secret = [4; 32];
-    assert_eq!(rpc.handle(peer, bad).await.head.status, 403);
+    assert_eq!(rpc.handle(peer, bad).await.head.status, 401);
     assert_eq!(rpc.handle(peer, request()).await.head.status, 200);
     let continuation = captured.lock().unwrap().clone().unwrap();
     continuation.revalidate().await.unwrap();
     store
         .machines()
-        .revoke_device(&owner, id, now)
+        .revoke_device(&pairing_caller, id)
         .await
         .unwrap();
     assert!(continuation.revalidate().await.is_err());
-    assert_eq!(rpc.handle(peer, request()).await.head.status, 403);
-    drop(rpc);
-    drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(rpc.handle(peer, request()).await.head.status, 401);
 }
 
 #[test]

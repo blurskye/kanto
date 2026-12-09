@@ -3,7 +3,7 @@ use crate::primitives::controls::{Button, Div, Input, Section};
 use dioxus::prelude::*;
 use std::{collections::BTreeMap, rc::Rc};
 
-use kanto_client::shortcut_bindings::{Resolution, ShortcutSequence};
+use kanto_frontend_shared::commands::shortcut_bindings::{Resolution, ShortcutSequence};
 use kanto_frontend_shared::commands::shortcuts::{
     shortcut_catalog, EffectiveBinding, ShortcutAction, ShortcutContext, SHORTCUTS,
 };
@@ -47,9 +47,6 @@ pub(crate) fn ShortcutListener(
     let shortcuts = crate::features::shortcuts::current();
     let mut leader = use_signal(|| false);
     let mut keyboard = use_signal(ShortcutSequence::default);
-    let web = try_consume_context::<crate::models::AppPlatform>()
-        .unwrap_or(crate::models::AppPlatform::Web)
-        == crate::models::AppPlatform::Web;
     use_hook(|| {
         dioxus::core::provide_root_context(Leader {
             open: leader,
@@ -71,7 +68,9 @@ pub(crate) fn ShortcutListener(
         }
     });
     let dispatch = use_callback(move |action| {
-        if navigation::ACTIONS.contains(&action) {
+        if navigation::PANEL_ACTIONS.contains(&action) {
+            navigation::run(action, app, on_action);
+        } else if navigation::ACTIONS.contains(&action) {
             if mobile_sidebar {
                 use kanto_frontend_shared::presentation::subagent_bar::AgentMove;
                 crate::features::conversations::subagent_bar::move_current(
@@ -95,7 +94,15 @@ pub(crate) fn ShortcutListener(
             leader.set(false);
             return;
         }
-        if !event.default_action_enabled() || event.is_auto_repeating() {
+        if !event.default_action_enabled() {
+            return;
+        }
+        if crate::features::workspace::terminal_shortcut(app, &event, mobile_sidebar) {
+            keyboard.write().cancel();
+            leader.set(false);
+            return;
+        }
+        if event.is_auto_repeating() {
             return;
         }
         keys.invalidate();
@@ -120,7 +127,7 @@ pub(crate) fn ShortcutListener(
             context,
             keys.shortcut_focus_id(),
             key_binding(&event, &key),
-            |action| available(action, mobile_sidebar, web),
+            |action| available(action, mobile_sidebar),
         );
         leader.set(result == Resolution::LeaderPending);
         if result != Resolution::Pass {
@@ -133,7 +140,7 @@ pub(crate) fn ShortcutListener(
     let id = use_hook(|| focus.listen(handler));
     use_drop(move || focus.unlisten(id));
     rsx! {
-        if mobile_sidebar && web {
+        if mobile_sidebar {
             PhoneLeaderMenu { open: leader, on_action: dispatch }
         } else if !mobile_sidebar {
             navigation::LeaderMenu { open: leader, on_action: dispatch }
@@ -141,11 +148,16 @@ pub(crate) fn ShortcutListener(
     }
 }
 
-fn available(action: ShortcutAction, mobile: bool, web: bool) -> bool {
+fn available(action: ShortcutAction, mobile: bool) -> bool {
     match action {
-        ShortcutAction::Leader => !mobile || web,
-        ShortcutAction::MainChat | ShortcutAction::NextSubagent => !mobile || web,
-        ShortcutAction::AddSelection => !mobile,
+        ShortcutAction::SearchProjects => false,
+        ShortcutAction::Leader | ShortcutAction::MainChat | ShortcutAction::NextSubagent => true,
+        ShortcutAction::AddSelection => crate::features::shortcuts::selection_supported(mobile),
+        _ if navigation::PANEL_ACTIONS.contains(&action) => {
+            !mobile
+                && try_consume_context::<Signal<AppState>>()
+                    .is_some_and(|app| navigation::panel_ready(action, &app.peek()))
+        }
         _ if navigation::ACTIONS.contains(&action) => !mobile,
         _ => SHORTCUTS.iter().any(|spec| spec.action == action),
     }
@@ -192,7 +204,7 @@ pub(crate) fn app_key(event: &KeyboardEvent) -> bool {
         context,
         0,
         key_binding(event, &event.key().to_string()),
-        |action| available(action, mobile, true),
+        |action| available(action, mobile),
     ) != Resolution::Pass
 }
 
@@ -217,6 +229,10 @@ fn PhoneLeaderMenu(mut open: Signal<bool>, on_action: EventHandler<ShortcutActio
 pub(crate) fn LeaderRows(
     class: &'static str,
     desktop: bool,
+    /// The desktop menu's presence phase, for its pop in and out.
+    #[props(default)]
+    phase: &'static str,
+    #[props(default)] reduced: bool,
     on_action: EventHandler<ShortcutAction>,
 ) -> Element {
     let bindings = crate::features::shortcuts::effective();
@@ -224,25 +240,30 @@ pub(crate) fn LeaderRows(
     let label = bindings
         .label(ShortcutAction::Leader, platform)
         .unwrap_or_default();
-    let rows = |tabs| {
+    // The mock's groups: Tabs, then Website or Editor for the tab the panel shows,
+    // then General. Main chat keeps its key but has no row, as in the mock.
+    let group_of = |category: &'static str| match category {
+        "Tabs" | "Website" | "Editor" => category,
+        _ => "General",
+    };
+    let rows = move |group: &'static str| {
         shortcut_catalog().filter_map(move |spec| {
             let action = spec.action;
             let key = action.leader_key()?;
-            let is_tab = navigation::ACTIONS.contains(&action)
-                && !matches!(
-                    action,
-                    ShortcutAction::MainChat | ShortcutAction::NextSubagent
-                );
-            (is_tab == tabs && available(action, !desktop, true)).then_some((key, action))
+            (action != ShortcutAction::MainChat
+                && group_of(spec.category) == group
+                && available(action, !desktop))
+            .then_some((key, action))
         })
     };
     rsx! {
         style { dangerous_inner_html: include_str!("leader.css") }
-        Div { class, role: "status", aria_label: "{label} menu",
-            for (group, tabs) in [("Tabs", true), ("General", false)] {
-                if !tabs || desktop {
+        Div { class, role: "status", aria_label: "{label} menu", "data-phase": (!phase.is_empty()).then_some(phase),
+            "data-reduced": reduced.then_some("true"), inert: (phase == "leaving").then_some(""),
+            for group in ["Tabs", "Website", "Editor", "General"] {
+                if (group == "General" || desktop) && rows(group).next().is_some() {
                     section { h2 { "{group}" }
-                        for (key, action) in rows(tabs) {
+                        for (key, action) in rows(group) {
                             Button { class: "desktop-leader-row", onclick: move |_| on_action.call(action),
                                 kbd { "{key}" } span { "{command_title(action, navigation::title(action))}" }
                             }
@@ -287,8 +308,11 @@ pub(crate) fn CommandPicker(
     let mut commands = SHORTCUTS
         .iter()
         .copied()
+        .filter(|spec| spec.action != ShortcutAction::SearchProjects)
         .filter(|spec| {
-            if mobile && spec.action == ShortcutAction::AddSelection {
+            if spec.action == ShortcutAction::AddSelection
+                && !crate::features::shortcuts::selection_supported(mobile)
+            {
                 return false;
             }
             if surface == CommandSurface::Palette {
@@ -314,7 +338,11 @@ pub(crate) fn CommandPicker(
                 || spec.category.to_ascii_lowercase().contains(&needle)
                 || spec.action.id().to_ascii_lowercase().contains(&needle)
         })
-        .take(if mobile { 10 } else { usize::MAX })
+        .take(if mobile && surface == CommandSurface::Palette {
+            10
+        } else {
+            usize::MAX
+        })
         .map(|spec| {
             (
                 Command::Shortcut(spec.action),
@@ -331,6 +359,11 @@ pub(crate) fn CommandPicker(
         commands.extend(
             navigation::ACTIONS
                 .into_iter()
+                .chain(
+                    navigation::PANEL_ACTIONS
+                        .into_iter()
+                        .filter(|action| navigation::panel_ready(*action, &app.read())),
+                )
                 .filter(|action| {
                     needle.is_empty()
                         || navigation::title(*action)
@@ -492,9 +525,12 @@ mod tests {
         assert!(html.contains("role=\"presentation\">Commands</h2>"));
         assert_eq!(
             html.matches("role=\"option\"").count(),
-            SHORTCUTS.len() - 3 + navigation::ACTIONS.len()
+            SHORTCUTS.len() - 4 + navigation::ACTIONS.len()
         );
         assert!(html.contains("kanto-search-shortcut"));
+        assert!(!html.contains("Search projects"));
+        assert!(!available(ShortcutAction::SearchProjects, false));
+        assert!(!available(ShortcutAction::SearchProjects, true));
         assert!(!html.contains("Shortcuts pause while you type"));
         assert!(!html.contains("<footer"));
     }

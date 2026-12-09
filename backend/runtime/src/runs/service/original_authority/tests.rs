@@ -7,8 +7,9 @@ use crate::{
     runs::{admission, coordinator, lifecycle, service},
     storage::db::queries,
 };
+use kanto_contracts::runs::{AgentEvent, RunLifecycleState};
 use positive_fixture::{fixture, intent, task};
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::Duration};
 
 #[tokio::test]
 async fn original_device_aba_and_reauthentication_do_not_revive_queued_effects() {
@@ -21,7 +22,7 @@ async fn original_device_aba_and_reauthentication_do_not_revive_queued_effects()
     let machines = f.resources.store.machines();
     machines
         .create_pairing_invitation(
-            f.caller.principal(),
+            &f.caller,
             "invite_AAAAAAAAAAAAAAAAAAAAAA",
             &crate::machines::secret_hash(&[1; 32]),
             now + 60,
@@ -78,7 +79,8 @@ async fn original_device_aba_and_reauthentication_do_not_revive_queued_effects()
         .await
         .unwrap()
         .unwrap();
-    assert!(recovered.denial.is_some());
+    let denial = recovered.denial.unwrap();
+    assert!(denial.contains("revoked"), "{denial}");
     let observer = f
         .resources
         .run_context()
@@ -86,12 +88,30 @@ async fn original_device_aba_and_reauthentication_do_not_revive_queued_effects()
     coordinator::ensure_run_started(&observer, &accepted.run_id)
         .await
         .unwrap();
-    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     assert!(
         service::require_current_authority(database, &accepted.run_id)
             .await
             .is_err()
     );
+    assert!(f
+        .resources
+        .shutdown_owned_work(Duration::from_secs(3))
+        .await
+        .clean());
+    assert_eq!(
+        lifecycle::status(database, &accepted.run_id).await.unwrap(),
+        Some(RunLifecycleState::Failed)
+    );
+    let events = crate::runs::events::events_after(database, &accepted.run_id, 0)
+        .await
+        .unwrap();
+    assert!(events.iter().any(|(_, event)| matches!(
+        event, AgentEvent::RunFailed { message, .. } if message.as_str() == denial
+    )));
+    assert!(!events
+        .iter()
+        .any(|(_, event)| matches!(event, AgentEvent::RunStarted { .. })));
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     f.close().await;
 }
 
@@ -105,7 +125,7 @@ async fn actual_accepted_child_inherits_original_root_not_fresh_parent_persona_o
         .await
         .unwrap();
     value.preferences.subagents_enabled = true;
-    value.preferences.custom_instructions = positive_fixture::CUSTOM.into();
+    value.set_primary_agent_prompt_text(positive_fixture::CUSTOM.into());
     let worker = &mut value.agents[0];
     let agent = worker.id.clone();
     worker.is_subagent = true;
@@ -142,7 +162,7 @@ async fn actual_accepted_child_inherits_original_root_not_fresh_parent_persona_o
     )
     .await
     .unwrap();
-    assert_eq!(answer, "original answer 雪\r\n");
+    assert_eq!(answer.output, "original answer 雪\r\n");
     assert_eq!(f.calls.load(Ordering::SeqCst), 2);
     let children = queries::runs::descendant_agent_runs(database, &accepted.run_id)
         .await
@@ -161,23 +181,25 @@ async fn actual_accepted_child_inherits_original_root_not_fresh_parent_persona_o
     );
     assert_eq!(
         captured.instructions.as_deref().unwrap().as_bytes(),
-        positive_fixture::worker_instructions(positive_fixture::CUSTOM, positive_fixture::WORKER)
-            .as_bytes()
+        positive_fixture::worker_instructions(&[
+            positive_fixture::CUSTOM,
+            positive_fixture::WORKER
+        ])
+        .as_bytes()
     );
     assert_eq!(
         captured
             .configuration
             .as_ref()
             .unwrap()
-            .preferences
-            .custom_instructions
+            .primary_agent_prompt_text()
             .as_bytes(),
         positive_fixture::CUSTOM.as_bytes()
     );
     assert!(captured
         .memory_settings
         .as_ref()
-        .is_none_or(|memory| !memory.settings.mode.enabled()));
+        .is_none_or(|memory| !memory.settings.layers.agent));
     service::require_current_authority(database, &children[0])
         .await
         .unwrap();

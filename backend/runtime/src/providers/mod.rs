@@ -23,7 +23,6 @@ pub mod configured;
 pub mod data;
 pub mod discovery;
 pub mod inference;
-pub mod model_settings;
 pub mod multipart;
 mod oauth_callback;
 pub mod operations;
@@ -32,6 +31,7 @@ pub mod pools;
 pub mod protocols;
 pub mod quota;
 pub mod resets;
+mod response_budget;
 pub mod session;
 pub mod usage_reporting;
 

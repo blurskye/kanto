@@ -1,5 +1,5 @@
 use super::*;
-use crate::schedules::calendar::{next, resolve_time};
+use crate::schedules::calendar::{next, resolve_time, FixedCalendar};
 use kanto_contracts::schedules::{AmbiguousTime, GapTime, ResolveScheduleTime, ScheduleTiming};
 
 fn date(year: i32, month: u8, day: u8) -> Date {
@@ -45,12 +45,7 @@ fn error(result: anyhow::Result<impl std::fmt::Debug>, expected: CalendarError) 
 fn actual_database_support_is_explicit_and_exact() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<IanaCalendar>();
-    let calendar: &dyn Calendar = &IanaCalendar::new();
-    assert_eq!(
-        IanaCalendar::database_version(),
-        chrono_tz::IANA_TZDB_VERSION
-    );
-    assert_eq!(IanaCalendar::database_version(), "2025b");
+    let calendar: &dyn Calendar = &IanaCalendar;
     for zone in [
         "America/New_York",
         "Australia/Lord_Howe",
@@ -59,7 +54,6 @@ fn actual_database_support_is_explicit_and_exact() {
         "Etc/UTC",
     ] {
         assert!(calendar.supports(zone), "{zone}");
-        assert!(IanaCalendar::iana_zones().any(|name| name == zone));
     }
     for zone in [
         "",

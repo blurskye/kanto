@@ -1,7 +1,7 @@
 //! Actual typed client/device-baseline regression; no OS/provider/store effects.
 use super::*;
 use crate::features::{
-    chat_sessions::state,
+    chat_sessions::{pending_send, state},
     session::{fixtures, verify_paired_owner, VerifiedPairedOwner},
 };
 use std::{cell::RefCell, rc::Rc};
@@ -11,6 +11,10 @@ struct Probe {
     app: Option<Signal<AppState>>,
     source: Option<Source>,
     relay: Option<crate::features::authority_retirement::Relay>,
+    send: Option<(
+        pending_send::Send,
+        kanto_contracts::runs::submissions::ComposerSubmissionReference,
+    )>,
 }
 fn root((owner, probe): (VerifiedPairedOwner, Rc<RefCell<Probe>>)) -> Element {
     let relay = crate::features::authority_retirement::provide();
@@ -20,6 +24,7 @@ fn root((owner, probe): (VerifiedPairedOwner, Rc<RefCell<Probe>>)) -> Element {
         let mut app = AppState::default();
         app.auth.set_paired_owner(owner);
         state::synchronize(&mut app);
+        app.chat.pending_submission = Some(Edit::default());
         app
     });
     use_hook(|| {
@@ -32,6 +37,7 @@ fn root((owner, probe): (VerifiedPairedOwner, Rc<RefCell<Probe>>)) -> Element {
             app: Some(app),
             source: Some(source),
             relay: Some(relay),
+            send: Some(pending_send::retain_pending_for_test(app)),
         };
     });
     rsx! {}
@@ -79,14 +85,10 @@ async fn paired_source_fences_wrong_identity_mount_aba_and_retired_new_effects_b
     assert!(source.retained_endpoint().is_ok());
     assert!(source.endpoint().is_err());
     let before = calls.borrow().len();
-    assert!(!source.accepted(
-        &kanto_contracts::runs::StartedAgentRun {
-            run_id: "original".into(),
-            chat_id: 7,
-            title: "Original".into()
-        },
-        None
-    ));
+    let (send, reference) = probe.borrow_mut().send.take().unwrap();
+    crate::features::conversations::run::message_sent(send, super::tests::admission(reference, 7))
+        .await;
+    assert!(app.peek().chat.pending_submission.is_none());
     assert!(
         app.peek().projects.chats.is_empty(),
         "retirement fences new sidebar/transcript projection too"

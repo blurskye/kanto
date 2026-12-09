@@ -7,6 +7,8 @@ use anyhow::{bail, ensure, Context, Result};
 use kanto_contracts::tools::project::{EditFiles, FileChange, FileChangeKind};
 use patch::PatchOp;
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
 #[cfg(unix)]
@@ -87,7 +89,7 @@ impl EditOutcome {
     }
 }
 
-const MAX_PATCH: usize = 512 * 1024;
+pub(super) const MAX_EDIT_BYTES: usize = 512 * 1024;
 
 #[cfg(unix)]
 impl Directory {
@@ -105,7 +107,7 @@ impl Directory {
     /// Whole-file writes use the same path checks, expected contents and publisher as patches.
     pub(crate) fn write_file_locked(&self, path: &str, content: String) -> Result<EditOutcome> {
         ensure!(
-            content.len() <= 512 * 1024,
+            content.len() <= MAX_EDIT_BYTES,
             "File exceeds the 512 KiB limit."
         );
         let mut files = Vec::new();
@@ -116,13 +118,10 @@ impl Directory {
     }
 
     fn prepare_patch(&self, request: &EditFiles) -> Result<Vec<Planned>> {
-        ensure!(
-            request.patch.len() <= MAX_PATCH,
-            "The patch exceeds the 512 KiB limit."
-        );
         let ops = patch::parse(&request.patch).map_err(anyhow::Error::msg)?;
         // Each path's text as the patch goes; later sections see earlier ones.
         let mut files: Vec<Planned> = Vec::new();
+        let mut move_sources = Vec::new();
         for op in &ops {
             let i = self.planned(&mut files, op.path())?;
             match op {
@@ -150,18 +149,17 @@ impl Directory {
                     let done = matching::apply(&text, chunks, path)?;
                     let target = match move_to {
                         Some(to) => {
+                            move_sources.push(i);
                             let source = files[i].path.clone();
                             files[i].after = None;
                             let t = self.planned(&mut files, to)?;
-                            use std::os::unix::fs::PermissionsExt;
-                            files[t].permissions = match files[i].permissions {
-                                Some(mode) => Some(mode),
-                                None if files[i].before.is_some() => Some(
-                                    self.open_file(&source)?.metadata()?.permissions().mode()
-                                        & 0o777,
-                                ),
-                                None => None,
+                            let source_mode = if files[i].before.is_some() {
+                                let meta = self.open_file(&source)?.metadata()?;
+                                Some(meta.permissions().mode() & 0o777)
+                            } else {
+                                None
                             };
+                            files[t].permissions = files[i].permissions.or(source_mode);
                             files[t].moved_from = Some(source);
                             t
                         }
@@ -173,6 +171,18 @@ impl Directory {
                     file.notes.extend(done.notes);
                 }
             }
+        }
+        // Writes can fail partway through. A move source must stay intact until
+        // all destination writes succeed, so it cannot also be a final write.
+        for &i in &move_sources {
+            ensure!(
+                files[i].after.is_none(),
+                "{} is both a move source and a write target.",
+                files[i].path
+            );
+        }
+        if !move_sources.is_empty() {
+            self.check_move_entries(&files, &move_sources)?;
         }
         // `a` and `a/b` cannot both be files; refuse before anything is written.
         let written: Vec<&str> = files
@@ -196,18 +206,49 @@ impl Directory {
                 .saturating_add(file.before.as_ref().map_or(0, String::len))
                 .saturating_add(size);
             ensure!(
-                size <= 512 * 1024 && bytes <= 2 * 1024 * 1024,
+                size <= MAX_EDIT_BYTES && bytes <= 2 * 1024 * 1024,
                 "Edit exceeds the 512 KiB file or 2 MiB total limit."
             );
         }
         Ok(files)
     }
 
-    /// The index of `path`'s entry, reading the file the first time it appears.
-    fn planned(&self, files: &mut Vec<Planned>, path: &str) -> Result<usize> {
+    fn check_move_entries(&self, files: &[Planned], move_sources: &[usize]) -> Result<()> {
+        // Two plans for the same physical entry may both pass the byte check
+        // if the first is a no-op. Check move sources and destinations against
+        // the other plans before any publication can change or delete them.
+        let existing = files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.before.is_some())
+            .map(|(i, file)| {
+                let meta = self.open_file(&file.path)?.metadata()?;
+                let is_move = file.moved_from.is_some() || move_sources.contains(&i);
+                Ok((file.path.as_str(), meta, is_move))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (i, (path, meta, is_move)) in existing.iter().enumerate() {
+            for (other, other_meta, other_is_move) in &existing[i + 1..] {
+                if (*is_move || *other_is_move)
+                    && (meta.dev(), meta.ino()) == (other_meta.dev(), other_meta.ino())
+                {
+                    self.ensure_distinct_file_entries(path, other, meta.nlink())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The same canonical path is used by publication and its hook events.
+    pub(crate) fn writable_path(path: &str) -> Result<String> {
         let normalized: PathBuf = Self::writable_parts(path)?.into_iter().collect();
         ensure!(!normalized.as_os_str().is_empty(), "Choose a file.");
-        let normalized = normalized.to_string_lossy().into_owned();
+        Ok(normalized.to_string_lossy().into_owned())
+    }
+
+    /// The index of `path`'s entry, reading the file the first time it appears.
+    fn planned(&self, files: &mut Vec<Planned>, path: &str) -> Result<usize> {
+        let normalized = Self::writable_path(path)?;
         if let Some(i) = files.iter().position(|f| f.path == normalized) {
             return Ok(i);
         }
@@ -252,13 +293,17 @@ impl Directory {
             prepared.into_iter().partition(|file| file.after.is_none());
         let mut files = writes.into_iter().chain(deletes);
         while let Some(file) = files.next() {
-            if file.before == file.after {
+            let move_destination = file.after.is_some() && file.moved_from.is_some();
+            if file.before == file.after && !move_destination {
                 if file.before.is_some() {
                     outcome.unchanged.push(file.path);
                 }
                 continue;
             }
             let written = match (&file.after, &file.before) {
+                (Some(after), Some(before)) if after == before => {
+                    self.validate_file_locked(&file.path, before)
+                }
                 (Some(after), before) => self.write_locked_with_permissions(
                     &file.path,
                     after,

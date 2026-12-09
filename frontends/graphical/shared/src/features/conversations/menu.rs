@@ -1,6 +1,10 @@
 //! Root-layer chat actions; opening a menu never selects or mutates a chat.
+use crate::components::desktop::sidebar::icons::Icon;
 use crate::{
-    features::{conversations::state::SidebarChat, draft::Edit, run_view},
+    features::{
+        chat_sessions::state::chat_deletion_blocker, conversations::state::SidebarChat,
+        draft::Edit, run_view,
+    },
     models::AppState,
     primitives::controls::{Button, Div, Input},
 };
@@ -23,6 +27,8 @@ enum Step {
     Options,
     Rename,
     Delete,
+    /// The projects a chat can move to.
+    Move,
 }
 #[derive(Clone, Copy, Default)]
 struct Inspection {
@@ -52,11 +58,14 @@ struct Editor {
     ticket: Edit,
     step: Step,
     name: String,
+    composing: bool,
     held: bool,
     busy: bool,
     anchor: Option<(f64, f64)>,
     anchor_ready: bool,
     inspection: Inspection,
+    /// A bot row's menu (Edit, Delete) in place of a chat's: the bot's id.
+    bot: Option<String>,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Menu {
@@ -64,6 +73,8 @@ pub(crate) struct Menu {
     editor: Signal<Option<Editor>>,
     inspection_updates: Signal<u64>,
     terminals: Option<Signal<crate::features::terminal::TerminalStore>>,
+    /// The bot whose Delete waits for its confirmation: id and name.
+    deleting_bot: Signal<Option<(String, String)>>,
 }
 pub(crate) fn provide(app: Signal<AppState>) {
     use_context_provider(|| Menu {
@@ -71,17 +82,24 @@ pub(crate) fn provide(app: Signal<AppState>) {
         editor: Signal::new(None),
         inspection_updates: Signal::new(0),
         terminals: crate::features::workspace::capture_terminals(),
+        deleting_bot: Signal::new(None),
     });
 }
 impl Menu {
     fn deletion_blocker(&self, id: usize) -> Option<&'static str> {
         let state = self.app.peek();
-        if let Some(reason) = deletion_blocker(&state, id) {
+        if let Some(reason) = chat_deletion_blocker(&state, id) {
             return Some(reason);
         }
         let Some(owner) = state.auth.owner_identity() else {
             return Some("Sign in before deleting this chat.");
         };
+        if state
+            .workspace
+            .chat_has_page_text(&owner.runtime_id, &owner.principal_id, id as i64)
+        {
+            return Some("Send or discard this chat's browser text before deleting it.");
+        }
         if self.terminals.as_ref().is_none_or(|terminals| {
             terminals.try_peek().map_or(true, |store| {
                 store.blocks_chat_deletion(&owner.runtime_id, &owner.principal_id, id as i64)
@@ -91,7 +109,19 @@ impl Menu {
         }
         None
     }
-    pub fn open(mut self, chat: SidebarChat, held: bool, anchor: Anchor) {
+    pub fn open(self, chat: SidebarChat, held: bool, anchor: Anchor) {
+        self.open_for(chat, None, held, anchor);
+    }
+    /// A bot row's menu: Edit and Delete.
+    pub fn open_bot(self, id: String, name: String, held: bool, anchor: Anchor) {
+        let chat = SidebarChat {
+            id: 0,
+            title: name,
+            project_id: None,
+        };
+        self.open_for(chat, Some(id), held, anchor);
+    }
+    fn open_for(mut self, chat: SidebarChat, bot: Option<String>, held: bool, anchor: Anchor) {
         if self.app.peek().chat.conversation_pending || self.editor.peek().is_some() {
             return;
         }
@@ -107,11 +137,13 @@ impl Menu {
             source: source.clone(),
             ticket: ticket.clone(),
             step: Step::Options,
+            composing: false,
             held,
             busy: false,
             anchor: point,
             anchor_ready: point.is_some(),
             inspection: Inspection::default(),
+            bot,
         }));
         if let Anchor::Row(node) = anchor {
             spawn(async move {
@@ -155,7 +187,7 @@ impl Menu {
         }
         if step == Step::Delete {
             if let Some(reason) = self.deletion_blocker(current.chat.id) {
-                super::show_action_failure(self.app, reason);
+                crate::features::notice::show(self.app, reason);
                 return;
             }
         }
@@ -215,13 +247,16 @@ impl Menu {
         if !current.source.current() || self.app.peek().chat.conversation_pending {
             return;
         }
+        if current.composing {
+            return;
+        }
         let action = match current.step {
             Step::Rename => ChatAction::Rename {
                 title: current.name.trim().into(),
             },
             Step::Delete => {
                 if let Some(reason) = self.deletion_blocker(current.chat.id) {
-                    super::show_action_failure(self.app, reason);
+                    crate::features::notice::show(self.app, reason);
                     return;
                 }
                 let Some(last_message_id) = current.inspection.last_message else {
@@ -229,7 +264,7 @@ impl Menu {
                 };
                 ChatAction::Delete { last_message_id }
             }
-            Step::Options => return,
+            Step::Options | Step::Move => return,
         };
         let request = ChatEdit {
             chat_id: current.chat.id as i64,
@@ -244,7 +279,8 @@ impl Menu {
             e.busy = true;
         }
         let failure = edit_failure(&action);
-        super::clear_action_failure(self.app, failure);
+        crate::features::notice::withdraw(self.app, failure);
+        let binding = self.app.peek().auth.binding.clone();
         self.app.write().chat.conversation_pending = true;
         current.source.clone().spawn(async move {
             let result = async { current.source.endpoint()?.edit_chat(request).await }.await;
@@ -253,7 +289,6 @@ impl Menu {
             }
             match result {
                 Ok(()) => {
-                    let binding = self.app.peek().auth.binding.clone();
                     let scope = binding
                         .as_ref()
                         .map(|b| super::transcript_scope(&b.runtime_id, current.chat.id));
@@ -277,6 +312,8 @@ impl Menu {
                                     state.chat.messages.clear();
                                     state.chat.context_usage = None;
                                     state.chat.loading_chat = false;
+                                    state.chat.runtime_unread = false;
+                                    state.chat.runtime_read_failed = false;
                                     state.chat.attachment_epoch =
                                         state.chat.attachment_epoch.wrapping_add(1);
                                     state.chat.draft_activity.edited();
@@ -284,6 +321,7 @@ impl Menu {
                             }
                         }
                         crate::features::projects::state::invalidate_chat_list_epoch(state);
+                        state.chat.conversation_pending = false;
                     });
                     if self
                         .editor
@@ -297,9 +335,26 @@ impl Menu {
                             let _ = crate::platform::cache::save(&scope, "null".into()).await;
                         }
                     }
-                    update_bootstrap_cache(binding, current.chat.id, action).await;
+                }
+                Err(ClientError::Conflict) if matches!(action, ChatAction::Delete { .. }) => {
+                    self.app.with_mut(|state| {
+                        state.chat.conversation_pending = false;
+                        crate::features::projects::state::invalidate_chat_list_epoch(state);
+                    });
+                    if self
+                        .editor
+                        .try_peek()
+                        .is_ok_and(|e| e.as_ref().is_some_and(|e| e.ticket == current.ticket))
+                    {
+                        self.editor.set(None);
+                        crate::features::notice::show(
+                            self.app,
+                            "This chat changed. Try again after the list refreshes.",
+                        );
+                    }
                 }
                 Err(_) => {
+                    self.app.write().chat.conversation_pending = false;
                     let editing = if let Ok(mut state) = self.editor.try_write() {
                         state
                             .as_mut()
@@ -316,59 +371,20 @@ impl Menu {
                     }
                 }
             }
-            if current.source.authority_current() {
-                self.app.write().chat.conversation_pending = false;
-            }
         });
     }
 }
-const DELETE_FAILURE: &str = "Couldn't delete the chat. Try again.";
+const DELETE_FAILURE: &str = "Couldn't delete the chat.";
 
 fn edit_failure(action: &ChatAction) -> &'static str {
     match action {
-        ChatAction::Rename { .. } => "Couldn't rename the chat. Try again.",
+        ChatAction::Rename { .. } => "Couldn't rename the chat.",
         ChatAction::Delete { .. } => DELETE_FAILURE,
     }
 }
 
 fn report_edit_failure(app: Signal<AppState>, action: &ChatAction) {
-    super::show_action_failure(app, edit_failure(action));
-}
-
-async fn update_bootstrap_cache(
-    binding: Option<kanto_contracts::identity::SessionBinding>,
-    id: usize,
-    action: ChatAction,
-) {
-    #[cfg(any(
-        all(target_os = "android", feature = "remote-client"),
-        all(
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        )
-    ))]
-    if let Some(binding) = &binding {
-        let scope = crate::features::bootstrap::cache_scope(&binding.runtime_id);
-        if let Ok(Some(raw)) = crate::platform::cache::load(&scope).await {
-            if let Some(mut cached) = crate::features::bootstrap::cached_bootstrap(&raw)
-                .filter(|b| b.principal_id.as_deref() == Some(binding.principal_id.as_str()))
-            {
-                match &action {
-                    ChatAction::Rename { title } => {
-                        if let Some(row) = cached.chats.iter_mut().find(|row| row.id == id as i64) {
-                            row.title = title.clone();
-                        }
-                    }
-                    ChatAction::Delete { .. } => cached.chats.retain(|row| row.id != id as i64),
-                }
-                if let Some(raw) = crate::features::bootstrap::encode_bootstrap(&cached) {
-                    let _ = crate::platform::cache::save(&scope, raw).await;
-                }
-            }
-        }
-    }
-    let _ = (binding, id, action);
+    crate::features::notice::show(app, edit_failure(action));
 }
 
 #[cfg(test)]
@@ -437,24 +453,51 @@ mod tests {
                     ChatAction::Rename {
                         title: "new name".into(),
                     },
-                    "Couldn't rename the chat. Try again.",
+                    "Couldn't rename the chat.",
                 ),
                 (
                     ChatAction::Delete {
                         last_message_id: 17,
                     },
-                    "Couldn't delete the chat. Try again.",
+                    "Couldn't delete the chat.",
                 ),
             ] {
                 report_edit_failure(app, &action);
-                assert_eq!(app.peek().ui.shortcut_status.as_deref(), Some(message));
+                assert_eq!(app.peek().ui.notice.text(), Some(message));
                 assert_eq!(
                     app.peek().ui.project_load_error.as_deref(),
                     Some("existing project notice")
                 );
-                super::super::clear_action_failure(app, message);
-                assert!(app.peek().ui.shortcut_status.is_none());
+                crate::features::notice::withdraw(app, message);
+                assert!(app.peek().ui.notice.text().is_none());
             }
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
+    }
+
+    #[test]
+    fn deleting_an_inactive_chat_cannot_discard_its_draft() {
+        fn root() -> Element {
+            let app = use_signal(|| {
+                let mut state = AppState::default();
+                state.auth.binding = Some(kanto_contracts::identity::SessionBinding {
+                    runtime_id: "a".repeat(32),
+                    principal_id: "alice".into(),
+                    session_id: "b".repeat(64),
+                });
+                state.chat.selected_chat = 7;
+                state.chat.input = "unsent".into();
+                crate::features::chat_sessions::state::synchronize(&mut state);
+                crate::features::chat_sessions::state::activate(&mut state, 8).unwrap();
+                state
+            });
+            assert_eq!(app.peek().chat.selected_chat, 8);
+            assert_eq!(
+                chat_deletion_blocker(&app.peek(), 7),
+                Some("Couldn't delete the chat while it has an unsent draft.")
+            );
+            assert!(chat_deletion_blocker(&app.peek(), 8).is_none());
             rsx! {}
         }
         VirtualDom::new(root).rebuild_in_place();
@@ -490,11 +533,11 @@ mod tests {
                 );
                 menu.step(Step::Delete);
                 assert_eq!(
-                    app.peek().ui.shortcut_status.as_deref(),
+                    app.peek().ui.notice.text(),
                     Some("Couldn't delete the chat while it has an unsent draft.")
                 );
                 assert!(!app.peek().chat.conversation_pending);
-                assert!(deletion_blocker(&app.peek(), 8).is_none());
+                assert!(chat_deletion_blocker(&app.peek(), 8).is_none());
                 app.with_mut(|state| {
                     state.chat.input.clear();
                     state.chat.attachment_uploads = 1;
@@ -503,35 +546,18 @@ mod tests {
                 menu.editor.write().as_mut().unwrap().step = Step::Delete;
                 menu.submit();
                 assert_eq!(
-                    app.peek().ui.shortcut_status.as_deref(),
+                    app.peek().ui.notice.text(),
                     Some("Couldn't delete the chat while a file is uploading.")
                 );
                 assert!(!app.peek().chat.conversation_pending);
             });
-            rsx! { crate::routes::ShortcutStatus { app } }
+            rsx! { crate::features::notice::NoticeHost { app } }
         }
         let mut dom = VirtualDom::new(root);
         dom.rebuild_in_place();
         let html = dioxus::ssr::render(&dom);
-        assert_eq!(html.matches("class=\"kanto-toast ").count(), 1);
+        assert_eq!(html.matches("class=\"kanto-toast\"").count(), 1);
     }
-}
-fn deletion_blocker(state: &AppState, id: usize) -> Option<&'static str> {
-    let chat = &state.chat;
-    if chat.selected_chat != id {
-        return None;
-    }
-    if chat.attachment_uploads > 0 {
-        return Some("Couldn't delete the chat while a file is uploading.");
-    }
-    if !chat.input.is_empty()
-        || !chat.attachments.is_empty()
-        || chat.pending_submission.is_some()
-        || chat.draft_activity.composing
-    {
-        return Some("Couldn't delete the chat while it has an unsent draft.");
-    }
-    None
 }
 #[component]
 pub(crate) fn Host() -> Element {
@@ -550,7 +576,24 @@ pub(crate) fn Host() -> Element {
         }
     });
     let open = menu.editor.read().is_some();
-    rsx! { crate::primitives::motion::Presented { open, Panel { menu } } }
+    let mut deleting_bot = menu.deleting_bot;
+    let connection = try_consume_context::<crate::features::session::Connection>();
+    rsx! {
+        crate::primitives::motion::Presented { open, Panel { menu } }
+        if let Some((id, name)) = deleting_bot() {
+            crate::features::dialogs::ConfirmSettingsActionDialog {
+                title: format!("Delete {name}?"),
+                description: "Its chats stay. It stops answering.",
+                action: "Delete",
+                on_cancel: move |_| deleting_bot.set(None),
+                on_confirm: move |_| {
+                    if deleting_bot.peek().is_none() { return; }
+                    deleting_bot.set(None);
+                    crate::features::bots::remove(menu.app, connection.as_ref(), id.clone(), Default::default());
+                },
+            }
+        }
+    }
 }
 #[component]
 fn Panel(mut menu: Menu) -> Element {
@@ -567,7 +610,7 @@ fn Panel(mut menu: Menu) -> Element {
         return rsx! {};
     };
     let blocked = editor.busy || editor.held;
-    let popup = editor.step == Step::Options;
+    let popup = matches!(editor.step, Step::Options | Step::Move);
     let mut layer = use_signal(|| None::<Rc<MountedData>>);
     let mut panel = use_signal(|| None::<Rc<MountedData>>);
     let mut resized = use_signal(|| 0u64);
@@ -640,10 +683,36 @@ fn Panel(mut menu: Menu) -> Element {
         last_style.borrow_mut().clone_from(&style);
     }
     let heading = match editor.step {
+        Step::Options if editor.bot.is_some() => "Bot options",
         Step::Options => "Chat options",
         Step::Rename => "Rename chat",
         Step::Delete => "Delete chat?",
+        Step::Move => "Move chat",
     };
+    // A chat with more than one bot stays where its bots were let in.
+    let movable = editor.bot.is_none()
+        && menu
+            .app
+            .read()
+            .projects
+            .chat_activity
+            .get(&editor.chat.id)
+            .is_none_or(|activity| activity.bot_ids.len() < 2);
+    let projects: Vec<crate::features::projects::state::SidebarItem> = if editor.step == Step::Move
+    {
+        let state = menu.app.read();
+        state
+            .projects
+            .items
+            .iter()
+            .filter(|project| project.id > 0)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let no_projects = projects.is_empty();
+    let moving = editor.chat.clone();
     let valid = !editor.name.trim().is_empty()
         && editor.name.trim().chars().count() <= 80
         && !editor.name.chars().any(char::is_control);
@@ -668,7 +737,14 @@ fn Panel(mut menu: Menu) -> Element {
         Div { class: "chat-actions-overlay", "data-popup": popup.to_string(), "data-sheet": (sheet && popup).then_some("true"), onclick: move |_| menu.close(),
             onmounted: move |e: MountedEvent| layer.set(Some(e.data())),
             onresize: move |_| resized += 1,
-            onkeydown: move |e: KeyboardEvent| { e.stop_propagation(); if e.key() == Key::Escape { e.prevent_default(); menu.close(); } },
+            onkeydown: move |e: KeyboardEvent| {
+                e.stop_propagation();
+                let composing = menu.editor.peek().as_ref().is_some_and(|editor| editor.composing);
+                if e.key() == Key::Escape && !e.is_composing() && !composing {
+                    e.prevent_default();
+                    menu.close();
+                }
+            },
             Div { class: if popup { "chat-actions-panel chat-actions-popup" } else { "kanto-dialog chat-actions-panel" }, style,
                 role: "dialog", aria_modal: "true", aria_label: heading, aria_busy: (editor.busy || editor.inspection.reading).to_string(),
                 "data-ready": ready.to_string(), "data-reduced": reduced.to_string(),
@@ -683,23 +759,84 @@ fn Panel(mut menu: Menu) -> Element {
                 }
                 if popup && sheet {
                     span { class: "sheet-grabber", aria_hidden: "true" }
-                    h2 { "{editor.chat.title}" }
+                    h2 { if editor.step == Step::Move { "Move {editor.chat.title}" } else { "{editor.chat.title}" } }
                 }
                 match editor.step {
+                    Step::Options if editor.bot.is_some() => {
+                        let id = editor.bot.clone().unwrap_or_default();
+                        let name = editor.chat.title.clone();
+                        let edit = id.clone();
+                        rsx! {
+                            Button { class: "chat-actions-option", disabled: blocked, autofocus: true,
+                                onclick: move |_| {
+                                    menu.close();
+                                    crate::features::bots::open_settings(dioxus::router::navigator(), Some(&edit));
+                                },
+                                Icon { name: "edit" }
+                                "Edit"
+                            }
+                            Button { class: "chat-actions-option sidebar-delete text-kanto-danger", disabled: blocked,
+                                onclick: move |_| {
+                                    menu.close();
+                                    menu.deleting_bot.set(Some((id.clone(), name.clone())));
+                                },
+                                Icon { name: "trash" }
+                                "Delete"
+                            }
+                        }
+                    }
                     Step::Options => rsx! {
                         Button { class: "chat-actions-option", disabled: blocked, autofocus: true, onclick: move |_| menu.step(Step::Rename),
-                            svg { view_box: "0 0 24 24", "aria-hidden": "true", style: crate::components::shared::icons::OUTLINE_ICON_STYLE, path { d: "m16 3 5 5M4 20l4-1L21 6a2.8 2.8 0 0 0-4-4L4 15l-1 6Z" } }
+                            Icon { name: "edit" }
                             "Rename"
                         }
-                        Button { class: "chat-actions-option text-kanto-danger", disabled: blocked, onclick: move |_| menu.step(Step::Delete),
-                            svg { view_box: "0 0 24 24", "aria-hidden": "true", style: crate::components::shared::icons::OUTLINE_ICON_STYLE, path { d: "M3 6h18M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7M14 10v7" } }
+                        if movable {
+                            Button { class: "chat-actions-option", disabled: blocked, onclick: move |_| menu.step(Step::Move),
+                                Icon { name: "folder" }
+                                "Move"
+                            }
+                        }
+                        Button { class: "chat-actions-option sidebar-delete text-kanto-danger", disabled: blocked, onclick: move |_| menu.step(Step::Delete),
+                            Icon { name: "trash" }
                             "Delete"
+                        }
+                    },
+                    Step::Move => rsx! {
+                        for project in projects {
+                            {
+                                let chat = moving.clone();
+                                let target = project.id;
+                                rsx! {
+                                    Button { key: "{project.id}", class: "chat-actions-option", disabled: blocked || chat.project_id == Some(project.id),
+                                        onclick: move |_| {
+                                            menu.close();
+                                            crate::features::conversations::organize::move_to_project(menu.app, chat.clone(), target);
+                                        },
+                                        Icon { name: "folder" }
+                                        span { class: "ellipsis", "{project.title}" }
+                                    }
+                                }
+                            }
+                        }
+                        if no_projects { p { class: "sidebar-phone-status", "No projects yet" } }
+                        Button { class: "chat-actions-option", disabled: blocked, onclick: move |_| menu.step(Step::Options),
+                            Icon { name: "back" }
+                            "Back"
                         }
                     },
                     Step::Rename => rsx! {
                         Input { class: "kanto-field", aria_label: "Chat name", autofocus: true, value: editor.name, disabled: blocked,
                             oninput: move |e: FormEvent| if let Some(editor) = menu.editor.write().as_mut() { editor.name = e.value(); },
-                            onkeydown: move |e: KeyboardEvent| if crate::features::draft::submit_key(&e) { e.prevent_default(); e.stop_propagation(); menu.submit(); },
+                            oncompositionstart: move |_| if let Some(e) = menu.editor.write().as_mut() { e.composing = true; },
+                            oncompositionend: move |_| if let Some(e) = menu.editor.write().as_mut() { e.composing = false; },
+                            onkeydown: move |e: KeyboardEvent| {
+                                let composing = menu.editor.peek().as_ref().is_some_and(|editor| editor.composing);
+                                if !composing && crate::features::draft::submit_key(&e) {
+                                    e.prevent_default();
+                                    e.stop_propagation();
+                                    menu.submit();
+                                }
+                            },
                         }
                     },
                     Step::Delete => rsx! { p { class: "text-sm text-kanto-secondary", "Delete this chat and its messages? This cannot be undone. Files it saved, including in its working folder, are kept." } },
@@ -707,7 +844,7 @@ fn Panel(mut menu: Menu) -> Element {
                 if !popup { Div { class: "kanto-dialog-actions",
                     Button { class: "kanto-button min-h-11", disabled: editor.busy, autofocus: editor.step == Step::Delete, onclick: move |_| menu.close(), "Cancel" }
                     if editor.step == Step::Rename {
-                        Button { class: "kanto-button min-h-11", disabled: blocked || !valid, onclick: move |_| menu.submit(), "Save name" }
+                        Button { class: "kanto-button min-h-11", disabled: blocked || !valid || editor.composing, onclick: move |_| menu.submit(), "Save name" }
                     } else if editor.step == Step::Delete {
                         Button { class: "kanto-button min-h-11 text-kanto-danger", disabled: blocked || editor.inspection.last_message.is_none(), onclick: move |_| menu.submit(), "Delete chat" }
                     }

@@ -339,14 +339,24 @@ impl ShellGeometry {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QuestionViewport {
+    pub scroll: usize,
+    pub page_rows: usize,
+    pub max_scroll: usize,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RenderFeedback {
     pub overlay_rows: usize,
+    pub question_view: Option<QuestionViewport>,
+    pub agent_numbers: usize,
     pub geometry: ShellGeometry,
     pub editor_width: u16,
     pub reading: ReadingPosition,
     /// The block painted on each transcript row, top row first; `None` for padding.
     pub blocks: Vec<Option<SourceAnchor>>,
+    pub copy_hits: Vec<(Rect, SourceAnchor)>,
 }
 
 #[cfg(test)]

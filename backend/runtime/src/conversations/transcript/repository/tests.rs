@@ -4,6 +4,221 @@ use crate::{identity::Principal, storage::db::Database};
 use kanto_contracts::conversations::transcript::*;
 
 #[tokio::test]
+async fn only_a_bot_parent_of_the_first_run_attributes_a_chat_to_a_bot() {
+    let store = DurableStore::connect("sqlite::memory:").await.unwrap();
+    let db = &store.database;
+    crate::storage::db::test_support::seed_user(db, "owner").await;
+    crate::storage::db::test_support::seed_user(db, "foreign").await;
+    let owner = Principal::verified("owner".into(), "admin".into());
+    let mut draft = kanto_contracts::bots::NewBot::default();
+    draft.name = "Scout".into();
+    draft.agent_id = kanto_contracts::configuration::SISYPHUS_AGENT_ID.into();
+    let bot = crate::bots::create(db, &owner, &draft).await.unwrap();
+    let parent = store.create_chat("Bot conversation").await.unwrap();
+    let worker = store.create_chat("Worker").await.unwrap();
+    let existing = store
+        .create_chat("Already opened by the owner")
+        .await
+        .unwrap();
+    let mut tx = db.write_transaction().await.unwrap();
+    use crate::storage::db::queries::{
+        conversations,
+        runs::{chat_admission, children},
+    };
+    chat_admission::insert_run(
+        &mut tx,
+        "bot-run",
+        parent,
+        &serde_json::json!({"execution_principal":"owner","bot_id":bot.id}).to_string(),
+    )
+    .await
+    .unwrap();
+    let opening = children::insert_message(&mut tx, worker, "Please inspect the project.")
+        .await
+        .unwrap();
+    children::insert_child_run(
+        &mut tx,
+        "worker-run",
+        worker,
+        r#"{"execution_principal":"owner"}"#,
+        "bot-run",
+        "bot-run",
+        1,
+    )
+    .await
+    .unwrap();
+    conversations::link_run_input(&mut tx, opening, "worker-run")
+        .await
+        .unwrap();
+    // A bot can send a later message without becoming the chat's starter.
+    chat_admission::insert_run(
+        &mut tx,
+        "existing-root",
+        existing,
+        r#"{"execution_principal":"owner"}"#,
+    )
+    .await
+    .unwrap();
+    let later = children::insert_message(&mut tx, existing, "Later bot message")
+        .await
+        .unwrap();
+    children::insert_child_run(
+        &mut tx,
+        "later-bot-child",
+        existing,
+        r#"{"execution_principal":"owner"}"#,
+        "bot-run",
+        "bot-run",
+        1,
+    )
+    .await
+    .unwrap();
+    conversations::link_run_input(&mut tx, later, "later-bot-child")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let list = super::transcript_queries::bot_started_chats(db, "owner", &bot.id, i64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        list.chats
+            .iter()
+            .map(|chat| chat.chat_id)
+            .collect::<Vec<_>>(),
+        [worker]
+    );
+    assert!(
+        super::transcript_queries::bot_started_chats(db, "foreign", &bot.id, i64::MAX)
+            .await
+            .unwrap()
+            .chats
+            .is_empty()
+    );
+    assert!(
+        super::transcript_queries::bot_started_chats(db, "owner", &bot.id, worker)
+            .await
+            .unwrap()
+            .chats
+            .is_empty()
+    );
+
+    let summaries =
+        crate::conversations::service::chat_summaries(db, &owner, &[worker, parent, existing])
+            .await
+            .unwrap();
+    assert_eq!(
+        summaries
+            .iter()
+            .find(|s| s.id == worker)
+            .unwrap()
+            .started_by
+            .as_deref(),
+        Some(bot.id.as_str())
+    );
+    for chat_id in [parent, existing] {
+        assert_eq!(
+            summaries
+                .iter()
+                .find(|s| s.id == chat_id)
+                .unwrap()
+                .started_by,
+            None
+        );
+    }
+
+    let request = TranscriptRequest {
+        chat_id: worker,
+        before: None,
+        through: i64::MAX,
+        limit: 20,
+    };
+    let read = page(db, &owner, &request).await.unwrap();
+    assert_eq!(read.started_by.as_deref(), Some(bot.id.as_str()));
+    assert_eq!(
+        read.entries[0].message.sender,
+        Some(MessageSender::Bot {
+            bot_id: bot.id.clone()
+        })
+    );
+    let read = page(
+        db,
+        &owner,
+        &TranscriptRequest {
+            chat_id: existing,
+            ..request
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.started_by, None);
+    assert_eq!(
+        read.entries[0].message.sender,
+        Some(MessageSender::Bot { bot_id: bot.id })
+    );
+}
+
+#[tokio::test]
+async fn prompt_reminder_is_a_public_line_without_provider_input() {
+    let store = DurableStore::connect("sqlite::memory:").await.unwrap();
+    crate::storage::db::test_support::seed_user(&store.database, "owner").await;
+    let chat = store.create_chat("prompt marker").await.unwrap();
+    crate::runs::coordinator::persist_message(
+        &store.database,
+        chat,
+        PROMPT_REMINDER_ROLE,
+        &"Reminder body 🌱".repeat(400),
+        None,
+    )
+    .await
+    .unwrap();
+    let owner = Principal::verified("owner".into(), "admin".into());
+    let page = page(
+        &store.database,
+        &owner,
+        &TranscriptRequest {
+            chat_id: chat,
+            before: None,
+            through: i64::MAX,
+            limit: 20,
+        },
+    )
+    .await
+    .unwrap();
+    let [entry] = page.entries.as_slice() else {
+        panic!("expected a single reminder")
+    };
+    assert_eq!(entry.message.role, PROMPT_REMINDER_ROLE);
+    let body = "Reminder body 🌱".repeat(400);
+    assert_eq!(
+        entry.message.content,
+        body.chars()
+            .take(CONTENT_CHARS as usize)
+            .collect::<String>()
+    );
+    assert!(entry.message.created_at.is_some());
+    let rest = content(
+        &store.database,
+        &owner,
+        &ContentRequest {
+            chat_id: chat,
+            message_id: entry.message.id,
+            offset: CONTENT_CHARS,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        rest.text,
+        body.chars()
+            .skip(CONTENT_CHARS as usize)
+            .collect::<String>()
+    );
+    assert!(entry.tool_call_id.is_none());
+}
+
+#[tokio::test]
 async fn compaction_markers_are_public_metadata_not_private_context() {
     let store = DurableStore::connect("sqlite::memory:").await.unwrap();
     let pool = store.database.sqlite_pool().expect("sqlite fixture");
@@ -55,7 +270,10 @@ async fn compaction_markers_are_public_metadata_not_private_context() {
         assert_eq!(entry.message.role, "compaction");
         assert!(entry.message.content.is_empty());
         assert_eq!(entry.content_chars, 0);
-        assert!(entry.message.provider_payload_json.is_none());
+        assert!(serde_json::to_value(&entry.message)
+            .unwrap()
+            .get("provider_payload_json")
+            .is_none());
         assert!(entry.message.tool_presentation_json.is_none());
         assert!(!entry.presentation_deferred);
         assert!(content(
@@ -75,7 +293,7 @@ async fn compaction_markers_are_public_metadata_not_private_context() {
 }
 
 #[tokio::test]
-async fn search_result_records_survive_raw_text_paging_and_historical_recovery() {
+async fn search_results_preserve_typed_sources_and_allow_paging_older_plain_output() {
     use kanto_contracts::tools::{ToolPresentation, ToolPresentationKind};
     let store = DurableStore::connect("sqlite::memory:").await.unwrap();
     let pool = store.database.sqlite_pool().expect("sqlite fixture");
@@ -133,15 +351,37 @@ async fn search_result_records_survive_raw_text_paging_and_historical_recovery()
             .contains("https://example.com/result/20"));
         let preview: ToolPresentation =
             serde_json::from_str(entry.message.tool_presentation_json.as_ref().unwrap()).unwrap();
-        let sources = preview.sources.unwrap();
-        assert_eq!(
-            sources.links.len(),
-            20,
-            "All result records are independent of raw text chunks"
-        );
-        assert_eq!(sources.links[19].url, "https://example.com/result/20");
-        assert!(!sources.more);
-        assert!(entry.message.provider_payload_json.is_none());
+        if historical {
+            assert!(preview.sources.is_none());
+            let last_url = "https://example.com/result/20";
+            let offset = output[..output.find(last_url).unwrap()].chars().count() as u32;
+            let tail = content(
+                &store.database,
+                &owner,
+                &ContentRequest {
+                    chat_id: chat,
+                    message_id: id,
+                    offset,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(tail.text.starts_with(last_url));
+        } else {
+            let sources = preview.sources.unwrap();
+            assert_eq!(
+                sources.links.len(),
+                20,
+                "All result records are independent of raw text chunks"
+            );
+            assert_eq!(sources.links[19].url, "https://example.com/result/20");
+            assert!(!sources.more);
+        }
+        assert!(serde_json::to_value(&entry.message)
+            .unwrap()
+            .get("provider_payload_json")
+            .is_none());
         assert!(super::presentation(&store.database, &owner, other, id)
             .await
             .unwrap()
@@ -152,12 +392,12 @@ async fn search_result_records_survive_raw_text_paging_and_historical_recovery()
                 .fetch_one(pool)
                 .await
                 .unwrap();
-        assert_eq!(stored, raw, "Historical recovery does not rewrite data");
+        assert_eq!(stored, raw, "Reading sources does not rewrite data");
     }
 }
 
 #[tokio::test]
-async fn historical_write_content_is_recovered_bounded_without_rewriting_history() {
+async fn historical_write_previews_do_not_read_private_replay() {
     let store = DurableStore::connect("sqlite::memory:").await.unwrap();
     let pool = store.database.sqlite_pool().expect("sqlite fixture");
     sqlx::query("insert into users(id,username,role,enabled,created_at,updated_at) values('owner','owner','admin',true,1,1)").execute(pool).await.unwrap();
@@ -193,53 +433,22 @@ async fn historical_write_content_is_recovered_bounded_without_rewriting_history
     .await
     .unwrap();
     let entry = page.entries.iter().find(|e| e.message.id == id).unwrap();
-    assert!(entry.message.tool_presentation_json.is_none() && entry.presentation_deferred);
-    assert!(entry.message.provider_payload_json.is_none());
-    let restored = super::presentation(&store.database, &owner, chat, id)
-        .await
+    assert_eq!(entry.message.content, "Wrote file");
+    assert_eq!(
+        entry.message.tool_presentation_json.as_deref(),
+        Some(raw.as_str())
+    );
+    assert!(!entry.presentation_deferred);
+    assert!(serde_json::to_value(&entry.message)
         .unwrap()
-        .unwrap();
-    assert!(!restored.contains("must-not-be-projected"));
-    let restored: kanto_contracts::tools::ToolPresentation =
-        serde_json::from_str(&restored).unwrap();
-    assert_eq!(restored.after.as_deref(), Some(written.as_str()));
-    assert!(
-        restored.before.is_none(),
-        "An unknown before state is not an empty file"
-    );
-    let stored: String =
-        sqlx::query_scalar("select tool_presentation_json from messages where id=$1")
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    assert_eq!(stored, raw, "Recovery is read-only");
-    sqlx::query("update messages set tool_target='different.txt' where id=$1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
+        .get("provider_payload_json")
+        .is_none());
     assert_eq!(
         super::presentation(&store.database, &owner, chat, id)
             .await
-            .unwrap()
             .unwrap(),
-        raw,
-        "Do not borrow another file's content"
-    );
-    sqlx::query("update messages set tool_target='original.txt' where id=$1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("update messages set provider_payload_json=json_set(provider_payload_json,'$.tool_calls',json_array(json_extract(provider_payload_json,'$.tool_calls[0]'),json_extract(provider_payload_json,'$.tool_calls[0]'))) where chat_id=$1 and role='assistant'").bind(chat).execute(pool).await.unwrap();
-    assert_eq!(
-        super::presentation(&store.database, &owner, chat, id)
-            .await
-            .unwrap()
-            .unwrap(),
-        raw,
-        "Ambiguous duplicate call IDs cannot invent a preview"
+        Some(raw),
+        "Missing previews must not be reconstructed from private replay"
     );
 }
 
@@ -267,8 +476,17 @@ async fn keyset_pages_slice_large_unicode_bodies_and_exclude_native_history() {
     let other = store.create_chat("other").await.unwrap();
     let text = "🦀日é\n".repeat(5000);
     let presentation = "x".repeat(32_000);
-    for _ in 0..53 {
-        sqlx::query("insert into messages(chat_id,role,content,provider_payload_json,tool_presentation_json) values($1,'tool',$2,'{\"tool_call_id\":\"call-safe\",\"private\":\"private-provider-history\"}',$3)").bind(chat).bind(&text).bind(&presentation).execute(&pool).await.unwrap();
+    let mut malformed_id = 0;
+    for index in 0..53 {
+        let payload = if index == 45 {
+            "{"
+        } else {
+            r#"{"tool_call_id":"call-safe","private":"private-provider-history"}"#
+        };
+        let id: i64 = sqlx::query_scalar("insert into messages(chat_id,role,content,provider_payload_json,tool_presentation_json) values($1,'tool',$2,$3,$4) returning id").bind(chat).bind(&text).bind(payload).bind(&presentation).fetch_one(&pool).await.unwrap();
+        if index == 45 {
+            malformed_id = id;
+        }
     }
     sqlx::query("insert into messages(chat_id,role,content) values($1,'provider_context','must not leave server')").bind(chat).execute(&pool).await.unwrap();
     let mut request = TranscriptRequest {
@@ -282,8 +500,14 @@ async fn keyset_pages_slice_large_unicode_bodies_and_exclude_native_history() {
     for e in &first.entries {
         assert_eq!(e.message.content.chars().count(), 4096);
         assert_eq!(e.content_chars, 20_000);
-        assert!(e.message.provider_payload_json.is_none());
-        assert_eq!(e.tool_call_id.as_deref(), Some("call-safe"));
+        assert!(serde_json::to_value(&e.message)
+            .unwrap()
+            .get("provider_payload_json")
+            .is_none());
+        assert_eq!(
+            e.tool_call_id.as_deref(),
+            (e.message.id != malformed_id).then_some("call-safe")
+        );
         assert!(e.message.tool_presentation_json.is_none());
         assert!(e.presentation_deferred);
     }
@@ -424,6 +648,7 @@ async fn only_the_current_ordinary_failure_has_a_retry_notice() {
         Some(FailedRunNotice {
             run_id: source.run_id.clone(),
             retry_allowed: true,
+            reason: "Failed.".into(),
         })
     );
     let runtime = "1".repeat(32);
@@ -503,6 +728,72 @@ async fn only_the_current_ordinary_failure_has_a_retry_notice() {
         );
     }
     f.close().await;
+}
+
+#[tokio::test]
+async fn a_chat_page_names_its_bots_and_when_its_run_started() {
+    use crate::runs::lifecycle::{self, TerminalStatus};
+    let store = DurableStore::connect("sqlite::memory:").await.unwrap();
+    let db = &store.database;
+    crate::storage::db::test_support::seed_user(db, "owner").await;
+    let owner = Principal::verified("owner".into(), "admin".into());
+    let chat = store.create_chat("Morning check").await.unwrap();
+    let mut tx = db.write_transaction().await.unwrap();
+    crate::storage::db::queries::runs::chat_admission::insert_run(
+        &mut tx,
+        "going",
+        chat,
+        r#"{"execution_principal":"owner"}"#,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let request = TranscriptRequest {
+        chat_id: chat,
+        before: None,
+        through: i64::MAX,
+        limit: PAGE_SIZE,
+    };
+
+    let queued = page(db, &owner, &request).await.unwrap();
+    assert_eq!(queued.running_since, None, "a queued run has not started");
+    assert!(queued.bot_ids.is_empty());
+    let summaries = crate::conversations::service::chat_summaries(db, &owner, &[chat])
+        .await
+        .unwrap();
+    assert!(summaries[0].queued);
+    assert_eq!(summaries[0].running_since, None);
+
+    assert!(lifecycle::mark_running(db, "going").await.unwrap());
+    let running = page(db, &owner, &request).await.unwrap();
+    let started = running.running_since.expect("the run started");
+    assert!(started > 1_700_000_000);
+    let summaries = crate::conversations::service::chat_summaries(db, &owner, &[chat])
+        .await
+        .unwrap();
+    assert_eq!(summaries[0].running_since, Some(started));
+    assert!(!summaries[0].queued);
+
+    let mut draft = kanto_contracts::bots::NewBot::default();
+    draft.name = "Scout".into();
+    draft.agent_id = kanto_contracts::configuration::SISYPHUS_AGENT_ID.into();
+    let bot = crate::bots::create(db, &owner, &draft).await.unwrap();
+    crate::bots::chat_bots::add(db, &owner, chat, &bot.id)
+        .await
+        .unwrap();
+    assert!(
+        lifecycle::settle(db, "going", TerminalStatus::Completed, None)
+            .await
+            .unwrap()
+    );
+    let settled = page(db, &owner, &request).await.unwrap();
+    assert_eq!(settled.running_since, None);
+    assert_eq!(settled.bot_ids, [bot.id.clone()]);
+    let summaries = crate::conversations::service::chat_summaries(db, &owner, &[chat])
+        .await
+        .unwrap();
+    assert_eq!(summaries[0].running_since, None);
+    assert!(!summaries[0].queued);
 }
 
 async fn page(

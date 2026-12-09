@@ -11,25 +11,28 @@ use kanto_contracts::attachments::*;
 pub(crate) mod acquisition;
 mod gallery;
 pub(crate) mod library;
-mod paste;
 mod previews;
 mod selection;
 pub(crate) mod workspace;
-pub(crate) use paste::{paste_attachment, PasteAttachment};
-#[cfg(all(
-    target_os = "android",
-    feature = "remote-client",
-    not(feature = "server")
-))]
-pub(crate) use selection::android as selected_android_file;
 pub(crate) use selection::{file as selected_file, Selection as SelectedFile};
 mod video;
 mod viewer;
 pub(crate) use gallery::{SavedFilesHost, SavedFilesLibrary};
 use library::load as load_library;
+const MAX_PENDING_UPLOADS: usize = 20;
+const RETIRED_FILE_REMOVED: &str = "A file deleted from Saved was removed from this draft.";
+const LARGE_IMAGE_SAVED: &str = "Images over 20 MiB can be saved, but not attached.";
 pub(crate) use previews::{AttachmentStrip, MessageAttachments, ResultAttachments};
 use previews::{Preview, Slots, Target};
 pub(crate) use viewer::ImagePreviewHost;
+
+pub(crate) fn saved_files_changed(mut app: Signal<AppState>) {
+    if library::scope(&app.peek()).is_some() {
+        app.with_mut(library::invalidate);
+        load_library(app, false);
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct State {
     pending: usize,
@@ -39,19 +42,13 @@ pub(crate) struct State {
     pub(crate) library: Vec<Attachment>,
     pub(crate) cache: library::Cache,
     pub(crate) library_loading: bool,
+    library_restart: bool,
     pub(crate) library_more: bool,
     pub(crate) library_start: Option<String>,
     library_open: bool,
     scope: Option<library::Scope>,
     library_owner: Edit,
-    drafts: Vec<(
-        kanto_contracts::identity::SessionBinding,
-        String,
-        usize,
-        String,
-        Vec<StoredAttachment>,
-        u64,
-    )>,
+    drafts: Vec<RetainedDraft>,
     viewing: Option<viewer::Request>,
     view_closing: bool,
     operation: Edit,
@@ -60,6 +57,17 @@ pub(crate) struct State {
     workspace_request: Option<workspace::Acquisition>,
     workspace_read: Option<(Target, Edit)>,
     workspace_error: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+struct RetainedDraft {
+    binding: kanto_contracts::identity::SessionBinding,
+    directory: String,
+    chat: usize,
+    input: String,
+    files: Vec<StoredAttachment>,
+    epoch: u64,
+    removed_saved_file: bool,
 }
 
 /// Retiring a root cannot lose an unresolved preview/acquisition. Keep the
@@ -76,20 +84,13 @@ pub(crate) fn blocks_retirement(state: &AppState) -> bool {
 pub(crate) fn open_library(mut app: Signal<AppState>) {
     let error = acquisition::navigation_error(&app.peek());
     if let Some(error) = error {
-        app.write().chat.attachment_error = Some(error.into());
+        crate::features::notice::show(app, error);
         return;
     }
     app.write().attachment_state.library_open = true;
 }
 
-#[cfg(any(
-    test,
-    all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    )
-))]
+#[cfg(test)]
 fn attach_selection(
     app: Signal<AppState>,
     file: StoredAttachment,
@@ -173,22 +174,8 @@ fn attach_file(app: Signal<AppState>, owner: &acquisition::Capture, file: FileDa
     begin_upload(app, owner.clone(), metadata, selection::file(file));
 }
 
-#[cfg(all(
-    target_os = "android",
-    feature = "remote-client",
-    not(feature = "server")
-))]
-pub(crate) fn pick_native_file(app: Signal<AppState>, mime: &'static str) {
-    attach_selection(
-        app,
-        StoredAttachment {
-            id: String::new(),
-            name: "Selected file".into(),
-            content_type: String::new(),
-            size: 0,
-        },
-        selection::android(mime),
-    );
+fn available_uploads(state: &AppState) -> usize {
+    MAX_PENDING_UPLOADS.saturating_sub(state.attachment_state.pending)
 }
 
 /// Shared streamed upload, with local previews and captured draft ownership.
@@ -202,6 +189,10 @@ fn begin_upload(
         return;
     }
     let mut app = app;
+    if available_uploads(&app.peek()) == 0 {
+        crate::features::notice::show(app, "Too many files. Wait for uploads to finish.");
+        return;
+    }
     let source = owner.source;
     let mut target = owner.target;
     let epoch = owner.epoch;
@@ -216,9 +207,11 @@ fn begin_upload(
         s.attachment_state.previews.retain(|p| {
             p.busy
                 || p.target == target
-                || p.stored_id
-                    .as_ref()
-                    .is_some_and(|id| drafts.iter().any(|d| d.4.iter().any(|f| &f.id == id)))
+                || p.stored_id.as_ref().is_some_and(|id| {
+                    drafts
+                        .iter()
+                        .any(|draft| draft.files.iter().any(|file| &file.id == id))
+                })
         });
         s.attachment_state.previews.push(Preview {
             key,
@@ -237,11 +230,11 @@ fn begin_upload(
     app.with_mut(|s| {
         s.attachment_state.pending += 1;
         previews::sync_uploads(s);
-        s.chat.attachment_error = None;
     });
     source.clone().spawn(async move {
         let result = async {
             let endpoint = source.connection.endpoint.as_ref().map_err(Clone::clone)?;
+            let _slot = slots.acquire_arc().await;
             if !source.authority_current()
                 || !app
                     .peek()
@@ -277,7 +270,6 @@ fn begin_upload(
             if !present {
                 return Ok(None);
             }
-            let _slot = slots.acquire_arc().await;
             let admitted = workspace::prepare(source.clone(), workspace_request).await?;
             if !admitted.file_current() {
                 return Err(ClientError::StaleContext);
@@ -297,7 +289,12 @@ fn begin_upload(
                         size: selection.file.size,
                     },
                     selection.read,
-                    move |done, total| {
+                    move |update| {
+                        use kanto_client::attachments::UploadUpdate;
+                        let (done, total) = match update {
+                            UploadUpdate::Uploading { done, total } => (done, total),
+                            UploadUpdate::Publishing { total } => (total, total),
+                        };
                         if !progress_source.authority_current() {
                             return false;
                         }
@@ -358,6 +355,7 @@ fn begin_upload(
             return;
         }
         let current = target.current(&app.peek());
+        let mut refresh_library = false;
         app.with_mut(|s| {
             s.attachment_state.pending = s.attachment_state.pending.saturating_sub(1);
             let cancelled = !s.attachment_state.previews.iter().any(|p| p.key == key);
@@ -370,7 +368,15 @@ fn begin_upload(
                     s.attachment_state.previews.retain(|p| p.key != key);
                 }
                 Ok(Some(a)) => {
-                    library::uploaded(s, &a);
+                    refresh_library = library::upload_needs_refresh(s, &a);
+                    if a.file.exceeds_model_image_limit() {
+                        s.attachment_state.previews.retain(|p| p.key != key);
+                        if current {
+                            s.ui.notice.show(LARGE_IMAGE_SAVED.into());
+                        }
+                        previews::sync_uploads(s);
+                        return;
+                    }
                     if let Some(row) = s
                         .attachment_state
                         .previews
@@ -402,13 +408,13 @@ fn begin_upload(
                         s.chat.draft_activity.edited();
                     } else {
                         if let Some(d) = s.attachment_state.drafts.iter_mut().find(|d| {
-                            Some(&d.0) == binding.as_ref()
-                                && d.1 == a.project_directory_id
-                                && d.2 as i64 == chat_id.unwrap_or(0)
-                                && d.5 == epoch
+                            Some(&d.binding) == binding.as_ref()
+                                && d.directory == a.project_directory_id
+                                && d.chat as i64 == chat_id.unwrap_or(0)
+                                && d.epoch == epoch
                         }) {
-                            if !d.4.iter().any(|v| v.id == a.file.id) {
-                                d.4.push(a.file.clone());
+                            if !d.files.iter().any(|v| v.id == a.file.id) {
+                                d.files.push(a.file.clone());
                             }
                         }
                     }
@@ -420,11 +426,11 @@ fn begin_upload(
                         .any(|p| p.key == key && !p.selected) =>
                 {
                     s.attachment_state.previews.retain(|p| p.key != key);
-                    if current {
-                        s.chat.attachment_error = Some(
+                    if current && !crate::features::errors::session(&error) {
+                        s.ui.notice.show(
                             crate::features::errors::client_message(
                                 &error,
-                                "Couldn't open the file. Try again.",
+                                "Couldn't open the file.",
                             )
                             .into(),
                         );
@@ -444,6 +450,9 @@ fn begin_upload(
             }
             previews::sync_uploads(s);
         });
+        if refresh_library {
+            load_library(app, false);
+        }
     });
 }
 pub(crate) fn retain_before_navigation(state: &mut AppState) -> bool {
@@ -451,33 +460,40 @@ pub(crate) fn retain_before_navigation(state: &mut AppState) -> bool {
         return true;
     }
     if state.chat.draft_activity.composing {
-        state.chat.attachment_error = Some("Finish typing before leaving this chat.".into());
+        state
+            .ui
+            .notice
+            .show("Finish typing before leaving this chat.".into());
         return false;
     }
     let (Some(binding), Some(project_directory)) =
         (state.auth.binding.clone(), workspace::directory_id(state))
     else {
-        state.chat.attachment_error = Some(if state.chat.attachment_uploads > 0 {
+        let message = if state.chat.attachment_uploads > 0 {
             "Still saving this chat's files. Try again in a moment.".into()
         } else {
             "Reconnect before changing chats.".into()
-        });
+        };
+        state.ui.notice.show(message);
         return false;
     };
-    let draft = (
+    let draft = RetainedDraft {
         binding,
-        project_directory,
-        state.chat.selected_chat,
-        state.chat.input.clone(),
-        state.chat.attachments.clone(),
-        state.chat.attachment_epoch,
-    );
+        directory: project_directory,
+        chat: state.chat.selected_chat,
+        input: state.chat.input.clone(),
+        files: state.chat.attachments.clone(),
+        epoch: state.chat.attachment_epoch,
+        removed_saved_file: false,
+    };
     if state.attachment_state.drafts.contains(&draft) {
         return true;
     }
     if state.attachment_state.drafts.len() >= 32 {
-        state.chat.attachment_error =
-            Some("Send or remove attached files before leaving this chat.".into());
+        state
+            .ui
+            .notice
+            .show("Send or remove attached files before leaving this chat.".into());
         return false;
     }
     state.attachment_state.drafts.push(draft);
@@ -499,37 +515,64 @@ pub(crate) fn remove(mut app: Signal<AppState>, id: &str) {
     state.chat.attachments.retain(|a| a.id != id);
     state.chat.draft_activity.edited();
 }
+fn retire_from_drafts(
+    state: &mut AppState,
+    directory: &str,
+    scratch_chat: Option<usize>,
+    id: &str,
+) {
+    // A reopened scratch chat can have its draft before its workspace is read.
+    let active_matches = match state.projects.selected_id.as_deref() {
+        Some(selected) => selected == directory,
+        None => scratch_chat == Some(state.chat.selected_chat),
+    };
+    if active_matches && retire_from_draft(&mut state.chat, id) {
+        state.ui.notice.show(RETIRED_FILE_REMOVED.into());
+    }
+    crate::features::chat_sessions::state::retire_from_drafts(state, directory, scratch_chat, id);
+    for draft in &mut state.attachment_state.drafts {
+        if state.auth.binding.as_ref() == Some(&draft.binding) && draft.directory == directory {
+            let before = draft.files.len();
+            draft.files.retain(|file| file.id != id);
+            draft.removed_saved_file |= draft.files.len() != before;
+        }
+    }
+}
+
+/// True when the draft held the file.
+pub(crate) fn retire_from_draft(
+    chat: &mut crate::features::conversations::state::ChatState,
+    id: &str,
+) -> bool {
+    let before = chat.attachments.len();
+    chat.attachments.retain(|file| file.id != id);
+    let removed = chat.attachments.len() != before;
+    if removed {
+        chat.draft_activity.edited();
+    }
+    removed
+}
+
 #[component]
 pub(crate) fn FilePicker(
     app: Signal<AppState>,
     class: String,
     #[props(default)] photos: bool,
     #[props(default)] onpick: EventHandler<()>,
+    /// The file input's id and accessible name, and the button's tooltip.
+    #[props(default)]
+    id: Option<String>,
+    #[props(default)] label: Option<String>,
+    #[props(default)] title: Option<String>,
     children: Element,
 ) -> Element {
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    return rsx! {
-        Button { class, r#type: "button", onclick: move |_| {
-            pick_native_file(app, if photos { "image/*,video/*" } else { "*/*" });
-            onpick.call(());
-        }, {children} }
-    };
-    #[cfg(not(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    )))]
     {
         let mut attempt = use_signal(|| 0u64);
         rsx! {
             crate::primitives::controls::Form { class: "contents",
                 onsubmit: move |event: FormEvent| event.prevent_default(),
-                label { class,
-                    acquisition::DialogInput { key: "{attempt}", app, photos, onpick,
+                label { class, title,
+                    acquisition::DialogInput { key: "{attempt}", app, photos, onpick, id, label,
                         onretire: move |_| { let next = attempt.peek().wrapping_add(1); attempt.set(next); }
                     }
                     {children}
@@ -539,112 +582,9 @@ pub(crate) fn FilePicker(
     }
 }
 
-// Prefer opening below the composer. A docked composer only flips when the
-// three actions cannot fit; measurements use the active logical UI scale.
-fn file_menu_placement(
-    top: f64,
-    bottom: f64,
-    left: f64,
-    width: f64,
-    height: f64,
-) -> (bool, f64, f64) {
-    let below = (height - bottom - 16.0).max(0.0);
-    let above = (top - 16.0).max(0.0);
-    let upward = below < 160.0 && above > below;
-    (
-        upward,
-        if upward { above } else { below }.min(520.0),
-        (width - left - 16.0).clamp(0.0, 560.0),
-    )
-}
-
-#[component]
-pub(crate) fn SavedFiles(mut app: Signal<AppState>) -> Element {
-    let mut open = use_signal(|| false);
-    let mut trigger = use_signal(|| None::<MountedEvent>);
-    let viewport = try_use_context::<crate::platform::viewport::Viewport>();
-    let appearance = try_use_context::<crate::features::appearance::Appearance>();
-    let mut placement = use_signal(|| (false, 240.0, 320.0));
-    let _measure = use_resource(move || {
-        let active = open();
-        let node = trigger();
-        let (width, height) = viewport.map(|v| (v.0)()).unwrap_or((1200.0, 800.0));
-        let scale = appearance.map(|a| (a.scale)()).unwrap_or(1.0);
-        async move {
-            if !active {
-                return;
-            }
-            let Some(node) = node else {
-                return;
-            };
-            if let Ok(rect) = node.get_client_rect().await {
-                placement.set(file_menu_placement(
-                    rect.origin.y / scale,
-                    (rect.origin.y + rect.size.height) / scale,
-                    rect.origin.x / scale,
-                    width,
-                    height,
-                ));
-            }
-        }
-    });
-    let (upward, room, width) = placement();
-    use_effect(move || {
-        if app.read().chat.loading_chat && *open.peek() {
-            open.set(false);
-        }
-    });
-    let loading_chat = app.read().chat.loading_chat;
-    rsx! {
-        Div {class:"composer-files text-xs", inert: if loading_chat { Some("true") } else { None },
-            onkeydown:move |event: KeyboardEvent| if event.key()==Key::Escape && open(){event.prevent_default();event.stop_propagation();open.set(false);crate::features::conversations::composer::restore_mounted_focus(trigger());},
-            Button {id:"desktop-add-files",r#type:"button",class:"composer-add hover:bg-kanto-hover",aria_label:"Add files",title:"Add files",aria_haspopup:"dialog",aria_expanded:open(),onmounted:move |event: MountedEvent|trigger.set(Some(event)),onclick:move |_|open.toggle(),crate::components::shared::icons::IconPlus {}}
-            crate::primitives::motion::Presented { open: open(),
-            if open() {
-                Button {class:"fixed inset-0 z-20 border-0 bg-transparent",aria_label:"Close file menu",onclick:move |_|{open.set(false);crate::features::conversations::composer::restore_mounted_focus(trigger());}}
-                Div {class:"composer-popover",role:"dialog",aria_label:"Composer files",aria_modal:"true",
-                    "data-upward": upward.to_string(),
-                    style: "--file-menu-room:{room}px;--file-menu-width:{width}px",
-                    FilePicker { app, photos: true, class: "composer-menu-row hover:bg-kanto-hover focus-within:outline-2 focus-within:outline-kanto-accent",
-                        onpick: move |_| {open.set(false);crate::features::conversations::composer::restore_mounted_focus(trigger());},
-                        "Photos and videos…"
-                    }
-                    FilePicker {app, class:"composer-menu-row hover:bg-kanto-hover focus-within:outline-2 focus-within:outline-kanto-accent",
-                        onpick: move |_| {open.set(false);crate::features::conversations::composer::restore_mounted_focus(trigger());},
-                        crate::components::shared::icons::IconPlus {} "Upload files…"
-                    }
-                    Button {r#type:"button",class:"composer-menu-row hover:bg-kanto-hover",onclick:move |_|{open.set(false);open_library(app);},crate::components::shared::icons::MatchIcon { name: "folder" } "Saved files"}
-                }
-            }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn desktop_file_menu_prefers_down_and_only_flips_at_the_window_edge() {
-        assert_eq!(
-            file_menu_placement(500.0, 536.0, 600.0, 1862.0, 961.0),
-            (false, 409.0, 560.0)
-        );
-        assert_eq!(
-            file_menu_placement(800.0, 836.0, 600.0, 1280.0, 852.0),
-            (true, 520.0, 560.0)
-        );
-        assert_eq!(
-            file_menu_placement(300.0, 336.0, 800.0, 1024.0, 800.0),
-            (false, 448.0, 208.0)
-        );
-    }
-
-    #[cfg(not(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    )))]
     #[test]
     fn unrestricted_picker_omits_accept_instead_of_creating_an_empty_native_filter() {
         fn fixture() -> Element {
@@ -666,39 +606,6 @@ mod tests {
         assert_eq!(inputs.len(), 2);
         assert!(!inputs[0].contains("accept="));
         assert!(inputs[1].contains("accept=\"image/*,video/*\""));
-    }
-    #[test]
-    fn selection_reserves_upload_slots_before_reading_and_preserves_text() {
-        fn fixture() -> Element {
-            let app = use_signal(|| {
-                let mut state = AppState::default();
-                state.projects.selected_id = Some("project".into());
-                state.chat.input = "keep this draft".into();
-                state
-            });
-            use_hook(move || {
-                for _ in 0..20 {
-                    attach_selection(
-                        app,
-                        StoredAttachment {
-                            id: String::new(),
-                            name: "fixture".into(),
-                            content_type: "text/plain".into(),
-                            size: 1,
-                        },
-                        std::future::pending(),
-                    );
-                }
-                assert_eq!(app.peek().attachment_state.pending, 20);
-                assert_eq!(app.peek().chat.attachment_uploads, 20);
-                assert_eq!(app.peek().attachment_state.previews.len(), 20);
-                assert!(app.peek().chat.attachment_error.is_none());
-                assert!(blocks_send(&app.peek()));
-                assert_eq!(app.peek().chat.input, "keep this draft");
-            });
-            rsx! {}
-        }
-        VirtualDom::new(fixture).rebuild_in_place();
     }
     #[test]
     fn attachment_navigation_retains_drafts_and_refuses_loss_at_the_bound() {
@@ -738,14 +645,13 @@ mod tests {
         assert!(!retain_before_navigation(&mut state));
         assert_eq!(state.chat.input, "newer");
         assert_eq!(state.chat.attachments.len(), 1);
-        assert_eq!(state.attachment_state.drafts[0].3, "original");
+        assert_eq!(state.attachment_state.drafts[0].input, "original");
         state.projects.selected_id = None;
-        state.chat.attachment_error = None;
         assert!(!retain_before_navigation(&mut state));
         assert!(state
-            .chat
-            .attachment_error
-            .as_deref()
+            .ui
+            .notice
+            .text()
             .unwrap()
             .contains("Reconnect before changing chats"));
         assert_eq!(state.chat.input, "newer");

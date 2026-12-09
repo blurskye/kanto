@@ -78,9 +78,9 @@ fn unread_access_preference_denies_real_sender_without_consuming_the_draft() {
             assert!(app.peek().chat.pending_run_chat_id.is_none());
             assert!(app
                 .peek()
-                .chat
-                .submission_notice
-                .as_ref()
+                .ui
+                .notice
+                .text()
                 .is_some_and(|s| s.contains("saved access")));
         });
         rsx! {}
@@ -88,31 +88,73 @@ fn unread_access_preference_denies_real_sender_without_consuming_the_draft() {
     VirtualDom::new(fixture).rebuild_in_place();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn loading_does_not_admit_a_goal_command() {
-    fn fixture() -> Element {
+    use kanto_client::in_process::{InProcessBody, InProcessConnection};
+    use kanto_contracts::conversations::ChatGoal;
+    use std::{cell::Cell, rc::Rc};
+
+    fn fixture((loading, changing, calls): (bool, bool, Rc<Cell<usize>>)) -> Element {
+        let relay = crate::features::authority_retirement::provide();
+        crate::features::authority_retirement::provide_root_authority(&relay.capture());
         let app = use_signal(|| {
             let mut state = AppState::default();
-            state.chat.loading_chat = true;
+            state.auth.binding = Some(kanto_contracts::identity::SessionBinding {
+                runtime_id: "a".repeat(32),
+                principal_id: "owner".into(),
+                session_id: "b".repeat(64),
+            });
+            state.chat.selected_chat = 7;
+            state.chat.loading_chat = loading;
+            state.chat.conversation_pending = changing;
             state.chat.input = "/goal keep this draft".into();
+            state.chat.goal = Some(ChatGoal {
+                chat_id: 7,
+                revision: 0,
+                value: None,
+            });
+            crate::features::chat_sessions::state::synchronize(&mut state);
             state
         });
+        let endpoint = InProcessConnection::from_dispatch(move |path, body, streaming| {
+            assert_eq!(path, "/api/conversations/goal/save");
+            assert_eq!(body["chat_id"], 7);
+            assert_eq!(body["value"], "keep this draft");
+            assert!(!streaming);
+            calls.set(calls.get() + 1);
+            let reply = ChatGoal {
+                chat_id: 7,
+                revision: 1,
+                value: Some("keep this draft".into()),
+            };
+            Box::pin(async move {
+                Ok(InProcessBody::from_bytes(
+                    serde_json::to_vec(&reply).unwrap(),
+                ))
+            })
+        });
+        crate::features::goal::provide(Ok(endpoint), "a".repeat(32));
         use_hook(move || {
-            // No goal/connection service is installed: loading must return
-            // before looking one up, spawning work, or consuming the draft.
             send_message(app);
-            assert_eq!(app.peek().chat.input, "/goal keep this draft");
-            assert!(app.peek().chat.pending_submission.is_none());
-            let mut app = app;
-            app.write().chat.loading_chat = false;
-            app.write().chat.conversation_pending = true;
-            send_message(app);
-            assert_eq!(app.peek().chat.input, "/goal keep this draft");
-            assert!(app.peek().chat.pending_submission.is_none());
+            assert_eq!(
+                app.peek().chat.goal_pending.is_some(),
+                !loading && !changing
+            );
+            if loading || changing {
+                assert_eq!(app.peek().chat.input, "/goal keep this draft");
+            }
         });
         rsx! {}
     }
-    VirtualDom::new(fixture).rebuild_in_place();
+
+    for (loading, changing, expected) in [(false, false, 1), (true, false, 0), (false, true, 0)] {
+        let calls = Rc::new(Cell::new(0));
+        let mut dom = VirtualDom::new_with_props(fixture, (loading, changing, calls.clone()));
+        dom.rebuild_in_place();
+        dom.render_immediate_to_vec();
+        assert_eq!(calls.get(), expected);
+    }
 }
 
 #[test]
@@ -223,8 +265,15 @@ fn interleaved_text_survives_switching_completion_and_replay() {
                 (MessageRole::Thinking, format!("{reason}reason tail 終")),
                 (MessageRole::Assistant, format!("{answer}answer tail")),
             ];
-            for event in events.iter().cloned() {
+            for (step, event) in events.iter().cloned().enumerate() {
                 apply_agent_event(app, Some(live), 7, event, &mut projection);
+                let state = app.peek();
+                let thought = &state.chat.messages[0];
+                assert!(!thought.persisted);
+                assert_eq!(
+                    state.chat.streaming_thought,
+                    (step % 2 == 0).then_some(thought.id)
+                );
             }
             assert_eq!(received(app, live), expected);
 
@@ -399,12 +448,26 @@ fn shared_terminal_trace_records_the_same_typed_ending_as_the_shared_projection(
                 AgentEvent::AssistantDelta {
                     text: "partial".into(),
                 },
-                AgentEvent::RunInterrupted {
+                AgentEvent::Error {
                     message: "app restarted".into(),
                 },
             ] {
                 apply_agent_event(app, source.live, 7, event, &mut projection);
             }
+            assert_eq!(app.peek().chat.messages.len(), 1);
+            assert!(apply_agent_event(
+                app,
+                source.live,
+                7,
+                AgentEvent::RunInterrupted {
+                    message: "app restarted".into(),
+                },
+                &mut projection,
+            ));
+            assert_eq!(
+                app.peek().chat.messages.last().unwrap().content,
+                kanto_frontend_shared::conversations::run_projection::RUN_FAILED_TEXT
+            );
             assert_eq!(
                 app.peek().chat.last_run_ending,
                 Some((7, RunEnding::Interrupted))
@@ -451,12 +514,11 @@ fn eof_without_a_terminal_trace_never_records_an_ending() {
 #[test]
 fn failed_tool_lifecycle_status_remains_specific() {
     assert_eq!(
-        ToolStatus::from(project_tool_outcome("file_read", true, "ok", None)),
+        ToolStatus::from(project_tool_outcome(true, "ok", None)),
         ToolStatus::Succeeded
     );
     assert_eq!(
         ToolStatus::from(project_tool_outcome(
-            "file_read",
             false,
             "File not found: cancel.rs.",
             None
@@ -465,7 +527,6 @@ fn failed_tool_lifecycle_status_remains_specific() {
     );
     assert_eq!(
         ToolStatus::from(project_tool_outcome(
-            "file_read",
             false,
             "File not found: interrupt.rs.",
             None
@@ -473,12 +534,7 @@ fn failed_tool_lifecycle_status_remains_specific() {
         ToolStatus::Failed
     );
     assert_eq!(
-        ToolStatus::from(project_tool_outcome(
-            "file_read",
-            false,
-            "permission denied",
-            None
-        )),
+        ToolStatus::from(project_tool_outcome(false, "permission denied", None)),
         ToolStatus::Failed
     );
 }
@@ -531,8 +587,8 @@ fn reconnect_keeps_streaming_tool_retry_and_child_progress() {
         AgentEvent::ChildRunStarted {
             run_id: "child".into(),
             agent_id: "reviewer".into(),
-            agent_name: Some("Vega".into()),
-            task: Some("Check the sources".into()),
+            agent_name: "Vega".into(),
+            task: "Check the sources".into(),
             depth: 1,
         },
         AgentEvent::ChildRunProgress {
@@ -643,23 +699,21 @@ fn reconnect_retains_terminal_settlement_after_the_last_message() {
 
 #[test]
 fn canonical_tools_keep_provider_call_ids_for_replay_deduplication() {
-    let message = crate::features::conversations::state::chat_message_from_store(kanto_contracts::conversations::sessions::StoredMessage {
-        steered: false,
-        bot_id: None,
-        attachments: Vec::new(),
-        id: 42,
-        chat_id: 1,
-        role: "tool".into(),
-        content: "done".into(),
-        tool_name: Some("file_read".into()),
-        tool_title: None,
-        tool_target: None,
-        tool_success: Some(true),
-        provider_payload_json: Some(
-            r#"{"role":"tool","content":"done","content_parts":[],"tool_calls":[],"tool_call_id":"call-7","tool_name":"file_read"}"#.into(),
-        ),
-        tool_presentation_json: None,
-    });
+    let entry = serde_json::from_value(serde_json::json!({
+        "message": {
+            "id": 42,
+            "chat_id": 1,
+            "role": "tool",
+            "content": "done",
+            "tool_name": "file_read",
+            "tool_success": true
+        },
+        "content_chars": 4,
+        "tool_call_id": "call-7",
+        "presentation_deferred": false
+    }))
+    .unwrap();
+    let message = crate::features::conversations::history::project(entry);
     assert_eq!(message.tool.unwrap().id, "call-7");
 }
 
@@ -700,8 +754,8 @@ fn graphical_rows_and_live_tail_follow_the_shared_projection() {
                 AgentEvent::ChildRunStarted {
                     run_id: "child".into(),
                     agent_id: "reviewer".into(),
-                    agent_name: Some("Vega".into()),
-                    task: Some("Check the sources".into()),
+                    agent_name: "Vega".into(),
+                    task: "Check the sources".into(),
                     depth: 1,
                 },
                 AgentEvent::ChildRunProgress {
@@ -732,7 +786,8 @@ fn graphical_rows_and_live_tail_follow_the_shared_projection() {
                     text: "partial".into(),
                 },
                 AgentEvent::RunCancelled {
-                    message: "Cancelled".into(),
+                    message: "Run cancelled.\nCheckout retained at /project/worker on review."
+                        .into(),
                 },
             ];
             for event in events {
@@ -749,10 +804,18 @@ fn graphical_rows_and_live_tail_follow_the_shared_projection() {
                         .iter()
                         .find(|message| message.id == projection.rows[&index])
                         .unwrap();
-                    let role = match projected.role {
-                        Role::Thinking => MessageRole::Thinking,
-                        Role::Assistant => MessageRole::Assistant,
-                        Role::Tool => MessageRole::Tool,
+                    let role = if update.notice == Some(index) {
+                        if update.ending == Some(RunEnding::Cancelled) {
+                            MessageRole::Stopped
+                        } else {
+                            MessageRole::Error
+                        }
+                    } else {
+                        match projected.role {
+                            Role::Thinking => MessageRole::Thinking,
+                            Role::Assistant => MessageRole::Assistant,
+                            Role::Tool => MessageRole::Tool,
+                        }
                     };
                     assert_eq!(row.role, role);
                     let tail = live.peek();
@@ -792,4 +855,111 @@ fn a_new_chat_appears_in_the_sidebar_once_and_refreshes_the_lists() {
     assert_eq!(state.projects.chats[0].title, "Fresh chat");
     assert_eq!(state.projects.chats[0].project_id, Some(3));
     assert!(state.projects.chat_list_epoch != before);
+}
+
+#[test]
+fn bot_asks_draw_in_place_as_they_are_made_and_settle_there() {
+    fn fixture() -> Element {
+        let mut app = use_signal(AppState::default);
+        use_hook(move || {
+            use crate::features::conversations::botchat::{call_asks, in_transcript};
+            use kanto_contracts::bots::{BotAsk, BotAskAnswer, BotScope, ToolWaiting};
+            app.write().chat.selected_chat = 7;
+            app.write().chat.pending_run_chat_id = Some(7);
+            let mut projection = Projection::new(app, 7);
+            let asked = |id: &str, call: Option<&str>, answer: Option<BotAskAnswer>| {
+                AgentEvent::BotAskUpdated {
+                    ask: BotAsk {
+                        id: id.into(),
+                        run_id: "run".into(),
+                        bot_id: "forge".into(),
+                        chat_id: 7,
+                        call_id: call.map(Into::into),
+                        scope: BotScope::Project("site".into()),
+                        action: "use this project".into(),
+                        command: None,
+                        command_truncated: None,
+                        created_at: 1,
+                        answer,
+                    },
+                    waiting: answer
+                        .is_none()
+                        .then(|| ToolWaiting::BotAsk { ask_id: id.into() }),
+                    outcome: answer,
+                }
+            };
+            let rows = |app: Signal<AppState>| -> Vec<ToolCallDisplay> {
+                app.peek()
+                    .chat
+                    .messages
+                    .iter()
+                    .filter_map(|message| message.tool.clone())
+                    .collect()
+            };
+            let answers = |tool: &ToolCallDisplay| -> Vec<Option<BotAskAnswer>> {
+                crate::features::tool_message::parse_tool_presentation(tool)
+                    .map(|p| p.bot_asks.iter().map(|ask| ask.answer).collect())
+                    .unwrap_or_default()
+            };
+
+            // A project wanted by a call: the card joins that call's row at once.
+            apply_agent_event(
+                app,
+                None,
+                7,
+                AgentEvent::ToolStarted {
+                    call_id: "open".into(),
+                    name: "open_project".into(),
+                    target: None,
+                    presentation_json: None,
+                },
+                &mut projection,
+            );
+            apply_agent_event(
+                app,
+                None,
+                7,
+                asked("p1", Some("open"), None),
+                &mut projection,
+            );
+            let tools = rows(app);
+            assert_eq!(tools.len(), 1);
+            assert_eq!(call_asks(&tools[0]).len(), 1);
+            assert_eq!(answers(&tools[0]), [None::<BotAskAnswer>]);
+            assert!(in_transcript(&app.peek()).contains("p1"));
+
+            // The answer settles that same card; nothing new is drawn.
+            apply_agent_event(
+                app,
+                None,
+                7,
+                asked("p1", Some("open"), Some(BotAskAnswer::Allowed)),
+                &mut projection,
+            );
+            let tools = rows(app);
+            assert_eq!(tools.len(), 1);
+            assert_eq!(answers(&tools[0]), [Some(BotAskAnswer::Allowed)]);
+
+            // An ask with no call is its own row, which draws only the card.
+            apply_agent_event(app, None, 7, asked("p2", None, None), &mut projection);
+            let tools = rows(app);
+            assert_eq!(tools.len(), 2);
+            assert_eq!(tools[1].name, "bot_ask");
+            assert!(call_asks(&tools[1]).is_empty());
+            assert_eq!(answers(&tools[1]), [None::<BotAskAnswer>]);
+            assert!(in_transcript(&app.peek()).contains("p2"));
+            apply_agent_event(
+                app,
+                None,
+                7,
+                asked("p2", None, Some(BotAskAnswer::DeniedByYou)),
+                &mut projection,
+            );
+            let tools = rows(app);
+            assert_eq!(tools.len(), 2);
+            assert_eq!(answers(&tools[1]), [Some(BotAskAnswer::DeniedByYou)]);
+        });
+        rsx! {}
+    }
+    VirtualDom::new(fixture).rebuild_in_place();
 }

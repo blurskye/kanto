@@ -4,13 +4,10 @@
 
 /* Measured viewport/anchor geometry stays native-owned. Account layout, chrome,
    avatars and headers use utilities in sidebar/account.rs. */
-.phone-account-layer, .account-machine-layer {
+.account-machine-layer {
   height: var(--kanto-viewport-height, calc(100dvh / var(--ui-scale, 1)));
 }
-.phone-account-menu { --kanto-accent: var(--kanto-text-primary); }
 /* These rows also come from native/browser sign-out and machine feature owners. */
-.phone-account-menu .account-menu-item { min-height: 48px; gap: 10px; padding: 10px; border-radius: 12px; font-size: 14px; }
-.phone-account-menu .account-menu-item svg { width: 18px; height: 18px; }
 .account-machine-surface {
   inset: 0;
   width: min(440px, calc(100% - 24px));

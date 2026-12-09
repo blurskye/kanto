@@ -1,67 +1,65 @@
 //! Service-level memory tests: the run profile in each mode, the tool surface per
 //! mode, the record operations, the File-mode memory file and the memory agent's
-//! tool set. Each test runs against the real schema subset and the same service
+//! tool set. Each test runs against the installed schema and the same service
 //! boundary that runs and tools use.
 use crate::credentials::store::CredentialStore;
 use crate::identity::Principal;
 use crate::memory::file;
 use crate::memory::service::MemoryService;
 use crate::storage::db::queries::memory as memory_queries;
-use crate::storage::db::Database;
+use crate::storage::db::{queries, test_support, Database};
 use kanto_contracts::memory::MemorySettingsSnapshot;
 use kanto_contracts::memory::{
-    MemoryKind, MemoryMode, MemoryScope, MemorySettings, RememberMemoryRequest, StoredMemory,
+    MemoryKind, MemoryLayers, MemoryScope, MemorySettings, RememberMemoryRequest, StoredMemory,
     UpdateMemoryRequest,
 };
 use std::path::PathBuf;
 
-// The tables memory reads: the administrator, chats and project ownership. Chat 7
-// and 9 are in project 10 and no project; chat 8 is in project 20.
+// Chats 7 and 8 belong to different projects; chat 9 has no project.
 struct Fixture {
     database: Database,
     root: PathBuf,
     credential_store: CredentialStore,
     principal: Principal,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
+    _database_fixture: test_support::Fixture,
 }
 
 impl Fixture {
-    async fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "kanto-memory-tests-{name}-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let database = Database::connect("sqlite::memory:").await.unwrap();
-        for statement in [
-            "create table canonical_schema_migrations(version integer primary key,name text not null,applied_at integer not null)",
-            "create table users(id text primary key,role text,enabled boolean)",
-            "insert into users values('owner','admin',1)",
-            "create table projects(id integer primary key)",
-            "create table project_owners(project_id integer,principal_id text)",
-            "create table bots(id integer primary key,principal_id text)",
-            "create table chats(id integer primary key,project_id integer)",
-            "create table chat_bots(chat_id integer,bot_id text,position integer)",
-            "create table task_executions(run_id text,principal_id text)",
-            "create table agent_runs(id text,root_run_id text,chat_id integer,previous_run_id text)",
-            "insert into projects values(10),(20)",
-            "insert into project_owners values(10,'owner'),(20,'owner')",
-            "insert into chats values(7,10),(8,20),(9,null)",
-        ] {
-            sqlx::query(statement).execute(database.sqlite_pool().expect("sqlite fixture")).await.unwrap();
+    async fn new() -> Self {
+        let fixture = test_support::Fixture::canonical().await;
+        let database = fixture.database.clone();
+        crate::storage::db::migrations::canonical::migrate(&database)
+            .await
+            .unwrap();
+        test_support::seed_user(&database, "owner").await;
+        for chat in [7, 8, 9] {
+            test_support::seed_chat(&database, chat).await;
         }
-        memory_queries::migrate_memory(&database).await.unwrap();
+        let mut tx = database.write_transaction().await.unwrap();
+        for (chat, name) in [(7, "first"), (8, "second")] {
+            let directory = fixture.root.join(name);
+            std::fs::create_dir(&directory).unwrap();
+            let project = queries::projects::create_owned_project(
+                &mut tx,
+                name,
+                directory.to_str().unwrap(),
+                "owner",
+            )
+            .await
+            .unwrap();
+            queries::conversations::chats::set_chat_project(&mut tx, Some(project), chat)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let root = fixture.root.clone();
         let credential_store = CredentialStore::open_in(&root).unwrap();
         Self {
             database,
             root,
             credential_store,
             principal: Principal::verified("owner".into(), "admin".into()),
+            _database_fixture: fixture,
         }
     }
 
@@ -79,13 +77,12 @@ impl Fixture {
 
     // Saves the memory settings through the same revision-checked writer the
     // Settings page uses, and returns the saved settings.
-    async fn set_mode(&self, mode: MemoryMode, budget: u32) -> MemorySettings {
+    async fn set_mode(&self, mode: MemoryLayers) -> MemorySettings {
         let service = self.service(7).await;
         let revision = service.settings_snapshot().await.unwrap().revision;
         let settings = MemorySettings {
-            mode,
+            layers: mode,
             agent_model: None,
-            context_budget_tokens: budget,
             embedding_descriptor: None,
             provider_embedding: None,
         };
@@ -138,9 +135,12 @@ impl Fixture {
 
     async fn profile_text(&self, chat: i64) -> Option<String> {
         let settings = self.current_settings().await;
+        let project = queries::conversations::chat_project_id(&self.database, chat)
+            .await
+            .unwrap();
         self.service(chat)
             .await
-            .profile(chat, &settings)
+            .profile(chat, project, &settings)
             .await
             .unwrap()
             .map(|profile| profile.text)
@@ -149,7 +149,7 @@ impl Fixture {
     async fn tool(&self, chat: i64, arguments: serde_json::Value) -> anyhow::Result<String> {
         self.service(chat)
             .await
-            .execute_tool(chat, "call-1", &arguments)
+            .execute_test_record_tool(chat, &arguments)
             .await
     }
 }
@@ -157,7 +157,7 @@ impl Fixture {
 #[tokio::test]
 async fn fixture_removes_owned_files_on_success_and_unwind() {
     for panic in [false, true] {
-        let fixture = Fixture::new("cleanup").await;
+        let fixture = Fixture::new().await;
         let path = fixture.root.clone();
         assert!(path.is_dir());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -173,8 +173,8 @@ async fn fixture_removes_owned_files_on_success_and_unwind() {
 
 #[tokio::test]
 async fn semantic_limit_counts_only_current_visible_folder_matches() {
-    let fixture = Fixture::new("semantic-filters").await;
-    fixture.set_mode(MemoryMode::Direct, 1200).await;
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
     let other_project = fixture
         .remember(
             8,
@@ -246,14 +246,10 @@ async fn semantic_limit_counts_only_current_visible_folder_matches() {
     assert_eq!(found[0].version, 1);
 }
 
-fn args(value: serde_json::Value) -> serde_json::Value {
-    value
-}
-
 #[tokio::test]
-async fn direct_profile_lists_visible_pinned_memories_then_folder_names() {
-    let fixture = Fixture::new("direct-profile").await;
-    fixture.set_mode(MemoryMode::Direct, 2_000).await;
+async fn learner_profile_lists_visible_pinned_memories_in_scope_order() {
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
     fixture
         .remember(7, "Name", "personal", MemoryScope::User, true, "Ada")
         .await;
@@ -318,14 +314,46 @@ async fn direct_profile_lists_visible_pinned_memories_then_folder_names() {
         ada < clippy && clippy < release,
         "user, then project, then session"
     );
-    assert!(profile.contains("Saved folders: personal, prefs."));
 }
 
 #[tokio::test]
-async fn profile_cut_at_the_budget_keeps_the_first_lines_only() {
-    let fixture = Fixture::new("budget").await;
-    fixture.set_mode(MemoryMode::Direct, 2_000).await;
-    let long = "x".repeat(300);
+async fn profile_does_not_recall_a_project_other_than_the_admitted_one() {
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
+    fixture
+        .remember(7, "Global", "", MemoryScope::User, true, "User preference")
+        .await;
+    fixture
+        .remember(
+            8,
+            "Other",
+            "",
+            MemoryScope::Project,
+            true,
+            "Other project fact",
+        )
+        .await;
+    let admitted = queries::conversations::chat_project_id(&fixture.database, 7)
+        .await
+        .unwrap();
+    assert!(admitted.is_some());
+    let settings = fixture.current_settings().await;
+    let profile = fixture
+        .service(8)
+        .await
+        .profile(8, admitted, &settings)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(profile.text.contains("User preference"));
+    assert!(!profile.text.contains("Other project fact"));
+}
+
+#[tokio::test]
+async fn profile_caps_automatic_pinned_context() {
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
+    let long = "x".repeat(3000);
     for index in 0..10 {
         let stored = fixture
             .remember(
@@ -346,17 +374,16 @@ async fn profile_cut_at_the_budget_keeps_the_first_lines_only() {
             .await
             .unwrap();
     }
-    let mut settings = fixture.current_settings().await;
-    settings.context_budget_tokens = 256;
+    let settings = fixture.current_settings().await;
     let profile = fixture
         .service(7)
         .await
-        .profile(7, &settings)
+        .profile(7, None, &settings)
         .await
         .unwrap()
         .expect("a profile");
     assert!(
-        profile.text.len() <= 256 * 4,
+        profile.text.len() <= 8_100,
         "the profile stays within the budget"
     );
     assert!(profile.text.contains("Memory 9"));
@@ -366,8 +393,8 @@ async fn profile_cut_at_the_budget_keeps_the_first_lines_only() {
 
 #[tokio::test]
 async fn user_scope_memories_appear_in_chats_of_every_project_and_no_project() {
-    let fixture = Fixture::new("user-scope").await;
-    fixture.set_mode(MemoryMode::Direct, 2_000).await;
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
     fixture
         .remember(
             7,
@@ -389,8 +416,8 @@ async fn user_scope_memories_appear_in_chats_of_every_project_and_no_project() {
 
 #[tokio::test]
 async fn a_question_finds_memories_by_its_words_best_match_first() {
-    let fixture = Fixture::new("search-words").await;
-    fixture.set_mode(MemoryMode::Direct, 2_000).await;
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
     fixture
         .remember(7, "Colour", "", MemoryScope::User, false, "Likes indigo")
         .await;
@@ -410,7 +437,7 @@ async fn a_question_finds_memories_by_its_words_best_match_first() {
     let found = fixture
         .tool(
             7,
-            args(serde_json::json!({"operation":"search","query":"What is my favourite colour?"})),
+            serde_json::json!({"operation":"search","query":"What is my favourite colour?"}),
         )
         .await
         .unwrap();
@@ -424,28 +451,25 @@ async fn a_question_finds_memories_by_its_words_best_match_first() {
 
 #[tokio::test]
 async fn off_has_no_profile_and_no_memory_operation() {
-    let fixture = Fixture::new("off").await;
-    fixture.set_mode(MemoryMode::Direct, 2_000).await;
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
     fixture
         .remember(7, "Name", "", MemoryScope::User, true, "Ada")
         .await;
-    fixture.set_mode(MemoryMode::Off, 2_000).await;
+    fixture.set_mode(MemoryLayers::OFF).await;
     assert!(fixture.profile_text(7).await.is_none());
     let refused = fixture
-        .tool(
-            7,
-            args(serde_json::json!({"operation":"search","query":"Ada"})),
-        )
+        .tool(7, serde_json::json!({"operation":"search","query":"Ada"}))
         .await
         .unwrap_err()
         .to_string();
-    assert!(refused.contains("Durable memory is off"));
+    assert!(refused.contains("Memory records are not used in the current memory mode"));
 }
 
 #[tokio::test]
 async fn file_profile_reads_the_memory_file_and_never_the_records() {
-    let fixture = Fixture::new("file-profile").await;
-    fixture.set_mode(MemoryMode::Direct, 2_000).await;
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
     fixture
         .remember(
             7,
@@ -456,7 +480,7 @@ async fn file_profile_reads_the_memory_file_and_never_the_records() {
             "Lives in a record",
         )
         .await;
-    fixture.set_mode(MemoryMode::File, 2_000).await;
+    fixture.set_mode(MemoryLayers::FOLDER).await;
     let path = file::path(&fixture.root, "owner").unwrap();
     file::save(&path, "Prefers tabs over spaces", || Ok(())).unwrap();
 
@@ -468,11 +492,11 @@ async fn file_profile_reads_the_memory_file_and_never_the_records() {
 }
 
 #[tokio::test]
-async fn file_profile_cut_at_the_budget_adds_the_tighten_notice() {
-    let fixture = Fixture::new("file-budget").await;
-    fixture.set_mode(MemoryMode::File, 256).await;
+async fn file_profile_caps_automatic_context() {
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::FOLDER).await;
     let path = file::path(&fixture.root, "owner").unwrap();
-    for index in 0..200 {
+    for index in 0..300 {
         file::save(
             &path,
             &format!("Fact number {index} about the user"),
@@ -481,52 +505,27 @@ async fn file_profile_cut_at_the_budget_adds_the_tighten_notice() {
         .unwrap();
     }
     let profile = fixture.profile_text(7).await.expect("a profile");
-    assert!(
-        profile.len() <= 256 * 4,
-        "the prompt stays within the budget"
-    );
+    assert!(profile.len() <= 8_250, "the prompt stays within the budget");
     assert!(profile.contains("- Fact number 0 about the user"));
-    assert!(!profile.contains("- Fact number 199 about the user"));
+    assert!(!profile.contains("- Fact number 299 about the user"));
     assert!(
         profile.contains("Tighten it"),
         "the agent is told the file must be tightened"
     );
-}
-
-#[tokio::test]
-async fn file_mode_refuses_unbound_tool_mutations() {
-    let fixture = Fixture::new("file-tool").await;
-    fixture.set_mode(MemoryMode::File, 2_000).await;
-    let path = file::path(&fixture.root, "owner").unwrap();
-    let error = fixture
-        .tool(
-            7,
-            args(serde_json::json!({"operation":"save","text":"Likes tea"})),
-        )
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("accepted run"));
-    assert_eq!(file::read(&path).unwrap(), "");
+    let found = file::search(&path, "Fact number 299 about the user").unwrap();
+    assert_eq!(found, "- Fact number 299 about the user\n");
 }
 
 #[tokio::test]
 async fn file_mode_refuses_record_operations() {
-    let fixture = Fixture::new("file-refuses").await;
-    fixture.set_mode(MemoryMode::File, 2_000).await;
-    for operation in ["search", "view"] {
-        let refused = fixture
-            .tool(
-                7,
-                args(serde_json::json!({"operation": operation, "query": "a"})),
-            )
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            refused.contains("supports save, update and forget"),
-            "{operation}"
-        );
-    }
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::FOLDER).await;
+    let refused = fixture
+        .tool(7, serde_json::json!({"operation":"view","id":"record-id"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Memory records are not used"));
     let remember = fixture
         .service(7)
         .await
@@ -549,8 +548,8 @@ async fn file_mode_refuses_record_operations() {
 
 #[tokio::test]
 async fn save_and_update_round_trip_folder_pinned_and_when() {
-    let fixture = Fixture::new("round-trip").await;
-    fixture.set_mode(MemoryMode::Direct, 2_000).await;
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
     let saved = fixture
         .service(7)
         .await
@@ -605,19 +604,26 @@ async fn save_and_update_round_trip_folder_pinned_and_when() {
 
 #[tokio::test]
 async fn correction_uses_current_chat_and_forget_replays_immutable_intent() {
-    let fixture = Fixture::new("correct-forget").await;
-    fixture.set_mode(MemoryMode::Direct, 2_000).await;
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
     let saved = fixture
         .remember(7, "Project fact", "", MemoryScope::Project, false, "old")
         .await;
-    sqlx::query("update chats set project_id=20 where id=7")
-        .execute(fixture.database.sqlite_pool().expect("sqlite fixture"))
+    let first = queries::conversations::chat_project_id(&fixture.database, 7)
         .await
         .unwrap();
-    sqlx::query("insert into chats values(11,10)")
-        .execute(fixture.database.sqlite_pool().expect("sqlite fixture"))
+    let second = queries::conversations::chat_project_id(&fixture.database, 8)
         .await
         .unwrap();
+    test_support::seed_chat(&fixture.database, 11).await;
+    let mut tx = fixture.database.write_transaction().await.unwrap();
+    queries::conversations::chats::set_chat_project(&mut tx, second, 7)
+        .await
+        .unwrap();
+    queries::conversations::chats::set_chat_project(&mut tx, first, 11)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     let updated = fixture
         .tool(
             11,
@@ -641,9 +647,10 @@ async fn correction_uses_current_chat_and_forget_replays_immutable_intent() {
         .unwrap();
     assert_eq!(historical.sources[0].chat_id, 7);
     let service = fixture.service(11).await;
-    let arguments = serde_json::json!({"operation":"forget", "id":saved.id});
+    let arguments = serde_json::json!({"operation":"forget", "id":saved.id, "expected_version":current.version});
     let first = service
-        .execute_tool(11, "forget-call", &arguments)
+        .clone()
+        .execute_test_record_tool_with_id(11, "forget-call", &arguments)
         .await
         .unwrap();
     let count: i64 = sqlx::query_scalar("select count(*) from embedding_jobs")
@@ -652,7 +659,8 @@ async fn correction_uses_current_chat_and_forget_replays_immutable_intent() {
         .unwrap();
     assert_eq!(
         service
-            .execute_tool(11, "forget-call", &arguments)
+            .clone()
+            .execute_test_record_tool_with_id(11, "forget-call", &arguments)
             .await
             .unwrap(),
         first
@@ -672,9 +680,9 @@ async fn correction_uses_current_chat_and_forget_replays_immutable_intent() {
             .unwrap(),
         count
     );
-    let other = serde_json::json!({"operation":"forget", "id":"different"});
+    let other = serde_json::json!({"operation":"forget", "id":"different", "expected_version":current.version});
     assert!(service
-        .execute_tool(11, "forget-call", &other)
+        .execute_test_record_tool_with_id(11, "forget-call", &other)
         .await
         .unwrap_err()
         .to_string()
@@ -683,8 +691,8 @@ async fn correction_uses_current_chat_and_forget_replays_immutable_intent() {
 
 #[tokio::test]
 async fn update_with_a_stale_expected_version_is_refused() {
-    let fixture = Fixture::new("stale").await;
-    fixture.set_mode(MemoryMode::Direct, 2_000).await;
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
     let saved = fixture
         .remember(7, "Editor", "prefs", MemoryScope::User, false, "Vim")
         .await;
@@ -738,21 +746,31 @@ async fn update_with_a_stale_expected_version_is_refused() {
 fn tool_surface_matches_each_mode() {
     use crate::memory::tools::memory_tools;
 
-    assert!(memory_tools(MemoryMode::Off).is_empty());
+    assert!(memory_tools(MemoryLayers::OFF).is_empty());
 
-    let file_tools = memory_tools(MemoryMode::File);
+    let file_tools = memory_tools(MemoryLayers::FOLDER);
     assert_eq!(file_tools.len(), 1);
     assert_eq!(file_tools[0].name, "memory");
     let file_properties = file_tools[0].parameters["properties"].as_object().unwrap();
     let mut keys = file_properties.keys().cloned().collect::<Vec<_>>();
     keys.sort();
-    assert_eq!(keys, ["new_text", "old_text", "operation", "text"]);
+    assert_eq!(
+        keys,
+        [
+            "folder",
+            "new_text",
+            "old_text",
+            "operation",
+            "query",
+            "text"
+        ]
+    );
     assert_eq!(
         file_properties["operation"]["enum"],
-        serde_json::json!(["save", "update", "forget"])
+        serde_json::json!(["search", "save", "update", "forget"])
     );
 
-    let direct_tools = memory_tools(MemoryMode::Direct);
+    let direct_tools = [crate::memory::tools::memory_record_tool()];
     assert_eq!(direct_tools.len(), 1);
     assert_eq!(direct_tools[0].name, "memory");
     let direct_properties = direct_tools[0].parameters["properties"]
@@ -761,7 +779,7 @@ fn tool_surface_matches_each_mode() {
     for key in ["folder", "pinned", "when", "query", "expected_version"] {
         assert!(
             direct_properties.contains_key(key),
-            "direct mode offers {key}"
+            "record tool offers {key}"
         );
     }
     assert_eq!(
@@ -769,11 +787,18 @@ fn tool_surface_matches_each_mode() {
         serde_json::json!(["search", "view", "save", "update", "forget"])
     );
 
-    let agent_names = memory_tools(MemoryMode::Agent)
+    let agent_names = memory_tools(MemoryLayers::LEARNER)
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
     assert_eq!(agent_names, ["ask_memory", "tell_memory"]);
+    assert_eq!(
+        memory_tools(MemoryLayers::BOTH)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>(),
+        ["memory", "ask_memory", "tell_memory"]
+    );
 }
 
 #[tokio::test]
@@ -789,7 +814,7 @@ async fn memory_agent_run_gets_only_the_memory_tool_and_the_configured_model() {
         alias_id: "alias".into(),
         revision: 1,
     };
-    let (agent_model, chat_model) = (pool("memory-pool"), pool("chat-pool"));
+    let agent_model = pool("memory-pool");
     let intent = |model_selection: Option<ModelSelection>| AgentChatIntent {
         codemode: None,
         project_directory_id: None,
@@ -808,27 +833,12 @@ async fn memory_agent_run_gets_only_the_memory_tool_and_the_configured_model() {
         attachment_ids: Vec::new(),
         worktree: None,
     };
-    let parent = AdmittedRunRequest::from_intent(intent(Some(chat_model.clone())));
     let settings = MemorySettings {
-        mode: MemoryMode::Agent,
+        layers: MemoryLayers::LEARNER,
         agent_model: Some(agent_model.clone()),
-        context_budget_tokens: 2_000,
         embedding_descriptor: None,
         provider_embedding: None,
     };
-    assert_eq!(
-        crate::runs::admission::memory_worker_model(&settings, &parent),
-        Some(agent_model)
-    );
-    let chat_own = MemorySettings {
-        agent_model: None,
-        ..settings.clone()
-    };
-    assert_eq!(
-        crate::runs::admission::memory_worker_model(&chat_own, &parent),
-        Some(chat_model)
-    );
-
     let custody = crate::credentials::CredentialCustody::open(
         &fixture.root,
         std::sync::Arc::new(tokio::sync::Mutex::new(())),
@@ -860,7 +870,7 @@ async fn memory_agent_run_gets_only_the_memory_tool_and_the_configured_model() {
 }
 
 #[tokio::test]
-async fn read_only_direct_run_gets_memory_search_and_view_only() {
+async fn read_only_run_and_worker_get_only_their_memory_reads() {
     use crate::runs::context::AdmittedRunRequest;
     use kanto_contracts::runs::{access::AccessScope, AgentChatIntent, AgentRunMode};
 
@@ -896,19 +906,18 @@ async fn read_only_direct_run_gets_memory_search_and_view_only() {
     request.memory_settings = Some(MemorySettingsSnapshot {
         revision: 1,
         settings: MemorySettings {
-            mode: MemoryMode::Direct,
+            layers: MemoryLayers::LEARNER,
             agent_model: None,
-            context_budget_tokens: 2_000,
             embedding_descriptor: None,
             provider_embedding: None,
         },
     });
     for worker in [false, true] {
         request.memory_worker = worker;
-        request.memory_settings.as_mut().unwrap().settings.mode = if worker {
-            MemoryMode::Agent
+        request.memory_settings.as_mut().unwrap().settings.layers = if worker {
+            MemoryLayers::LEARNER
         } else {
-            MemoryMode::Direct
+            MemoryLayers::BOTH
         };
         let tools = crate::tools::registry::declared_tools(
             &fixture.database,
@@ -926,7 +935,11 @@ async fn read_only_direct_run_gets_memory_search_and_view_only() {
         assert_eq!(memory.len(), 1);
         assert_eq!(
             memory[0].parameters["properties"]["operation"]["enum"],
-            serde_json::json!(["search", "view"])
+            if worker {
+                serde_json::json!(["search", "view"])
+            } else {
+                serde_json::json!(["search"])
+            }
         );
 
         let call = |arguments: serde_json::Value| kanto_contracts::providers::wire::ToolCall {
@@ -954,8 +967,8 @@ async fn read_only_direct_run_gets_memory_search_and_view_only() {
 
 #[tokio::test]
 async fn an_oversized_pin_does_not_hide_smaller_pins() {
-    let fixture = Fixture::new("oversized-pin").await;
-    fixture.set_mode(MemoryMode::Agent, 256).await;
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
     // The user-wide record sorts first but is too large for the room; the chat's note still fits.
     fixture
         .remember(
@@ -974,18 +987,18 @@ async fn an_oversized_pin_does_not_hide_smaller_pins() {
             "",
             MemoryScope::User,
             true,
-            &"x".repeat(3_000),
+            &"x".repeat(9_000),
         )
         .await;
     let profile = fixture.profile_text(7).await.expect("a profile");
     assert!(profile.contains("Ship the release"));
-    assert!(profile.len() <= 256 * 4);
+    assert!(profile.len() <= 8_250);
 }
 
 #[tokio::test]
 async fn folder_names_and_folder_views_do_not_depend_on_the_recent_record_window() {
-    let fixture = Fixture::new("folder-window").await;
-    fixture.set_mode(MemoryMode::Direct, 2_000).await;
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::LEARNER).await;
     let pool = fixture.database.sqlite_pool().expect("sqlite fixture");
     // More recent records than one record scan reads, then one older record in a nested folder.
     sqlx::query("with recursive n(i) as (select 1 union all select i+1 from n where i<1001) insert into memory_versions(id,version,scope_kind,scope_id,owner_id,title,folder,kind,content,lifecycle,provenance_json,sources_json,updated_at) select 'bulk-'||i,1,'user',0,'owner','Bulk','bulk','fact','x','active','\"user\"','[]','2026-10-14 00:00:00' from n")
@@ -996,15 +1009,17 @@ async fn folder_names_and_folder_views_do_not_depend_on_the_recent_record_window
         .execute(pool)
         .await
         .unwrap();
-    let profile = fixture.profile_text(7).await.expect("a profile");
-    assert!(
-        profile.contains("Saved folders: bulk, personal."),
-        "{profile}"
-    );
+    // The new profile contains pinned notes, not an automatic folder index.
+    assert!(fixture.profile_text(7).await.is_none());
+    let root = fixture
+        .tool(7, serde_json::json!({"operation":"view","folder":""}))
+        .await
+        .unwrap();
+    assert!(root.contains("bulk") && root.contains("personal"), "{root}");
     let view = fixture
         .tool(
             7,
-            args(serde_json::json!({"operation":"view","folder":"personal"})),
+            serde_json::json!({"operation":"view","folder":"personal"}),
         )
         .await
         .unwrap();
@@ -1020,9 +1035,8 @@ async fn memory_agent_keeps_its_memory_tool_under_scripting() {
     let fixture = crate::storage::db::test_support::Fixture::sqlite().await;
     crate::storage::db::test_support::seed_user(&fixture.database, "owner").await;
     let settings = MemorySettings {
-        mode: MemoryMode::Agent,
+        layers: MemoryLayers::LEARNER,
         agent_model: None,
-        context_budget_tokens: 2_000,
         embedding_descriptor: None,
         provider_embedding: None,
     };
@@ -1059,7 +1073,13 @@ async fn memory_agent_keeps_its_memory_tool_under_scripting() {
     });
     worker.configuration = Some(Box::new(Configuration {
         preferences: AppPreferences {
-            codemode: Codemode::Only,
+            model_rules: kanto_contracts::providers::model_rules::ModelRules {
+                all: kanto_contracts::providers::model_rules::ModelRule {
+                    codemode: Some(Codemode::Only),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
             ..Default::default()
         },
         ..Default::default()
@@ -1073,4 +1093,59 @@ async fn memory_agent_keeps_its_memory_tool_under_scripting() {
         .map(|tool| tool.name.as_str())
         .collect::<Vec<_>>();
     assert_eq!(names, ["memory"], "the memory agent is not wrapped in exec");
+}
+
+#[tokio::test]
+async fn bot_layers_stay_on_and_bot_facts_do_not_follow_the_agent_into_other_chats() {
+    let fixture = Fixture::new().await;
+    fixture.set_mode(MemoryLayers::OFF).await;
+    let pool = fixture.database.sqlite_pool().expect("sqlite fixture");
+    sqlx::query("insert into bots(id,principal_id,name,icon,agent_id,created_at) values('scout','owner','Scout','','shared',1)")
+        .execute(pool).await.unwrap();
+    sqlx::query("insert into chat_bots(chat_id,bot_id,position) values(7,'scout',0),(8,'scout',0)")
+        .execute(pool)
+        .await
+        .unwrap();
+    let global = file::path(&fixture.root, "owner").unwrap();
+    let bot = file::bot_path(&fixture.root, "scout").unwrap();
+    file::save(&global, "Global note", || Ok(())).unwrap();
+    file::save(&bot, "Scout note", || Ok(())).unwrap();
+    let project = queries::conversations::chat_project_id(&fixture.database, 8)
+        .await
+        .unwrap()
+        .unwrap();
+    let project_note = file::project_path(&fixture.root, project);
+    file::save(&project_note, "Project note", || Ok(())).unwrap();
+    let record = fixture
+        .remember(
+            7,
+            "Scout fact",
+            "study",
+            MemoryScope::Bot,
+            true,
+            "A local fact",
+        )
+        .await;
+    assert_eq!(record.owner_id, "scout");
+    let second_chat = fixture.profile_text(8).await.unwrap();
+    assert!(second_chat.find("Global note").unwrap() < second_chat.find("Scout note").unwrap());
+    assert!(second_chat.find("Scout note").unwrap() < second_chat.find("Project note").unwrap());
+    assert!(second_chat.contains("A local fact"));
+    assert!(fixture.profile_text(9).await.is_none());
+    assert_eq!(fixture.service(7).await.knowledge_count().await.unwrap(), 1);
+
+    for (layers, notes, facts) in [
+        (MemoryLayers::FOLDER, true, false),
+        (MemoryLayers::LEARNER, false, true),
+        (MemoryLayers::OFF, false, false),
+    ] {
+        sqlx::query("update bots set memory=$1 where id='scout'")
+            .bind(serde_json::to_string(&layers).unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        let profile = fixture.profile_text(8).await.unwrap_or_default();
+        assert_eq!(profile.contains("Scout note"), notes, "{layers:?}");
+        assert_eq!(profile.contains("A local fact"), facts, "{layers:?}");
+    }
 }

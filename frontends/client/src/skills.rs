@@ -54,6 +54,39 @@ pub trait SkillsConnection {
     ) -> impl Future<Output = Result<Vec<FileAgent>, ClientError>>;
 }
 
+/// Maximum number of skill copies retained by an eager listing.
+pub const MAX_LISTED_SKILL_COPIES: usize = 10_000;
+
+/// Collects a single personal or project listing before grouping copies by name.
+pub async fn list_skill_views(
+    connection: &impl SkillsConnection,
+    scope: SkillListingScope,
+) -> Result<Vec<SkillView>, ClientError> {
+    const MAX_PAGES: usize = 256;
+    let mut request = scope.first_page();
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..MAX_PAGES {
+        let page = connection.list_skills(request.clone()).await?;
+        if page.entries.len() > MAX_LISTED_SKILL_COPIES.saturating_sub(entries.len()) {
+            return Err(ClientError::InvalidResponse);
+        }
+        entries.extend(page.entries);
+        let Some(cursor) = page.next_cursor else {
+            return Ok(SkillListingPage {
+                entries,
+                next_cursor: None,
+            }
+            .into_skill_views());
+        };
+        if cursor.is_empty() || !seen.insert(cursor.clone()) {
+            return Err(ClientError::InvalidResponse);
+        }
+        request.cursor = Some(cursor);
+    }
+    Err(ClientError::InvalidResponse)
+}
+
 #[cfg(any(
     feature = "native-client",
     feature = "browser-client",
@@ -72,10 +105,9 @@ impl<T: crate::service::Transport> SkillsConnection for crate::service::ServiceC
             )
             .await?;
         if page.entries.len() > usize::from(request.limit)
-            || page
-                .next_cursor
-                .as_ref()
-                .is_some_and(|cursor| cursor.len() > 512)
+            || page.next_cursor.as_ref().is_some_and(|cursor| {
+                cursor.is_empty() || cursor.len() > 512 || request.cursor.as_ref() == Some(cursor)
+            })
         {
             return Err(ClientError::InvalidResponse);
         }

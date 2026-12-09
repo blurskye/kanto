@@ -51,9 +51,32 @@ async fn blocking_retirement_handles_immediate_completion_and_closed_gate() {
 #[test]
 fn physical_begin_never_waits_on_contended_gate_and_refuses_a_closed_gate() {
     let lifecycle = RuntimeLifecycle::new_shared();
-    let held = lifecycle.lock_admission();
-    assert!(lifecycle.try_begin_file_effect().unwrap().is_none());
-    drop(held);
+    use std::{sync::mpsc, thread};
+
+    let (locked, wait_locked) = mpsc::sync_channel(1);
+    let (release, wait_release) = mpsc::sync_channel(1);
+    let (result, observed) = mpsc::sync_channel(1);
+    let contended = thread::scope(|scope| {
+        let gate = &lifecycle;
+        let holder = scope.spawn(move || {
+            let _held = gate.lock_admission();
+            locked.send(()).unwrap();
+            let _ = wait_release.recv();
+        });
+        wait_locked.recv().unwrap();
+        let probe = scope.spawn(move || {
+            let contended = gate
+                .try_begin_file_effect()
+                .is_ok_and(|effect| effect.is_none());
+            result.send(contended).unwrap();
+        });
+        let contended = observed.recv_timeout(Duration::from_secs(5));
+        let _ = release.send(());
+        holder.join().unwrap();
+        probe.join().unwrap();
+        contended
+    });
+    assert!(contended.expect("file-effect admission blocked on the held gate"));
     let begun = lifecycle.try_begin_file_effect().unwrap().unwrap();
     assert_eq!(lifecycle.lock_admission().admitted, 1);
     lifecycle.request_stop();
@@ -117,17 +140,11 @@ async fn aborted_async_waiter_cannot_retire_running_blocking_effect_or_release_p
         Arc::new(InstallationLease::try_lock(lock_file(&installation_path)).unwrap());
     let lifecycle = RuntimeLifecycle::new_shared();
     lifecycle.bind_installation(installation);
-    // Bind real disposable database/custody leases exactly as installed
-    // composition does, without opening a canonical store or using environment.
+    // Bind a disposable store lease without opening the store.
     let database_path = root.0.join("disposable.sqlite3");
     let url = format!("sqlite://{}", database_path.display());
     let store = Arc::new(StoreLease::try_acquire(&url).await.unwrap());
-    let custody_path = root.0.join("bootstrap.json");
-    let custody = Arc::new(FileLease::try_acquire(&custody_path).unwrap());
-    lifecycle.bind_physical(Arc::new(PhysicalResourceLeases {
-        store: Some(store),
-        custody: vec![custody],
-    }));
+    lifecycle.bind_store_lease(store);
     let (started, reached) = tokio::sync::oneshot::channel();
     let (release, held) = std::sync::mpsc::channel::<()>();
     let job = lifecycle
@@ -155,12 +172,10 @@ async fn aborted_async_waiter_cannot_retire_running_blocking_effect_or_release_p
     assert_eq!(report.completed, 0);
     assert!(InstallationLease::try_lock(lock_file(&installation_path)).is_err());
     assert!(StoreLease::try_acquire(&url).await.is_err());
-    assert!(FileLease::try_acquire(&custody_path).is_err());
     let observer = Arc::downgrade(&lifecycle);
     drop(lifecycle); // composition released everything; physical work has not.
     assert!(InstallationLease::try_lock(lock_file(&installation_path)).is_err());
     assert!(StoreLease::try_acquire(&url).await.is_err());
-    assert!(FileLease::try_acquire(&custody_path).is_err());
     release.send(()).unwrap();
     // Retirement is observed, not guessed with sleeps. Holding an upgraded
     // lifecycle while waiting would itself retain the installation lease.
@@ -175,12 +190,11 @@ async fn aborted_async_waiter_cannot_retire_running_blocking_effect_or_release_p
     // dropping; observe the OS locks themselves rather than guessing that gap.
     let _reclaimed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let (Ok(installation), Ok(store), Ok(custody)) = (
+            if let (Ok(installation), Ok(store)) = (
                 InstallationLease::try_lock(lock_file(&installation_path)),
                 StoreLease::try_acquire(&url).await,
-                FileLease::try_acquire(&custody_path),
             ) {
-                break (installation, store, custody);
+                break (installation, store);
             }
             tokio::task::yield_now().await;
         }

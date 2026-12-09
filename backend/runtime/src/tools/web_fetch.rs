@@ -50,17 +50,15 @@ pub(crate) async fn execute(
     arguments: &Value,
     address_filter: fn(IpAddr) -> bool,
 ) -> anyhow::Result<String> {
-    crate::policy::access::require_effect(
-        crate::policy::access::captured(request)?,
-        crate::policy::access::Effect::Network,
-    )?;
+    crate::policy::access::require_run_effect(request, crate::policy::access::Effect::Network)?;
     let arguments: Arguments =
         serde_json::from_value(arguments.clone()).context("Invalid web_fetch arguments")?;
     ensure!(
         (1..=DEFAULT_MAX_CHARS).contains(&arguments.max_chars),
         "max_chars must be between 1 and 50000."
     );
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    tokio::time::timeout_at(deadline, async {
         let settings = NetworkSettings::new(database.clone(), credentials.clone());
         let capture = settings
             .http_client(
@@ -121,34 +119,37 @@ pub(crate) async fn execute(
                 );
                 body.extend_from_slice(&chunk);
             }
-            let source = decode(&body, &content_type)?;
-            // Only the first bytes decide; lowercasing the whole body would copy it.
-            let start = source.trim_start();
-            let text = if content_type.contains("html")
-                || start
-                    .get(..14)
-                    .is_some_and(|head| head.eq_ignore_ascii_case("<!doctype html"))
-                || start
-                    .get(..5)
-                    .is_some_and(|head| head.eq_ignore_ascii_case("<html"))
-            {
-                html::text(&source, &url)?
-            } else {
-                source.to_owned()
-            };
-            let total_chars = text.chars().count();
-            let page: String = text
-                .chars()
-                .skip(arguments.offset)
-                .take(arguments.max_chars)
-                .collect();
-            let end = arguments.offset.saturating_add(page.chars().count());
-            return Ok(json!({
-                "url":url.as_str(), "offset":arguments.offset,
-                "total_chars":total_chars, "next_offset":(end < total_chars).then_some(end),
-                "text":page
-            })
-            .to_string());
+            let (send, receive) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let checkpoint = || -> anyhow::Result<()> {
+                    ensure!(!send.is_closed(), "web_fetch was cancelled");
+                    ensure!(
+                        tokio::time::Instant::now() < deadline,
+                        "web_fetch timed out after 30 seconds"
+                    );
+                    Ok(())
+                };
+                let result = (|| -> anyhow::Result<String> {
+                    checkpoint()?;
+                    let text = convert(&body, &content_type, &url, checkpoint)?;
+                    let total_chars = text.chars().count();
+                    let page: String = text
+                        .chars()
+                        .skip(arguments.offset)
+                        .take(arguments.max_chars)
+                        .collect();
+                    let end = arguments.offset.saturating_add(page.chars().count());
+                    checkpoint()?;
+                    Ok(json!({
+                        "url":url.as_str(), "offset":arguments.offset,
+                        "total_chars":total_chars, "next_offset":(end < total_chars).then_some(end),
+                        "text":page
+                    })
+                    .to_string())
+                })();
+                let _ = send.send(result);
+            });
+            return receive.await.context("web_fetch conversion stopped")?;
         }
         unreachable!("redirect limit checked above")
     })
@@ -180,11 +181,35 @@ fn charset(content_type: &str) -> Option<&str> {
     })
 }
 
-fn decode<'a>(body: &'a [u8], content_type: &str) -> anyhow::Result<&'a str> {
-    if let Some(label) = charset(content_type) {
+fn convert(
+    body: &[u8],
+    content_type: &str,
+    url: &Url,
+    checkpoint: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
+    let http_charset = charset(content_type);
+    if let Some(label) = http_charset {
         require_encoding(label)?;
     }
-    std::str::from_utf8(body).context("web_fetch received a non-UTF-8 response; its charset is unsupported, so no corrupted text was returned.")
+    let source = std::str::from_utf8(body).context("web_fetch received a non-UTF-8 response; its charset is unsupported, so no corrupted text was returned.")?;
+    // Only the first bytes decide; lowercasing the whole body would copy it.
+    let start = source.trim_start();
+    if content_type.contains("html")
+        || start
+            .get(..14)
+            .is_some_and(|head| head.eq_ignore_ascii_case("<!doctype html"))
+        || start
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("<html"))
+    {
+        let (text, meta_charset) = html::text(source, url, checkpoint)?;
+        if let Some(label) = meta_charset.as_deref().filter(|_| http_charset.is_none()) {
+            require_encoding(label)?;
+        }
+        Ok(text)
+    } else {
+        Ok(source.to_owned())
+    }
 }
 
 async fn check_effect() -> anyhow::Result<()> {

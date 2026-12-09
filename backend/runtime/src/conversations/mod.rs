@@ -1,6 +1,6 @@
 //! Owns chat history, goals, drafts, forks, message editing and inspection views.
 //! `service::create_chat`, `service::load_chat`, `goals::save_chat_goal` and
-//! `forks::fork_chat` are the main entry points; `normalize_goal` validates goal text.
+//! `forks::fork_chat` are the main entry points.
 //! It does not run the agent loop; `runs` owns execution and
 //! `storage::db::queries::conversations` owns conversation database queries.
 
@@ -14,17 +14,36 @@ impl std::fmt::Display for GoalConflict {
 }
 impl std::error::Error for GoalConflict {}
 
-pub fn normalize_goal(value: Option<&str>) -> anyhow::Result<Option<&str>> {
-    value
-        .map(|value| {
-            let value = value.trim();
-            anyhow::ensure!(
-                !value.is_empty() && value.len() <= 8192 && !value.contains('\0'),
-                "A goal must contain 1–8192 bytes of text. Use /goal --clear to remove it."
-            );
-            Ok(value)
-        })
-        .transpose()
+/// Missing chats and chats the caller can no longer change look the same.
+#[derive(Debug)]
+pub struct ChatUnavailable;
+
+impl std::fmt::Display for ChatUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Chat is unavailable.")
+    }
+}
+
+impl std::error::Error for ChatUnavailable {}
+
+/// A durable row used by storage and provider replay, not a wire type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMessage {
+    pub steered: bool,
+    /// Submitted files in selection order; bytes remain behind attachment authorization.
+    pub attachments: Vec<kanto_contracts::attachments::StoredAttachment>,
+    pub id: i64,
+    pub chat_id: i64,
+    pub role: String,
+    pub content: String,
+    pub tool_name: Option<String>,
+    pub tool_title: Option<String>,
+    pub tool_target: Option<String>,
+    pub tool_success: Option<bool>,
+    pub tool_presentation_json: Option<String>,
+    pub provider_payload_json: Option<String>,
+    /// The bot that wrote this reply, set on rows a bot's run produced.
+    pub bot_id: Option<String>,
 }
 
 pub mod captured_syntax;

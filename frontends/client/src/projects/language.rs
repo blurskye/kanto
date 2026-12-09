@@ -106,8 +106,28 @@ impl<T: Transport> LanguageConnection for ServiceConnection<T> {
             .await
     }
     async fn register_language_server(&self, server: LspServerConfig) -> Result<(), ClientError> {
+        self.save_language_registration(server, false).await
+    }
+}
+impl<T: Transport> ServiceConnection<T> {
+    /// Registers a discovered server only if no trusted configuration has its ID.
+    pub async fn register_language_server_if_absent(
+        &self,
+        server: LspServerConfig,
+    ) -> Result<(), ClientError> {
+        self.save_language_registration(server, true).await
+    }
+
+    async fn save_language_registration(
+        &self,
+        server: LspServerConfig,
+        if_absent: bool,
+    ) -> Result<(), ClientError> {
         let result: LspResult = self
-            .json("/api/lsp/register", json!({"config": server}))
+            .json(
+                "/api/lsp/register",
+                json!({"config": server, "if_absent": if_absent}),
+            )
             .await?;
         if result.ok {
             Ok(())

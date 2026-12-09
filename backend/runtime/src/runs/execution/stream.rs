@@ -10,7 +10,6 @@ pub(in crate::runs) mod operation;
 use super::capture::AttemptCapture;
 use super::TurnPurpose;
 use crate::providers::inference::attempt::AttemptControl;
-use crate::runs::coordinator::RunContext;
 use kanto_contracts::providers::wire::ChatStreamEvent;
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,8 +70,6 @@ impl ProviderStream {
     /// reasoning is materialized from the durable log, never from `thinking`.
     pub(super) async fn quiesce(
         &mut self,
-        _context: &RunContext<'_>,
-        _run_id: &str,
         purpose: &TurnPurpose,
         thinking: &mut String,
     ) -> anyhow::Result<()> {

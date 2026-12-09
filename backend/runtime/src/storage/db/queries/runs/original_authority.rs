@@ -158,6 +158,7 @@ pub(crate) async fn continue_root_in(
     run: &str,
     request: &AdmittedRunRequest,
 ) -> anyhow::Result<()> {
+    require_current_local_in(tx, previous).await?;
     let copied = sqlx::query("insert into run_original_authority_roots(run_id,principal_id,owner_epoch,origin,session_hash,origin_epoch,device_id,endpoint_id,device_hash) select $2,principal_id,owner_epoch,origin,session_hash,origin_epoch,device_id,endpoint_id,device_hash from run_original_authority_roots where run_id=$1")
         .bind(previous).bind(run).execute(&mut **tx.transaction_mut()).await?.rows_affected();
     anyhow::ensure!(
@@ -174,11 +175,33 @@ pub(crate) async fn inherit_child_if_present_in(
     run: &str,
     request: &AdmittedRunRequest,
 ) -> anyhow::Result<()> {
+    inherit_child_in(tx, run, request, None).await
+}
+
+pub(crate) async fn inherit_project_message_in(
+    tx: &mut Transaction<'_>,
+    run: &str,
+    request: &AdmittedRunRequest,
+    target: crate::runs::project_agent::ProjectAgentDelegation<'_>,
+) -> anyhow::Result<()> {
+    inherit_child_in(tx, run, request, Some(target)).await
+}
+
+async fn inherit_child_in(
+    tx: &mut Transaction<'_>,
+    run: &str,
+    request: &AdmittedRunRequest,
+    target: Option<crate::runs::project_agent::ProjectAgentDelegation<'_>>,
+) -> anyhow::Result<()> {
     let lineage: Option<(Option<String>, String, i64)> = sqlx::query_as("select parent_run_id,coalesce(root_run_id,id),depth from agent_runs where id=$1 and lifecycle_status='queued'")
         .bind(run).fetch_optional(&mut **tx.transaction_mut()).await?;
     let (parent, root, depth) = lineage
         .ok_or_else(|| anyhow::anyhow!("Queued run disappeared before original capture."))?;
     let Some(parent) = parent else {
+        anyhow::ensure!(
+            target.is_none(),
+            "A project message requires its accepted bot parent."
+        );
         return Ok(());
     }; // Root captured by its original accepting owner.
     let parent_row: Option<(String, String)> =
@@ -191,7 +214,10 @@ pub(crate) async fn inherit_child_if_present_in(
     anyhow::ensure!(status == "running", "Original parent is not running.");
     let parent_request = AdmittedRunRequest::decode_stored_snapshot(&raw)?;
     anyhow::ensure!(
-        narrower(&parent_request, request),
+        match target {
+            Some(target) => target.matches_child(&parent_request, request),
+            None => request.project_message_grant.is_none() && narrower(&parent_request, request),
+        },
         "Child authority must remain equal or narrower."
     );
     anyhow::ensure!(
@@ -238,6 +264,18 @@ pub(crate) async fn current_in(
     {
         return Ok(false);
     }
+    if let Some(made) = request.project_message_grant {
+        let (Some(bot), Some(project)) = (binding.bot_id.as_deref(), binding.project_id.as_deref())
+        else {
+            return Ok(false);
+        };
+        let Some(bot) = super::super::bots::by_id_in(tx, owner, bot).await? else {
+            return Ok(false);
+        };
+        if !crate::runs::project_agent::current_grant_in(tx, owner, &bot, project, made).await? {
+            return Ok(false);
+        }
+    }
     // A root's resources were checked above. Only workers need the separate
     // root binding check to retain their originating bot's permission boundary.
     if source != run {
@@ -277,11 +315,11 @@ pub(crate) async fn current_in(
             let Some(original_run) = super::root_reports::original_run_in(tx, &source).await? else {
                 return Ok(false);
             };
-            let capture: Option<(String, i64, Option<String>, Option<i64>, bool)> = sqlx::query_as("select principal_id,owner_epoch,bot_id,bot_epoch,destructive from schedule_effect_authority_captures where run_id=$1")
+            let capture: Option<(String, i64, Option<String>, Option<i64>)> = sqlx::query_as("select principal_id,owner_epoch,bot_id,bot_epoch from schedule_effect_authority_captures where run_id=$1")
                 .bind(original_run).fetch_optional(&mut **tx.transaction_mut()).await?;
-            let Some((principal, epoch, bot, bot_epoch, destructive)) = capture else { return Ok(false); };
+            let Some((principal, epoch, bot, bot_epoch)) = capture else { return Ok(false); };
             Ok(principal == *owner && epoch == original.owner_epoch
-                && super::super::schedules::authority::epochs(tx, &owner, bot.as_deref(), destructive).await?
+                && super::super::schedules::authority::epochs(tx, &owner, bot.as_deref()).await?
                     == Some(super::super::schedules::authority::Epochs { owner: epoch, bot: bot_epoch }))
         },
         _ => Ok(false),
@@ -342,8 +380,16 @@ pub(crate) async fn require_current_local_in(
         .await?;
     let raw = raw.ok_or_else(|| anyhow::anyhow!("Original accepted run is unavailable."))?;
     let request = AdmittedRunRequest::decode_stored_snapshot(&raw)?;
+    require_local_snapshot_in(tx, run, &request).await
+}
+
+async fn require_local_snapshot_in(
+    tx: &mut Transaction<'_>,
+    run: &str,
+    request: &AdmittedRunRequest,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
-        request.connector_delegation.is_none() && current_in(tx, run, &request).await?,
+        request.connector_delegation.is_none() && Box::pin(current_in(tx, run, request)).await?,
         "Original accepted local authority is missing or revoked; no new effect was authorized."
     );
     Ok(())
@@ -366,7 +412,7 @@ pub(crate) async fn require_current_run_in(
         Some(authority) => {
             crate::policy::connector_delegation::require_current(tx, authority).await
         }
-        None => require_current_local_in(tx, run).await,
+        None => require_local_snapshot_in(tx, run, &request).await,
     }
 }
 
@@ -385,7 +431,7 @@ pub(crate) async fn current(
     request: &AdmittedRunRequest,
 ) -> anyhow::Result<bool> {
     let mut tx = database.transaction().await?;
-    let current = current_in(&mut tx, run, request).await?;
+    let current = Box::pin(current_in(&mut tx, run, request)).await?;
     tx.rollback().await?;
     Ok(current)
 }

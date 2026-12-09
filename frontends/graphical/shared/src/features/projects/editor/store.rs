@@ -4,7 +4,7 @@ use crate::features::session::OwnerIdentity;
 use crate::{features::draft::Edit, models::AppState};
 #[cfg(test)]
 use kanto_contracts::identity::SessionBinding;
-use kanto_contracts::projects::editor::FileTarget;
+use kanto_contracts::projects::{editor::FileTarget, language::DocumentVersion};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EditorScope {
@@ -13,7 +13,7 @@ pub(crate) struct EditorScope {
     /// Retained view identity, never backend request authority.
     pub retained_owner: Option<crate::features::chat_sessions::EditorOwner>,
     pub project_directory_id: String,
-    /// An optional backend checkout identity. Never a frontend host path.
+    /// A selected linked checkout, which this editor cannot address yet.
     pub checkout_id: Option<String>,
     /// The workspace Editor tab. Tabs share open files but each shows its own.
     pub view: u64,
@@ -31,7 +31,7 @@ impl EditorScope {
             chat_id: state.chat.selected_chat as i64,
             retained_owner: crate::features::chat_sessions::active_owner(state),
             project_directory_id: state.projects.selected_id.clone()?,
-            checkout_id: None,
+            checkout_id: state.chat.worktree.clone(),
             view: 0,
             auth_epoch: state.auth.selection_epoch.clone(),
             runtime_epoch: state.runtime.selection_epoch.clone(),
@@ -42,6 +42,7 @@ impl EditorScope {
         // There is no checkout-targeted editor API yet. Never read/write the
         // project root while displaying a different selected worktree.
         self.checkout_id.is_none()
+            && state.chat.worktree.is_none()
             && self.retained_owner.is_some()
             && self.retained_owner == crate::features::chat_sessions::active_owner(state)
             && state.auth.owner_identity().as_ref() == Some(&self.binding)
@@ -91,18 +92,20 @@ pub(super) struct Document {
     pub pending_save: Option<Edit>,
     pub pending_inspect: Option<Edit>,
     pub observed: Option<kanto_contracts::projects::editor::FileSnapshot>,
-    pub error: Option<String>,
-    /// A closed file keeps its model, so reopening it keeps Undo and any edits.
+    pub save_conflict: bool,
+    /// Closed in the last Editor tab that showed it. It keeps its model, so
+    /// reopening it keeps Undo and any edits.
     pub closed: bool,
 }
 #[derive(Clone)]
 pub(super) struct Workspace {
     pub resource: Resource,
     pub view: u64,
+    /// This Editor tab's open files, in tab order.
+    pub open: Vec<usize>,
     pub selected: Option<usize>,
     pub pending_open: Option<Edit>,
     pub selection_epoch: Edit,
-    pub error: Option<String>,
     pub explorer: super::explorer::Explorer,
 }
 #[derive(Clone)]
@@ -131,8 +134,8 @@ impl EditorStore {
                     || d.pending_save.is_some()
                     || d.pending_inspect.is_some()
                     || d.custody.is_some()
-                    || d.language.syncing
-                    || d.language.registry_pending.is_some()
+                    || d.language.sync_pending.is_some()
+                    || (d.language.registry_pending.is_some() && !d.language.registry_waiting)
                     || d.language.lsp.is_some()
             })
             || self.workspaces.iter().any(|w| w.pending_open.is_some())
@@ -175,10 +178,11 @@ impl EditorStore {
             pending_save: None,
             pending_inspect: None,
             observed: None,
-            error: None,
+            save_conflict: false,
             custody: None,
             closed: false,
         });
+        store.reopen(scope, 0);
         store.workspace(scope).selected = Some(0);
         store
     }
@@ -199,10 +203,10 @@ impl EditorStore {
                 self.workspaces.push(Workspace {
                     resource,
                     view: scope.view,
+                    open: Vec::new(),
                     selected: None,
                     pending_open: None,
                     selection_epoch: Edit::default(),
-                    error: None,
                     explorer: Default::default(),
                 });
                 self.workspaces.len() - 1
@@ -222,41 +226,56 @@ impl EditorStore {
     pub(crate) fn forget_tab(&mut self, view: u64) {
         self.workspaces.retain(|w| w.view != view);
     }
-    /// Closes a file tab in every Editor tab. This view moves to a neighbouring open
-    /// file, if one exists. The model stays, so reopening it keeps Undo.
-    pub(super) fn close_document(&mut self, scope: &EditorScope, index: usize) {
-        let next = self.neighbour(scope, index);
-        if let Some(document) = self.documents.get_mut(index) {
-            document.closed = true;
-        }
-        for workspace in &mut self.workspaces {
+    /// This Editor tab's open files, in tab order.
+    pub(super) fn open_files(&self, scope: &EditorScope) -> Vec<usize> {
+        self.view(scope)
+            .map(|workspace| {
+                workspace
+                    .open
+                    .iter()
+                    .copied()
+                    .filter(|&index| self.accepts(scope, index))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    /// Closes a file tab in this Editor tab, which moves to the file before it.
+    /// The model stays, so reopening it keeps Undo. Returns the server copy to
+    /// close once no Editor tab shows the file, if it was acknowledged.
+    pub(super) fn close_document(
+        &mut self,
+        scope: &EditorScope,
+        index: usize,
+    ) -> Option<DocumentVersion> {
+        let workspace = self.workspace(scope);
+        if let Some(position) = workspace.open.iter().position(|&i| i == index) {
+            workspace.open.remove(position);
             if workspace.selected == Some(index) {
-                workspace.selected = None;
+                workspace.selected = workspace
+                    .open
+                    .get(position.saturating_sub(1))
+                    .or(workspace.open.first())
+                    .copied();
                 workspace.selection_epoch = Edit::default();
             }
         }
-        let workspace = self.workspace(scope);
-        workspace.selected = next;
-        workspace.selection_epoch = Edit::default();
+        if self.workspaces.iter().any(|w| w.open.contains(&index)) {
+            return None;
+        }
+        let document = self.documents.get_mut(index)?;
+        document.closed = true;
+        document.language.forget()
     }
-    /// Shows a closed file again. Its model, Undo and unsaved text are restored.
-    pub(super) fn reopen(&mut self, index: usize) {
+    /// Shows a file in this Editor tab, opening it again if it was closed. Its
+    /// model, Undo and unsaved text are kept.
+    pub(super) fn reopen(&mut self, scope: &EditorScope, index: usize) {
         if let Some(document) = self.documents.get_mut(index) {
             document.closed = false;
         }
-    }
-    /// The open file that takes focus when `index` closes: the next one, else the previous one.
-    pub(super) fn neighbour(&self, scope: &EditorScope, index: usize) -> Option<usize> {
-        let resource = scope.resource();
-        let open: Vec<usize> = (0..self.documents.len())
-            .filter(|&i| {
-                i != index && !self.documents[i].closed && self.documents[i].resource == resource
-            })
-            .collect();
-        open.iter()
-            .copied()
-            .find(|&i| i > index)
-            .or_else(|| open.iter().copied().rev().find(|&i| i < index))
+        let workspace = self.workspace(scope);
+        if !workspace.open.contains(&index) {
+            workspace.open.push(index);
+        }
     }
     /// The one open model for a file in this project, shared by every Editor tab.
     pub(super) fn index_of(&self, scope: &EditorScope, target: &FileTarget) -> Option<usize> {
@@ -286,29 +305,31 @@ mod tests {
         crate::features::chat_sessions::state::synchronize(&mut app);
         let a = EditorScope::capture(&app).unwrap();
         let mut store = EditorStore::default();
-        store.workspace(&a).error = Some("retained".into());
+        store.workspace(&a).selected = Some(7);
         app.projects.selected_id = Some("b".into());
         app.chat.attachment_epoch += 1;
         let b = EditorScope::capture(&app).unwrap();
-        assert!(store.workspace(&b).error.is_none());
+        assert!(store.workspace(&b).selected.is_none());
         app.projects.selected_id = Some("a".into());
         app.chat.attachment_epoch += 1;
         let returned = EditorScope::capture(&app).unwrap();
-        assert_eq!(
-            store.workspace(&returned).error.as_deref(),
-            Some("retained")
-        );
+        assert_eq!(store.workspace(&returned).selected, Some(7));
         assert!(!a.current(&app));
         assert!(returned.current(&app));
-        let mut checkout = returned.clone();
-        checkout.checkout_id = Some("another-worktree".into());
+        app.chat.worktree = Some("another-worktree".into());
+        let checkout = EditorScope::capture(&app).unwrap();
+        assert!(
+            !returned.current(&app),
+            "the old root scope is no longer usable"
+        );
         assert!(
             !checkout.current(&app),
             "unsupported checkout cannot fall back to project root"
         );
+        app.chat.worktree = None;
         app.auth.binding.as_mut().unwrap().principal_id = "other".into();
         let other = EditorScope::capture(&app).unwrap();
-        assert!(store.workspace(&other).error.is_none());
+        assert!(store.workspace(&other).selected.is_none());
     }
     fn prepared() -> AppState {
         let mut app = AppState::default();
@@ -326,7 +347,12 @@ mod tests {
         let mut app = prepared();
         let old = EditorScope::capture(&app).unwrap();
         let mut store = EditorStore::dirty_fixture(&old);
-        let revision = store.documents[0].buffer.revision();
+        let buffer = &mut store.documents[0].buffer;
+        let revision = buffer.revision();
+        let selection = kanto_frontend_shared::editor::Selection { anchor: 5, head: 1 };
+        buffer.select(vec![selection]).unwrap();
+        buffer.start_composition();
+        buffer.update_composition("日".into());
         store.documents[0].language.activate(&old);
         let owner = old.retained_owner.unwrap();
         let ticket = Edit::default();
@@ -369,6 +395,10 @@ mod tests {
         assert_eq!(d.buffer.source(), "dirty saved");
         assert_eq!(d.buffer.revision(), revision);
         assert!(d.buffer.dirty());
+        assert_eq!(d.buffer.selections(), &[selection]);
+        assert!(d.buffer.composing());
+        assert_eq!(d.buffer.preedit(), "日");
+        d.buffer.cancel_composition();
         assert!(d.buffer.can_undo());
         d.buffer.undo(d.buffer.revision()).unwrap();
         assert_eq!(d.buffer.source(), "saved");
@@ -387,7 +417,6 @@ mod tests {
         let empty = EditorScope::capture(&app).unwrap();
         assert_ne!(empty.resource(), old.resource());
         assert!(store.selected(&empty).is_none());
-        assert!(store.workspace(&empty).error.is_none());
         // Neither a new project nor another authenticated principal can adopt it.
         app.projects.selected_id = Some("unrelated".into());
         assert!(!store.accepts(&EditorScope::capture(&app).unwrap(), 0));
@@ -403,8 +432,14 @@ mod tests {
         let mut store = EditorStore::dirty_fixture(&first);
         assert_eq!(store.selected(&first), Some(0));
         assert_eq!(store.selected(&second), None);
+        assert!(
+            store.open_files(&second).is_empty(),
+            "a new Editor tab opens no files"
+        );
         assert!(store.accepts(&second, 0), "both tabs reach the same buffer");
+        store.reopen(&second, 0);
         store.workspace(&second).selected = Some(0);
+        assert_eq!(store.open_files(&second), vec![0]);
         store.forget_tab(second.view);
         assert!(store.view(&second).is_none());
         assert_eq!(store.selected(&first), Some(0));
@@ -429,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_file_keeps_its_model_and_moves_each_view_to_a_neighbour() {
+    fn closing_a_file_keeps_its_model_and_moves_to_the_file_before_it() {
         use kanto_contracts::projects::editor::{FileRevision, FileSnapshot};
         let app = prepared();
         let scope = EditorScope::capture(&app).unwrap();
@@ -453,24 +488,44 @@ mod tests {
             pending_save: None,
             pending_inspect: None,
             observed: None,
-            error: None,
+            save_conflict: false,
             closed: false,
         };
         let mut store = EditorStore {
             documents: vec![document("a.rs"), document("b.rs"), document("c.rs")],
             ..Default::default()
         };
+        for index in 0..3 {
+            store.reopen(&scope, index);
+        }
+        store.reopen(&other, 1);
         store.workspace(&scope).selected = Some(1);
         store.workspace(&other).selected = Some(1);
-        assert_eq!(store.neighbour(&scope, 1), Some(2));
-        store.close_document(&scope, 1);
-        assert!(store.documents[1].closed);
-        assert_eq!(store.selected(&scope), Some(2));
+        assert!(store.close_document(&scope, 1).is_none());
+        assert!(
+            !store.documents[1].closed,
+            "the other Editor tab still shows it"
+        );
+        assert_eq!(store.open_files(&scope), vec![0, 2]);
+        assert_eq!(
+            store.selected(&scope),
+            Some(0),
+            "the file before it takes over"
+        );
         assert_eq!(
             store.selected(&other),
-            None,
-            "the other tab lost its closed file"
+            Some(1),
+            "the other tab keeps its file"
         );
+        store.close_document(&scope, 0);
+        assert_eq!(
+            store.selected(&scope),
+            Some(2),
+            "with none before, the first one left"
+        );
+        assert!(store.close_document(&other, 1).is_none());
+        assert!(store.documents[1].closed);
+        assert_eq!(store.selected(&other), None);
         let target = FileTarget {
             project_directory_id: "project".into(),
             path: "b.rs".into(),
@@ -480,8 +535,9 @@ mod tests {
             Some(1),
             "the model is kept for reopening"
         );
-        store.reopen(1);
+        store.reopen(&scope, 1);
         assert!(!store.documents[1].closed);
+        assert_eq!(store.open_files(&scope), vec![2, 1]);
     }
 
     #[test]

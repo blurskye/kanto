@@ -108,7 +108,7 @@ async fn other_provider_errors_keep_status_and_message() {
 
 #[tokio::test]
 async fn failed_add_keeps_reason_but_leaves_no_account() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let db = &resources.store.database;
     let (url, server) = catalog_server(vec![(
         403,
@@ -148,14 +148,12 @@ async fn failed_add_keeps_reason_but_leaves_no_account() {
         .lifecycle
         .shutdown(std::time::Duration::from_secs(1))
         .await;
-    let root = resources.data_dir.clone();
     drop((resources, caller));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn failed_refresh_keeps_account_and_last_model_list() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let db = &resources.store.database;
     let (url, server) = catalog_server(vec![
         (200, serde_json::json!({"data":[{"id":"old-model"}]})),
@@ -176,7 +174,7 @@ async fn failed_refresh_keeps_account_and_last_model_list() {
         "custom",
         "owned",
         "rejected-refresh",
-        connected.revision,
+        connected.revision.unwrap(),
         &caller,
     )
     .await
@@ -212,7 +210,5 @@ async fn failed_refresh_keeps_account_and_last_model_list() {
         .lifecycle
         .shutdown(std::time::Duration::from_secs(1))
         .await;
-    let root = resources.data_dir.clone();
     drop((resources, caller));
-    std::fs::remove_dir_all(root).unwrap();
 }

@@ -2,8 +2,12 @@
 //! driver handle escapes into production domain/API code.
 use super::*;
 use crate::{
-    identity::{IdentityService, Principal},
-    storage::db::{migrations, Database},
+    identity::{caller::AuthenticatedCaller, IdentityService, Principal},
+    resources::RuntimeResources,
+    storage::{
+        db::{migrations, Database},
+        installed::DurableStore,
+    },
 };
 use std::path::PathBuf;
 
@@ -12,14 +16,12 @@ async fn admission_consumption_commits_with_acceptance_and_never_erases_newer_te
     use kanto_contracts::conversations::drafts::SaveComposerDraft;
     let f = Fixture::new().await;
     let submitted = crate::conversations::drafts::save(
-        &f.db,
-        &f.owner,
+        &f.caller,
         SaveComposerDraft {
             chat_id: 0,
             expected_revision: 0,
             text: "sent exactly\r\n▎".into(),
         },
-        &f.guard(),
     )
     .await
     .unwrap();
@@ -45,14 +47,12 @@ async fn admission_consumption_commits_with_acceptance_and_never_erases_newer_te
     assert!(cleared.text.is_empty());
     assert_eq!(cleared.revision, submitted.revision + 1);
     let next = crate::conversations::drafts::save(
-        &f.db,
-        &f.owner,
+        &f.caller,
         SaveComposerDraft {
             chat_id: 0,
             expected_revision: cleared.revision,
             text: "another connected session's newer input".into(),
         },
-        &f.guard(),
     )
     .await
     .unwrap();
@@ -73,6 +73,7 @@ pub(crate) struct Fixture {
     pub db: Database,
     pub identity: IdentityService,
     pub owner: Principal,
+    pub caller: AuthenticatedCaller,
     pub token: String,
     root: PathBuf,
 }
@@ -110,15 +111,29 @@ impl Fixture {
             .unwrap();
         let identity = IdentityService::new(db.clone());
         let token = identity.issue_session("owner", now()).await.unwrap().token;
-        let owner = identity.authenticate(&token, now()).await.unwrap().unwrap();
+        let caller =
+            AuthenticatedCaller::from_session(Self::resources_for(&db, &root), token.clone())
+                .await
+                .unwrap();
+        let owner = caller.principal().clone();
         Self {
             db,
             identity,
             owner,
+            caller,
             token,
             root,
         }
     }
+    fn resources_for(db: &Database, root: &std::path::Path) -> RuntimeResources {
+        let store = DurableStore::from_test_database(db.clone(), root.to_owned());
+        RuntimeResources::from_store(store, root).unwrap()
+    }
+
+    pub fn resources(&self) -> RuntimeResources {
+        self.caller.resources().clone()
+    }
+
     pub fn guard(
         &self,
     ) -> impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>>
@@ -149,6 +164,12 @@ impl Fixture {
         .unwrap();
         migrations::canonical::migrate(&self.db).await.unwrap();
         self.identity = IdentityService::new(self.db.clone());
+        self.caller = AuthenticatedCaller::from_session(
+            Self::resources_for(&self.db, &self.root),
+            self.token.clone(),
+        )
+        .await
+        .unwrap();
     }
     pub async fn delete_chat(&self, chat: i64) {
         sqlx::query("delete from chats where id=$1")
@@ -198,6 +219,26 @@ impl Fixture {
         .unwrap();
         (drafts, conflicts)
     }
+    pub async fn caller_waiting_for_sqlite(
+        &self,
+        bound: std::time::Duration,
+    ) -> (AuthenticatedCaller, tokio::sync::oneshot::Receiver<()>) {
+        let url = format!("sqlite://{}", self.root.join("fixture.sqlite3").display());
+        let (db, waiting) = crate::storage::db::test_support::writer_waiter(
+            &url,
+            sqlx::sqlite::SqliteJournalMode::Delete,
+            bound,
+        )
+        .await;
+        let caller = AuthenticatedCaller::from_session(
+            Self::resources_for(&db, &self.root),
+            self.token.clone(),
+        )
+        .await
+        .unwrap();
+        (caller, waiting)
+    }
+
     pub async fn revoke_in_transaction(&self, tx: &mut Transaction<'_>) {
         sqlx::query("delete from auth_sessions where token_hash=$1")
             .bind(crate::identity::token_hash(&self.token))
@@ -258,13 +299,38 @@ async fn schema_checks_utf8_bytes_scope_foreign_keys_and_empty_branches() {
 async fn dropping_a_multi_statement_draft_transaction_rolls_back_every_byte() {
     let f = Fixture::new().await;
     let mut tx = f.db.write_transaction().await.unwrap();
-    let snapshot = authorized_snapshot(&mut tx, "owner", 0)
-        .await
-        .unwrap()
-        .unwrap();
-    replace(&mut tx, "owner", &snapshot, "provisional")
-        .await
-        .unwrap();
-    tx.rollback().await.unwrap();
-    assert_eq!(f.counts("owner").await, (0, 0));
+    let mut snapshots = Vec::new();
+    for (chat, text) in [(0, "new chat draft"), (1, "saved chat draft")] {
+        let empty = authorized_snapshot(&mut tx, "owner", chat)
+            .await
+            .unwrap()
+            .unwrap();
+        replace(&mut tx, "owner", &empty, text).await.unwrap();
+        snapshots.push(
+            authorized_snapshot(&mut tx, "owner", chat)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    tx.commit().await.unwrap();
+
+    let mut tx = f.db.write_transaction().await.unwrap();
+    for snapshot in &snapshots {
+        replace(&mut tx, "owner", snapshot, "provisional")
+            .await
+            .unwrap();
+    }
+    drop(tx);
+
+    let mut tx = f.db.transaction().await.unwrap();
+    for snapshot in snapshots {
+        let restored = authorized_snapshot(&mut tx, "owner", snapshot.chat_id)
+            .await
+            .unwrap();
+        assert!(
+            restored.as_ref() == Some(&snapshot),
+            "Both draft slots must roll back to the original revision and text"
+        );
+    }
 }

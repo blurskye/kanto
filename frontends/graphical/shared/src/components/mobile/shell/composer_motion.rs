@@ -69,24 +69,6 @@ pub(super) fn ComposerMotion(
         }
         m.values()
     };
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    {
-        let moving = motion.clone();
-        let on_move = use_callback(move |(epoch, id, x, y): (u32, i32, f64, f64)| {
-            if moving
-                .borrow_mut()
-                .streamed(epoch, id, -y / scale, x / scale, now())
-            {
-                revision += 1;
-            }
-        });
-        let (epoch, id) = motion.borrow().gesture_key();
-        crate::platform::touch::observe(tracking, epoch, id, on_move, None);
-    }
     let handle_motion = motion.clone();
     let start = use_callback(move |event: PointerEvent| {
         if blocked

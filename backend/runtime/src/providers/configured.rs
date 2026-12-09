@@ -39,17 +39,6 @@ impl ConfiguredEndpointAdapter {
 }
 
 impl ProviderAdapter for ConfiguredEndpointAdapter {
-    fn thinking_controls(
-        &self,
-        model: &Model,
-    ) -> crate::providers::model_settings::ThinkingControls {
-        model
-            .metadata
-            .get("thinking_format")
-            .and_then(|value| serde_json::from_value::<ThinkingFormat>(value.clone()).ok())
-            .map_or_else(Default::default, |format| format.controls(model))
-    }
-
     fn spec(&self) -> &'static Provider {
         self.spec
     }
@@ -62,7 +51,7 @@ impl ProviderAdapter for ConfiguredEndpointAdapter {
     }
 
     fn output_limit_field(&self, model: &Model) -> Option<&'static str> {
-        crate::providers::model_settings::protocol_output_field(self.spec().id, model.protocol)
+        crate::providers::response_budget::protocol_output_field(self.spec().id, model.protocol)
     }
 
     fn prepare_request(
@@ -126,6 +115,7 @@ impl ProviderAdapter for ConfiguredEndpointAdapter {
                 payg: super::payg::Status::Unavailable,
                 account_label: None,
                 updated_credential: None,
+                codex_usage: None,
             })
         })
     }
@@ -160,26 +150,7 @@ enum ThinkingFormat {
     Together,
     Zai,
 }
-impl ThinkingFormat {
-    fn controls(self, model: &Model) -> crate::providers::model_settings::ThinkingControls {
-        use crate::providers::model_settings::{ThinkingBudget, ThinkingControls, ThinkingToggle};
-        let (toggle, budget) = match self {
-            Self::Deepseek => (ThinkingToggle::Type, None),
-            Self::Qwen => (
-                ThinkingToggle::EnableThinking,
-                Some(ThinkingBudget::Alibaba),
-            ),
-            Self::ChatTemplate => (ThinkingToggle::Template("enable_thinking"), None),
-            Self::Openrouter => (
-                ThinkingToggle::ReasoningEnabled,
-                Some(ThinkingBudget::OpenRouter),
-            ),
-            Self::Together => (ThinkingToggle::ReasoningEnabled, None),
-            Self::Zai => (ThinkingToggle::Zai, None),
-        };
-        ThinkingControls::advertised(model, toggle, budget)
-    }
-}
+impl ThinkingFormat {}
 
 struct RuntimeConfig {
     api_key: Option<String>,
@@ -268,7 +239,30 @@ fn parse_config(kind: ConfiguredKind, credential: &str) -> anyhow::Result<Runtim
         _ => anyhow::bail!("unsupported configured authentication mode"),
     }
 
-    let (models_url, inference_url, auth_header, auth_scheme, default_protocol) = match kind {
+    let default_protocol = match kind {
+        ConfiguredKind::AzureOpenAi | ConfiguredKind::Bedrock => ModelProtocol::OpenAiResponses,
+        _ => ModelProtocol::OpenAiCompatible,
+    };
+    let protocol = match string("protocol").as_deref() {
+        Some("openai_responses") => ModelProtocol::OpenAiResponses,
+        Some("anthropic_messages") => ModelProtocol::AnthropicMessages,
+        Some("pi_messages") => ModelProtocol::RadiusMessages,
+        Some("openai_compatible") => ModelProtocol::OpenAiCompatible,
+        None => default_protocol,
+        Some(value) => anyhow::bail!("unsupported configured protocol '{value}'"),
+    };
+    let needs_operation_url = match kind {
+        ConfiguredKind::AzureOpenAi | ConfiguredKind::Bedrock => protocol != default_protocol,
+        ConfiguredKind::Custom | ConfiguredKind::CloudflareGateway => true,
+        ConfiguredKind::CloudflareWorkers => false,
+    };
+    let explicit_inference_url = string("inference_url");
+    anyhow::ensure!(
+        !needs_operation_url || explicit_inference_url.is_some(),
+        "Use a complete inference URL for the selected protocol."
+    );
+
+    let (models_url, inference_url, auth_header, auth_scheme) = match kind {
         ConfiguredKind::AzureOpenAi => {
             let endpoint = string("endpoint")
                 .ok_or_else(|| anyhow::anyhow!("Azure configuration omitted endpoint"))?;
@@ -285,7 +279,7 @@ fn parse_config(kind: ConfiguredKind, credential: &str) -> anyhow::Result<Runtim
             endpoint.set_path("/openai/v1/responses");
             (
                 models_url,
-                string("inference_url").unwrap_or_else(|| endpoint.to_string()),
+                explicit_inference_url.unwrap_or_else(|| endpoint.to_string()),
                 if is_api_key {
                     "api-key"
                 } else {
@@ -297,21 +291,43 @@ fn parse_config(kind: ConfiguredKind, credential: &str) -> anyhow::Result<Runtim
                 } else {
                     Some("Bearer".to_owned())
                 },
-                ModelProtocol::OpenAiResponses,
             )
         }
         ConfiguredKind::Bedrock => {
-            let region = string("region")
-                .ok_or_else(|| anyhow::anyhow!("Bedrock configuration omitted region"))?;
-            let base = string("endpoint")
-                .unwrap_or_else(|| format!("https://bedrock-mantle.{region}.api.aws/v1"));
-            let base = base.trim_end_matches('/');
+            let (models_url, inference_url) = match (string("models_url"), explicit_inference_url) {
+                (Some(models), Some(inference)) => (models, inference),
+                (models, inference) => {
+                    let base = if let Some(endpoint) = string("endpoint") {
+                        endpoint
+                    } else {
+                        let region = string("region").ok_or_else(|| {
+                            anyhow::anyhow!("Bedrock configuration omitted region")
+                        })?;
+                        let valid_region = region.len() <= 63
+                            && region.rsplit_once('-').is_some_and(|(name, number)| {
+                                name.contains('-')
+                                    && name.split('-').all(|part| {
+                                        !part.is_empty()
+                                            && part.bytes().all(|b| b.is_ascii_lowercase())
+                                    })
+                                    && !number.is_empty()
+                                    && number.bytes().all(|b| b.is_ascii_digit())
+                            });
+                        anyhow::ensure!(valid_region, "Bedrock region is invalid.");
+                        format!("https://bedrock-mantle.{region}.api.aws/v1")
+                    };
+                    let base = base.trim_end_matches('/');
+                    (
+                        models.unwrap_or_else(|| format!("{base}/models")),
+                        inference.unwrap_or_else(|| format!("{base}/responses")),
+                    )
+                }
+            };
             (
-                string("models_url").unwrap_or_else(|| format!("{base}/models")),
-                string("inference_url").unwrap_or_else(|| format!("{base}/responses")),
+                models_url,
+                inference_url,
                 "authorization".to_owned(),
                 Some("Bearer".to_owned()),
-                ModelProtocol::OpenAiResponses,
             )
         }
         ConfiguredKind::CloudflareWorkers => {
@@ -320,16 +336,15 @@ fn parse_config(kind: ConfiguredKind, credential: &str) -> anyhow::Result<Runtim
             let base = format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai");
             (
                 string("models_url").unwrap_or_else(|| format!("{base}/models/search")),
-                string("inference_url").unwrap_or_else(|| format!("{base}/v1/chat/completions")),
+                explicit_inference_url.unwrap_or_else(|| format!("{base}/v1/chat/completions")),
                 "authorization".to_owned(),
                 Some("Bearer".to_owned()),
-                ModelProtocol::OpenAiCompatible,
             )
         }
         ConfiguredKind::CloudflareGateway | ConfiguredKind::Custom => (
             string("models_url")
                 .ok_or_else(|| anyhow::anyhow!("configuration omitted models_url"))?,
-            string("inference_url")
+            explicit_inference_url
                 .ok_or_else(|| anyhow::anyhow!("configuration omitted inference_url"))?,
             string("auth_header").unwrap_or_else(|| "authorization".to_owned()),
             if raw.get("auth_scheme").is_some() {
@@ -337,7 +352,6 @@ fn parse_config(kind: ConfiguredKind, credential: &str) -> anyhow::Result<Runtim
             } else {
                 Some("Bearer".to_owned())
             },
-            ModelProtocol::OpenAiCompatible,
         ),
     };
     validate_url(&models_url, kind)?;
@@ -359,14 +373,7 @@ fn parse_config(kind: ConfiguredKind, credential: &str) -> anyhow::Result<Runtim
             anyhow::anyhow!("Configured credential is not a valid protected HTTP header value.")
         })?;
     }
-    let protocol = match string("protocol").as_deref() {
-        Some("openai_responses") => ModelProtocol::OpenAiResponses,
-        Some("anthropic_messages") => ModelProtocol::AnthropicMessages,
-        Some("pi_messages") => ModelProtocol::RadiusMessages,
-        Some("openai_compatible") => ModelProtocol::OpenAiCompatible,
-        None => default_protocol,
-        Some(value) => anyhow::bail!("unsupported configured protocol '{value}'"),
-    };
+
     let stream_usage = raw
         .get("stream_usage")
         .map(|value| {
@@ -387,10 +394,7 @@ fn parse_config(kind: ConfiguredKind, credential: &str) -> anyhow::Result<Runtim
         .map(|value| serde_json::from_value::<ThinkingFormat>(value.clone()))
         .transpose()
         .map_err(|_| anyhow::anyhow!("Thinking format is not supported."))?;
-    let inference_url = if matches!(
-        kind,
-        ConfiguredKind::Custom | ConfiguredKind::CloudflareGateway
-    ) {
+    let inference_url = if needs_operation_url {
         let operation = match protocol {
             ModelProtocol::OpenAiCompatible => "/chat/completions",
             ModelProtocol::OpenAiResponses => "/responses",
@@ -398,12 +402,21 @@ fn parse_config(kind: ConfiguredKind, credential: &str) -> anyhow::Result<Runtim
             _ => unreachable!("configured protocols are selected above"),
         };
         let path = inference.path().trim_end_matches('/').to_owned();
+        let known_operation = ["/chat/completions", "/responses", "/messages"]
+            .into_iter()
+            .find(|suffix| path.ends_with(*suffix));
+        let allow_custom_path =
+            matches!(kind, ConfiguredKind::AzureOpenAi | ConfiguredKind::Bedrock);
         anyhow::ensure!(
-            path.ends_with(operation),
+            known_operation == Some(operation) || (allow_custom_path && known_operation.is_none()),
             "Use a complete inference URL for the selected protocol."
         );
-        inference.set_path(&path);
-        inference.to_string()
+        if known_operation.is_some() {
+            inference.set_path(&path);
+            inference.to_string()
+        } else {
+            inference_url
+        }
     } else {
         inference_url
     };
@@ -794,11 +807,33 @@ mod tests {
                 (Some("anthropic_messages"), ModelProtocol::AnthropicMessages),
                 (Some("pi_messages"), ModelProtocol::RadiusMessages),
             ] {
-                let mut bundle = json!({"api_key":"fixture", "region":"us-east-1", "endpoint":"https://example.test", "inference_url":"https://example.test/chat/completions"});
+                let mut bundle = json!({"api_key":"fixture", "region":"us-east-1", "endpoint":"https://example.test"});
                 if let Some(selection) = selection {
                     bundle["protocol"] = json!(selection);
                 }
+                if expected != ModelProtocol::OpenAiResponses {
+                    assert!(parse_config(kind, &bundle.to_string()).is_err());
+                    bundle["inference_url"] = json!("https://example.test/responses");
+                    assert!(parse_config(kind, &bundle.to_string()).is_err());
+                    let url = if expected == ModelProtocol::OpenAiCompatible {
+                        "https://example.test/chat/completions"
+                    } else {
+                        "https://example.test/messages"
+                    };
+                    bundle["inference_url"] = json!(url);
+                    assert!(parse_config(kind, &bundle.to_string()).is_ok());
+                    bundle["inference_url"] = json!("https://example.test/generate/");
+                    if matches!(kind, ConfiguredKind::Bedrock) {
+                        bundle.as_object_mut().unwrap().remove("endpoint");
+                        bundle["region"] = json!("fixture-label");
+                        assert!(parse_config(kind, &bundle.to_string()).is_err());
+                        bundle["models_url"] = json!("https://example.test/models");
+                    }
+                }
                 let config = parse_config(kind, &bundle.to_string()).unwrap();
+                if let Some(explicit_url) = bundle["inference_url"].as_str() {
+                    assert_eq!(config.inference_url, explicit_url);
+                }
                 let models = parse_models(&json!({"data":[{"id":"fixture"}]}), &config).unwrap();
                 assert_eq!(models[0].protocol, expected);
                 if expected == ModelProtocol::OpenAiCompatible {
@@ -910,22 +945,5 @@ mod tests {
         assert_eq!(models[0].id, "future");
         assert_eq!(models[0].metadata["tool_call"], json!(true));
         assert_eq!(models[1].metadata["tool_call"], json!(false));
-    }
-}
-
-#[cfg(test)]
-mod thinking_tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn pv2c_custom_thinking_uses_the_declared_endpoint_dialect() {
-        let config = parse_config(ConfiguredKind::Custom, &json!({"api_key":"test","models_url":"https://custom.test/models","inference_url":"https://custom.test/chat/completions","thinking_format":"qwen"}).to_string()).unwrap();
-        let raw = json!({"data":[{"id":"qwen","reasoning":true,"reasoning_options":[{"type":"toggle"}]}]});
-        let model = parse_models(&raw, &config).unwrap().remove(0);
-        let request: ChatRequest = serde_json::from_value(json!({"provider_id":"custom","model_id":"qwen","messages":[],"model_settings":{"thinking_enabled":false}})).unwrap();
-        assert_eq!(
-            body_for_model(&model, &request, "", false).unwrap()["enable_thinking"],
-            false
-        );
     }
 }

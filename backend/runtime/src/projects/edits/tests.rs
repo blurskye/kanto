@@ -1,11 +1,13 @@
 use super::*;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
 struct Project(PathBuf, Directory);
 impl Project {
     fn new() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("kanto-edits-{:032x}", rand::random::<u128>()));
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("kanto-edits-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&path).unwrap();
         let (dev, ino) = Directory::identity(path.to_str().unwrap()).unwrap();
         let dir = Directory::open(path.to_str().unwrap(), &dev, &ino).unwrap();
@@ -66,8 +68,10 @@ fn deleting_an_empty_marker_preserves_its_existence_in_the_change_record() {
         serde_json::from_str::<FileChange>(&stored).unwrap().kind,
         FileChangeKind::Deleted
     );
-    let created = p.1.write_with_preview(".nojekyll", "").unwrap().unwrap();
-    assert_eq!(created.kind, FileChangeKind::Created);
+    let _lease = p.1.mutation_lease().unwrap();
+    let created = p.1.write_file_locked(".nojekyll", String::new()).unwrap();
+    assert!(created.ok(), "{}", created.summary());
+    assert_eq!(created.applied[0].kind, FileChangeKind::Created);
 }
 
 #[test]
@@ -218,6 +222,7 @@ fn whole_patch_preflight_prevents_writes_on_later_failure_or_unsafe_path() {
         "*** Update File: a\n@@ new\n-new\n+wrong location\n".to_owned(),
         "*** Add File: escape/planted\n+x\n".to_owned(),
         "*** Add File: n\n+x\n*** Add File: n/inner\n+y\n".to_owned(),
+        "*** Update File: a\n*** Move to: b\n*** Add File: ./a\n+replacement\n".to_owned(),
     ] {
         let error =
             p.1.edit_files(&patch(&format!("{}{second}", update("a", "old", "new"))))
@@ -260,34 +265,14 @@ fn file_tools_refuse_git_metadata_before_any_patch_write() {
     }
     assert_eq!(p.1.read("a").unwrap(), "old\n");
     assert_eq!(p.1.read(".git/config").unwrap(), "old\n");
-    assert!(p
-        .1
-        .write_with_preview(".git/config", "filter command")
-        .is_err());
+    {
+        let _lease = p.1.mutation_lease().unwrap();
+        assert!(p
+            .1
+            .write_file_locked(".git/config", "filter command".into())
+            .is_err());
+    }
     p.1.write(".gitignore", "target/\n").unwrap();
-}
-
-#[test]
-fn rename_disk_reads_reject_changes_even_when_modified_time_is_restored() {
-    let p = Project::new();
-    p.1.write("a", "old").unwrap();
-    let modified = std::fs::metadata(p.0.join("a"))
-        .unwrap()
-        .modified()
-        .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1010));
-    let started = std::time::SystemTime::now();
-    assert_eq!(p.1.read_unchanged_since("a", started).unwrap(), "old");
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    std::fs::write(p.0.join("a"), "new").unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(p.0.join("a"))
-        .unwrap()
-        .set_modified(modified)
-        .unwrap();
-    assert!(p.1.read_unchanged_since("a", started).is_err());
-    assert_eq!(p.1.read("a").unwrap(), "new");
 }
 
 #[test]
@@ -327,13 +312,74 @@ fn late_conflict_retains_applied_files_and_skips_remaining_without_rollback() {
 }
 
 #[test]
-fn late_conflict_preserves_newly_created_add_and_move_targets() {
+fn move_preserves_distinct_hardlink_entries() {
+    for hunk in ["", "@@\n-old\n+new\n"] {
+        let p = Project::new();
+        p.1.write("source", "old\n").unwrap();
+        std::fs::hard_link(p.0.join("source"), p.0.join("target")).unwrap();
+        std::fs::hard_link(p.0.join("source"), p.0.join("other")).unwrap();
+        let input = patch(&format!(
+            "*** Update File: source\n*** Move to: target\n{hunk}"
+        ));
+        let result = p.1.edit_files(&input).unwrap();
+        assert!(result.ok(), "{}", result.summary());
+        assert!(!p.0.join("source").exists());
+        assert_eq!(p.1.read("other").unwrap(), "old\n");
+        let target_ino = std::fs::metadata(p.0.join("target")).unwrap().ino();
+        let other_ino = std::fs::metadata(p.0.join("other")).unwrap().ino();
+        if hunk.is_empty() {
+            assert_eq!(p.1.read("target").unwrap(), "old\n");
+            assert_eq!(target_ino, other_ino);
+        } else {
+            assert_eq!(p.1.read("target").unwrap(), "new\n");
+            assert_ne!(target_ino, other_ino);
+        }
+    }
+}
+
+#[test]
+fn move_preflight_rejects_case_aliases_on_case_insensitive_filesystems() {
+    let p = Project::new();
+    p.1.write("target", "old\n").unwrap();
+    if !p.0.join("TARGET").exists() {
+        return;
+    }
+    p.1.write("first", "old\n").unwrap();
+    p.1.write("second", "new\n").unwrap();
     for body in [
-        "*** Add File: target\n+new\n",
-        "*** Update File: source\n*** Move to: target\n-old\n+new\n",
+        "*** Update File: target\n*** Move to: TARGET\n",
+        "*** Update File: first\n*** Move to: target\n*** Update File: second\n*** Move to: TARGET\n",
+        "*** Update File: first\n*** Move to: target\n*** Delete File: TARGET\n",
+    ] {
+        let error = p.1.edit_files(&patch(body)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("alias the same entry"),
+            "{error:#}"
+        );
+        assert_eq!(p.1.read("first").unwrap(), "old\n");
+        assert_eq!(p.1.read("second").unwrap(), "new\n");
+        assert_eq!(p.1.read("target").unwrap(), "old\n");
+    }
+}
+
+#[test]
+fn late_conflict_preserves_add_and_move_targets() {
+    for (body, target_before) in [
+        ("*** Add File: target\n+new\n", None),
+        (
+            "*** Update File: source\n*** Move to: target\n-old\n+new\n",
+            None,
+        ),
+        (
+            "*** Update File: source\n*** Move to: target\n",
+            Some("old\n"),
+        ),
     ] {
         let p = Project::new();
         p.1.write("source", "old\n").unwrap();
+        if let Some(target_before) = target_before {
+            p.1.write("target", target_before).unwrap();
+        }
         let _lease = p.1.mutation_lease().unwrap();
         let prepared = p.1.prepare_patch(&patch(body)).unwrap();
         std::fs::write(p.0.join("target"), "external edit").unwrap();
@@ -370,6 +416,21 @@ fn project_lease_serializes_writes_edits_and_independently_opened_handles() {
     assert!(p.1.edit_files(&input).is_err());
     drop(lease);
     assert!(p.1.edit_files(&input).unwrap().ok());
+}
+
+#[test]
+fn truncated_add_leaves_the_existing_file_intact() {
+    let p = Project::new();
+    p.1.write("file", "keep me\n").unwrap();
+    let truncated = EditFiles {
+        patch: "*** Begin Patch\n*** Add File: file".into(),
+    };
+    assert!(p.1.edit_files(&truncated).is_err());
+    assert_eq!(p.1.read("file").unwrap(), "keep me\n");
+
+    let result = p.1.edit_files(&patch("*** Add File: file\n")).unwrap();
+    assert!(result.ok(), "{}", result.summary());
+    assert_eq!(p.1.read("file").unwrap(), "");
 }
 
 #[test]

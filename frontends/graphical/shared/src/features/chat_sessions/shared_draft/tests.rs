@@ -1,5 +1,5 @@
 //! Pure concurrency/source reducers plus mounted production textarea mutations.
-//! These are fixtures, not physical WebView IME/Undo or transport acceptance.
+//! These are fixtures, not physical browser IME/Undo or transport acceptance.
 use super::*;
 use kanto_contracts::identity::SessionBinding;
 

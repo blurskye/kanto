@@ -4,7 +4,9 @@ use super::*;
 use crate::providers::resets::{
     AuthorizedDemand, OrdinaryCapacity, ResetEffectAuthority, ResetOwner,
 };
-use kanto_contracts::providers::usage::reporting::{RedeemReset, ResetOperation, ResetPolicy};
+use kanto_contracts::providers::usage::reporting::{
+    RedeemReset, ResetOperation, ResetPolicy, ResetState,
+};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 /// Owned captures from the SAME operation/runtime. No borrowed RunContext or
@@ -28,6 +30,15 @@ impl PoolResetAuthority {
         }
     }
     pub(crate) async fn demand(&self) -> anyhow::Result<Option<AuthorizedDemand>> {
+        let mut tx = self.database.transaction().await?;
+        self.demand_in(&mut tx, None).await
+    }
+
+    async fn demand_in(
+        &self,
+        tx: &mut crate::storage::db::Transaction<'_>,
+        target: Option<(&str, &str)>,
+    ) -> anyhow::Result<Option<AuthorizedDemand>> {
         if !valid_id(&self.work_id) {
             return Err(Failure::Denied.into());
         }
@@ -37,15 +48,14 @@ impl PoolResetAuthority {
         if pool.configuration.reset_policy == ResetPolicy::ManualOnly {
             return Ok(None);
         }
-        let mut tx = self.database.transaction().await?;
-        authorize(&mut tx, self.selected.principal()).await?;
-        if !queries::run_allowed(&mut tx, self.selected.principal(), &self.run_id).await? {
+        authorize(tx, self.selected.principal()).await?;
+        if !queries::run_allowed(tx, self.selected.principal(), &self.run_id).await? {
             return Err(Failure::Denied.into());
         }
-        routing::check_current_pool(&mut tx, &self.selected).await?;
+        routing::check_current_pool(tx, &self.selected).await?;
         if self.lifecycle.is_stopping()
             || !crate::storage::db::queries::providers::reset_operations::model_budget_eligible_in(
-                &mut tx,
+                tx,
                 self.selected.principal(),
                 &self.run_id,
                 crate::providers::usage_reporting::now(),
@@ -54,51 +64,20 @@ impl PoolResetAuthority {
         {
             return Ok(None);
         }
-        let pressure = queries::pressure(&mut tx, None, None, Some(&pool.id)).await?;
-        let tokens = self
-            .required
-            .input_tokens
-            .checked_add(self.required.output_tokens)
-            .ok_or(Failure::Invalid("Token reservation overflows."))?;
-        if pressure.active >= u64::from(pool.configuration.limits.concurrent_operations)
-            || pool
-                .configuration
-                .limits
-                .physical_attempts
-                .is_some_and(|n| pressure.attempts >= n)
-            || pool
-                .configuration
-                .limits
-                .reserved_tokens
-                .is_some_and(|n| tokens > n.saturating_sub(pressure.tokens))
-        {
+        let Some(routes) = self.routes(tx, pool).await? else {
             return Ok(None);
-        }
-        let routes = routing::candidates(
-            &mut tx,
-            &self.selected,
-            &self.required,
-            &self.continuity,
-            crate::providers::usage_reporting::now(),
-        )
-        .await?;
-        // Only semantically permitted routes participate. Ordinary available or
-        // unknown quota, cooldown, concurrency pressure and incompatibility are
-        // never interpreted as verified exhaustion or a reason to spend resets.
+        };
+        // The remaining routes must all be exhausted and otherwise ready.
         let eligible = routes
             .iter()
-            .filter(|r| {
-                r.view.reasons.iter().all(|reason| {
-                    matches!(
-                        reason,
-                        RouteUnavailable::QuotaExhausted
-                            | RouteUnavailable::CoolingDown
-                            | RouteUnavailable::SharedCapacity
-                    )
-                })
-            })
+            .filter(|r| r.only_capacity_blocks())
             .collect::<Vec<_>>();
         if eligible.is_empty()
+            || target.is_some_and(|(provider, account)| {
+                !eligible.iter().any(|candidate| {
+                    candidate.route.provider_id == provider && candidate.route.account_id == account
+                })
+            })
             || eligible.iter().any(|r| {
                 !r.view.reasons.contains(&RouteUnavailable::QuotaExhausted)
                     || r.view.reasons.contains(&RouteUnavailable::CoolingDown)
@@ -116,15 +95,14 @@ impl PoolResetAuthority {
         }))
     }
     pub(super) async fn exhausted_routes(&self) -> anyhow::Result<Vec<ConcreteRoute>> {
+        let Some(pool) = &self.selected.pool else {
+            return Ok(Vec::new());
+        };
         let mut tx = self.database.transaction().await?;
-        let routes = routing::candidates(
-            &mut tx,
-            &self.selected,
-            &self.required,
-            &self.continuity,
-            crate::providers::usage_reporting::now(),
-        )
-        .await?;
+        routing::check_current_pool(&mut tx, &self.selected).await?;
+        let Some(routes) = self.routes(&mut tx, pool).await? else {
+            return Ok(Vec::new());
+        };
         Ok(routes
             .into_iter()
             .filter(|candidate| {
@@ -138,6 +116,44 @@ impl PoolResetAuthority {
             .map(|candidate| candidate.route)
             .collect())
     }
+    async fn routes(
+        &self,
+        tx: &mut Transaction<'_>,
+        pool: &PoolView,
+    ) -> anyhow::Result<Option<Vec<routing::Candidate>>> {
+        let limits = &pool.configuration.limits;
+        let pressure =
+            queries::pool_pressure(tx, &pool.id, limits.reserved_tokens.is_some()).await?;
+        if pressure.active >= u64::from(limits.concurrent_operations)
+            || routing::pool_limit(pool, &pressure, 0)
+        {
+            return Ok(None);
+        }
+        let required = capabilities::merge(
+            self.selected
+                .alias
+                .as_ref()
+                .map(|alias| &alias.requirements),
+            &self.required,
+        )?;
+        let mut routes = routing::candidates_with_limit(
+            tx,
+            &self.selected,
+            &required,
+            &self.continuity,
+            crate::providers::usage_reporting::now(),
+            false,
+        )
+        .await?;
+        let remaining = limits
+            .reserved_tokens
+            .map(|limit| limit.saturating_sub(pressure.tokens));
+        for route in &mut routes {
+            let _ = routing::native_tokens(route, &required, remaining);
+        }
+        Ok(Some(routes))
+    }
+
     // This leaf has ONE real spending-capable bridge. A concrete boundary
     // establishes Send for its actual future, not an invented promise for every
     // implementation of ResetBridge's unconstrained future-returning methods.
@@ -180,6 +196,24 @@ impl crate::credentials::service::WriteProof for PoolResetAuthority {
     }
 }
 impl ResetEffectAuthority for PoolResetAuthority {
+    fn verify_effect_in<'a, 'd: 'a>(
+        &'a self,
+        tx: &'a mut crate::storage::db::Transaction<'d>,
+        provider: &'a str,
+        account: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            crate::credentials::service::WriteProof::verify_in_transaction(self, tx).await?;
+            anyhow::ensure!(
+                self.demand_in(tx, Some((provider, account)))
+                    .await?
+                    .is_some(),
+                "Ordinary pool capacity or reset authority changed; no reset dispatch."
+            );
+            Ok(())
+        })
+    }
+
     async fn recheck(
         &self,
         principal: &str,
@@ -266,10 +300,10 @@ pub(crate) fn try_for_operation(
             }
             let reporting =
                 crate::providers::usage_reporting::UsageReporting::new(database.clone());
-            let time = crate::providers::usage_reporting::now();
             let mut quota = reporting
                 .quota(selected.principal(), &target.account_id)
                 .await?;
+            let time = crate::providers::usage_reporting::now();
             if quota.as_ref().is_none_or(|q| {
                 q.observed_at > time
                     || q.fresh_until <= time
@@ -301,12 +335,14 @@ pub(crate) fn try_for_operation(
             let Some(quota) = quota else {
                 continue;
             };
+            let time = crate::providers::usage_reporting::now();
+            if quota.observed_at > time || quota.fresh_until <= time {
+                continue;
+            }
             if quota.ordinary_usage_allowed == Some(true) {
                 return Ok(true);
             }
-            if quota.observed_at > time
-                || quota.fresh_until <= time
-                || quota.ordinary_usage_allowed != Some(false)
+            if quota.ordinary_usage_allowed != Some(false)
                 || quota.benefits.as_ref().is_none_or(|rows| {
                     !rows
                         .iter()
@@ -344,10 +380,25 @@ pub(crate) fn try_for_operation(
                 expected_quota_revision: quota.revision,
             };
             let operation = authority.redeem(&bridge, request.clone()).await?;
-            if operation.state
-                != kanto_contracts::providers::usage::reporting::ResetState::Confirmed
-            {
-                anyhow::bail!("Reset consumption is not confirmed. The same subject remains locked; no reset or inference is replayed.");
+            match operation.state {
+                ResetState::Confirmed => {}
+                ResetState::NotConsumed => {
+                    // No reset took effect. The ordinary reservation still checks
+                    // current authority and limits if a route has recovered.
+                    let mut tx = database.transaction().await?;
+                    let routes = routing::candidates(
+                        &mut tx,
+                        &authority.selected,
+                        &authority.required,
+                        &authority.continuity,
+                        crate::providers::usage_reporting::now(),
+                    )
+                    .await?;
+                    return Ok(routes.iter().any(|route| route.view.reasons.is_empty()));
+                }
+                _ => {
+                    anyhow::bail!("Reset consumption is not confirmed. The same subject remains locked; no reset or inference is replayed.");
+                }
             }
             // Refresh after confirmed consumption, preserving the same subject.
             let bridge = crate::providers::adapters::openai::codex_signin::reset_bridge(

@@ -1,7 +1,7 @@
 //! Finding a patch chunk's old lines in a file, forgivingly. Models copy text
 //! with the wrong indentation, trailing spaces, curly quotes or the read tool's
 //! line numbers; each of those still finds the one place the model meant.
-use super::patch::Chunk;
+use super::{patch::Chunk, MAX_EDIT_BYTES};
 use anyhow::{bail, Result};
 
 type Normalize = fn(&str) -> String;
@@ -63,40 +63,36 @@ fn indent(line: &str) -> &str {
     &line[..line.len() - line.trim_start().len()]
 }
 
-/// Shift new lines by the indentation difference between what the model
-/// wrote and what the file has.
-const MAX_OUTPUT: usize = 512 * 1024;
-
-fn reindent(new: &[String], written: &str, actual: &str) -> Result<Vec<String>> {
+/// Shift explicit new lines by the difference between written and actual indentation.
+fn reindent(
+    new: &[String],
+    context: &std::collections::HashMap<usize, usize>,
+    written: &str,
+    actual: &str,
+) -> Result<Vec<String>> {
     let (have, want) = (indent(written), indent(actual));
-    let mut bytes = 0usize;
-    for line in new {
-        let size = if have == want || line.trim().is_empty() {
-            line.len()
-        } else {
-            want.len().saturating_add(
-                line.strip_prefix(have)
-                    .unwrap_or_else(|| line.trim_start())
-                    .len(),
-            )
-        };
-        bytes = bytes.saturating_add(size).saturating_add(2);
-        anyhow::ensure!(
-            bytes <= MAX_OUTPUT,
-            "Edit exceeds the 512 KiB file limit after re-indentation."
-        );
-    }
     if have == want {
         return Ok(new.to_vec());
     }
-    Ok(new
-        .iter()
-        .map(|l| match l.strip_prefix(have) {
-            _ if l.trim().is_empty() => l.clone(),
-            Some(rest) => format!("{want}{rest}"),
-            None => format!("{want}{}", l.trim_start()),
+    let mut bytes = 0usize;
+    new.iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if context.contains_key(&index) || line.trim().is_empty() {
+                return Ok(line.clone());
+            }
+            let rest = line.strip_prefix(have).unwrap_or_else(|| line.trim_start());
+            // Bound expansion before allocation; publication counts exact endings below.
+            bytes = bytes
+                .saturating_add(want.len())
+                .saturating_add(bare(rest).len());
+            anyhow::ensure!(
+                bytes <= MAX_EDIT_BYTES,
+                "Edit exceeds the 512 KiB file limit after re-indentation."
+            );
+            Ok(format!("{want}{rest}"))
         })
-        .collect())
+        .collect()
 }
 
 /// File lines keep a `\r` from a CRLF ending; comparisons ignore it.
@@ -153,6 +149,8 @@ pub fn apply(text: &str, chunks: &[Chunk], path: &str) -> Result<Applied> {
     let mut notes = Vec::new();
     let mut pos = 0;
     for (n, chunk) in chunks.iter().enumerate() {
+        let mut context: std::collections::HashMap<usize, usize> =
+            chunk.context.iter().copied().collect();
         if !chunk.anchor.is_empty() {
             let anchor = [chunk.anchor.clone()];
             let found = [pos, 0].iter().find_map(|&from| {
@@ -180,20 +178,22 @@ pub fn apply(text: &str, chunks: &[Chunk], path: &str) -> Result<Applied> {
         } else {
             // The text as written first, then without copied line numbers,
             // each also without a trailing blank line.
-            let mut tries = vec![(chunk.old.clone(), chunk.new.clone(), None)];
+            let mut tries = vec![(chunk.old.clone(), chunk.new.clone(), None, None)];
             if let Some((old, new)) = without_line_numbers(&chunk.old, &chunk.new) {
-                tries.push((old, new, Some("line numbers removed")));
+                tries.push((old, new, Some("line numbers removed"), None));
             }
-            for i in 0..tries.len() {
-                let (old, new, note) = tries[i].clone();
-                if old.len() > 1 && old.last().is_some_and(|l| l.trim().is_empty()) {
-                    // The same blank line on both sides is context; drop it from both.
-                    let new = if new.last() == old.last() {
-                        new[..new.len() - 1].to_vec()
-                    } else {
-                        new
-                    };
-                    tries.push((old[..old.len() - 1].to_vec(), new, note));
+            let trailing_context = chunk
+                .context
+                .iter()
+                .find_map(|&(new, old)| (old + 1 == chunk.old.len()).then_some(new));
+            if let Some(blank) = trailing_context {
+                for i in 0..tries.len() {
+                    let (mut old, mut new, note, _) = tries[i].clone();
+                    if old.len() > 1 && old.last().is_some_and(|l| l.trim().is_empty()) {
+                        old.pop();
+                        new.remove(blank);
+                        tries.push((old, new, note, Some(blank)));
+                    }
                 }
             }
             // An explicit anchor is a location constraint, not a search hint.
@@ -203,14 +203,14 @@ pub fn apply(text: &str, chunks: &[Chunk], path: &str) -> Result<Applied> {
                 vec![pos]
             };
             let found = starts.iter().find_map(|&from| {
-                tries.iter().find_map(|(old, new, note)| {
+                tries.iter().find_map(|(old, new, note, blank)| {
                     LEVELS.iter().enumerate().find_map(|(level, (_, norm))| {
                         find(&lines, old, from, *norm, chunk.end_of_file)
-                            .map(|k| (k, level, old, new, *note))
+                            .map(|k| (k, level, old, new, *note, *blank))
                     })
                 })
             });
-            let Some((k, level, old, new, note)) = found else {
+            let Some((k, level, old, new, note, blank)) = found else {
                 bail!(
                     "{path}: could not find the lines of change {} (the '-' and context lines).\n{}",
                     n + 1,
@@ -221,8 +221,15 @@ pub fn apply(text: &str, chunks: &[Chunk], path: &str) -> Result<Applied> {
             if level > 0 {
                 notes.push(LEVELS[level].0);
             }
+            if let Some(blank) = blank {
+                context = context
+                    .into_iter()
+                    .filter(|&(new, _)| new != blank)
+                    .map(|(new, old)| (new - (new > blank) as usize, old))
+                    .collect();
+            }
             let new = if level >= 2 {
-                let shifted = reindent(new, &old[0], bare(&lines[k]))?;
+                let shifted = reindent(new, &context, &old[0], bare(&lines[k]))?;
                 if shifted != *new {
                     notes.push("new text re-indented");
                 }
@@ -248,8 +255,6 @@ pub fn apply(text: &str, chunks: &[Chunk], path: &str) -> Result<Applied> {
             positions.entry(bare(line).trim()).or_default().push(i);
         }
         let mut next = 0;
-        let context: std::collections::HashMap<usize, usize> =
-            chunk.context.iter().copied().collect();
         let mut new_terminated = Vec::with_capacity(new.len());
         let new: Vec<String> = new
             .iter()
@@ -290,20 +295,29 @@ pub fn apply(text: &str, chunks: &[Chunk], path: &str) -> Result<Applied> {
                 }
             })
             .collect();
-        let remaining_bytes: usize = lines[..at]
-            .iter()
-            .chain(&lines[at + removed..])
-            .map(|line| line.len() + 1)
-            .sum();
-        let added_bytes: usize = new.iter().map(|line| line.len() + 1).sum();
-        anyhow::ensure!(
-            remaining_bytes.saturating_add(added_bytes) <= MAX_OUTPUT,
-            "Edit exceeds the 512 KiB file limit."
-        );
         let added = new.len();
         if added > 0 && at > 0 {
             terminated[at - 1] = true;
         }
+        let remaining_bytes: usize = lines[..at]
+            .iter()
+            .zip(&terminated[..at])
+            .chain(
+                lines[at + removed..]
+                    .iter()
+                    .zip(&terminated[at + removed..]),
+            )
+            .map(|(line, &terminated)| line.len() + terminated as usize)
+            .sum();
+        let added_bytes: usize = new
+            .iter()
+            .zip(&new_terminated)
+            .map(|(line, &terminated)| line.len() + terminated as usize)
+            .sum();
+        anyhow::ensure!(
+            remaining_bytes.saturating_add(added_bytes) <= MAX_EDIT_BYTES,
+            "Edit exceeds the 512 KiB file limit."
+        );
         lines.splice(at..at + removed, new);
         terminated.splice(at..at + removed, new_terminated);
         let delta = added as isize - removed as isize;
@@ -393,7 +407,7 @@ mod tests {
     fn approximate_context_keeps_actual_bytes() {
         let file = "    label = \"don’t\"  \r\n    return 1\n";
         let ops = crate::projects::edits::patch::parse(
-            "*** Update File: f\n     label = \"don't\"\n-    return 1\n+    return 2\n",
+            "*** Update File: f\n     label = \"don't\"\n-    return 1\n+    return 2\n*** End Patch",
         )
         .unwrap();
         let crate::projects::edits::patch::PatchOp::Update { chunks, .. } = &ops[0] else {
@@ -403,7 +417,9 @@ mod tests {
             apply(file, chunks, "f").unwrap().text,
             "    label = \"don’t\"  \r\n    return 2\n"
         );
-        let ops = crate::projects::edits::patch::parse("*** Update File: f\n  a\n-b\n+c").unwrap();
+        let ops =
+            crate::projects::edits::patch::parse("*** Update File: f\n  a\n-b\n+c\n*** End Patch")
+                .unwrap();
         let crate::projects::edits::patch::PatchOp::Update { chunks, .. } = &ops[0] else {
             panic!("update")
         };
@@ -526,6 +542,7 @@ mod tests {
         let blank = Chunk {
             old: vec!["x".into(), String::new()],
             new: vec!["y".into(), String::new()],
+            context: vec![(1, 1)],
             ..chunk("", "", "")
         };
         assert_eq!(
@@ -553,7 +570,17 @@ mod tests {
             new: vec!["y".into(), String::new()],
             ..chunk("", "", "")
         };
-        assert_eq!(after("x\n", &[removed_blank]), "y\n\n");
+        assert!(apply("x\n", &[removed_blank], "f").is_err());
+        // Keep the explicit addition on either side of the missing context.
+        for index in [1, 2] {
+            let missing_context = Chunk {
+                old: vec!["x".into(), String::new()],
+                new: vec!["y".into(), String::new(), String::new()],
+                context: vec![(index, 1)],
+                ..chunk("", "", "")
+            };
+            assert_eq!(after("x\n", &[missing_context]), "y\n\n");
+        }
     }
 
     #[test]
@@ -583,12 +610,12 @@ mod tests {
         for (text, patch, expected) in [
             (
                 "label = \"hi\"\nvalue = 1\n",
-                "*** Update File: f\n@@\n label = “hi”\n-value = 1\n+value = 2",
+                "*** Update File: f\n@@\n label = “hi”\n-value = 1\n+value = 2\n*** End Patch",
                 "label = \"hi\"\nvalue = 2\n",
             ),
             (
                 "    keep  \r\n    old\r\n",
-                "*** Update File: f\n@@\n keep\n-old\n+new",
+                "*** Update File: f\n@@\n keep\n-old\n+new\n*** End Patch",
                 "    keep  \r\n    new\r\n",
             ),
         ] {

@@ -43,28 +43,12 @@ fn host_runs_the_shell_exactly_as_before() {
 }
 
 #[test]
-fn engines_that_have_not_landed_refuse_every_action_and_never_fall_back() {
+fn a_vm_that_has_not_landed_refuses_every_action_and_never_falls_back() {
     let place = Place {
         granted_roots: vec!["/srv/project".into()],
         cwd: "/srv/project".into(),
     };
-    let not_landed = [
-        EngineConfig::Container {
-            image: "docker.io/library/debian:stable".into(),
-            network: false,
-        },
-        EngineConfig::VirtualMachine {
-            image: kanto_contracts::bots::VmImage::Debian,
-            cpus: 2,
-            memory_mb: 2048,
-        },
-        EngineConfig::Remote {
-            host: "build.example".into(),
-            port: 22,
-            user: "kanto".into(),
-            key_secret: "build-key".into(),
-        },
-    ];
+    let not_landed = [EngineConfig::VirtualMachine {}];
     for config in not_landed {
         let engine = for_engine(&config, Some("bot_1"), Path::new("/data")).unwrap();
         assert_eq!(engine.health().unwrap_err().to_string(), "Coming soon");
@@ -82,18 +66,36 @@ fn engines_that_have_not_landed_refuse_every_action_and_never_fall_back() {
 fn chat_access_selects_the_engine_but_a_bot_requires_its_recorded_choice() {
     use AccessScope::*;
     let data = Path::new("/data");
-    let pick = |engine, bot, scope| select(engine, bot, Some(scope), false, data);
-    for scope in [ReadOnly, WorkspaceWrite, AutoReview, FullAccess] {
-        assert_eq!(
-            pick(None, None, scope).unwrap().describe().kind,
-            if cfg!(any(target_os = "linux", target_os = "macos"))
-                && matches!(scope, ReadOnly | WorkspaceWrite)
-            {
-                "sandbox"
-            } else {
-                "host"
-            }
-        );
+    let pick = |engine, bot, scope| select(engine, bot, Some(scope), true, data, None);
+    for scope in [AutoReview, FullAccess] {
+        assert_eq!(pick(None, None, scope).unwrap().describe().kind, "host");
+    }
+    if cfg!(target_os = "macos") {
+        for scope in [ReadOnly, WorkspaceWrite] {
+            let engine = pick(None, None, scope).unwrap();
+            assert_eq!(engine.describe().kind, "sandbox");
+            assert_eq!(engine.file_root().unwrap(), FileRoot::Local);
+            assert!(!engine.unsandboxed_helpers_allowed());
+        }
+        return;
+    }
+    if !cfg!(target_os = "linux") {
+        for scope in [ReadOnly, WorkspaceWrite] {
+            assert!(pick(None, None, scope).is_err());
+        }
+        return;
+    }
+    let place = Place {
+        granted_roots: vec!["/srv/project".into()],
+        cwd: "/srv/project".into(),
+    };
+    for (scope, network) in [(ReadOnly, false), (WorkspaceWrite, true)] {
+        let engine = pick(None, None, scope).unwrap();
+        assert_eq!(engine.describe().kind, "sandbox");
+        if bubblewrap().is_some() {
+            let argv = engine.shell_argv(&place, "true").unwrap();
+            assert_eq!(argv.iter().any(|arg| arg == "--share-net"), network);
+        }
     }
     assert_eq!(
         pick(Some(&EngineConfig::Host), None, WorkspaceWrite)
@@ -107,8 +109,13 @@ fn chat_access_selects_the_engine_but_a_bot_requires_its_recorded_choice() {
         pick(Some(&EngineConfig::Host), Some("bot_1"), WorkspaceWrite)
             .unwrap()
             .describe()
-            .label,
-        "This computer"
+            .kind,
+        "sandbox"
+    );
+    assert!(
+        !pick(Some(&EngineConfig::Host), Some("bot_1"), WorkspaceWrite)
+            .unwrap()
+            .unsandboxed_helpers_allowed()
     );
     let bot_sandbox = EngineConfig::Sandbox { network: false };
     assert_eq!(
@@ -139,6 +146,7 @@ fn a_missing_bubblewrap_refuses_chat_commands() {
         network: false,
         home: SandboxHome::Chat {
             data_dir: "/data".into(),
+            database: None,
             writable: true,
         },
     };
@@ -364,7 +372,95 @@ fn sandboxed_commands_write_only_the_project_and_the_private_home() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn chat_sandbox_confines_writes_hides_private_data_and_preserves_ssh() {
+fn sandbox_ignores_an_unreachable_vault_socket_and_still_masks_visible_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let restricted = root.join("other-user-runtime");
+    let inaccessible = restricted.join("bus");
+    let visible = root.join("visible-bus");
+    fs::create_dir(&restricted).unwrap();
+    fs::write(&inaccessible, "other user's socket fixture").unwrap();
+    fs::write(&visible, "visible socket fixture").unwrap();
+    let place = Place {
+        granted_roots: vec![root.clone()],
+        cwd: root.clone(),
+    };
+    let mut args = Vec::new();
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+    let observed = inaccessible.canonicalize();
+    let masked = mask_vault_paths(&mut args, &place, [inaccessible, visible.clone()]);
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
+    masked.unwrap();
+    // Privileged test runners can search mode 000; exercise the exact errno there too.
+    let error = observed.err().unwrap_or_else(|| {
+        std::io::Error::from_raw_os_error(rustix::io::Errno::ACCESS.raw_os_error())
+    });
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(unavailable_protected_path(&error));
+    let refused = std::io::Error::from_raw_os_error(rustix::io::Errno::PERM.raw_os_error());
+    assert!(!unavailable_protected_path(&refused));
+    assert!(has_sequence(
+        &strings(&args),
+        &["--ro-bind", "/dev/null", visible.to_str().unwrap()]
+    ));
+
+    let invalid = root.join("loop");
+    std::os::unix::fs::symlink(&invalid, &invalid).unwrap();
+    assert!(mask_vault_paths(&mut args, &place, [invalid]).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_masks_ssh_even_when_an_enclosing_project_exposes_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let project = home.join("project");
+    let alias = home.join(".ssh");
+    let ssh = project.join("private-keys");
+    let data = home.join("data");
+    let bot = home.join("bot");
+    for path in [&ssh, &data, &bot] {
+        fs::create_dir_all(path).unwrap();
+    }
+    std::os::unix::fs::symlink(&ssh, &alias).unwrap();
+    fs::write(ssh.join("id_example"), "private key fixture").unwrap();
+    let place = Place {
+        granted_roots: vec![project.clone()],
+        cwd: project,
+    };
+    let direct = Place {
+        granted_roots: vec![ssh.clone()],
+        cwd: ssh.clone(),
+    };
+    for mode in [
+        SandboxHome::Chat {
+            data_dir: data,
+            database: None,
+            writable: true,
+        },
+        SandboxHome::Private(bot),
+    ] {
+        let engine = Sandbox {
+            network: false,
+            home: mode,
+        };
+        let options = engine.mount_options(&place, &home).unwrap();
+        let path = ssh.to_str().unwrap();
+        assert!(has_sequence(
+            &strings(&options),
+            &["--tmpfs", path, "--remount-ro", path]
+        ));
+        assert!(engine.mount_options(&direct, &home).is_err());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn chat_sandbox_confines_writes_and_shares_only_tools_from_the_owner_home() {
+    use std::os::unix::fs::PermissionsExt;
+
     let Some(bwrap) = bubblewrap() else {
         eprintln!("SKIPPED chat sandbox behavior checks: bubblewrap is not installed");
         return;
@@ -387,6 +483,31 @@ fn chat_sandbox_confines_writes_hides_private_data_and_preserves_ssh() {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("proof"), "host").unwrap();
     }
+    fs::write(home.join("custom.sqlite"), "private database").unwrap();
+    fs::write(home.join("custom.sqlite-wal"), "private sidecar").unwrap();
+    let private_browser = data.join("private-browser");
+    fs::create_dir(&private_browser).unwrap();
+    let browser = home.join(".config/google-chrome");
+    std::os::unix::fs::symlink(private_browser, browser).unwrap();
+    let cargo_bin = home.join(".cargo/bin");
+    let local_bin = home.join(".local/bin");
+    let toolchains = home.join(".rustup/toolchains");
+    for dir in [&cargo_bin, &local_bin, &toolchains] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    for (dir, name) in [(&cargo_bin, "fixture-cargo"), (&local_bin, "fixture-tool")] {
+        let executable = dir.join(name);
+        fs::write(&executable, "#!/bin/sh\nprintf fixture").unwrap();
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(toolchains.join("proof"), "toolchain").unwrap();
+    fs::write(home.join(".rustup/settings.toml"), "toolchain settings").unwrap();
+    fs::write(
+        home.join(".cargo/credentials.toml"),
+        "private registry token",
+    )
+    .unwrap();
+
     for (project, writable) in [(&project, true), (&project, false), (&scratch, true)] {
         let place = Place {
             granted_roots: vec![project.clone()],
@@ -396,20 +517,37 @@ fn chat_sandbox_confines_writes_hides_private_data_and_preserves_ssh() {
             network: false,
             home: SandboxHome::Chat {
                 data_dir: data.clone(),
+                database: Some(home.join("custom.sqlite")),
                 writable,
             },
         };
+        let shadowed = Place {
+            granted_roots: vec![SANDBOX_HOME.into()],
+            cwd: SANDBOX_HOME.into(),
+        };
+        let shadowed_options = strings(&engine.mount_options(&shadowed, &home).unwrap());
+        assert!(has_sequence(
+            &shadowed_options,
+            &["--setenv", "HOME", "/kanto-home-0"]
+        ));
         let options = engine.mount_options(&place, &home).unwrap();
         assert!(!options.iter().any(|arg| arg == "--share-net"));
         let command = format!(
-            "set -e; test -r proof; test -r \"$HOME/.ssh/proof\"; \
-             test ! -e \"$HOME/.config/chromium/proof\"; \
-             test ! -e \"$HOME/.var/app/browser/config/BraveSoftware/proof\"; \
-             test ! -e \"$HOME/.local/share/kanto/proof\"; \
-             ! (echo changed > \"$HOME/home-write\"); \
+            "set -e; test -r proof; test \"$HOME\" = /home/kanto; \
+             test ! -e '{home}/.ssh/proof'; \
+             test ! -e '{home}/.config/chromium/proof'; \
+             test ! -e '{home}/.var/app/browser/config/BraveSoftware/proof'; \
+             test ! -e '{home}/.local/share/kanto/proof'; \
+             test ! -e '{home}/custom.sqlite'; test ! -e '{home}/custom.sqlite-wal'; \
+             test \"$(fixture-cargo)\" = fixture; test \"$(fixture-tool)\" = fixture; \
+             test -r \"$HOME/.rustup/toolchains/proof\"; test -r \"$HOME/.rustup/settings.toml\"; \
+             test ! -e \"$HOME/.cargo/credentials.toml\"; test ! -e '{home}/.cargo/credentials.toml'; \
+             if (echo changed > \"$HOME/.cargo/bin/fixture-cargo\"); then exit 1; fi; \
+             echo cache > \"$HOME/.cargo/proof\"; \
+             if (echo changed > \"$HOME/home-write\"); then exit 1; fi; \
              echo temp > /tmp/kanto-probe; \
-             if (echo project > project-write); then test {} = true; else test {} = false; fi",
-            writable, writable
+             if (echo project > project-write); then test {writable} = true; else test {writable} = false; fi",
+            home = home.display(),
         );
         let output = Command::new(&bwrap)
             .args(options)
@@ -428,6 +566,26 @@ fn chat_sandbox_confines_writes_hides_private_data_and_preserves_ssh() {
         }
     }
     fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn chat_sandbox_refuses_a_project_that_exposes_the_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let place = Place {
+        granted_roots: vec![project.clone()],
+        cwd: project.clone(),
+    };
+    let engine = Sandbox {
+        network: false,
+        home: SandboxHome::Chat {
+            data_dir: temp.path().join("data"),
+            database: Some(project.join("custom.sqlite")),
+            writable: true,
+        },
+    };
+    assert!(engine.mount_options(&place, temp.path()).is_err());
 }
 
 #[test]
@@ -471,12 +629,7 @@ fn only_engines_that_can_receive_secrets_say_so() {
         SecretDelivery::ArgsFile
     );
     let unavailable = for_engine(
-        &EngineConfig::Remote {
-            host: "build.example".into(),
-            port: 22,
-            user: "kanto".into(),
-            key_secret: "build-key".into(),
-        },
+        &EngineConfig::VirtualMachine {},
         Some("bot_1"),
         Path::new("/data"),
     )
@@ -553,4 +706,35 @@ fn a_sandbox_secret_reaches_the_command_and_never_the_argv() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), value);
     fs::remove_dir_all(&base).unwrap();
+}
+
+/// A bot-made project outside the bot's home, or a home not made yet, is a refusal
+/// that run admission answers with 400 and this reason, never a storage fault (500).
+#[test]
+fn bot_made_project_outside_its_home_is_a_refusal_not_a_fault() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let outside = temp.path().join("launch-plan");
+    fs::create_dir_all(&outside).unwrap();
+    let missing_home = require_bot_project_home(&data_dir, "bot_1", &outside).unwrap_err();
+    assert_eq!(
+        missing_home.to_string(),
+        "The bot's home folder is unavailable."
+    );
+    assert!(crate::runs::admission::is_refusal(&missing_home));
+
+    let home = private_home(&data_dir, "bot_1").unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let elsewhere = require_bot_project_home(&data_dir, "bot_1", &outside).unwrap_err();
+    assert!(crate::runs::admission::is_refusal(&elsewhere));
+    let gone = require_bot_project_home(&data_dir, "bot_1", &home.join("gone")).unwrap_err();
+    assert_eq!(gone.to_string(), "Choose an existing project folder.");
+    assert!(crate::runs::admission::is_refusal(&gone));
+
+    let inside = home.join("launch-plan");
+    fs::create_dir(&inside).unwrap();
+    assert_eq!(
+        require_bot_project_home(&data_dir, "bot_1", &inside).unwrap(),
+        inside.canonicalize().unwrap()
+    );
 }

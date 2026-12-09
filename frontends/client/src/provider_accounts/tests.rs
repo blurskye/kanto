@@ -1,7 +1,7 @@
 use super::*;
 use crate::service::Body;
 use serde_json::Value;
-use std::{cell::RefCell, future::Future};
+use std::{cell::RefCell, future::Future, time::Duration};
 struct Bytes(Option<Vec<u8>>);
 impl Body for Bytes {
     async fn chunk(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
@@ -9,7 +9,7 @@ impl Body for Bytes {
     }
 }
 struct Fixture {
-    requests: RefCell<Vec<(String, Value)>>,
+    requests: RefCell<Vec<(String, Value, Duration)>>,
     reply: Result<Value, ClientError>,
 }
 impl Transport for Fixture {
@@ -18,10 +18,14 @@ impl Transport for Fixture {
         &self,
         path: &str,
         body: Value,
-        deadline: crate::service::Deadline,
+        deadline: Deadline,
     ) -> Result<Bytes, ClientError> {
-        assert!(matches!(deadline, crate::service::Deadline::Unary(_)));
-        self.requests.borrow_mut().push((path.to_owned(), body));
+        let Deadline::Unary(timeout) = deadline else {
+            panic!("expected a unary deadline for {path}");
+        };
+        self.requests
+            .borrow_mut()
+            .push((path.to_owned(), body, timeout));
         Ok(Bytes(Some(
             serde_json::to_vec(&self.reply.clone()?).unwrap(),
         )))
@@ -67,6 +71,10 @@ fn account_routes_keep_credentials_write_only_and_reject_cross_scope_rows() {
         connection.0.requests.borrow()[0].0,
         "/api/provider/accounts/connect"
     );
+    assert!(
+        connection.0.requests.borrow()[0].2 > Duration::from_secs(30),
+        "account connect must outlast backend discovery"
+    );
     assert!(connection.0.requests.borrow()[0].1["request"]["credential"] == "synthetic-only");
     assert_eq!(
         connection.0.requests.borrow()[0].1["request"]["operation_id"],
@@ -102,8 +110,18 @@ fn account_routes_keep_credentials_write_only_and_reject_cross_scope_rows() {
         ),
         Err(ClientError::InvalidResponse)
     );
-    let connection = endpoint(Value::Null);
-    ready(connection.delete_provider_account("p".into(), "a".into())).unwrap();
+    let connection = endpoint(json!({"pool_routes":3}));
+    let deleted = ready(connection.delete_provider_account("p".into(), "a".into())).unwrap();
+    assert_eq!(deleted.pool_routes, 3);
+    let preview = endpoint(json!({"pool_routes":3}));
+    assert_eq!(
+        ready(preview.provider_account_delete_impact("p".into(), "a".into())).unwrap(),
+        deleted
+    );
+    assert_eq!(
+        preview.0.requests.borrow()[0].0,
+        "/api/provider/accounts/delete-impact"
+    );
     assert_eq!(
         connection.0.requests.borrow()[0].0,
         "/api/provider/accounts/delete"
@@ -203,15 +221,14 @@ fn lost_ack_keeps_retained_operation_and_inspection_is_not_resend() {
         expected_revision: Some(7),
     };
     assert_eq!(
-        ready(connection.connect_provider_account(request.clone())),
+        ready(connection.connect_provider_account(request)),
         Err(ClientError::Offline)
     );
     let bodies = connection.0.requests.borrow();
     assert_eq!(bodies.len(), 1);
     assert_eq!(bodies[0].1["request"]["expected_revision"], 7);
     assert_eq!(bodies[0].1["request"]["label"], "字\r\n末\n");
-    drop(bodies);
-    assert_eq!(request.operation_id, "same-intent");
+    assert_eq!(bodies[0].1["request"]["operation_id"], "same-intent");
     let inspect = endpoint(
         json!({"kind":"credential_replacement","id":"credential-edit:same-intent","provider_id":"p","account_id":"owned","status":"outcome_unknown"}),
     );
@@ -224,6 +241,10 @@ fn lost_ack_keeps_retained_operation_and_inspection_is_not_resend() {
         "/api/provider/accounts/operation"
     );
     assert_eq!(inspect.0.requests.borrow().len(), 1);
+    assert_eq!(
+        inspect.0.requests.borrow()[0].1,
+        json!({"id":"credential-edit:same-intent"})
+    );
 }
 #[test]
 fn refresh_sends_retained_revision_and_rejects_an_older_operation_ack() {

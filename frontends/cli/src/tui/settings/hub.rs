@@ -17,10 +17,18 @@ mod tests;
 #[cfg(test)]
 pub(in crate::tui) use tests::dump_settings_scenes;
 
-use crate::tui::{editor::Editor, events::RequestOwner, sessions::ResourceBlockers};
+use crate::tui::{
+    device_preferences::{read_terminal, DeviceSettings, MotionChoice},
+    editor::Editor,
+    events::RequestOwner,
+    sessions::ResourceBlockers,
+};
 use kanto_client::{
     bots::BotConnection,
-    configuration::ConfigurationConnection,
+    configuration::{
+        operations::{reference as configuration_reference, ConfigurationOperationsConnection},
+        ConfigurationConnection,
+    },
     connection::ClientError,
     connectors::ConnectorConnection,
     extension_settings::ExtensionSettingsConnection,
@@ -42,22 +50,31 @@ use kanto_contracts::device_preferences::{
 };
 use kanto_contracts::extension_settings::*;
 use kanto_contracts::hooks::*;
-use kanto_contracts::providers::{catalog::ModelProtocol, pools::*};
+use kanto_contracts::providers::{
+    catalog::{CatalogModelView, ModelProtocol},
+    pools::*,
+};
 use kanto_contracts::runs::access::AccessScope;
 use kanto_contracts::update_metadata::{InstallationMetadata, UpdateCheck, UpdateSupport};
 use kanto_contracts::{bots::Bot, projects::ProjectDirectory};
 use kanto_contracts::{
-    configuration::{Codemode, Configuration, SearchSettings, StoredAgent},
+    configuration::{
+        operations::{
+            ConfigurationOperationReference, ConfigurationOperationStatus,
+            SubmitConfigurationOperation,
+        },
+        Codemode, Configuration, SearchSettings, StoredAgent,
+    },
     conversations::sessions::DefaultRuntimeSelection,
     providers::{
         accounts::{
-            AccountRefreshView, ConnectProviderAccountRequest, OAuthAttemptView, OAuthFlow,
-            OAuthStartIntent, ProviderAccountView, RefreshProviderAccountRequest,
+            AccountOperationKind, AccountOperationView, AccountRefreshView,
+            ConnectProviderAccountRequest, OAuthAttemptView, OAuthFlow, OAuthStartIntent,
+            OAuthTarget, ProviderAccountView, RefreshProviderAccountRequest,
             UpdateProviderAccountRequest,
         },
         inventory::all_providers,
         metadata::AuthType,
-        operations::ProviderOperation,
         usage::ProviderUsageView,
         ThinkingVariant,
     },
@@ -65,7 +82,7 @@ use kanto_contracts::{
 };
 use kanto_contracts::{
     network_settings::*,
-    secrets::{SecretConsumerKind, SecretState, SecretView},
+    secrets::{SecretConsumerKind, SecretOwner, SecretState, SecretView},
 };
 use kanto_frontend_shared::presentation::provider_accounts::operation_id;
 
@@ -222,6 +239,9 @@ pub(super) enum Pane {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Id {
     DisplayName,
+    RetryConfig,
+    AbandonToolsSave,
+    AbandonAccountWrite,
     ThisDevice,
     MachineName,
     PairedDevices,
@@ -231,6 +251,7 @@ pub(super) enum Id {
     HooksPreview,
     HooksCommit,
     HooksCancel,
+    HooksDiscard,
     Extension(String),
     ExtensionFile,
     ExtensionAdd,
@@ -242,6 +263,9 @@ pub(super) enum Id {
     ExtensionOlder,
     ExtensionRestore(i64),
     ExtensionUninstall,
+    ExtensionEnabled,
+    ExtensionInstructions,
+    ExtensionTool(String),
     Connection(String),
     ConnectionField(String, ConnectionField),
     PeopleBack,
@@ -258,7 +282,9 @@ pub(super) enum Id {
     ImportBot,
     ImportCollision(u16),
     ImportApply,
+    ImportDiscard,
     BrowserAdd,
+    BrowserReload,
     BrowserDefault,
     BrowserAgent,
     CheckDiagnostics,
@@ -277,7 +303,6 @@ pub(super) enum Id {
     Effort,
     Access,
     Codemode,
-    ModelControls,
     Editor(EditorFlag),
     EditorChoice,
     EditorCommand,
@@ -312,6 +337,17 @@ pub(super) enum Id {
     Connect {
         provider: String,
         id: String,
+    },
+    ConfirmConnection {
+        provider: String,
+        account: String,
+        method: String,
+        region: String,
+    },
+    ConfirmOAuth {
+        provider: String,
+        account: Option<String>,
+        method: String,
     },
     Attempt(AttemptRow),
     /// The one-line credential entry for a new or existing key account.
@@ -361,7 +397,6 @@ pub(super) enum PoolRouting {
     Strategy,
     Alternates,
     Concurrency,
-    QueueWait,
     Reset,
 }
 
@@ -398,7 +433,6 @@ struct PoolRouteChoice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AgentField {
-    Icon,
     Name,
     Main,
     Subagent,
@@ -473,6 +507,7 @@ pub(super) enum ConnectionField {
     Destination,
     Message,
     Send,
+    NewTest,
     Cancel,
     More,
 }
@@ -511,8 +546,37 @@ struct Inspection {
     reading: bool,
 }
 impl Inspection {
+    fn test_finished(&self) -> bool {
+        self.delivery.as_ref().is_some_and(|delivery| {
+            matches!(
+                delivery.state,
+                DeliveryState::Sent | DeliveryState::Rejected | DeliveryState::Blocked
+            )
+        })
+    }
+
+    fn clear_test(&mut self) {
+        self.destination = None;
+        self.text.clear();
+        self.confirmed = None;
+        self.submitted = None;
+        self.delivery = None;
+    }
+
+    fn test_locked(&self) -> bool {
+        self.submitted.is_some() || self.test_finished()
+    }
+
+    fn accept_delivery(&mut self, delivery: DeliveryView) {
+        self.delivery = Some(delivery);
+        if self.test_finished() {
+            self.confirmed = None;
+            self.submitted = None;
+        }
+    }
+
     fn dirty(&self) -> bool {
-        self.submitted.is_none() && (!self.text.is_empty() || self.destination.is_some())
+        !self.test_locked() && (!self.text.is_empty() || self.destination.is_some())
     }
 }
 
@@ -522,6 +586,8 @@ struct People {
     inspection: Inspection,
     grants: Option<SenderGrantPage>,
     loading: bool,
+    options_loading: bool,
+    options_loaded: bool,
     routes: Vec<PoolRouteChoice>,
     projects: Vec<ProjectDirectory>,
     draft: Option<PersonDraft>,
@@ -626,6 +692,22 @@ pub(super) enum SearchRow {
     Overrides,
 }
 
+fn program_arguments_text(arguments: &[String]) -> String {
+    use std::fmt::Write as _;
+
+    let json = serde_json::to_string(arguments).expect("argument strings serialize");
+    let mut text = String::new();
+    for c in json.chars() {
+        // JSON leaves some Unicode controls literal, but the editor strips them.
+        if c.is_control() {
+            write!(text, "\\u{:04x}", u32::from(c)).expect("writing to String succeeds");
+        } else {
+            text.push(c);
+        }
+    }
+    text
+}
+
 /// One value a choice can take. `value` is the key the actions match on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Opt {
@@ -656,31 +738,57 @@ pub(super) enum Modal {
         error: Option<String>,
         error_scroll: usize,
     },
+    SearchCombine {
+        fields: [Editor; 2],
+        cursor: usize,
+        error: Option<String>,
+    },
     List {
         id: Id,
         title: String,
-        items: Vec<String>,
+        items: Vec<ListItem>,
         cursor: usize,
         adding: Option<Editor>,
         error: Option<String>,
+        pending_edit: Option<SearchListEdit>,
     },
     Confirm {
         id: Id,
         question: String,
+        scroll: usize,
     },
     /// A read-only panel with wrapped lines; Enter or Esc closes it.
     Info {
         title: String,
         lines: Vec<String>,
+        scroll: usize,
     },
+}
+
+pub(super) struct SearchListEdit {
+    selection: Option<ListItem>,
+    submitted_text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ListItem {
+    Text(String),
+    Override { model: String, provider: String },
+}
+
+impl std::fmt::Display for ListItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(text) => f.write_str(text),
+            Self::Override { model, provider } => write!(f, "{model} = {provider}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SignIn {
     Key,
     OAuth,
-    /// Sign-in happens elsewhere (for example machine credentials).
-    Other,
 }
 
 pub(super) struct AccountGroup {
@@ -689,6 +797,13 @@ pub(super) struct AccountGroup {
     pub(super) sign_in: SignIn,
     pub(super) requires_credential: bool,
     pub(super) accounts: Result<Vec<ProviderAccountView>, String>,
+    load_failed: bool,
+}
+
+#[derive(Clone)]
+struct AccountChange {
+    provider: String,
+    operation: Option<(String, AccountOperationKind, Option<String>)>,
 }
 
 /// One sign-in attempt at a time. The browser or device code is shown until it settles.
@@ -704,6 +819,9 @@ pub(super) struct Attempt {
 pub(super) struct ModelChoice {
     pub(super) provider: String,
     pub(super) provider_label: String,
+    pub(super) account: String,
+    pub(super) account_label: String,
+    pub(super) protocol: ModelProtocol,
     pub(super) model: String,
     pub(super) label: String,
 }
@@ -728,33 +846,35 @@ struct HooksState {
     preview: Option<Vec<HookDraft>>,
     read: Option<String>,
     write: Option<(String, String)>,
+    retry: Option<HookImportRequest>,
 }
 
 #[derive(Clone)]
 pub(super) enum HooksOperation {
     List,
-    Import(String, Vec<HookDraft>),
+    Import(String, Vec<HookDraft>, Option<HookImportRequest>),
 }
 impl HooksOperation {
-    async fn execute(
-        self,
-        connection: &NativeConnection,
-    ) -> Result<Vec<HookDefinition>, ClientError> {
+    async fn execute(self, connection: &NativeConnection) -> Result<Data, ClientError> {
         match self {
-            Self::List => connection.hooks().await,
-            Self::Import(_, drafts) => {
-                let mut definitions = Vec::new();
-                for draft in drafts {
-                    definitions.push(HookSaveRequest {
-                        id: connection.hook_identity().await?,
-                        mutation_id: connection.hook_identity().await?,
-                        expected_revision: 0,
-                        draft,
-                    });
-                }
-                connection
-                    .import_hooks(HookImportRequest { definitions })
-                    .await
+            Self::List => connection.hooks().await.map(Data::Hooks),
+            Self::Import(_, drafts, retry) => {
+                let request = if let Some(request) = retry {
+                    request
+                } else {
+                    let mut definitions = Vec::new();
+                    for draft in drafts {
+                        definitions.push(HookSaveRequest {
+                            id: connection.hook_identity().await?,
+                            mutation_id: connection.hook_identity().await?,
+                            expected_revision: 0,
+                            draft,
+                        });
+                    }
+                    HookImportRequest { definitions }
+                };
+                let result = connection.import_hooks(request.clone()).await;
+                Ok(Data::HooksImported(request, result))
             }
         }
     }
@@ -782,6 +902,7 @@ pub(super) enum ExtensionAction {
     Preview(String, Option<ExtensionRef>),
     Versions(ExtensionRef, Option<i64>),
     Install(InstallExtension),
+    Configure(ConfigureExtension),
     Restore(RollbackExtension),
     Uninstall(ExtensionRef),
 }
@@ -803,6 +924,10 @@ impl ExtensionAction {
                 .install_extension(request)
                 .await
                 .map(ExtensionReply::Saved),
+            Self::Configure(request) => connection
+                .configure_extension(request)
+                .await
+                .map(ExtensionReply::Saved),
             Self::Restore(request) => connection
                 .rollback_extension(request)
                 .await
@@ -814,23 +939,11 @@ impl ExtensionAction {
             Self::Preview(source, replacing) => {
                 let path = source.clone();
                 let bundle = tokio::task::spawn_blocking(move || {
-                    use std::io::Read;
-                    let file =
-                        std::fs::File::open(path).map_err(|_| ClientError::InvalidRequest)?;
-                    if !file
-                        .metadata()
-                        .map_err(|_| ClientError::InvalidRequest)?
-                        .is_file()
-                    {
-                        return Err(ClientError::InvalidRequest);
-                    }
-                    let mut bytes = Vec::new();
-                    file.take(4 * 1024 * 1024 + 1)
-                        .read_to_end(&mut bytes)
-                        .map_err(|_| ClientError::InvalidRequest)?;
-                    if bytes.len() > 4 * 1024 * 1024 {
-                        return Err(ClientError::InvalidRequest);
-                    }
+                    let bytes = kanto_platform::selected_file::read_bounded(
+                        path.as_ref(),
+                        MAX_EXTENSION_BUNDLE_BYTES,
+                    )
+                    .map_err(|_| ClientError::InvalidRequest)?;
                     serde_json::from_slice::<ExtensionBundle>(&bytes)
                         .map_err(|_| ClientError::InvalidRequest)
                 })
@@ -878,7 +991,8 @@ pub(in crate::tui) struct Owner {
     pending_credential: Option<Modal>,
     /// Sections entered since the last load check; the next input loads what is missing.
     needs_load: bool,
-    motion: TerminalMotion,
+    motion: MotionChoice,
+    motion_writing: bool,
     leader_label: String,
     leader_pending: bool,
     backup: backup::State,
@@ -907,7 +1021,9 @@ pub(in crate::tui) struct Owner {
     proxy_secrets: Vec<SecretView>,
     proxy_secrets_loading: bool,
     config: Option<Configuration>,
-    config_request: Option<Configuration>,
+    config_request: Option<SubmitConfigurationOperation>,
+    config_retry_available: bool,
+    config_checking: bool,
     config_loading: bool,
     config_unknown: Option<Id>,
     config_retries: u8,
@@ -923,6 +1039,7 @@ pub(in crate::tui) struct Owner {
     tools_request: Option<SaveToolPolicy>,
     tools_loading: bool,
     tools_unknown: Option<Id>,
+    tools_can_abandon: bool,
     tools_retries: u8,
     tools_writing: bool,
     connections: Option<Vec<ConnectorView>>,
@@ -932,7 +1049,7 @@ pub(in crate::tui) struct Owner {
     people_write: Option<String>,
     connector_write: Option<String>,
     pools: Option<Vec<PoolView>>,
-    pools_loading: bool,
+    pools_loading: Option<String>,
     pool_read: Option<(String, String)>,
     pool_editor: Option<PoolEditor>,
     pool_routes: Vec<PoolRouteChoice>,
@@ -949,25 +1066,27 @@ pub(in crate::tui) struct Owner {
     refresh_request: Option<RefreshProviderAccountRequest>,
     accounts_writing: bool,
     /// An account write whose outcome is unknown; account changes wait for a fresh read.
-    accounts_unknown: Option<String>,
+    accounts_unknown: Option<AccountChange>,
+    account_checking: bool,
+    account_can_abandon: bool,
+    account_unknown_row: Option<Id>,
     /// The provider of the account write in flight, if any.
-    writing_provider: Option<String>,
+    account_change: Option<AccountChange>,
     catalog: Option<Vec<ModelChoice>>,
-    catalog_loading: bool,
+    catalog_loading: Option<String>,
     catalog_retries: u8,
     /// Opens the model list as soon as the catalog arrives.
     pending_model: bool,
     attempt: Option<Attempt>,
     attempt_row: Option<Id>,
     oauth_retries: u8,
+    oauth_checking: bool,
+    oauth_write: Option<String>,
     /// Selection generation the loads started under; a change means they are stale.
     loads_from: Option<u64>,
     /// The row a write in flight was started from, so its failure lands there.
     writing_row: Option<Id>,
     errors: Vec<(Id, String)>,
-    /// An Unofficial method the person was warned about: (provider, account, method).
-    /// Choosing the same method again confirms it.
-    pending_confirm: Option<(String, String, String)>,
     status: String,
 }
 
@@ -982,6 +1101,7 @@ pub(super) enum Operation {
     CheckConnector(String, ConnectorView),
     TestConnector(String, ConnectorView, TestConnectorMessage),
     LoadPeople(String, ConnectorRevision, Option<String>),
+    LoadPeopleOptions(String),
     SavePerson(String, ConnectorView, SaveSenderGrant),
     RevokePerson(String, ConnectorView, RevokeSenderGrant),
     LoadDiagnostics(String),
@@ -994,25 +1114,28 @@ pub(super) enum Operation {
     LoadProxySecrets(String),
     LoadDevice(std::path::PathBuf),
     SaveDevice(std::path::PathBuf, DevicePreferences),
+    SaveMotion(Option<std::path::PathBuf>, MotionChoice),
     LoadConfig,
     LoadAgentModels(String),
-    SaveConfig(Configuration),
+    SaveConfig(SubmitConfigurationOperation),
+    CheckConfig(ConfigurationOperationReference),
     LoadTools,
     SaveTools(SaveToolPolicy),
-    LoadPools(Option<String>),
+    LoadPools(String),
     LoadPool(String, String),
     LoadPoolRoutes(String),
     SavePool(String, SavePool),
     RetirePool(String, PoolRevision),
     LoadAccounts(Vec<String>),
-    LoadCatalog,
+    CheckAccount(String),
+    LoadCatalog(String),
     LoadUsage(String, String, String),
     RefreshUsage(RefreshProviderAccountRequest),
     Connect(ConnectProviderAccountRequest),
     Update(UpdateProviderAccountRequest),
     Claim(String, String),
     Delete(String, String),
-    StartOAuth(String, String, String, OAuthFlow),
+    StartOAuth(OAuthStartIntent),
     OAuthStatus(String),
     OAuthRedirect(String, String),
 }
@@ -1027,6 +1150,7 @@ pub(super) enum Kind {
     CheckConnector,
     TestConnector,
     LoadPeople,
+    LoadPeopleOptions,
     SavePerson,
     RevokePerson,
     LoadDiagnostics,
@@ -1039,9 +1163,11 @@ pub(super) enum Kind {
     LoadProxySecrets,
     LoadDevice,
     SaveDevice,
+    SaveMotion,
     LoadConfig,
     LoadAgentModels,
     SaveConfig,
+    CheckConfig,
     LoadTools,
     SaveTools,
     LoadPools,
@@ -1050,6 +1176,7 @@ pub(super) enum Kind {
     SavePool,
     RetirePool,
     LoadAccounts,
+    CheckAccount,
     LoadCatalog,
     LoadUsage,
     RefreshUsage,
@@ -1067,6 +1194,7 @@ impl Operation {
             | Self::CheckConnector(key, ..)
             | Self::TestConnector(key, ..)
             | Self::LoadPeople(key, ..)
+            | Self::LoadPeopleOptions(key)
             | Self::SavePerson(key, ..)
             | Self::RevokePerson(key, ..) => Some(key.clone()),
             Self::LoadAgentModels(key)
@@ -1075,15 +1203,20 @@ impl Operation {
             | Self::SavePool(key, _)
             | Self::RetirePool(key, _) => Some(key.clone()),
             Self::LoadPairedDevices(key) | Self::RevokeDevice(key) => Some(key.clone()),
-            Self::LoadPools(after) => after.clone(),
+            Self::LoadPools(key) | Self::LoadCatalog(key) => Some(key.clone()),
+            Self::SaveConfig(request) => Some(request.reference.nonce.clone()),
+            Self::CheckConfig(reference) => Some(reference.nonce.clone()),
             Self::LoadInstallation(key) | Self::CheckUpdate(_, key) => Some(key.clone()),
             Self::LoadDiagnostics(key) => Some(key.clone()),
             Self::LoadProxySecrets(id) | Self::LoadNetworkTargets(id) => Some(id.clone()),
             Self::CheckNetwork(revision) => Some(revision.to_string()),
-            Self::StartOAuth(_, _, attempt, _)
+            Self::StartOAuth(OAuthStartIntent {
+                attempt_id: attempt,
+                ..
+            })
             | Self::OAuthStatus(attempt)
             | Self::OAuthRedirect(attempt, _) => Some(attempt.clone()),
-            Self::LoadUsage(_, _, key) => Some(key.clone()),
+            Self::CheckAccount(id) | Self::LoadUsage(_, _, id) => Some(id.clone()),
             Self::RefreshUsage(request) => Some(request.operation_id.clone()),
             _ => None,
         }
@@ -1099,6 +1232,7 @@ impl Operation {
             Self::CheckConnector(..) => Kind::CheckConnector,
             Self::TestConnector(..) => Kind::TestConnector,
             Self::LoadPeople(..) => Kind::LoadPeople,
+            Self::LoadPeopleOptions(_) => Kind::LoadPeopleOptions,
             Self::SavePerson(..) => Kind::SavePerson,
             Self::RevokePerson(..) => Kind::RevokePerson,
             Self::LoadDiagnostics(_) => Kind::LoadDiagnostics,
@@ -1111,9 +1245,11 @@ impl Operation {
             Self::LoadProxySecrets(_) => Kind::LoadProxySecrets,
             Self::LoadDevice(_) => Kind::LoadDevice,
             Self::SaveDevice(..) => Kind::SaveDevice,
+            Self::SaveMotion(..) => Kind::SaveMotion,
             Self::LoadConfig => Kind::LoadConfig,
             Self::LoadAgentModels(_) => Kind::LoadAgentModels,
             Self::SaveConfig(_) => Kind::SaveConfig,
+            Self::CheckConfig(_) => Kind::CheckConfig,
             Self::LoadTools => Kind::LoadTools,
             Self::SaveTools(_) => Kind::SaveTools,
             Self::LoadPools(_) => Kind::LoadPools,
@@ -1122,7 +1258,8 @@ impl Operation {
             Self::SavePool(..) => Kind::SavePool,
             Self::RetirePool(..) => Kind::RetirePool,
             Self::LoadAccounts(_) => Kind::LoadAccounts,
-            Self::LoadCatalog => Kind::LoadCatalog,
+            Self::CheckAccount(_) => Kind::CheckAccount,
+            Self::LoadCatalog(_) => Kind::LoadCatalog,
             Self::LoadUsage(..) => Kind::LoadUsage,
             Self::RefreshUsage(_) => Kind::RefreshUsage,
             Self::Connect(_) | Self::Update(_) | Self::Claim(..) | Self::Delete(..) => {
@@ -1147,6 +1284,7 @@ impl Operation {
                 | Self::LoadConnections
                 | Self::InspectConnector(..)
                 | Self::LoadPeople(..)
+                | Self::LoadPeopleOptions(_)
                 | Self::LoadDiagnostics(_)
                 | Self::LoadInstallation(_)
                 | Self::CheckUpdate(..)
@@ -1156,13 +1294,15 @@ impl Operation {
                 | Self::LoadProxySecrets(_)
                 | Self::LoadDevice(_)
                 | Self::LoadConfig
+                | Self::CheckConfig(_)
                 | Self::LoadAgentModels(_)
                 | Self::LoadTools
                 | Self::LoadPools(_)
                 | Self::LoadPool(..)
                 | Self::LoadPoolRoutes(_)
                 | Self::LoadAccounts(_)
-                | Self::LoadCatalog
+                | Self::CheckAccount(_)
+                | Self::LoadCatalog(_)
                 | Self::LoadUsage(..)
                 | Self::OAuthStatus(_)
         )
@@ -1173,41 +1313,45 @@ pub(super) enum Data {
     PairedDevices(Vec<kanto_contracts::machines::PairedDevice>),
     DeviceRevoked(String, bool),
     Hooks(Vec<HookDefinition>),
+    HooksImported(HookImportRequest, Result<Vec<HookDefinition>, ClientError>),
     Extension(ExtensionReply),
     Connections(Vec<ConnectorView>, Vec<Bot>),
-    Inspection(i64, ConnectorActivityPage, Option<DeliveryView>),
+    Inspection(
+        i64,
+        Option<ConnectorActivityPage>,
+        Option<(String, DeliveryView)>,
+    ),
     ConnectorChecked(CredentialCheck),
     ConnectorTested(TestConnectorMessage, DeliveryView),
-    People(
-        ConnectorView,
-        SenderGrantPage,
-        Vec<PoolRouteChoice>,
-        Vec<ProjectDirectory>,
-        bool,
-    ),
+    ConnectorTestRefused,
+    People(ConnectorView, SenderGrantPage, bool),
+    PeopleOptions(Vec<PoolRouteChoice>, Option<Vec<ProjectDirectory>>),
     PersonSaved(SaveSenderGrant, SenderGrantReceipt),
     PersonRevoked(RevokeSenderGrant),
     Diagnostics(DiagnosticsView),
     Installation(InstallationMetadata),
     UpdateChecked(UpdateCheck),
     Network(NetworkSettingsView),
-    NetworkTargets(Vec<NetworkTarget>),
+    NetworkTargets(Vec<NetworkTarget>, bool),
     NetworkChecked(NetworkCheck),
     ProxySecrets(Vec<SecretView>),
     Device(DevicePreferences),
+    MotionSaved(MotionChoice),
+    MotionBusy,
     Config(Configuration),
-    AgentModels(Vec<AgentModelChoice>),
+    ConfigStatus(ConfigurationOperationStatus),
+    AgentModels(Vec<AgentModelChoice>, bool),
     Tools(ToolPolicyView),
-    Pools(PoolPage),
+    Pools(Vec<PoolView>),
     Pool(PoolView),
     PoolRoutes(Vec<PoolRouteChoice>),
     Accounts(Vec<(String, Result<Vec<ProviderAccountView>, ClientError>)>),
-    Catalog(Vec<ModelChoice>),
+    Catalog(Vec<ModelChoice>, bool),
+    AccountStatus(AccountOperationView),
     Usage(ProviderUsageView),
     Refreshed(AccountRefreshView),
     /// A connect, update, claim or delete landed; the provider's list must be re-read.
     Done(String),
-    Connected(ProviderAccountView),
     Attempt(OAuthAttemptView),
     Redirected,
 }
@@ -1229,7 +1373,7 @@ impl Job {
         let key = self.operation.key();
         let connection = self.owner.session.connection();
         let result = match self.operation {
-            Operation::Hooks(_, action) => action.execute(connection).await.map(Data::Hooks),
+            Operation::Hooks(_, action) => action.execute(connection).await,
             Operation::Extension(_, action) => {
                 action.execute(connection).await.map(Data::Extension)
             }
@@ -1243,7 +1387,7 @@ impl Job {
                 .await
             }
             Operation::InspectConnector(_, captured, after, operation_id) => {
-                async {
+                let activity = async {
                     let current =
                         current_connector(connection, &connector_revision(&captured)).await?;
                     if current.definition != captured.definition
@@ -1251,40 +1395,46 @@ impl Job {
                     {
                         return Err(ClientError::Conflict);
                     }
-                    let page = connection
+                    connection
                         .connector_activity(ConnectorActivityRequest {
                             id: captured.definition.id,
                             after,
                             limit: 10,
                         })
-                        .await?;
-                    let delivery = if let Some(operation_id) = operation_id {
-                        connection
-                            .connector_delivery(ConnectorDeliveryRequest { operation_id })
-                            .await?
-                    } else {
-                        None
-                    };
-                    Ok(Data::Inspection(after, page, delivery))
-                }
-                .await
+                        .await
+                };
+                // A delivery remains readable by operation ID after a binding change.
+                let receipt = async {
+                    let operation_id = operation_id?;
+                    let delivery = connection
+                        .connector_delivery(ConnectorDeliveryRequest {
+                            operation_id: operation_id.clone(),
+                        })
+                        .await
+                        .ok()??;
+                    Some((operation_id, delivery))
+                };
+                let (page, delivery) = tokio::join!(activity, receipt);
+                Ok(Data::Inspection(after, page.ok(), delivery))
             }
             Operation::CheckConnector(_, captured) => connection
                 .check_connector(connector_revision(&captured))
                 .await
                 .map(Data::ConnectorChecked),
             Operation::TestConnector(_, captured, request) => {
-                async {
-                    let current = current_connector(connection, &request.connection).await?;
-                    if current.definition != captured.definition
-                        || current.binding != captured.binding
-                    {
-                        return Err(ClientError::Conflict);
+                let current = current_connector(connection, &request.connection).await;
+                if current.is_ok_and(|current| {
+                    current.definition == captured.definition && current.binding == captured.binding
+                }) {
+                    match connection.test_connector_message(request.clone()).await {
+                        Ok(delivery) => Ok(Data::ConnectorTested(request, delivery)),
+                        Err(ClientError::StaleContext) => Ok(Data::ConnectorTestRefused),
+                        Err(error) if super::refused(&error) => Ok(Data::ConnectorTestRefused),
+                        Err(error) => Err(error),
                     }
-                    let delivery = connection.test_connector_message(request.clone()).await?;
-                    Ok(Data::ConnectorTested(request, delivery))
+                } else {
+                    Ok(Data::ConnectorTestRefused)
                 }
-                .await
             }
             Operation::LoadPeople(_, target, after) => {
                 async {
@@ -1297,15 +1447,14 @@ impl Job {
                             limit: 50,
                         })
                         .await?;
-                    Ok(Data::People(
-                        current,
-                        page,
-                        load_pool_routes(connection).await?,
-                        connection.projects().await?,
-                        append,
-                    ))
+                    Ok(Data::People(current, page, append))
                 }
                 .await
+            }
+            Operation::LoadPeopleOptions(_) => {
+                let projects = connection.projects().await.ok();
+                let routes = load_pool_routes(connection).await;
+                Ok(Data::PeopleOptions(routes, projects))
             }
             Operation::SavePerson(_, captured, request) => {
                 async {
@@ -1354,9 +1503,10 @@ impl Job {
                 .await
                 .map(Data::UpdateChecked),
             Operation::LoadNetwork => connection.load_network_settings().await.map(Data::Network),
-            Operation::LoadNetworkTargets(_) => load_network_targets(connection)
-                .await
-                .map(Data::NetworkTargets),
+            Operation::LoadNetworkTargets(_) => {
+                let (targets, partial) = load_network_targets(connection).await;
+                Ok(Data::NetworkTargets(targets, partial))
+            }
             Operation::SaveNetwork(request) => connection
                 .save_network_settings(request)
                 .await
@@ -1365,13 +1515,46 @@ impl Job {
                 .check_network_settings(revision)
                 .await
                 .map(Data::NetworkChecked),
-            Operation::LoadProxySecrets(_) => connection
-                .list_secrets(None, None)
+            Operation::LoadProxySecrets(_) => {
+                async {
+                    let mut after = None;
+                    let mut secrets = Vec::new();
+                    loop {
+                        let page = connection.list_secrets(None, after).await?;
+                        secrets.extend(page.items.into_iter().filter(|secret| {
+                            secret.state == SecretState::Configured
+                                && secret.definition.owner == SecretOwner::You
+                                && secret.definition.consumers.iter().any(|consumer| {
+                                    consumer.kind == SecretConsumerKind::ProxyPassword
+                                        && consumer.slot == "password"
+                                })
+                        }));
+                        after = page.next_after;
+                        if after.is_none() {
+                            return Ok(Data::ProxySecrets(secrets));
+                        }
+                    }
+                }
                 .await
-                .map(|page| Data::ProxySecrets(page.items)),
+            }
             Operation::LoadDevice(path) => read_terminal_preferences(&path).map(Data::Device),
             Operation::SaveDevice(path, request) => {
                 save_terminal_preferences(&path, request).map(Data::Device)
+            }
+            Operation::SaveMotion(path, choice) => {
+                tokio::task::spawn_blocking(move || match save_motion(path.as_deref(), choice) {
+                    Ok(()) => Ok(Data::MotionSaved(choice)),
+                    Err(error)
+                        if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                            error.kind() == std::io::ErrorKind::WouldBlock
+                        }) =>
+                    {
+                        Ok(Data::MotionBusy)
+                    }
+                    Err(_) => Err(ClientError::InvalidResponse),
+                })
+                .await
+                .unwrap_or(Err(ClientError::InvalidResponse))
             }
             Operation::LoadPairedDevices(_) => {
                 connection.paired_devices().await.map(Data::PairedDevices)
@@ -1382,23 +1565,41 @@ impl Job {
                 .map(|revoked| Data::DeviceRevoked(id, revoked)),
             Operation::LoadConfig => connection.load_configuration().await.map(Data::Config),
             Operation::LoadAgentModels(_) => {
-                load_agent_models(connection).await.map(Data::AgentModels)
+                let (models, partial) = load_agent_models(connection).await;
+                Ok(Data::AgentModels(models, partial))
             }
             Operation::SaveConfig(request) => connection
-                .save_configuration(request)
+                .submit_configuration_operation(request)
                 .await
-                .map(Data::Config),
+                .map(Data::ConfigStatus),
+            Operation::CheckConfig(reference) => connection
+                .configuration_operation_status(reference)
+                .await
+                .map(Data::ConfigStatus),
             Operation::LoadTools => connection.load_tool_policy().await.map(Data::Tools),
             Operation::SaveTools(request) => {
                 connection.save_tool_policy(request).await.map(Data::Tools)
             }
-            Operation::LoadPools(after) => connection
-                .list_pools(ListPools { after, limit: 100 })
+            Operation::LoadPools(_) => {
+                async {
+                    let mut after = None;
+                    let mut pools = Vec::new();
+                    loop {
+                        let page = connection
+                            .list_pools(ListPools { after, limit: 100 })
+                            .await?;
+                        pools.extend(page.pools.into_iter().filter(|pool| !pool.retired));
+                        after = page.next_after;
+                        if after.is_none() {
+                            return Ok(Data::Pools(pools));
+                        }
+                    }
+                }
                 .await
-                .map(Data::Pools),
+            }
             Operation::LoadPool(_, id) => connection.load_pool(id).await.map(Data::Pool),
             Operation::LoadPoolRoutes(_) => {
-                load_pool_routes(connection).await.map(Data::PoolRoutes)
+                Ok(Data::PoolRoutes(load_pool_routes(connection).await))
             }
             Operation::SavePool(_, request) => connection.save_pool(request).await.map(Data::Pool),
             Operation::RetirePool(_, request) => {
@@ -1412,7 +1613,28 @@ impl Job {
                 }
                 Ok(Data::Accounts(rows))
             }
-            Operation::LoadCatalog => load_catalog(connection).await.map(Data::Catalog),
+            Operation::CheckAccount(id) => connection
+                .provider_account_operation_status(id)
+                .await
+                .map(Data::AccountStatus),
+            Operation::LoadCatalog(_) => {
+                let (entries, partial) = load_catalog(connection).await;
+                let models = entries
+                    .into_iter()
+                    .map(
+                        |(provider, provider_label, account, account_label, model)| ModelChoice {
+                            provider: provider.into(),
+                            provider_label: provider_label.into(),
+                            account,
+                            account_label,
+                            protocol: model.protocol,
+                            model: model.id,
+                            label: model.label,
+                        },
+                    )
+                    .collect();
+                Ok(Data::Catalog(models, partial))
+            }
             Operation::LoadUsage(provider, account, _) => connection
                 .load_provider_usage(provider, account)
                 .await
@@ -1426,13 +1648,7 @@ impl Job {
                 connection
                     .connect_provider_account(request)
                     .await
-                    .map(|view| {
-                        if provider == "custom" {
-                            Data::Connected(view)
-                        } else {
-                            Data::Done(provider)
-                        }
-                    })
+                    .map(|_| Data::Done(provider))
             }
             Operation::Update(request) => {
                 let provider = request.provider_id.clone();
@@ -1448,15 +1664,9 @@ impl Job {
             Operation::Delete(provider, account) => connection
                 .delete_provider_account(provider.clone(), account)
                 .await
-                .map(|()| Data::Done(provider)),
-            Operation::StartOAuth(provider, method, attempt, flow) => connection
-                .start_provider_oauth(OAuthStartIntent {
-                    provider_id: provider,
-                    method,
-                    attempt_id: attempt,
-                    flow,
-                    target: None,
-                })
+                .map(|_| Data::Done(provider)),
+            Operation::StartOAuth(intent) => connection
+                .start_provider_oauth(intent)
                 .await
                 .map(Data::Attempt),
             Operation::OAuthStatus(attempt) => connection
@@ -1480,7 +1690,11 @@ impl Job {
             kind: self.operation.kind(),
             key: self.operation.key(),
             owner: self.owner,
-            result: Err(ClientError::Offline),
+            result: if matches!(self.operation, Operation::TestConnector(..)) {
+                Ok(Data::ConnectorTestRefused)
+            } else {
+                Err(ClientError::Offline)
+            },
         }
     }
 }
@@ -1506,128 +1720,112 @@ fn connector_revision(view: &ConnectorView) -> ConnectorRevision {
     }
 }
 
-/// Models from every provider account that can answer now: one enabled account
-/// per provider, conversation models only.
-async fn load_catalog(connection: &NativeConnection) -> Result<Vec<ModelChoice>, ClientError> {
-    let mut models = Vec::new();
-    for provider in all_providers() {
-        let Ok(accounts) = connection
-            .list_provider_accounts(provider.id.to_owned())
-            .await
-        else {
-            continue;
-        };
-        let Some(account) = accounts
-            .iter()
-            .find(|a| a.enabled && a.credential_present && !a.claim_required)
-        else {
-            continue;
-        };
-        let Ok(catalog) = connection
-            .list_provider_models(provider.id.to_owned(), account.id.clone())
-            .await
-        else {
-            continue;
-        };
-        for model in catalog.models.into_iter().filter(|m| {
-            m.operations
-                .iter()
-                .any(|op| matches!(op, ProviderOperation::Conversation))
-        }) {
-            models.push(ModelChoice {
-                provider: provider.id.to_owned(),
-                provider_label: provider.label.to_owned(),
-                model: model.id,
-                label: model.label,
-            });
-        }
-    }
-    Ok(models)
-}
+type CatalogEntry = (&'static str, &'static str, String, String, CatalogModelView);
 
-// Route choices retain the account and exact protocol from that account's catalog.
-async fn load_pool_routes(
-    connection: &NativeConnection,
-) -> Result<Vec<PoolRouteChoice>, ClientError> {
-    let mut choices = Vec::new();
+async fn load_catalog(connection: &NativeConnection) -> (Vec<CatalogEntry>, bool) {
+    let mut entries = Vec::new();
+    let mut partial = false;
     for provider in all_providers() {
         let Ok(accounts) = connection.list_provider_accounts(provider.id.into()).await else {
+            partial = true;
             continue;
         };
-        for account in accounts
-            .into_iter()
-            .filter(|a| a.enabled && a.credential_present && !a.claim_required)
-        {
+        for account in accounts.into_iter().filter(|account| account.is_ready()) {
             let Ok(catalog) = connection
                 .list_provider_models(provider.id.into(), account.id.clone())
                 .await
             else {
+                partial = true;
                 continue;
             };
-            for model in catalog.models.into_iter().filter(|m| m.is_conversation()) {
-                choices.push(PoolRouteChoice {
-                    provider: provider.id.into(),
-                    account: account.id.clone(),
-                    label: format!("{} · {} · {}", provider.label, account.label, model.id),
-                    model: model.id,
-                    protocol: model.protocol,
-                });
-            }
-        }
-    }
-    Ok(choices)
-}
-
-async fn load_agent_models(
-    connection: &NativeConnection,
-) -> Result<Vec<AgentModelChoice>, ClientError> {
-    let mut choices = Vec::new();
-    for provider in all_providers() {
-        let accounts = connection
-            .list_provider_accounts(provider.id.into())
-            .await?;
-        for account in accounts
-            .into_iter()
-            .filter(|a| a.enabled && a.credential_present && !a.claim_required)
-        {
-            let catalog = connection
-                .list_provider_models(provider.id.into(), account.id.clone())
-                .await?;
-            for model in catalog.models.into_iter().filter(|m| {
-                m.is_conversation()
-                    && m.capabilities
+            for model in catalog.models.into_iter().filter(|model| {
+                model.is_conversation()
+                    && model
+                        .capabilities
                         .lifecycle_status
                         .value()
-                        .is_none_or(|s| s.is_selectable())
+                        .is_none_or(|status| status.is_selectable())
             }) {
-                let mut efforts = vec![ThinkingVariant::Default];
-                if let Some(reasoning) =
-                    model.capabilities.reasoning.value().filter(|r| r.supported)
-                {
-                    for variant in &reasoning.variants {
-                        if !efforts.contains(variant) {
-                            efforts.push(*variant);
-                        }
-                    }
-                }
-                choices.push(AgentModelChoice {
-                    selection: ModelSelection::Direct {
-                        provider_id: provider.id.into(),
-                        account_id: account.id.clone(),
-                        model_id: model.id.clone(),
-                        protocol: model.protocol,
-                    },
-                    label: format!("{} · {} · {}", model.label, provider.label, account.label),
-                    efforts,
-                });
+                entries.push((
+                    provider.id,
+                    provider.label,
+                    account.id.clone(),
+                    account.label.clone(),
+                    model,
+                ));
             }
         }
     }
+    (entries, partial)
+}
+
+// Route choices retain the account and exact protocol from that account's catalog.
+async fn load_pool_routes(connection: &NativeConnection) -> Vec<PoolRouteChoice> {
+    let (entries, _) = load_catalog(connection).await;
+    entries
+        .into_iter()
+        .map(
+            |(provider, provider_label, account, account_label, model)| PoolRouteChoice {
+                provider: provider.into(),
+                account,
+                label: format!("{provider_label} · {account_label} · {}", model.id),
+                model: model.id,
+                protocol: model.protocol,
+            },
+        )
+        .collect()
+}
+
+async fn load_agent_models(connection: &NativeConnection) -> (Vec<AgentModelChoice>, bool) {
+    let (entries, mut partial) = load_catalog(connection).await;
+    let mut choices = Vec::new();
+    for (provider, provider_label, account, account_label, model) in entries {
+        let mut efforts = vec![ThinkingVariant::Default];
+        if let Some(reasoning) = model.capabilities.reasoning.value().filter(|r| r.supported) {
+            for variant in &reasoning.variants {
+                if !efforts.contains(variant) {
+                    efforts.push(*variant);
+                }
+            }
+        }
+        choices.push(AgentModelChoice {
+            selection: ModelSelection::Direct {
+                provider_id: provider.into(),
+                account_id: account,
+                model_id: model.id,
+                protocol: model.protocol,
+            },
+            label: format!("{} · {provider_label} · {account_label}", model.label),
+            efforts,
+        });
+    }
+    let direct: std::collections::HashMap<_, _> = choices
+        .iter()
+        .filter_map(|choice| match &choice.selection {
+            ModelSelection::Direct {
+                provider_id,
+                account_id,
+                model_id,
+                protocol,
+            } => Some((
+                (
+                    provider_id.as_str(),
+                    account_id.as_str(),
+                    model_id.as_str(),
+                    *protocol,
+                ),
+                &choice.efforts,
+            )),
+            ModelSelection::PoolAlias { .. } => None,
+        })
+        .collect();
+    let mut pool_choices = Vec::new();
     let mut after = None;
     loop {
-        let page = connection
-            .list_pools(ListPools { after, limit: 100 })
-            .await?;
+        let Ok(page) = connection.list_pools(ListPools { after, limit: 100 }).await else {
+            partial = true;
+            break;
+        };
         for pool in page
             .pools
             .into_iter()
@@ -1647,27 +1845,23 @@ async fn load_agent_models(
                             })
                     })
                     .filter_map(|t| {
-                        choices.iter().find(|c| {
-                            c.selection
-                                == ModelSelection::Direct {
-                                    provider_id: t.provider_id.clone(),
-                                    account_id: t.account_id.clone(),
-                                    model_id: t.model_id.clone(),
-                                    protocol: t.protocol,
-                                }
-                        })
+                        direct.get(&(
+                            t.provider_id.as_str(),
+                            t.account_id.as_str(),
+                            t.model_id.as_str(),
+                            t.protocol,
+                        ))
                     })
                     .collect();
                 if routes.is_empty() {
                     continue;
                 }
                 let efforts = routes[0]
-                    .efforts
                     .iter()
                     .copied()
-                    .filter(|v| routes.iter().all(|r| r.efforts.contains(v)))
+                    .filter(|v| routes.iter().all(|r| r.contains(v)))
                     .collect();
-                choices.push(AgentModelChoice {
+                pool_choices.push(AgentModelChoice {
                     selection: ModelSelection::PoolAlias {
                         pool_id: pool.id.clone(),
                         alias_id: alias_id.clone(),
@@ -1683,7 +1877,8 @@ async fn load_agent_models(
             break;
         }
     }
-    Ok(choices)
+    choices.extend(pool_choices);
+    (choices, partial)
 }
 
 fn pool_slug(name: &str) -> String {
@@ -1692,30 +1887,6 @@ fn pool_slug(name: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .take(80)
         .collect()
-}
-
-fn pool_saved_matches(request: &SavePool, saved: &PoolView) -> bool {
-    let mut draft = request.draft.clone();
-    if draft.aliases.len() != saved.configuration.aliases.len() {
-        return false;
-    }
-    for (alias, actual) in draft.aliases.iter_mut().zip(&saved.configuration.aliases) {
-        if alias.id.is_none() {
-            alias.id = actual.id.clone();
-        }
-        if alias.targets.len() != actual.targets.len() {
-            return false;
-        }
-        for (target, actual) in alias.targets.iter_mut().zip(&actual.targets) {
-            if target.id.is_none() {
-                target.id = actual.id.clone();
-            }
-        }
-    }
-    request.pool_id.as_ref().is_none_or(|id| id == &saved.id)
-        && request.expected_revision.checked_add(1) == Some(saved.revision)
-        && !saved.retired
-        && draft == saved.configuration
 }
 
 /// Every provider that signs in, in inventory order, before any list is read.
@@ -1728,10 +1899,10 @@ fn inventory() -> Vec<AccountGroup> {
             sign_in: match provider.default_method().auth {
                 AuthType::ApiKey { .. } => SignIn::Key,
                 AuthType::OAuth { .. } => SignIn::OAuth,
-                AuthType::AwsCredentials => SignIn::Other,
             },
             requires_credential: provider.requires_credential,
             accounts: Err(String::new()),
+            load_failed: false,
         })
         .collect()
 }
@@ -1753,7 +1924,7 @@ pub(super) fn apply(
     let mut next = config.clone();
     match change {
         Change::DisplayName(name) => next.preferences.display_name = name.clone(),
-        Change::Codemode(mode) => next.preferences.codemode = *mode,
+        Change::Codemode(mode) => next.preferences.model_rules.all.codemode = Some(*mode),
         Change::Effort(variant) => {
             let selection = next
                 .default_runtime
@@ -1798,7 +1969,12 @@ fn model_selection(config: &Configuration, choice: &ModelChoice) -> DefaultRunti
     let same_model =
         current.is_some_and(|c| c.provider_id == choice.provider && c.model_id == choice.model);
     DefaultRuntimeSelection {
-        model_selection: None,
+        model_selection: Some(ModelSelection::Direct {
+            provider_id: choice.provider.clone(),
+            account_id: choice.account.clone(),
+            model_id: choice.model.clone(),
+            protocol: choice.protocol,
+        }),
         agent_id: current.map_or_else(
             || {
                 kanto_contracts::configuration::default_main_agent_id(
@@ -1822,100 +1998,38 @@ fn model_selection(config: &Configuration, choice: &ModelChoice) -> DefaultRunti
     }
 }
 
-/// Terminal protocols do not expose an OS reduced-motion preference. System
-/// therefore uses the conservative stationary presentation, without an OS query.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum MotionChoice {
-    #[default]
-    System,
-    On,
-    Off,
-}
-impl MotionChoice {
-    fn label(self) -> &'static str {
-        match self {
-            Self::System => "System",
-            Self::On => "On",
-            Self::Off => "Off",
-        }
-    }
-}
-struct TerminalMotion {
-    path: Option<std::path::PathBuf>,
-    choice: MotionChoice,
-}
-impl Default for TerminalMotion {
-    fn default() -> Self {
-        let path = (!cfg!(test))
-            .then(|| kanto_platform::paths::default_data_dir().ok())
-            .flatten()
-            .map(|dir| dir.join("terminal-preferences.json"));
-        let mut motion = Self {
-            path,
-            choice: MotionChoice::System,
-        };
-        motion.reload();
-        motion
-    }
-}
-impl TerminalMotion {
-    fn reload(&mut self) {
-        self.choice = self
-            .path
-            .as_ref()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|value| serde_json::from_value(value["chat"]["reduce_motion"].clone()).ok())
-            .unwrap_or_default();
-    }
-    fn save(&mut self, choice: MotionChoice) -> anyhow::Result<()> {
-        if let Some(path) = &self.path {
-            std::fs::create_dir_all(
-                path.parent()
-                    .ok_or_else(|| anyhow::anyhow!("missing folder"))?,
-            )?;
-            let _lock = kanto_platform::private_file::lock_private(&path.with_extension("lock"))?;
-            let mut saved: serde_json::Value = match std::fs::read(path) {
-                Ok(bytes) => serde_json::from_slice(&bytes)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    serde_json::json!({"chat": {}})
-                }
-                Err(error) => return Err(error.into()),
-            };
-            anyhow::ensure!(saved.is_object(), "expected preferences");
-            if saved.get("chat").is_none() {
-                saved["chat"] = serde_json::json!({});
-            }
-            anyhow::ensure!(saved["chat"].is_object(), "expected chat preferences");
-            saved["chat"]["reduce_motion"] = serde_json::to_value(choice)?;
-            kanto_platform::private_file::write_private(path, &serde_json::to_vec(&saved)?)?;
-        } else {
-            anyhow::ensure!(cfg!(test), "missing preferences folder");
-        }
-        self.choice = choice;
-        Ok(())
-    }
-}
 impl Owner {
-    fn reduced_motion(&self) -> bool {
-        self.motion.choice != MotionChoice::Off
+    pub(super) fn with_device(device: &DeviceSettings) -> Self {
+        Self {
+            device_path: device.path.clone(),
+            motion: device.motion,
+            device: Some(device.display.clone()),
+            ..Default::default()
+        }
     }
 }
-impl super::SettingsOwner {
-    pub(in crate::tui) fn reduced_motion(&self) -> bool {
-        self.hub.reduced_motion()
+
+fn save_motion(path: Option<&std::path::Path>, choice: MotionChoice) -> anyhow::Result<()> {
+    if let Some(path) = path {
+        std::fs::create_dir_all(
+            path.parent()
+                .ok_or_else(|| anyhow::anyhow!("missing folder"))?,
+        )?;
+        let _lock = kanto_platform::private_file::try_lock_private(&path.with_extension("lock"))?;
+        let mut saved = read_terminal(path)?;
+        saved.set_motion(choice);
+        saved.write(path)?;
+    } else {
+        anyhow::ensure!(cfg!(test), "missing preferences folder");
     }
+    Ok(())
 }
 
 /// The same device-local record the terminal reads when it creates a chat.
 fn read_terminal_preferences(path: &std::path::Path) -> Result<DevicePreferences, ClientError> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| ClientError::InvalidResponse),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(DevicePreferences::default())
-        }
-        Err(_) => Err(ClientError::InvalidResponse),
-    }
+    read_terminal(path)
+        .map(|saved| saved.display())
+        .map_err(|_| ClientError::InvalidResponse)
 }
 
 fn save_terminal_preferences(
@@ -1926,8 +2040,8 @@ fn save_terminal_preferences(
     std::fs::create_dir_all(parent).map_err(|_| ClientError::InvalidRequest)?;
     let _lock = kanto_platform::private_file::lock_private(&path.with_extension("lock"))
         .map_err(|_| ClientError::InvalidRequest)?;
-    let saved = read_terminal_preferences(path)?;
-    if saved.revision != request.revision {
+    let mut saved = read_terminal(path).map_err(|_| ClientError::InvalidResponse)?;
+    if saved.display().revision != request.revision {
         return Err(ClientError::Conflict);
     }
     request
@@ -1937,18 +2051,8 @@ fn save_terminal_preferences(
         .revision
         .checked_add(1)
         .ok_or(ClientError::InvalidRequest)?;
-    let mut value = serde_json::to_value(&request).map_err(|_| ClientError::InvalidRequest)?;
-    // Chat display saves must retain the independent terminal-local motion choice.
-    if let Ok(bytes) = std::fs::read(path) {
-        let previous: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| ClientError::InvalidResponse)?;
-        if let Some(motion) = previous["chat"].get("reduce_motion") {
-            value["chat"]["reduce_motion"] = motion.clone();
-        }
-    }
-    let bytes = serde_json::to_vec(&value).map_err(|_| ClientError::InvalidRequest)?;
-    kanto_platform::private_file::write_private(path, &bytes)
-        .map_err(|_| ClientError::InvalidRequest)?;
+    saved.set_display(request.clone());
+    saved.write(path).map_err(|_| ClientError::InvalidRequest)?;
     Ok(request)
 }
 
@@ -1990,15 +2094,15 @@ fn rename_request(
     })
 }
 
-async fn load_network_targets(
-    connection: &NativeConnection,
-) -> Result<Vec<NetworkTarget>, ClientError> {
+async fn load_network_targets(connection: &NativeConnection) -> (Vec<NetworkTarget>, bool) {
     use kanto_contracts::mcp_settings::McpTransport;
     let mut targets = Vec::new();
+    let mut partial = false;
     for provider in all_providers() {
-        let accounts = connection
-            .list_provider_accounts(provider.id.into())
-            .await?;
+        let Ok(accounts) = connection.list_provider_accounts(provider.id.into()).await else {
+            partial = true;
+            continue;
+        };
         let supported: Vec<_> = accounts
             .into_iter()
             .filter(|account| !matches!(account.method.as_str(), "claude_code" | "agent_sdk"))
@@ -2019,7 +2123,10 @@ async fn load_network_targets(
     }
     let mut after = None;
     loop {
-        let page = connection.list_mcp_settings(after).await?;
+        let Ok(page) = connection.list_mcp_settings(after).await else {
+            partial = true;
+            break;
+        };
         for server in page.items {
             if let McpTransport::StreamableHttp { endpoint, .. } = server.definition.transport {
                 let protocol = if endpoint.starts_with("https://") {
@@ -2038,7 +2145,7 @@ async fn load_network_targets(
             break;
         }
     }
-    Ok(targets)
+    (targets, partial)
 }
 
 impl Owner {
@@ -2050,8 +2157,7 @@ impl Owner {
     }
     pub(super) fn blockers(&self) -> ResourceBlockers {
         ResourceBlockers {
-            dirty: self.machine_name_draft.is_some()
-                || !self.hooks.source.is_empty()
+            dirty: !self.hooks.source.is_empty()
                 || self.extensions.preview.is_some()
                 || !self.extensions.source.is_empty()
                 || self
@@ -2065,14 +2171,36 @@ impl Owner {
                 || self.program_draft.is_some()
                 || self.rule_draft.is_some()
                 || self.modal.as_ref().is_some_and(|modal| match modal {
+                    Modal::Text {
+                        id: Id::MachineName,
+                        editor,
+                        ..
+                    } => {
+                        let saved_name = self
+                            .config
+                            .as_ref()
+                            .or(self.machine_name_base.as_ref())
+                            .and_then(|config| config.machine_name.as_deref())
+                            .unwrap_or("");
+                        editor.text() != saved_name
+                    }
                     Modal::Text { editor, .. } => !editor.is_empty(),
                     Modal::Custom { fields, .. } => fields.iter().any(|field| !field.is_empty()),
+                    Modal::SearchCombine { fields, .. } => {
+                        fields.iter().any(|field| !field.is_empty())
+                    }
+                    Modal::List {
+                        id,
+                        adding: Some(editor),
+                        ..
+                    } => search::auto_save(id) && !editor.is_empty(),
                     _ => false,
                 }),
             live: false,
             pending_effect: self.browser.saving()
                 || self.backup.blocks_close()
                 || self.leader_pending
+                || self.motion_writing
                 || self.device_revoke.is_some()
                 || self.hooks.write.is_some()
                 || self.extensions.write.is_some()
@@ -2177,6 +2305,7 @@ impl Owner {
             self.extensions.confirmed = None;
             if let Some(people) = &mut self.people {
                 people.loading = false;
+                people.options_loading = false;
                 people.inspection.reading = false;
             }
             self.diagnostics = None;
@@ -2190,14 +2319,20 @@ impl Owner {
             self.network_checking = false;
             self.proxy_secrets_loading = false;
             self.config_loading = false;
+            self.config_checking = false;
             self.device_loading = false;
             self.tools_loading = false;
             self.accounts_loading = false;
-            self.pools_loading = false;
+            self.account_checking = false;
+            self.oauth_checking = false;
+            self.pools_loading = None;
             self.pool_read = None;
             self.pool_routes_loading = None;
-            self.catalog_loading = false;
-            self.agent_models_loading = None;
+            self.catalog_loading = None;
+            if self.agent_models_loading.take().is_some() {
+                self.agent_models.clear();
+                self.agent_models_ready = false;
+            }
             self.usage_load = None;
             self.loads_from = None;
             self.needs_load = true;
@@ -2209,6 +2344,16 @@ impl Owner {
     pub(super) fn needs_load(&self) -> bool {
         self.needs_load
     }
+    fn invalidate_catalog(&mut self) {
+        self.catalog = None;
+        self.catalog_loading = None;
+        self.catalog_retries = 0;
+        self.pending_model = false;
+        if matches!(self.modal, Some(Modal::Choice { id: Id::Model, .. })) {
+            self.modal = None;
+        }
+    }
+
     pub(super) fn set_pending_model(&mut self) {
         self.pending_model = true;
     }
@@ -2222,6 +2367,7 @@ impl Owner {
             .is_none_or(|known| config.revision > known.revision)
         {
             self.config = Some(config);
+            self.sync_search_list(None);
             if self.status == crate::tui::settings::SETTINGS_CHANGED_ELSEWHERE {
                 self.status.clear();
             }
@@ -2229,10 +2375,56 @@ impl Owner {
     }
     pub(super) fn set_error(&mut self, id: Id, message: String) {
         self.errors.retain(|(other, _)| other != &id);
+        if matches!(id, Id::Search(SearchRow::Providers | SearchRow::Overrides)) {
+            self.refresh_search_list(Some((&id, &message)));
+        }
         if !message.is_empty() {
             self.errors.push((id, message));
         }
     }
+
+    fn refresh_search_list(&mut self, failure: Option<(&Id, &str)>) {
+        let Some(Modal::List { id, .. }) = &self.modal else {
+            return;
+        };
+        if failure.is_some_and(|(row, _)| row != id) {
+            return;
+        }
+        let Some(saved) = self.search() else {
+            return;
+        };
+        let confirmed = match id {
+            Id::Search(SearchRow::Providers) => saved
+                .providers
+                .iter()
+                .cloned()
+                .map(ListItem::Text)
+                .collect(),
+            Id::Search(SearchRow::Overrides) => search::override_items(&saved.model_overrides),
+            _ => return,
+        };
+        if let Some(Modal::List {
+            items,
+            cursor,
+            error,
+            ..
+        }) = &mut self.modal
+        {
+            *cursor = items
+                .get(*cursor)
+                .and_then(|selected| confirmed.iter().position(|item| item == selected))
+                .unwrap_or_else(|| (*cursor).min(confirmed.len().saturating_sub(1)));
+            *items = confirmed;
+            if let Some((_, message)) = failure {
+                *error = Some(if message.is_empty() {
+                    "Couldn't save.".into()
+                } else {
+                    message.into()
+                });
+            }
+        }
+    }
+
     pub(super) fn clear_error(&mut self, id: &Id) {
         self.errors.retain(|(other, _)| other != id);
     }
@@ -2251,20 +2443,38 @@ impl Owner {
 
     /// Records that a read or write has started and which row it belongs to.
     pub(super) fn begin(&mut self, operation: &Operation, row: Option<Id>, from: u64) {
-        if matches!(operation, Operation::OAuthStatus(_)) {
-            if row.is_some() {
-                self.oauth_retries = 0;
+        match operation {
+            Operation::Connect(request) => {
+                self.account_change = Some(AccountChange {
+                    provider: request.provider_id.clone(),
+                    operation: Some((
+                        format!("credential-edit:{}", request.operation_id),
+                        AccountOperationKind::CredentialReplacement,
+                        (!request.id.is_empty()).then(|| request.id.clone()),
+                    )),
+                });
             }
-            return;
-        }
-        self.writing_provider = match operation {
-            Operation::Connect(request) => Some(request.provider_id.clone()),
-            Operation::Update(request) => Some(request.provider_id.clone()),
+            Operation::Update(request) => {
+                self.account_change = Some(AccountChange {
+                    provider: request.provider_id.clone(),
+                    operation: Some((
+                        format!("account-metadata:{}", request.operation_id),
+                        AccountOperationKind::MetadataUpdate,
+                        Some(request.id.clone()),
+                    )),
+                });
+            }
             Operation::Claim(provider, _) | Operation::Delete(provider, _) => {
-                Some(provider.clone())
+                self.account_change = Some(AccountChange {
+                    provider: provider.clone(),
+                    operation: None,
+                });
             }
-            _ => None,
-        };
+            Operation::StartOAuth(..) | Operation::OAuthRedirect(..) => {
+                self.oauth_write = operation.key();
+            }
+            _ => {}
+        }
         match operation {
             Operation::LoadPairedDevices(key) => {
                 self.paired_read = Some(key.clone());
@@ -2280,7 +2490,7 @@ impl Owner {
                     self.hooks.read = Some(key.clone());
                     self.loads_from = Some(from);
                 }
-                HooksOperation::Import(source, _) => {
+                HooksOperation::Import(source, ..) => {
                     self.hooks.read = None;
                     self.hooks.write = Some((key.clone(), source.clone()));
                     self.clear_error(&Id::HooksCommit);
@@ -2314,6 +2524,12 @@ impl Owner {
             Operation::LoadPeople(..) => {
                 if let Some(people) = &mut self.people {
                     people.loading = true;
+                }
+                self.loads_from = Some(from);
+            }
+            Operation::LoadPeopleOptions(_) => {
+                if let Some(people) = &mut self.people {
+                    people.options_loading = true;
                 }
                 self.loads_from = Some(from);
             }
@@ -2357,11 +2573,17 @@ impl Owner {
                 self.loads_from = Some(from);
             }
             Operation::SaveDevice(_, request) => {
+                self.status.clear();
                 self.device_writing = true;
                 self.device_request = Some(request.clone());
                 self.writing_row = row;
             }
+            Operation::SaveMotion(..) => {
+                self.motion_writing = true;
+            }
             Operation::LoadAgentModels(key) => {
+                self.agent_models.clear();
+                self.agent_models_ready = false;
                 self.agent_models_loading = Some(key.clone());
                 self.loads_from = Some(from);
             }
@@ -2371,8 +2593,13 @@ impl Owner {
             }
             Operation::SaveConfig(request) => {
                 self.config_writing = true;
+                self.config_retry_available = false;
                 self.config_request = Some(request.clone());
                 self.writing_row = row;
+            }
+            Operation::CheckConfig(_) => {
+                self.config_checking = true;
+                self.loads_from = Some(from);
             }
             Operation::LoadTools => {
                 self.tools_loading = true;
@@ -2380,11 +2607,12 @@ impl Owner {
             }
             Operation::SaveTools(request) => {
                 self.tools_request = Some(request.clone());
+                self.tools_can_abandon = false;
                 self.tools_writing = true;
                 self.writing_row = row;
             }
-            Operation::LoadPools(_) => {
-                self.pools_loading = true;
+            Operation::LoadPools(key) => {
+                self.pools_loading = Some(key.clone());
                 self.loads_from = Some(from);
             }
             Operation::LoadPool(key, id) => {
@@ -2395,11 +2623,21 @@ impl Owner {
                 self.pool_routes_loading = Some(key.clone());
                 self.loads_from = Some(from);
             }
-            Operation::SavePool(_, request) => self.pool_save = Some(request.clone()),
-            Operation::RetirePool(_, request) => self.pool_retire = Some(request.clone()),
+            Operation::SavePool(_, request) => {
+                self.clear_error(&Id::PoolSave);
+                self.pool_save = Some(request.clone());
+            }
+            Operation::RetirePool(_, request) => {
+                self.clear_error(&Id::PoolDelete);
+                self.pool_retire = Some(request.clone());
+            }
             Operation::LoadAccounts(providers) => {
                 self.accounts_read = providers.clone();
                 self.accounts_loading = true;
+                self.loads_from = Some(from);
+            }
+            Operation::CheckAccount(_) => {
+                self.account_checking = true;
                 self.loads_from = Some(from);
             }
             Operation::LoadUsage(_, _, key) => {
@@ -2410,8 +2648,8 @@ impl Owner {
                 self.accounts_writing = true;
                 self.refresh_request = Some(request.clone());
             }
-            Operation::LoadCatalog => {
-                self.catalog_loading = true;
+            Operation::LoadCatalog(key) => {
+                self.catalog_loading = Some(key.clone());
                 self.loads_from = Some(from);
             }
             Operation::Connect(_)
@@ -2431,7 +2669,13 @@ impl Owner {
                 self.attempt_row = row.clone();
                 self.writing_row = row;
             }
-            Operation::OAuthStatus(_) => {}
+            Operation::OAuthStatus(_) => {
+                self.oauth_checking = true;
+                self.loads_from = Some(from);
+                if row.is_some() {
+                    self.oauth_retries = 0;
+                }
+            }
         }
     }
 
@@ -2443,6 +2687,7 @@ impl Owner {
             return Err(String::new());
         }
         if self.device_revoke.is_some()
+            || self.motion_writing
             || self.hooks.write.is_some()
             || self.extensions.write.is_some()
             || self.connector_write.is_some()
@@ -2465,11 +2710,15 @@ impl Owner {
     /// Account writes also wait until an unconfirmed one has been read again.
     pub(super) fn can_write_account(&self) -> Result<(), String> {
         self.can_write()?;
-        if self.accounts_unknown.is_some() {
+        if self.accounts_unknown.is_some() || self.oauth_checking {
             return Err(String::new());
         }
         Ok(())
     }
+    fn can_abandon_account_write(&self) -> bool {
+        self.account_can_abandon && self.accounts_unknown.is_some() && !self.account_checking
+    }
+
     pub(super) fn config_writing(&self) -> bool {
         self.config_writing
     }
@@ -2521,6 +2770,22 @@ impl Owner {
         match (action, outcome.result) {
             (ExtensionAction::List(after), Ok(Data::Extension(ExtensionReply::Page(page)))) => {
                 if after.is_none() {
+                    if let Some(selected) = &state.selected {
+                        let refreshed = page
+                            .items
+                            .iter()
+                            .find(|view| view.reference.id == selected.reference.id)
+                            .cloned();
+                        if refreshed.as_ref().map(|view| &view.reference)
+                            != Some(&selected.reference)
+                        {
+                            state.versions = None;
+                            state.preview = None;
+                            state.confirmed = None;
+                            self.cursor = 0;
+                        }
+                        state.selected = refreshed;
+                    }
                     state.page = Some(page);
                 } else if let Some(known) = &mut state.page {
                     if known.next_after == after {
@@ -2558,6 +2823,7 @@ impl Owner {
                 }
             }
             (ExtensionAction::Install(_), Ok(Data::Extension(ExtensionReply::Saved(view))))
+            | (ExtensionAction::Configure(_), Ok(Data::Extension(ExtensionReply::Saved(view))))
             | (ExtensionAction::Restore(_), Ok(Data::Extension(ExtensionReply::Saved(view)))) => {
                 if let Some(page) = &mut state.page {
                     page.items.retain(|v| v.reference.id != view.reference.id);
@@ -2598,6 +2864,19 @@ impl Owner {
         None
     }
 
+    fn refresh_confirmed(&self, outcome: &Outcome) -> bool {
+        let Some(request) = &self.refresh_request else {
+            return false;
+        };
+        outcome.kind == Kind::RefreshUsage
+            && outcome.key.as_deref() == Some(request.operation_id.as_str())
+            && matches!(&outcome.result, Ok(Data::Refreshed(view))
+                if view.operation_id == request.operation_id
+                    && view.revision > request.expected_revision
+                    && view.usage.provider_id == request.provider_id
+                    && view.usage.account_id == request.account_id)
+    }
+
     /// Applies a finished read or write to the window.
     ///
     /// Returns a read that must follow, such as re-reading a snapshot after a failed write.
@@ -2625,7 +2904,7 @@ impl Owner {
                         }
                     }
                 } else {
-                    self.set_error(Id::RevokeDevice(id), "Couldn't revoke. Try again.".into());
+                    self.set_error(Id::RevokeDevice(id), "Couldn't revoke.".into());
                 }
                 Some(Operation::LoadPairedDevices(new_operation_id()))
             }
@@ -2638,7 +2917,8 @@ impl Owner {
                 {
                     let (_, source) = self.hooks.write.take()?;
                     match outcome.result {
-                        Ok(Data::Hooks(values)) => {
+                        Ok(Data::HooksImported(_, Ok(values))) => {
+                            self.hooks.retry = None;
                             let page = self.hooks.page.get_or_insert_with(Vec::new);
                             for value in values {
                                 page.retain(|known| known.id != value.id);
@@ -2651,7 +2931,18 @@ impl Owner {
                                 self.cursor = 0;
                             }
                         }
-                        _ => self.set_error(Id::HooksCommit, "Couldn't import. Try again".into()),
+                        Ok(Data::HooksImported(request, Err(error)))
+                            if self.hooks.retry.is_some() || !super::refused(&error) =>
+                        {
+                            self.hooks.retry = Some(request);
+                            self.set_error(
+                                Id::HooksCommit,
+                                "Import not confirmed. Retry to check.".into(),
+                            );
+                        }
+                        _ => {
+                            self.set_error(Id::HooksCommit, "Couldn't import. Try again".into());
+                        }
                     }
                 } else if self.hooks.read.as_ref() == outcome.key.as_ref()
                     && self.hooks.read.is_some()
@@ -2680,22 +2971,28 @@ impl Owner {
                 let inspection = &mut people.inspection;
                 inspection.reading = false;
                 if let Ok(Data::Inspection(after, page, delivery)) = outcome.result {
-                    if after == 0 {
-                        inspection.activity = Some(page);
-                    } else if let Some(known) = &mut inspection.activity {
-                        if known.next == after {
-                            known.items.extend(page.items);
-                            known.next = page.next;
-                            known.has_more = page.has_more;
+                    if let Some(page) = page {
+                        if after == 0 {
+                            inspection.activity = Some(page);
+                        } else if let Some(known) = &mut inspection.activity {
+                            if known.next == after {
+                                known.items.extend(page.items);
+                                known.next = page.next;
+                                known.has_more = page.has_more;
+                            }
                         }
                     }
-                    if let Some(delivery) = delivery {
+                    if let Some((operation_id, delivery)) = delivery {
                         if inspection
-                            .delivery
+                            .submitted
                             .as_ref()
-                            .is_none_or(|known| known.id == delivery.id)
+                            .is_some_and(|request| request.operation_id == operation_id)
+                            && inspection
+                                .delivery
+                                .as_ref()
+                                .is_none_or(|known| known.id == delivery.id)
                         {
-                            inspection.delivery = Some(delivery);
+                            inspection.accept_delivery(delivery);
                         }
                     }
                 }
@@ -2721,13 +3018,20 @@ impl Owner {
                     Ok(Data::ConnectorTested(request, delivery))
                         if inspection.submitted.as_ref() == Some(&request) =>
                     {
-                        inspection.delivery = Some(delivery);
+                        inspection.accept_delivery(delivery);
+                    }
+                    Ok(Data::ConnectorTestRefused) => {
+                        inspection.submitted = None;
+                        inspection.confirmed = None;
+                        let row = Id::ConnectionField(people.key.clone(), ConnectionField::Send);
+                        self.set_error(row, "Couldn't send.".into());
+                        return None;
                     }
                     _ if outcome.kind == Kind::CheckConnector => {
                         inspection.check_failed = true;
                         return None;
                     }
-                    _ => return None,
+                    _ => {}
                 }
                 Some(Operation::InspectConnector(
                     people.key.clone(),
@@ -2745,7 +3049,7 @@ impl Owner {
                     .as_mut()
                     .filter(|p| Some(&p.key) == outcome.key.as_ref())?;
                 people.loading = false;
-                if let Ok(Data::People(view, page, routes, projects, append)) = outcome.result {
+                if let Ok(Data::People(view, page, append)) = outcome.result {
                     if view.definition == people.connection.definition
                         && view.binding == people.connection.binding
                     {
@@ -2759,9 +3063,20 @@ impl Owner {
                         } else {
                             people.grants = Some(page);
                         }
-                        people.routes = routes;
-                        people.projects = projects;
                     }
+                }
+                None
+            }
+            Kind::LoadPeopleOptions => {
+                let people = self
+                    .people
+                    .as_mut()
+                    .filter(|people| Some(&people.key) == outcome.key.as_ref())?;
+                people.options_loading = false;
+                if let Ok(Data::PeopleOptions(routes, projects)) = outcome.result {
+                    people.routes = routes;
+                    people.options_loaded = projects.is_some();
+                    people.projects = projects.unwrap_or_default();
                 }
                 None
             }
@@ -2775,6 +3090,7 @@ impl Owner {
                     .draft
                     .as_ref()
                     .filter(|d| Some(&d.key) == outcome.key.as_ref())?;
+                let conflict = matches!(&outcome.result, Err(ClientError::Conflict));
                 let matches = match outcome.result {
                     Ok(Data::PersonSaved(request, receipt)) => {
                         request == draft.request
@@ -2797,12 +3113,30 @@ impl Owner {
                         None,
                     ));
                 }
+                let followup = conflict.then(|| {
+                    Operation::LoadPeople(
+                        people.key.clone(),
+                        connector_revision(&people.connection),
+                        None,
+                    )
+                });
+                let field = if outcome.kind == Kind::RevokePerson {
+                    PersonField::Revoke
+                } else {
+                    PersonField::Save
+                };
+                let message = if field == PersonField::Revoke {
+                    if conflict {
+                        "Permission changed. Reopen it before revoking."
+                    } else {
+                        "Revocation not confirmed."
+                    }
+                } else {
+                    "Couldn't save."
+                };
                 let key = draft.key.clone();
-                self.set_error(
-                    Id::PersonField(key, PersonField::Save),
-                    "Couldn't save. Try again.".into(),
-                );
-                None
+                self.set_error(Id::PersonField(key, field), message.into());
+                followup
             }
             Kind::LoadAgentModels => {
                 if self.agent_models_loading != outcome.key {
@@ -2815,24 +3149,28 @@ impl Owner {
                     .map_or("", |draft| draft.key.as_str())
                     == outcome.key.as_deref().unwrap_or_default()
                 {
-                    if let Ok(Data::AgentModels(models)) = outcome.result {
+                    if let Ok(Data::AgentModels(models, partial)) = outcome.result {
                         self.agent_models = models;
                         self.agent_models_ready = true;
+                        if let Some(key) = outcome.key {
+                            let row = Id::AgentField(key, AgentField::Model);
+                            if partial {
+                                self.set_error(row, "Couldn't load some models.".into());
+                            } else {
+                                self.clear_error(&row);
+                            }
+                        }
                     }
                 }
                 None
             }
             Kind::LoadPools => {
-                self.pools_loading = false;
-                if let Ok(Data::Pools(page)) = outcome.result {
-                    let pools = self.pools.get_or_insert_with(Vec::new);
-                    if outcome.key.is_none() {
-                        pools.clear();
-                    }
-                    pools.extend(page.pools.into_iter().filter(|p| !p.retired));
-                    return page
-                        .next_after
-                        .map(|after| Operation::LoadPools(Some(after)));
+                if self.pools_loading != outcome.key {
+                    return None;
+                }
+                self.pools_loading = None;
+                if let Ok(Data::Pools(pools)) = outcome.result {
+                    self.pools = Some(pools);
                 }
                 None
             }
@@ -2886,7 +3224,7 @@ impl Owner {
                     let request = self.pool_save.take();
                     match (&request, &outcome.result, &self.pool_editor) {
                         (Some(request), Ok(Data::Pool(saved)), Some(editor)) => {
-                            pool_saved_matches(request, saved)
+                            request == &editor.request
                                 && editor.default_provider == saved.default_provider
                         }
                         _ => false,
@@ -2907,10 +3245,21 @@ impl Owner {
                     self.pool_routes.clear();
                     self.cursor = 0;
                     self.modal = None;
-                    return Some(Operation::LoadPools(None));
+                    return Some(Operation::LoadPools(new_operation_id()));
                 }
-                // Conflicts and unconfirmed saves never replace the draft or its captured revision.
-                None
+                let row = if outcome.kind == Kind::SavePool {
+                    Id::PoolSave
+                } else {
+                    Id::PoolDelete
+                };
+                let message = match outcome.result {
+                    Err(ClientError::Conflict) => "Pool changed. Reopen it before trying again.",
+                    Err(ref error) if super::refused(error) => "Couldn't change the pool.",
+                    _ => "Pool change not confirmed. Reload to check.",
+                };
+                self.set_error(row, message.into());
+                // Refresh the saved list without replacing the draft or its revision.
+                Some(Operation::LoadPools(new_operation_id()))
             }
             Kind::LoadDiagnostics => {
                 if self.diagnostics_request.is_none() || self.diagnostics_request != outcome.key {
@@ -2951,8 +3300,13 @@ impl Owner {
             Kind::LoadNetworkTargets => {
                 if self.network_targets_read.is_some() && self.network_targets_read == outcome.key {
                     self.network_targets_read = None;
-                    if let Ok(Data::NetworkTargets(targets)) = outcome.result {
+                    if let Ok(Data::NetworkTargets(targets, partial)) = outcome.result {
                         self.network_targets = Some(targets);
+                        if partial {
+                            self.set_error(Id::AddService, "Couldn't load some services.".into());
+                        } else {
+                            self.clear_error(&Id::AddService);
+                        }
                     }
                 }
                 None
@@ -3022,15 +3376,12 @@ impl Owner {
                 if outcome.key.as_deref() != Some(request.operation_id.as_str()) {
                     return None;
                 }
+                let confirmed = self.refresh_confirmed(&outcome);
                 let request = self.refresh_request.take().unwrap();
                 self.accounts_writing = false;
                 match outcome.result {
-                    Ok(Data::Refreshed(view))
-                        if view.operation_id == request.operation_id
-                            && view.revision > request.expected_revision
-                            && view.usage.provider_id == request.provider_id
-                            && view.usage.account_id == request.account_id =>
-                    {
+                    Ok(Data::Refreshed(view)) if confirmed => {
+                        self.invalidate_catalog();
                         if let Some(account) = self
                             .groups
                             .as_mut()
@@ -3054,11 +3405,44 @@ impl Owner {
                             self.usage = Some(view.usage);
                         }
                     }
+                    Err(error) if super::refused(&error) => {
+                        self.set_error(
+                            Id::Refresh {
+                                provider: request.provider_id.clone(),
+                                account: request.account_id.clone(),
+                            },
+                            "Couldn't refresh the account.".into(),
+                        );
+                    }
                     _ => {
-                        self.accounts_unknown = Some(request.provider_id.clone());
+                        self.accounts_unknown = Some(AccountChange {
+                            provider: request.provider_id.clone(),
+                            operation: Some((
+                                format!("observation-refresh:{}", request.operation_id),
+                                AccountOperationKind::ObservationRefresh,
+                                Some(request.account_id.clone()),
+                            )),
+                        });
                     }
                 }
                 Some(Operation::LoadAccounts(vec![request.provider_id]))
+            }
+            Kind::SaveMotion => {
+                self.motion_writing = false;
+                match outcome.result {
+                    Ok(Data::MotionSaved(choice)) => {
+                        self.motion = choice;
+                        self.clear_error(&Id::ReduceMotion);
+                        self.set_status("Saved");
+                    }
+                    Ok(Data::MotionBusy) => {
+                        self.set_error(Id::ReduceMotion, "Preferences are busy.".into());
+                    }
+                    _ => {
+                        self.set_error(Id::ReduceMotion, "Couldn't save.".into());
+                    }
+                }
+                None
             }
             Kind::LoadDevice => {
                 self.device_loading = false;
@@ -3079,48 +3463,37 @@ impl Owner {
                     request.revision = request.revision.checked_add(1)?;
                     Some(request)
                 });
-                if let Ok(Data::Device(saved)) = outcome.result {
-                    if expected.as_ref() == Some(&saved) {
-                        self.device = Some(saved);
+                match outcome.result {
+                    Ok(Data::Device(saved)) if expected.as_ref() == Some(&saved) => {
+                        if self
+                            .device
+                            .as_ref()
+                            .is_none_or(|known| known.revision <= saved.revision)
+                        {
+                            self.device = Some(saved);
+                        }
                         self.set_status("Saved");
                         if let Some(row) = self.writing_row.take() {
                             self.clear_error(&row);
                         }
-                        return None;
+                        None
+                    }
+                    Err(ClientError::Conflict) => {
+                        self.fail_write("Display settings changed.".into());
+                        self.device_path.clone().map(Operation::LoadDevice)
+                    }
+                    _ => {
+                        self.fail_write("Couldn't save display settings.".into());
+                        None
                     }
                 }
-                // Keep the last saved choices until the next explicit read.
-                self.writing_row = None;
-                None
             }
             Kind::LoadConfig => {
                 self.config_loading = false;
                 match outcome.result {
                     Ok(Data::Config(config)) if config.revision >= 1 => {
-                        if self
-                            .config
-                            .as_ref()
-                            .is_none_or(|known| config.revision >= known.revision)
-                        {
-                            if self.machine_name_draft.is_some() {
-                                self.machine_name_base = Some(config.clone());
-                            }
-                            self.config = Some(config);
-                        }
+                        self.observe_config(config);
                         self.config_retries = 0;
-                        if !self.config_writing
-                            && self.config_request.as_ref().is_none_or(|request| {
-                                self.config
-                                    .as_ref()
-                                    .is_some_and(|saved| saved.revision > request.revision)
-                            })
-                        {
-                            self.config_request = None;
-                            if let Some(row) = self.config_unknown.take() {
-                                self.clear_error(&row);
-                                self.clear_save_notice();
-                            }
-                        }
                     }
                     _ => {
                         if self.config_retries < 2 {
@@ -3131,36 +3504,46 @@ impl Owner {
                 }
                 None
             }
-            Kind::SaveConfig => {
-                self.config_writing = false;
-                let expected = self.config_request.clone();
-                let result = match (outcome.result, expected) {
-                    (Ok(Data::Config(saved)), Some(mut expected)) => {
-                        match expected.revision.checked_add(1) {
-                            Some(next) => {
-                                expected.revision = next;
-                                if saved == expected {
-                                    Ok(saved)
-                                } else {
-                                    Err(ClientError::InvalidResponse)
-                                }
-                            }
-                            None => Err(ClientError::InvalidRequest),
-                        }
-                    }
-                    (Err(error), _) => Err(error),
+            Kind::SaveConfig | Kind::CheckConfig => {
+                let request = self.config_request.as_ref()?;
+                if outcome.key.as_ref() != Some(&request.reference.nonce) {
+                    return None;
+                }
+                if outcome.kind == Kind::SaveConfig {
+                    self.config_writing = false;
+                } else {
+                    self.config_checking = false;
+                }
+                let result = match outcome.result {
+                    Ok(Data::ConfigStatus(status)) if status.matches(request) => Ok(status),
+                    Err(error) => Err(error),
                     _ => Err(ClientError::InvalidResponse),
                 };
                 match result {
-                    Ok(saved) => {
+                    Ok(ConfigurationOperationStatus::Accepted(receipt)) => {
+                        if self.writing_row.is_none() {
+                            self.writing_row = self.config_unknown.take();
+                        }
+                        self.config_unknown = None;
+                        self.config_retry_available = false;
                         self.config_request = None;
-                        if self.writing_row == Some(Id::DisplayName) {
+                        if self.writing_row == Some(Id::DisplayName)
+                            && matches!(&self.modal, Some(Modal::Text { id: Id::DisplayName, editor, .. })
+                                if editor.text().trim() == receipt.configuration.preferences.display_name)
+                        {
                             self.modal = None;
                         }
                         if self.writing_row == Some(Id::MachineName) {
-                            self.modal = None;
-                            self.machine_name_base = None;
-                            self.machine_name_draft = None;
+                            let name = receipt.configuration.machine_name.as_deref();
+                            if matches!(&self.modal, Some(Modal::Text { id: Id::MachineName, editor, .. })
+                                if Some(editor.text().trim()) == name)
+                            {
+                                self.modal = None;
+                            }
+                            if self.machine_name_draft.as_deref().map(str::trim) == name {
+                                self.machine_name_base = None;
+                                self.machine_name_draft = None;
+                            }
                         }
                         if matches!(&self.writing_row, Some(Id::AgentField(key, AgentField::Save | AgentField::Delete))
                             if self.agent_draft.as_ref().is_some_and(|draft| &draft.key == key))
@@ -3176,25 +3559,47 @@ impl Owner {
                             self.program_draft = None;
                             self.cursor = 0;
                         }
-                        self.config = Some(saved);
+                        self.observe_config(receipt.configuration);
+                        let row = self.writing_row.take();
+                        self.sync_search_list(row.as_ref().map(|row| (row, true)));
                         self.set_status("Saved");
-                        if let Some(row) = self.writing_row.take() {
+                        if let Some(row) = row {
                             self.clear_error(&row);
                         }
+                        (outcome.kind == Kind::CheckConfig).then_some(Operation::LoadConfig)
+                    }
+                    Ok(ConfigurationOperationStatus::NotObserved { .. }) => {
+                        self.config_retry_available = true;
                         None
                     }
-                    Err(error) => {
-                        if super::refused(&error) {
-                            self.config_request = None;
-                            self.config_unknown = None;
-                            self.fail_write("Couldn't save. Try again.".into());
-                        } else {
-                            self.config_unknown = self.writing_row.clone();
-                            self.fail_write("Not sure that saved. Reopen to check.".into());
-                        }
-                        // Re-read the saved settings before another change; the old value stays.
+                    Ok(ConfigurationOperationStatus::Rejected { .. }) => {
+                        self.config_request = None;
+                        self.config_retry_available = false;
+                        let unknown = self.config_unknown.take();
+                        self.writing_row = self.writing_row.take().or(unknown);
+                        let row = self.writing_row.clone();
+                        self.sync_search_list(row.as_ref().map(|row| (row, false)));
+                        self.fail_write(
+                            "Couldn't save. Check the saved settings and try again.".into(),
+                        );
                         Some(Operation::LoadConfig)
                     }
+                    Err(error) if outcome.kind == Kind::SaveConfig && super::refused(&error) => {
+                        self.config_request = None;
+                        self.config_unknown = None;
+                        let row = self.writing_row.clone();
+                        self.sync_search_list(row.as_ref().map(|row| (row, false)));
+                        self.fail_write("Couldn't save.".into());
+                        Some(Operation::LoadConfig)
+                    }
+                    Err(_) if outcome.kind == Kind::SaveConfig => {
+                        self.config_unknown = self.writing_row.clone();
+                        self.fail_write("Save not confirmed. Press F5 to check.".into());
+                        self.config_request
+                            .as_ref()
+                            .map(|request| Operation::CheckConfig(request.reference.clone()))
+                    }
+                    Err(_) => None,
                 }
             }
             Kind::LoadTools => {
@@ -3202,16 +3607,26 @@ impl Owner {
                 match outcome.result {
                     Ok(Data::Tools(view)) => {
                         self.tools_retries = 0;
-                        if !self.tools_writing
-                            && self
-                                .tools_request
-                                .as_ref()
-                                .is_none_or(|request| view.revision > request.expected_revision)
-                        {
-                            self.tools_request = None;
-                            if let Some(row) = self.tools_unknown.take() {
-                                self.clear_error(&row);
-                                self.clear_save_notice();
+                        if !self.tools_writing && self.tools_unknown.is_some() {
+                            if let Some(request) = &self.tools_request {
+                                if view.revision > request.expected_revision
+                                    && view.policy == request.policy
+                                {
+                                    self.tools_request = None;
+                                    self.tools_can_abandon = false;
+                                    if let Some(row) = self.tools_unknown.take() {
+                                        self.clear_error(&row);
+                                    }
+                                    self.clear_save_notice();
+                                } else {
+                                    self.tools_can_abandon = true;
+                                    if let Some(row) = self.tools_unknown.clone() {
+                                        self.set_error(
+                                            row,
+                                            "Save not confirmed. Review the current tools.".into(),
+                                        );
+                                    }
+                                }
                             }
                         }
                         if self
@@ -3257,10 +3672,10 @@ impl Owner {
                         if matches!(&result, Err(error) if super::refused(error)) {
                             self.tools_request = None;
                             self.tools_unknown = None;
-                            self.fail_write("Couldn't save. Try again.".into());
+                            self.fail_write("Couldn't save.".into());
                         } else {
                             self.tools_unknown = self.writing_row.clone();
-                            self.fail_write("Not sure that saved. Reopen to check.".into());
+                            self.fail_write("Save not confirmed. Press F5 to check.".into());
                         }
                         Some(Operation::LoadTools)
                     }
@@ -3270,26 +3685,23 @@ impl Owner {
                 self.accounts_loading = false;
                 match outcome.result {
                     Ok(Data::Accounts(rows)) => {
-                        // Only a read of the provider whose outcome is unknown settles it.
-                        if let Some(unknown) = self.accounts_unknown.clone() {
-                            if rows
-                                .iter()
-                                .any(|(provider, list)| provider == &unknown && list.is_ok())
-                            {
-                                self.accounts_unknown = None;
-                                if matches!(&self.modal, Some(Modal::Custom { .. }))
-                                    || matches!(&self.modal, Some(Modal::Text { id: Id::Credential { account, .. }, .. }) if account.is_empty())
-                                {
-                                    self.modal = None;
-                                }
-                                self.clear_save_notice();
-                            }
+                        // Claim and delete have no operation status endpoint.
+                        if self.accounts_unknown.as_ref().is_some_and(|unknown| {
+                            unknown.operation.is_none()
+                                && rows.iter().any(|(provider, list)| {
+                                    provider == &unknown.provider && list.is_ok()
+                                })
+                        }) {
+                            self.accounts_unknown = None;
+                            self.account_unknown_row = None;
+                            self.clear_save_notice();
                         }
                         let mut retry = Vec::new();
                         let groups = self.groups.get_or_insert_with(inventory);
                         for (provider, list) in rows {
                             if let Some(group) = groups.iter_mut().find(|g| g.provider == provider)
                             {
+                                group.load_failed = list.is_err();
                                 match list {
                                     Ok(accounts) => group.accounts = Ok(accounts),
                                     Err(_) => retry.push(provider),
@@ -3312,11 +3724,78 @@ impl Owner {
                 }
                 None
             }
+            Kind::CheckAccount => {
+                let change = self.accounts_unknown.as_ref()?;
+                let (id, kind, account) = change.operation.as_ref()?;
+                if outcome.key.as_ref() != Some(id) {
+                    return None;
+                }
+                self.account_checking = false;
+                let view = match outcome.result {
+                    Ok(Data::AccountStatus(view)) => view,
+                    Err(ClientError::Rejected(404)) => {
+                        self.account_can_abandon = true;
+                        return None;
+                    }
+                    _ => return None,
+                };
+                if &view.id != id
+                    || view.provider_id != change.provider
+                    || view.kind != *kind
+                    || account
+                        .as_ref()
+                        .is_some_and(|id| view.account_id.as_ref() != Some(id))
+                {
+                    return None;
+                }
+                self.account_can_abandon = false;
+                if !matches!(view.status.as_str(), "connected" | "failed") {
+                    return None;
+                }
+                let provider = change.provider.clone();
+                self.accounts_unknown = None;
+                if view.status == "connected" {
+                    if matches!(&self.modal, Some(Modal::Custom { id: Id::Credential { provider: current, .. }, .. }
+                        | Modal::Text { id: Id::Credential { provider: current, .. }, .. }) if current == &provider)
+                    {
+                        self.modal = None;
+                    }
+                    self.clear_save_notice();
+                    self.invalidate_catalog();
+                    self.account_unknown_row = None;
+                    Some(Operation::LoadAccounts(vec![provider]))
+                } else {
+                    self.clear_save_notice();
+                    let message = "Couldn't save the account.";
+                    if matches!(&self.modal, Some(Modal::Custom { id: Id::Credential { provider: current, .. }, .. }
+                        | Modal::Text { id: Id::Credential { provider: current, .. }, .. }) if current == &provider)
+                    {
+                        self.text_error(message);
+                    } else if let Some(row) = self.account_unknown_row.as_ref().cloned() {
+                        self.set_error(row, message.into());
+                    }
+                    self.account_unknown_row = None;
+                    None
+                }
+            }
             Kind::LoadCatalog => {
-                self.catalog_loading = false;
+                if self.catalog_loading != outcome.key {
+                    return None;
+                }
+                self.catalog_loading = None;
                 match outcome.result {
-                    Ok(Data::Catalog(models)) => {
+                    Ok(Data::Catalog(models, partial)) => {
                         self.catalog_retries = 0;
+                        if partial {
+                            self.set_error(Id::Model, "Couldn't load some models.".into());
+                        } else {
+                            self.clear_error(&Id::Model);
+                        }
+                        if partial && models.is_empty() {
+                            self.catalog = None;
+                            self.pending_model = false;
+                            return None;
+                        }
                         self.catalog = Some(models);
                         if std::mem::take(&mut self.pending_model)
                             && self.visible
@@ -3329,7 +3808,10 @@ impl Owner {
                     _ => {
                         if self.catalog_retries < 2 {
                             self.catalog_retries += 1;
-                            return Some(Operation::LoadCatalog);
+                            return Some(Operation::LoadCatalog(new_operation_id()));
+                        }
+                        if std::mem::take(&mut self.pending_model) {
+                            self.set_error(Id::Model, "Couldn't load models.".into());
                         }
                     }
                 }
@@ -3337,43 +3819,8 @@ impl Owner {
             }
             Kind::AccountWrite => {
                 self.accounts_writing = false;
-                let provider = self.writing_provider.take();
+                let change = self.account_change.take();
                 match outcome.result {
-                    Ok(Data::Connected(view)) => {
-                        let label = match self.modal.as_ref() {
-                            Some(Modal::Custom { fields, .. }) => custom_name(fields[0].text()),
-                            _ => view.label.clone(),
-                        };
-                        // The connection landed. Drop the key and retain only the name
-                        // if the metadata write fails, so retry cannot add another account.
-                        self.open_text(
-                            Id::Rename {
-                                provider: view.provider_id.clone(),
-                                account: view.id.clone(),
-                            },
-                            "Rename",
-                            &label,
-                            false,
-                        );
-                        if let Some(group) = self
-                            .groups
-                            .get_or_insert_with(inventory)
-                            .iter_mut()
-                            .find(|group| group.provider == view.provider_id)
-                        {
-                            if let Ok(accounts) = &mut group.accounts {
-                                accounts.retain(|account| account.id != view.id);
-                                accounts.push(view.clone());
-                            }
-                        }
-                        match rename_request(&view, &label) {
-                            Ok(request) => Some(Operation::Update(request)),
-                            Err(_) => {
-                                self.fail_write("Couldn't save. Try again.".into());
-                                None
-                            }
-                        }
-                    }
                     Ok(Data::Done(done)) => {
                         self.pending_credential = None;
                         if matches!(self.modal, Some(Modal::Text { .. } | Modal::Custom { .. })) {
@@ -3382,21 +3829,24 @@ impl Owner {
                         if let Some(row) = self.writing_row.take() {
                             self.clear_error(&row);
                         }
+                        self.invalidate_catalog();
                         // The provider's list is the truth; the write only says it landed.
                         Some(Operation::LoadAccounts(vec![done]))
                     }
                     Ok(_) => {
-                        self.accounts_unknown = provider;
+                        self.accounts_unknown = change;
+                        self.account_unknown_row = self.writing_row.clone();
                         self.fail_write("Not sure that saved. Reopen to check.".into());
                         None
                     }
                     Err(error) => {
                         if !super::refused(&error) {
-                            self.accounts_unknown = provider;
+                            self.accounts_unknown = change;
+                            self.account_unknown_row = self.writing_row.clone();
                         }
                         self.fail_write(
                             if super::refused(&error) {
-                                "Couldn't save. Try again."
+                                "Couldn't save."
                             } else {
                                 "Not sure that saved. Reopen to check."
                             }
@@ -3407,12 +3857,21 @@ impl Owner {
                 }
             }
             Kind::StartOAuth | Kind::OAuthRedirect | Kind::OAuthStatus => {
+                if outcome.kind != Kind::OAuthStatus {
+                    if self.oauth_write.is_none() || self.oauth_write != outcome.key {
+                        return None;
+                    }
+                    self.oauth_write = None;
+                    self.accounts_writing = false;
+                } else if self.attempt.as_ref().map(|attempt| &attempt.id) == outcome.key.as_ref() {
+                    self.oauth_checking = false;
+                    if self.accounts_writing {
+                        return None;
+                    }
+                }
                 let attempt = self.attempt.as_ref()?;
                 if Some(&attempt.id) != outcome.key.as_ref() {
                     return None;
-                }
-                if outcome.kind != Kind::OAuthStatus {
-                    self.accounts_writing = false;
                 }
                 match outcome.result {
                     Ok(Data::Attempt(view))
@@ -3428,6 +3887,7 @@ impl Owner {
                                 self.attempt = None;
                                 self.attempt_row = None;
                                 self.clear_error(&Id::Attempt(AttemptRow::Paste));
+                                self.invalidate_catalog();
                                 Some(Operation::LoadAccounts(vec![provider]))
                             }
                             "failed" | "expired" => {
@@ -3439,7 +3899,7 @@ impl Owner {
                                     {
                                         "Sign in again."
                                     } else {
-                                        "Couldn't sign in. Try again."
+                                        "Couldn't sign in."
                                     };
                                     self.set_error(row, message.into());
                                 }
@@ -3478,7 +3938,7 @@ impl Owner {
                             self.attempt_row = None;
                         }
                         if let Some(row) = self.writing_row.take() {
-                            self.set_error(row, "Couldn't sign in. Try again.".into());
+                            self.set_error(row, "Couldn't sign in.".into());
                         }
                         None
                     }
@@ -3491,6 +3951,12 @@ impl Owner {
     fn fail_write(&mut self, message: String) {
         if let Some(modal) = self.pending_credential.take() {
             self.modal = Some(modal);
+        }
+        if self.writing_row.as_ref().is_some_and(search::auto_save) {
+            if let Some(row) = self.writing_row.take() {
+                self.search_list_error(&row, message);
+            }
+            return;
         }
         if matches!(self.modal, Some(Modal::Text { .. } | Modal::Custom { .. })) {
             self.text_error(&message);
@@ -3506,9 +3972,9 @@ impl Owner {
         self.errors
             .retain(|(_, message)| message != "Not sure that saved. Reopen to check.");
         match &mut self.modal {
-            Some(Modal::Text { error, .. } | Modal::Custom { error, .. })
-                if error.as_deref() == Some("Not sure that saved. Reopen to check.") =>
-            {
+            Some(
+                Modal::Text { error, .. } | Modal::Custom { error, .. } | Modal::List { error, .. },
+            ) if error.as_deref() == Some("Not sure that saved. Reopen to check.") => {
                 *error = None;
             }
             _ => {}
@@ -3537,7 +4003,10 @@ impl Owner {
             .map(|(index, choice)| Opt {
                 hint: None,
                 value: index.to_string(),
-                label: format!("{} · {}", choice.label, choice.provider_label),
+                label: format!(
+                    "{} · {} · {}",
+                    choice.label, choice.provider_label, choice.account_label
+                ),
             })
             .collect()
     }
@@ -3576,7 +4045,7 @@ impl Owner {
         self.accounts_loading
     }
     pub(super) fn catalog_loading(&self) -> bool {
-        self.catalog_loading
+        self.catalog_loading.is_some()
     }
     pub(super) fn start_attempt(&mut self, provider: String, id: String, flow: OAuthFlow) {
         self.oauth_retries = 0;

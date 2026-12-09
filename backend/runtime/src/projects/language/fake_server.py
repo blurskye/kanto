@@ -11,11 +11,11 @@ uri = ""
 language = ""
 encoding = next((arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--encoding=")), "utf-16")
 child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
-# Keep the original single-server fixture receipt, plus a non-overwriting
-# receipt for concurrent per-document server cleanup tests.
-for receipt in ["processes.json", f"processes-{os.getpid()}.json"]:
-    with open(receipt, "w", encoding="utf-8") as file:
-        json.dump([os.getpid(), child.pid], file)
+receipt = f"processes-{os.getpid()}.json"
+with open(f"{receipt}.tmp", "w", encoding="utf-8") as file:
+    json.dump([os.getpid(), child.pid], file)
+# Publish the complete observation before accepting any protocol requests.
+os.replace(f"{receipt}.tmp", receipt)
 
 
 def read_message():
@@ -85,7 +85,12 @@ while True:
         language = message["params"]["textDocument"]["languageId"]
         publish()
     elif method == "textDocument/didChange":
-        text = message["params"]["contentChanges"][0]["text"]
+        change = message["params"]["contentChanges"][0]
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        last = lines[-1]
+        units = {"utf-8": len(last.encode("utf-8")), "utf-16": len(last.encode("utf-16-le")) // 2, "utf-32": len(last)}[encoding]
+        assert change["range"] == {"start": {"line": 0, "character": 0}, "end": {"line": len(lines) - 1, "character": units}}
+        text = change["text"]
         version = message["params"]["textDocument"]["version"]
         publish()
     elif method == "textDocument/didSave":
@@ -102,6 +107,8 @@ while True:
             write_message({"jsonrpc": "2.0", "id": message["id"], "result": {"capabilities": {}}})
             continue
         result = {"capabilities": {"positionEncoding": encoding, "textDocumentSync": {"openClose": True, "change": 2}, "hoverProvider": True, "documentSymbolProvider": True, "documentFormattingProvider": True}}
+        if "--rust-analyzer" in sys.argv:
+            result["serverInfo"] = {"name": "rust-analyzer"}
         if "--definitions" in sys.argv:
             result["capabilities"]["definitionProvider"] = True
         if "--references" in sys.argv:
@@ -127,6 +134,7 @@ while True:
         result = {"contents": {"kind": "plaintext", "value": json.dumps({"text": text, "version": version, "cwd": os.getcwd(), "position": message["params"]["position"], "pid": os.getpid(), "language": language})}}
     elif method == "textDocument/completion":
         result = [
+            {"label": "off_caret", "textEdit": {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "elsewhere"}},
             {"label": "label_default"},
             {"label": "literal_template", "insertTextFormat": 1, "insertText": "${name}", "additionalTextEdits": []},
             {"label": "snippet_preview_only", "insertTextFormat": 2, "insertText": "${1:name}"},
@@ -162,6 +170,9 @@ while True:
         assert message["params"]["identifier"] == "fixture"
         assert "previousResultId" not in message["params"]
         result = {"kind": "full", "items": [] if "--empty-pull" in sys.argv else diagnostic_items()}
+        if "--push" in sys.argv:
+            for item in result["items"]:
+                item["message"] = f"pull: {item['message']}"
         if "--unchanged" in sys.argv:
             result = {"kind": "unchanged", "resultId": "old"}
     elif method == "textDocument/formatting":

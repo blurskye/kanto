@@ -22,9 +22,30 @@ struct Row {
     admitted_at: i64,
     updated_at: i64,
 }
+#[derive(serde::Deserialize)]
+struct StoredIntent {
+    request_id: String,
+    scope: GitScope,
+    operation: serde_json::Value,
+    expected_state: String,
+}
+impl StoredIntent {
+    fn into_operation(operation: serde_json::Value) -> Result<Option<GitOperation>> {
+        let kind = match &operation {
+            serde_json::Value::String(kind) => Some(kind),
+            serde_json::Value::Object(fields) if fields.len() == 1 => fields.keys().next(),
+            _ => None,
+        }
+        .context("Stored Git operation is malformed; no replay")?;
+        match kind.as_str() {
+            "SwitchBranch" | "AddWorktree" => Ok(Some(serde_json::from_value(operation)?)),
+            _ => Ok(None),
+        }
+    }
+}
 impl Row {
     fn record(self) -> Result<GitOperationRecord> {
-        let request: GitApplyRequest = serde_json::from_str(&self.intent_json)
+        let intent: StoredIntent = serde_json::from_str(&self.intent_json)
             .context("Stored Git intent is unreadable; no replay")?;
         let scope = GitScope {
             runtime_id: self.runtime_id,
@@ -32,16 +53,17 @@ impl Row {
             chat_id: self.chat_id,
         };
         ensure!(
-            request.scope == scope && request.request_id == self.request_id,
+            intent.scope == scope && intent.request_id == self.request_id,
             "Stored Git intent binding is inconsistent; no replay"
         );
+        let operation = StoredIntent::into_operation(intent.operation)?;
         Ok(GitOperationRecord {
             sequence: self.sequence,
             request_id: self.request_id,
             scope,
             principal_id: self.principal_id,
-            operation: request.operation,
-            preview_fingerprint: request.expected_state,
+            operation,
+            preview_fingerprint: intent.expected_state,
             summary: self.preview_summary,
             state: serde_json::from_str(&self.state_json)?,
             message: self.message,
@@ -50,8 +72,14 @@ impl Row {
         })
     }
 }
-fn identical(stored: &GitApplyRequest, request: &GitApplyRequest) -> Result<()> {
-    ensure!(stored == request, "Git request ID was already used with different scope, intent, preview or confirmation; no effect started.");
+fn identical(stored: &GitOperationRecord, request: &GitApplyRequest) -> Result<()> {
+    ensure!(
+        stored.request_id == request.request_id
+            && stored.scope == request.scope
+            && stored.preview_fingerprint == request.expected_state
+            && stored.operation.as_ref() == Some(&request.operation),
+        "Git request ID was already used with different scope, intent or preview; no effect started."
+    );
     Ok(())
 }
 fn now() -> Result<i64> {
@@ -74,20 +102,6 @@ pub(crate) async fn recover_interrupted(db: &Database) -> Result<()> {
     tx.commit().await?;
     Ok(())
 }
-/// Scoped lazy reconciliation never resumes effects.
-async fn recover_scope(db: &Database, principal: &str, scope: &GitScope) -> Result<()> {
-    let mut tx = db.write_transaction().await?;
-    sqlx::query("update git_operation_journal set state_json=$1,message=$2,updated_at=$3
-        where state_json=$4 and owner_token<>$5 and runtime_id=$6 and principal_id=$7
-        and project_directory_id=$8 and chat_id is $9")
-        .bind(state(&GitOperationState::Unknown)?)
-        .bind("Execution ownership changed without a durable settlement. Partial effects may remain; inspect, never replay automatically.")
-        .bind(now()?).bind(state(&GitOperationState::EffectInFlight)?).bind(&db.git_owner_token)
-        .bind(&scope.runtime_id).bind(principal).bind(&scope.project_directory_id).bind(scope.chat_id)
-        .execute(&mut **tx.transaction_mut()).await?;
-    tx.commit().await?;
-    Ok(())
-}
 /// Match before any new repository read/preview: success may have changed it.
 /// ID uniqueness includes principal/runtime, but scope mismatch is still rejected.
 pub(crate) async fn reconcile(
@@ -95,12 +109,12 @@ pub(crate) async fn reconcile(
     principal: &str,
     request: &GitApplyRequest,
 ) -> Result<Option<GitOperationRecord>> {
-    recover_scope(db, principal, &request.scope).await?;
     let row = sqlx::query_as::<_, Row>("select * from git_operation_journal where runtime_id=$1 and principal_id=$2 and request_id=$3")
         .bind(&request.scope.runtime_id).bind(principal).bind(&request.request_id).fetch_optional(db.pool()).await?;
     row.map(|row| {
-        identical(&serde_json::from_str(&row.intent_json)?, request)?;
-        row.record()
+        let record = row.record()?;
+        identical(&record, request)?;
+        Ok(record)
     })
     .transpose()
 }
@@ -114,28 +128,31 @@ pub(crate) async fn admit(
     let mut tx = db.write_transaction().await?;
     // This statement commits before effects. A transaction cannot make Git and
     // SQLite atomic; an unrecorded settlement is deliberately conservative.
-    let inserted = sqlx::query("insert into git_operation_journal
+    let inserted = sqlx::query_as::<_, Row>("insert into git_operation_journal
         (runtime_id,principal_id,request_id,project_directory_id,chat_id,intent_json,preview_summary,owner_token,state_json,message,admitted_at,updated_at)
         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
-        on conflict(runtime_id,principal_id,request_id) do nothing")
+        on conflict(runtime_id,principal_id,request_id) do nothing returning *")
         .bind(&request.scope.runtime_id).bind(principal).bind(&request.request_id)
         .bind(&request.scope.project_directory_id).bind(request.scope.chat_id)
         .bind(serde_json::to_string(request)?).bind(summary).bind(&db.git_owner_token)
         .bind(state(&GitOperationState::EffectInFlight)?)
         .bind("Admitted before effects. Settlement not recorded; the effect may be in progress or its owner may have been lost. No replay.")
-        .bind(timestamp).execute(&mut **tx.transaction_mut()).await?.rows_affected() == 1;
-    tx.commit().await?;
-    let record = reconcile(db, principal, request)
-        .await?
-        .context("Git admission record unavailable; no effect may start")?;
-    Ok(if inserted {
-        Admission::Inserted(record)
+        .bind(timestamp).fetch_optional(&mut **tx.transaction_mut()).await?;
+    let admission = if let Some(row) = inserted {
+        Admission::Inserted(row.record()?)
     } else {
+        let row = sqlx::query_as::<_, Row>("select * from git_operation_journal where runtime_id=$1 and principal_id=$2 and request_id=$3")
+            .bind(&request.scope.runtime_id).bind(principal).bind(&request.request_id)
+            .fetch_one(&mut **tx.transaction_mut()).await?;
+        let record = row.record()?;
+        identical(&record, request)?;
         Admission::Existing(record)
-    })
+    };
+    tx.commit().await?;
+    Ok(admission)
 }
-/// Settlement is conditional and immutable. It may be written despite authority
-/// revocation: recording what already happened does not authorize another effect.
+/// Settlement makes the observed effect state immutable. It may be written despite
+/// revocation: recording what happened does not authorize another effect.
 pub(crate) async fn settle(
     db: &Database,
     principal: &str,
@@ -164,13 +181,40 @@ pub(crate) async fn settle(
         .await?
         .context("Git settlement unavailable")
 }
+/// Add an observed checkout mismatch without erasing the confirmed Git exit.
+pub(crate) async fn note_switch_mismatch(
+    db: &Database,
+    principal: &str,
+    request: &GitApplyRequest,
+    message: &str,
+) -> Result<GitOperationRecord> {
+    let mut tx = db.write_transaction().await?;
+    let row = sqlx::query_as::<_, Row>(
+        "update git_operation_journal set message=$1,updated_at=$2
+        where runtime_id=$3 and principal_id=$4 and request_id=$5 and owner_token=$6
+        and state_json=$7 returning *",
+    )
+    .bind(message)
+    .bind(now()?)
+    .bind(&request.scope.runtime_id)
+    .bind(principal)
+    .bind(&request.request_id)
+    .bind(&db.git_owner_token)
+    .bind(state(&GitOperationState::Succeeded)?)
+    .fetch_one(&mut **tx.transaction_mut())
+    .await?;
+    let record = row.record()?;
+    identical(&record, request)?;
+    tx.commit().await?;
+    Ok(record)
+}
+
 pub(crate) async fn get(
     db: &Database,
     principal: &str,
     scope: &GitScope,
     request_id: &str,
 ) -> Result<Option<GitOperationRecord>> {
-    recover_scope(db, principal, scope).await?;
     sqlx::query_as::<_, Row>(
         "select * from git_operation_journal where runtime_id=$1 and principal_id=$2
         and project_directory_id=$3 and chat_id is $4 and request_id=$5",
@@ -196,7 +240,6 @@ pub(crate) async fn list(
         (1..=100).contains(&limit) && before.is_none_or(|n| n > 0),
         "Invalid Git operation page"
     );
-    recover_scope(db, principal, scope).await?;
     let rows = sqlx::query_as::<_, Row>(
         "select * from git_operation_journal where runtime_id=$1 and principal_id=$2
         and project_directory_id=$3 and chat_id is $4 and ($5 is null or sequence<$5)

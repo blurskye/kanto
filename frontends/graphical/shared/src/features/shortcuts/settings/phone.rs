@@ -12,28 +12,10 @@ pub(super) fn PhoneShortcutSettingsPanel(app: Signal<AppState>) -> Element {
     let map = shortcuts.value.read().clone();
     let unavailable = !*shortcuts.ready.read() || *shortcuts.saving.read();
     let needle = query().trim().to_lowercase();
-    let web = try_consume_context::<crate::models::AppPlatform>()
-        .unwrap_or(crate::models::AppPlatform::Web)
-        == crate::models::AppPlatform::Web;
-    let mut visible = settings_catalog(web)
+    let mut visible = settings_catalog()
         .copied()
         .filter(|spec| spec.action != ShortcutAction::AddSelection)
-        .filter(|spec| {
-            needle.is_empty()
-                || format!(
-                    "{} {} {} {}",
-                    spec.title,
-                    spec.description,
-                    spec.category,
-                    map.chords(spec.action, platform)
-                        .iter()
-                        .map(|chord| chord.label(platform))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )
-                .to_lowercase()
-                .contains(&needle)
-        })
+        .filter(|spec| matches_search(spec, phone_title(spec.action), &map, platform, &needle))
         .collect::<Vec<_>>();
     visible.sort_by_key(|spec| phone_order(spec.action));
 
@@ -76,20 +58,23 @@ pub(super) fn PhoneShortcutSettingsPanel(app: Signal<AppState>) -> Element {
         Section { class: "shortcut-list", aria_label: "Keyboard shortcuts on this device", aria_busy: *shortcuts.saving.read(),
             if empty { p { class: "kanto-search-empty", role: "status", "No matching shortcuts." } }
             for (group, rows) in groups {
-                h2 { class: "phone-shortcut-group-title", "{group}" }
+                div { class: "sk-section-head phone-shortcut-group-head", h2 { "{group}" } }
                 Div { class: "phone-shortcut-group",
             for spec in rows {
                 Div { key: "{spec.action.id()}", id: "shortcut-{spec.action.id()}", tabindex: "-1", class: "shortcut-setting-row",
                     Div { class: "shortcut-copy",
                         if editable(spec.action) {
                             Button { class: "phone-shortcut-row-edit", disabled: unavailable, aria_label: "Edit {spec.title}",
-                                onclick: move |_| editing.set(Some(EditTarget { action: spec.action, index: Some(0), remove: false })),
+                                onclick: move |_| {
+                                    let bound = !shortcuts.value.peek().chords(spec.action, platform).is_empty();
+                                    editing.set(Some(EditTarget { action: spec.action, index: bound.then_some(0), remove: false }));
+                                },
                                 h2 { "{phone_title(spec.action)}" }
-                                p { "{phone_when(spec.action)}" }
+                                p { "{when_label(spec.action)}" }
                             }
                         } else {
                             h2 { "{phone_title(spec.action)}" }
-                            p { "{phone_when(spec.action)}" }
+                            p { "{when_label(spec.action)}" }
                         }
                     }
                     Div { class: "shortcut-bindings",
@@ -130,14 +115,14 @@ pub(super) fn PhoneShortcutSettingsPanel(app: Signal<AppState>) -> Element {
         }
             }
             }
-        p { class: "mt-3 text-xs text-kanto-muted", "Shortcuts pause while typing; Escape stays available." }
+        p { class: "mt-3 text-xs text-kanto-muted", "Some shortcuts pause while typing; Escape stays available." }
         crate::primitives::motion::Presented { open: adding(),
             if adding() {
                 Div { class: "phone-shortcut-picker", role: "presentation", onclick: move |_| adding.set(false),
                     onkeydown: move |event: KeyboardEvent| if event.key() == Key::Escape { event.prevent_default(); event.stop_propagation(); adding.set(false); },
                     Section { class: "kanto-dialog", role: "dialog", aria_modal: "true", aria_label: "Add keybinding", onclick: move |event: MouseEvent| event.stop_propagation(),
                         h2 { "Add keybinding" }
-                        for spec in settings_catalog(web).filter(|spec| spec.action != ShortcutAction::AddSelection && editable(spec.action)) {
+                        for spec in settings_catalog().filter(|spec| spec.action != ShortcutAction::AddSelection && editable(spec.action)) {
                             Button { class: "phone-shortcut-command", disabled: unavailable || map.chords(spec.action, platform).len() >= MAX_BINDINGS,
                                 onclick: { let action = spec.action; move |_| { adding.set(false); editing.set(Some(EditTarget { action, index: None, remove: false })); } },
                                 "{phone_title(spec.action)}"
@@ -164,44 +149,18 @@ pub(super) fn PhoneShortcutSettingsPanel(app: Signal<AppState>) -> Element {
 #[component]
 fn PhoneShortcutEditor(
     target: EditTarget,
-    mut shortcuts: Shortcuts,
+    shortcuts: Shortcuts,
     platform: ShortcutPlatform,
     on_close: EventHandler<()>,
 ) -> Element {
-    let mut selected = use_signal(|| target.index);
-    let mut candidate = use_signal(|| None::<Chord>);
-    let mut recording =
-        use_signal(|| target.action != ShortcutAction::Leader || target.index.is_none());
-    let mut error = use_signal(|| None::<String>);
-    let mut submitted = use_signal(|| false);
-    use_hook(move || shortcuts.recording.set(true));
-    use_effect(move || {
-        if !target.remove {
-            return;
-        }
-        if *submitted.peek() || error.peek().is_some() {
-            return;
-        }
-        match shortcuts
-            .value
-            .peek()
-            .changed(target.action, target.index, None, platform)
-        {
-            Ok(next) => submitted.set(shortcuts.change(next, platform, error)),
-            Err(message) => error.set(Some(message)),
-        }
-    });
-
-    use_drop(move || {
-        if let Ok(mut recording) = shortcuts.recording.try_write() {
-            *recording = false;
-        }
-    });
-    use_effect(move || {
-        if submitted() && !*shortcuts.saving.read() && error.read().is_none() {
-            on_close.call(());
-        }
-    });
+    let editor = use_binding_editor(target, shortcuts, platform, on_close);
+    let BindingEditor {
+        index: selected,
+        candidate,
+        recording,
+        error,
+        ..
+    } = editor;
     let title = phone_title(target.action);
     let busy = *shortcuts.saving.read();
     let chords = shortcuts.value.read().chords(target.action, platform);
@@ -218,39 +177,24 @@ fn PhoneShortcutEditor(
                         for (index, chord) in chords.iter().enumerate() {
                             Div { class: "shortcut-binding",
                                 Button { class: "settings-release-action", aria_pressed: selected() == Some(index), disabled: busy,
-                                    onclick: move |_| { selected.set(Some(index)); candidate.set(None); error.set(None); recording.set(true); crate::primitives::focus::request("shortcut-recorder"); },
+                                    onclick: move |_| { editor.select_binding(Some(index)); },
                                     "{chord.label(platform)}"
                                 }
                                 Button { class: "settings-release-action", aria_label: "Remove {chord.label(platform)}", disabled: busy,
-                                    onclick: move |_| match shortcuts.value.peek().changed(target.action, Some(index), None, platform) {
-                                        Ok(next) => { submitted.set(shortcuts.change(next, platform, error)); }
-                                        Err(message) => error.set(Some(message)),
-                                    }, "Remove"
+                                    onclick: move |_| editor.remove(Some(index)), "Remove"
                                 }
                             }
                         }
                         if chords.len() < MAX_BINDINGS {
                             Button { class: "settings-release-action", disabled: busy,
-                                onclick: move |_| { selected.set(None); candidate.set(None); error.set(None); recording.set(true); crate::primitives::focus::request("shortcut-recorder"); },
+                                onclick: move |_| { editor.select_binding(None); },
                                 "Add shortcut"
                             }
                         }
                     }
                 }
                 if recording() { Div { id: "shortcut-recorder", class: "shortcut-recorder", tabindex: "0", role: "button", autofocus: true, aria_label: "Record shortcut", aria_describedby: "shortcut-record-help",
-                    onkeydown: move |event: KeyboardEvent| {
-                        if event.key() == Key::Escape || event.key() == Key::Tab || event.code() == Code::Tab { return; }
-                        event.prevent_default();
-                        event.stop_propagation();
-                        if busy { return; }
-                        if let Some(chord) = capture(&event) {
-                            submitted.set(false);
-                            match shortcuts.value.peek().changed(target.action, selected(), Some(chord.clone()), platform) {
-                                Ok(_) => { candidate.set(Some(chord)); error.set(None); }
-                                Err(message) => { candidate.set(None); error.set(Some(message)); }
-                            }
-                        }
-                    },
+                    onkeydown: move |event: KeyboardEvent| editor.record(event),
                     kbd { aria_live: "polite", if let Some(chord) = candidate() { "{chord.label(platform)}" } else if selected().is_some() { "Press keys to replace…" } else { "Press keys to add…" } }
                 }
                 }
@@ -258,21 +202,11 @@ fn PhoneShortcutEditor(
                 Div { class: "kanto-dialog-actions",
                     Fragment {
                         Button { class: "settings-release-action phone-shortcut-restore", disabled: busy || !shortcuts.value.read().is_custom(target.action),
-                            onclick: move |_| match shortcuts.value.peek().restored(target.action, platform) {
-                                Ok(next) => { submitted.set(shortcuts.change(next, platform, error)); }
-                                Err(message) => error.set(Some(message)),
-                            }, "Restore default"
+                            onclick: move |_| editor.restore(), "Restore default"
                         }
                     }
                     Button { class: "kanto-button bg-transparent hover:bg-kanto-hover", onclick: move |_| on_close.call(()), "Cancel" }
-                    Button { class: if busy || candidate().is_none() { "kanto-button bg-transparent text-kanto-muted" } else { "kanto-button bg-kanto-primary text-kanto-inverse" }, disabled: busy || candidate().is_none(), onclick: move |_| {
-                        let Some(chord) = candidate() else { return; };
-                        let next = shortcuts.value.peek().changed(target.action, selected(), Some(chord), platform);
-                        match next {
-                            Ok(next) => { submitted.set(shortcuts.change(next, platform, error)); }
-                            Err(message) => error.set(Some(message)),
-                        }
-                    }, "Save" }
+                    Button { class: if busy || candidate().is_none() { "kanto-button bg-transparent text-kanto-muted" } else { "kanto-button bg-kanto-primary text-kanto-inverse" }, disabled: busy || candidate().is_none(), onclick: move |_| editor.save(), "Save" }
                 }
             }
         }
@@ -289,7 +223,6 @@ fn phone_order(action: ShortcutAction) -> usize {
         ShowShortcuts,
         SurfaceClose,
         SearchChats,
-        SearchProjects,
         FocusLeft,
         FocusDown,
         FocusUp,
@@ -312,8 +245,9 @@ fn phone_group(action: ShortcutAction) -> &'static str {
     use ShortcutAction::*;
     match action {
         CommandPalette | NewChat | ToggleSidebar | OpenSettings | ShowShortcuts => "General",
-        SurfaceClose | SearchChats | SearchProjects | FocusLeft | FocusDown | FocusUp
-        | FocusRight | Leader => "Navigation",
+        SurfaceClose | SearchChats | FocusLeft | FocusDown | FocusUp | FocusRight | Leader => {
+            "Navigation"
+        }
         RunStop | FocusComposer | AddSelection => "Chat",
         SelectModel | SelectMainAgent | SelectThinking => "Runtime",
         ToggleTools | ToggleReasoning | CopyLastResponse => "Transcript",
@@ -328,15 +262,6 @@ fn phone_title(action: ShortcutAction) -> &'static str {
         OpenSettings => "Settings",
         ShowShortcuts => "All shortcuts",
         _ => shortcut_spec(action).title,
-    }
-}
-fn phone_when(action: ShortcutAction) -> &'static str {
-    use ShortcutAction::*;
-    match action {
-        SurfaceClose => "Something is open",
-        RunStop => "A run is going",
-        CommandPalette | NewChat | ToggleSidebar | OpenSettings | Leader => "Always",
-        _ => "Not typing",
     }
 }
 
@@ -409,13 +334,16 @@ mod phone_tests {
             ShortcutAction::FocusDown,
             ShortcutAction::FocusUp,
             ShortcutAction::FocusRight,
+            ShortcutAction::SearchProjects,
         ] {
             assert!(!html.contains(&format!("id=\"shortcut-{}\"", action.id())));
         }
-        for spec in SHORTCUTS
-            .iter()
-            .filter(|spec| spec.action != ShortcutAction::AddSelection)
-        {
+        for spec in SHORTCUTS.iter().filter(|spec| {
+            !matches!(
+                spec.action,
+                ShortcutAction::AddSelection | ShortcutAction::SearchProjects
+            )
+        }) {
             assert_eq!(
                 html.matches(&format!("id=\"shortcut-{}\"", spec.action.id()))
                     .count(),

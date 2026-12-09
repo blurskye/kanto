@@ -119,42 +119,10 @@ fn status_name(status: TodoStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::conversations::state::{ChatMessage, ToolCallDisplay, ToolStatus};
 
     fn render(items: serde_json::Value) -> String {
-        let mut dom = VirtualDom::new_with_props(
-            |items: serde_json::Value| {
-                let app = use_context_provider(|| {
-                    let mut state = AppState::default();
-                    state.chat.messages.push(ChatMessage {
-                        plan_request: false,
-                        attachments: Vec::new(),
-                        id: 1,
-                        role: MessageRole::Tool,
-                        content: String::new(),
-                        tool: Some(ToolCallDisplay {
-                            id: "call".into(),
-                            name: "todo_write".into(),
-                            title: "Todo list".into(),
-                            target: None,
-                            presentation_json: None,
-                            arguments_json: serde_json::json!({ "todos": items }).to_string(),
-                            details: String::new(),
-                            success: true,
-                            status: ToolStatus::Succeeded,
-                            duration_ms: None,
-                        }),
-                        persisted: true,
-                    });
-                    Signal::new(state)
-                });
-                let _ = app;
-                let list =
-                    kanto_contracts::todos::parse(&serde_json::json!({"todos": items})).unwrap();
-                rsx! { TodoItems { list } }
-            },
-            items,
-        );
+        let list = kanto_contracts::todos::parse(&serde_json::json!({"todos": items})).unwrap();
+        let mut dom = VirtualDom::new_with_props(TodoItems, TodoItemsProps { list });
         dom.rebuild_in_place();
         dioxus::ssr::render(&dom)
     }

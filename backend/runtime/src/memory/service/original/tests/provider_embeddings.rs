@@ -88,11 +88,128 @@ async fn consented_owned_space_cannot_be_used_by_another_principal_or_an_index_o
             .unwrap(),
         "An orphan vector is never a published semantic record."
     );
-    let choices = provider::descriptors(f.db(), &f.root, f.caller.principal())
-        .await
-        .unwrap();
+    let choices = provider::descriptors(
+        f.db(),
+        &f.root,
+        f.caller.principal(),
+        &f.resources.handles.lifecycle,
+    )
+    .await
+    .unwrap();
     assert_eq!(choices.iter().filter(|d| d.provider.is_some()).count(), 1);
     assert!(choices.iter().any(|d| d.id == space && d.dimensions == 2));
+    f.finish();
+}
+
+#[tokio::test]
+async fn malformed_erasure_does_not_block_healthy_jobs_or_due_retries() {
+    let f = Fixture::new().await;
+    let space = selected(&f).await;
+    let memory = f.remember().await;
+    let pool = f.db().sqlite_pool().unwrap();
+    // Local erasure still works if unrelated consent fields are missing.
+    crate::memory::vector_store::upsert(
+        &f.resources.credential_store,
+        &f.root,
+        &space,
+        2,
+        &memory.id,
+        memory.version,
+        vec![1.0, 0.0],
+    )
+    .unwrap();
+    sqlx::query("update memory_embedding_spaces set binding_json=$2 where id=$1")
+        .bind(&space)
+        .bind(r#"{"dimensions":2}"#)
+        .execute(pool)
+        .await
+        .unwrap();
+    // Use real deletion jobs, without running the queued provider upsert.
+    sqlx::query("delete from embedding_jobs where action='upsert'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into memory_embedding_spaces(id,principal_id,settings_operation_id,binding_json)
+         select 'bad-space',principal_id,settings_operation_id,'{' from memory_embedding_spaces where id=$1",
+    )
+    .bind(&space)
+    .execute(pool)
+    .await
+    .unwrap();
+    for (id, target, queued_at) in [
+        ("bad", "bad-space", "2000-01-01 00:00:00"),
+        ("healthy", space.as_str(), "2000-01-02 00:00:00"),
+    ] {
+        sqlx::query(
+            "insert into embedding_jobs(id,memory_id,memory_version,embedding_space,action,updated_at)
+             values($1,$2,$3,$4,'delete',$5)",
+        )
+        .bind(id)
+        .bind(&memory.id)
+        .bind(memory.version as i64)
+        .bind(target)
+        .bind(queued_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let process = |limit| {
+        provider::process_pending(
+            f.db(),
+            &f.root,
+            &f.resources.credential_store,
+            &f.resources.credentials,
+            &f.resources.handles.lifecycle,
+            limit,
+        )
+    };
+
+    process(2).await.unwrap();
+    let states: Vec<(String, String, i64)> =
+        sqlx::query_as("select id,state,attempts from embedding_jobs order by id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        states,
+        [
+            ("bad".to_owned(), "pending".to_owned(), 1),
+            ("healthy".to_owned(), "committed".to_owned(), 1),
+        ]
+    );
+
+    assert!(crate::memory::vector_store::search(
+        &f.resources.credential_store,
+        &f.root,
+        &space,
+        2,
+        vec![1.0, 0.0],
+        1,
+        None,
+    )
+    .unwrap()
+    .is_empty());
+
+    sqlx::query(
+        "update embedding_jobs set state='failed',attempts=3,updated_at=$1 where id='healthy'",
+    )
+    .bind((now() - 7200).to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    // The malformed job is still pending and would fill this one-job batch.
+    process(1).await.unwrap();
+    let state: String = sqlx::query_scalar("select state from embedding_jobs where id='healthy'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "committed");
+    let attempts: i64 = sqlx::query_scalar("select attempts from embedding_jobs where id='bad'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 1);
     f.finish();
 }
 
@@ -171,55 +288,95 @@ async fn unknown_paid_job_survives_restart_and_later_settings_save_without_reque
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    crate::memory::embedding::recover_embedding_jobs(f.db())
+    let root = f.root.clone();
+    let runtime = f.runtime.clone();
+    drop(f);
+    let store = crate::storage::installed::DurableStore::connect_at(
+        &format!("sqlite://{}", root.join("fixture.sqlite3").display()),
+        &root,
+    )
+    .await
+    .unwrap();
+    let resources = RuntimeResources::from_store(store, &root).unwrap();
+    let db = &resources.store.database;
+    crate::memory::embedding::recover_embedding_jobs(db)
         .await
         .unwrap();
-    let mut tx = f.db().transaction().await.unwrap();
+    let mut tx = db.transaction().await.unwrap();
     assert_eq!(
         jobs::request_in(&mut tx, &request.id).await.unwrap().state,
         "unknown"
     );
     tx.rollback().await.unwrap();
-    let mut update = f.settings("budget-change-after-unknown").await;
-    let MemoryOperationIntent::Settings(v) = &mut update.intent else {
-        panic!("settings")
-    };
-    v.value.settings.context_budget_tokens = 512;
-    update.reference = reference(f.runtime.clone(), &update.intent).unwrap();
-    submit(&f.resources, &f.caller, &f.runtime, update)
+
+    let session = resources
+        .store
+        .identity()
+        .issue_session("owner", now())
         .await
         .unwrap();
-    assert!(jobs::pending(f.db(), 4).await.unwrap().is_empty());
-    assert!(jobs::claim_job(f.db(), &ids[0]).await.unwrap().is_none());
-    f.finish();
+    let caller = AuthenticatedCaller::from_session(resources.clone(), session.token)
+        .await
+        .unwrap();
+    let mut value = settings::settings(db, "owner").await.unwrap();
+    let revision = value.revision + 1;
+    value.settings.layers.file = false;
+    let intent = MemoryOperationIntent::Settings(SaveMemorySettings {
+        operation_id: "budget-change-after-unknown".into(),
+        value,
+    });
+    let reference = reference(runtime.clone(), &intent).unwrap();
+    let result = submit(
+        &resources,
+        &caller,
+        &runtime,
+        SubmitMemoryOperation { reference, intent },
+    )
+    .await
+    .unwrap();
+    let MemoryOperationOutcome::ConfirmedSettings(saved) = result.outcome else {
+        panic!("settings must advance after recovery");
+    };
+    assert_eq!(saved.revision, revision);
+    assert_eq!(saved.settings.layers.file, false);
+    assert!(jobs::pending(db, 4).await.unwrap().is_empty());
+    assert!(jobs::claim_job(db, &ids[0]).await.unwrap().is_none());
+    drop(caller);
+    drop(resources);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn disconnected_embedding_account_does_not_prevent_disabling_memory() {
-    for mode in [MemoryMode::Off, MemoryMode::File] {
+    for mode in [MemoryLayers::OFF, MemoryLayers::FOLDER] {
         let f = Fixture::new().await;
         selected(&f).await;
+        f.remember().await;
+        let ids = jobs::pending(f.db(), 4).await.unwrap();
+        assert_eq!(ids.len(), 1);
         sqlx::query("update provider_accounts set enabled=0 where id='embedding-owned'")
             .execute(f.db().sqlite_pool().unwrap())
             .await
             .unwrap();
+        assert!(jobs::claim_job(f.db(), &ids[0]).await.unwrap().is_none());
+        assert!(jobs::pending(f.db(), 4).await.unwrap().is_empty());
         let mut request = f.settings("disable-disconnected-memory").await;
         let MemoryOperationIntent::Settings(value) = &mut request.intent else {
             panic!("settings")
         };
-        value.value.settings.mode = mode;
+        value.value.settings.layers = mode;
         request.reference = reference(f.runtime.clone(), &request.intent).unwrap();
         let result = submit(&f.resources, &f.caller, &f.runtime, request)
             .await
             .unwrap();
         assert!(
-            matches!(result.outcome, MemoryOperationOutcome::ConfirmedSettings(saved) if saved.settings.mode == mode)
+            matches!(result.outcome, MemoryOperationOutcome::ConfirmedSettings(saved) if saved.settings.layers == mode)
         );
         let mut enabled = f.settings("reenable-disconnected-memory").await;
         let MemoryOperationIntent::Settings(value) = &mut enabled.intent else {
             panic!("settings")
         };
-        value.value.settings.mode = MemoryMode::Direct;
+        value.value.settings.layers = MemoryLayers::LEARNER;
         enabled.reference = reference(f.runtime.clone(), &enabled.intent).unwrap();
         let result = submit(&f.resources, &f.caller, &f.runtime, enabled)
             .await
@@ -234,7 +391,7 @@ async fn disconnected_embedding_account_does_not_prevent_disabling_memory() {
 
 #[tokio::test]
 async fn forgetting_erases_provider_vectors_after_switching_to_off_or_file() {
-    for mode in [MemoryMode::Off, MemoryMode::File] {
+    for mode in [MemoryLayers::OFF, MemoryLayers::FOLDER] {
         let f = Fixture::new().await;
         let space = selected(&f).await;
         let memory = f.remember().await;
@@ -267,7 +424,7 @@ async fn forgetting_erases_provider_vectors_after_switching_to_off_or_file() {
         let MemoryOperationIntent::Settings(value) = &mut off.intent else {
             panic!("settings");
         };
-        value.value.settings.mode = mode;
+        value.value.settings.layers = mode;
         off.reference = reference(f.runtime.clone(), &off.intent).unwrap();
         submit(&f.resources, &f.caller, &f.runtime, off)
             .await
@@ -288,7 +445,7 @@ async fn forgetting_erases_provider_vectors_after_switching_to_off_or_file() {
             2,
             vec![1.0, 0.0],
             5,
-            0,
+            None,
         )
         .unwrap()
         .is_empty());
@@ -301,20 +458,5 @@ async fn forgetting_erases_provider_vectors_after_switching_to_off_or_file() {
             .await
             .clean());
         f.finish();
-    }
-}
-
-struct OriginalProof {
-    request: String,
-}
-impl crate::credentials::service::WriteProof for OriginalProof {
-    fn verify_in_transaction<'a, 'd: 'a>(
-        &'a self,
-        tx: &'a mut crate::storage::db::Transaction<'d>,
-    ) -> futures_util::future::BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move {
-            jobs::require_request_in(tx, &self.request, "owner").await?;
-            Ok(())
-        })
     }
 }

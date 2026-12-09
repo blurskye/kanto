@@ -7,6 +7,13 @@ pub enum GoalCommand {
     Clear,
 }
 
+impl GoalCommand {
+    /// Setting a goal needs inference; viewing or clearing it does not.
+    pub fn has_required_model(&self, has_model: bool) -> bool {
+        has_model || !matches!(self, Self::Set(_))
+    }
+}
+
 pub fn parse(input: &str) -> Option<GoalCommand> {
     let tail = input.trim().strip_prefix("/goal")?;
     if tail.is_empty() {

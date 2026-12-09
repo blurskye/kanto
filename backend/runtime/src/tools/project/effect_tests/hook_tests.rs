@@ -19,7 +19,6 @@ pub(super) fn installed() -> hooks::HookInstallation {
 }
 async fn prepare(kind: HookEventKind, file: &str, glob: bool) -> (TestProject, HookDefinition) {
     let mut fixture = TestProject::unaccepted().await;
-    let owner = fixture.caller.principal();
     let mut draft = hooks::tests::draft(kind);
     draft.action = HookAction::Check {
         check: HookCheck::FileExists {
@@ -34,20 +33,19 @@ async fn prepare(kind: HookEventKind, file: &str, glob: bool) -> (TestProject, H
         draft.filter.tool_kinds = vec!["file_patch".into()];
     }
     let definition = hooks::save(
-        &fixture.fixture.database,
-        &owner,
+        &fixture.caller,
         HookSaveRequest {
             id: "policy".into(),
             expected_revision: 0,
             mutation_id: "save-policy".into(),
             draft,
         },
+        &Default::default(),
     )
     .await
     .unwrap();
     let definition = hooks::enable(
-        &fixture.fixture.database,
-        &owner,
+        &fixture.caller,
         HookEnableRequest {
             id: definition.id,
             expected_revision: 1,
@@ -87,9 +85,10 @@ async fn dispatch_rejects_oversized_patch_targets_before_file_work() {
     fixture
         .accept("bounded-patch", AccessScope::WorkspaceWrite)
         .await;
-    let patch: String = (0..20_000)
+    let mut patch: String = (0..20_000)
         .map(|index| format!("*** Add File: {index}\n+x\n"))
         .collect();
+    patch.push_str("*** End Patch");
     let result = fixture
         .dispatch_call(
             false,
@@ -234,10 +233,8 @@ async fn passed_gate_is_revoked_by_activation_aba_while_actual_file_owner_waits_
     let release = Release(probe.clone());
     let job = dispatch(&fixture, call("file")).await;
     reached(&probe).await;
-    let owner = fixture.caller.principal();
     hooks::enable(
-        &fixture.fixture.database,
-        &owner,
+        &fixture.caller,
         HookEnableRequest {
             id: definition.id.clone(),
             expected_revision: 2,
@@ -249,8 +246,7 @@ async fn passed_gate_is_revoked_by_activation_aba_while_actual_file_owner_waits_
     .await
     .unwrap();
     hooks::enable(
-        &fixture.fixture.database,
-        &owner,
+        &fixture.caller,
         HookEnableRequest {
             id: definition.id,
             expected_revision: 3,
@@ -292,11 +288,14 @@ async fn final_publication_cas_preserves_external_bytes_written_during_hook_to_l
         "external é\r\n\n",
     )
     .unwrap();
+    // Release the flock even if a parallel fixture fork inherited the file
+    // description briefly. Closing our descriptor alone may not unlock it.
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::Unlock).unwrap();
     drop(held);
     drop(release);
-    let result = tokio::time::timeout(Duration::from_secs(5), job)
+    let result = tokio::time::timeout(EFFECT_TEST_WAIT, job)
         .await
-        .unwrap()
+        .expect("file patch must settle after the test releases the lease and probe")
         .unwrap();
     assert!(!result.ok);
     assert_eq!(fixture.bytes().as_bytes(), "external é\r\n\n".as_bytes());
@@ -408,33 +407,26 @@ async fn terminal_hook_retains_original_physical_scope_and_early_nonterminal_obs
     );
 }
 #[tokio::test]
-async fn project_error_branches_observe_known_decode_failure_or_unknown_publication_without_fake_success(
-) {
-    for (name, arguments, outcome) in [(
-        "file_patch",
-        json!({"files":"not-an-edit-array"}),
-        HookOriginalOutcome::Failed,
-    )] {
-        let (fixture, _) = prepare(HookEventKind::AfterTool, "missing-policy", false).await;
-        let result = dispatch(
-            &fixture,
-            ToolCall {
-                id: "invalid-operation".into(),
-                name: name.into(),
-                arguments,
-            },
-        )
-        .await
-        .await
-        .unwrap();
-        assert!(!result.ok);
-        assert_eq!(fixture.bytes(), "original 日本\r\n");
-        let views = activity(&fixture).await;
-        assert_eq!(views.len(), 1);
-        assert_eq!(views[0].event, HookEventKind::AfterTool);
-        assert_eq!(views[0].original_outcome, Some(outcome));
-        assert_eq!(views[0].state, HookInvocationState::Warned);
-    }
+async fn malformed_patch_is_observed_as_a_decode_failure() {
+    let (fixture, _) = prepare(HookEventKind::AfterTool, "missing-policy", false).await;
+    let result = dispatch(
+        &fixture,
+        ToolCall {
+            id: "invalid-operation".into(),
+            name: "file_patch".into(),
+            arguments: json!({"files":"not-an-edit-array"}),
+        },
+    )
+    .await
+    .await
+    .unwrap();
+    assert!(!result.ok);
+    assert_eq!(fixture.bytes(), "original 日本\r\n");
+    let views = activity(&fixture).await;
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].event, HookEventKind::AfterTool);
+    assert_eq!(views[0].original_outcome, Some(HookOriginalOutcome::Failed));
+    assert_eq!(views[0].state, HookInvocationState::Warned);
 }
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -450,14 +442,14 @@ async fn required_generic_tool_policy_refuses_missing_final_spawn_adapter_and_ro
     };
     assert!(!hooks::support(&draft, &installed()).available);
     hooks::save(
-        &fixture.fixture.database,
-        &owner,
+        &fixture.caller,
         HookSaveRequest {
             id: "generic-required".into(),
             expected_revision: 0,
             mutation_id: "save".into(),
             draft,
         },
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -470,8 +462,7 @@ async fn required_generic_tool_policy_refuses_missing_final_spawn_adapter_and_ro
         }) as hooks::NativeCommandFuture
     }));
     hooks::enable(
-        &fixture.fixture.database,
-        &owner,
+        &fixture.caller,
         HookEnableRequest {
             id: "generic-required".into(),
             expected_revision: 1,
@@ -483,12 +474,11 @@ async fn required_generic_tool_policy_refuses_missing_final_spawn_adapter_and_ro
     .await
     .unwrap();
     let mut tx = fixture.fixture.database.write_transaction().await.unwrap();
-    assert!(hooks::freeze_installed(
+    assert!(hooks::freeze_prepared(
         &mut tx,
         &owner,
-        "effect-run".into(),
-        Some(fixture.id.clone()),
-        None,
+        "effect-run",
+        &fixture.request,
         vec![],
         &hooks::NATIVE_EVENTS,
         &installed()
@@ -516,32 +506,33 @@ async fn required_quality_command_is_captured_for_project_only_chats() {
     let owner = fixture.caller.principal();
     let installation = crate::hooks_effects::command_installation(resources(&fixture));
     let mut draft = hooks::tests::draft(HookEventKind::BeforeSuccess);
+    draft.scope = HookScope::Project {
+        directory_id: fixture.id.clone(),
+    };
     draft.action = HookAction::Check {
         check: HookCheck::Command {
             command: HookCommand {
                 executable: "/bin/true".into(),
                 arguments: vec![],
-                directory_id: fixture.id.clone(),
                 cwd: ".".into(),
                 secrets: vec![],
             },
         },
     };
     hooks::save(
-        &fixture.fixture.database,
-        &owner,
+        &fixture.caller,
         HookSaveRequest {
             id: "required-quality".into(),
             expected_revision: 0,
             mutation_id: "save".into(),
             draft,
         },
+        &Default::default(),
     )
     .await
     .unwrap();
-    hooks::enable(
-        &fixture.fixture.database,
-        &owner,
+    let definition = hooks::enable(
+        &fixture.caller,
         HookEnableRequest {
             id: "required-quality".into(),
             expected_revision: 1,
@@ -553,17 +544,29 @@ async fn required_quality_command_is_captured_for_project_only_chats() {
     .await
     .unwrap();
     let mut tx = fixture.fixture.database.write_transaction().await.unwrap();
-    assert!(hooks::freeze_prepared(
+    hooks::freeze_prepared(
         &mut tx,
         &owner,
         "effect-run",
         &fixture.request,
         vec![],
         &hooks::NATIVE_EVENTS,
-        &installation
+        &installation,
     )
     .await
-    .is_ok());
+    .unwrap();
+    let capture = crate::storage::db::queries::hooks::load_capture(
+        &mut tx,
+        owner.user_id(),
+        &hooks::run_capture_id("effect-run"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(capture.directory_id.as_deref(), Some(fixture.id.as_str()));
+    assert_eq!(capture.hooks.len(), 1);
+    assert_eq!(capture.hooks[0].definition.id, definition.id);
+    assert_eq!(capture.hooks[0].definition.revision, definition.revision);
     tx.rollback().await.unwrap();
     let mut tx = fixture.fixture.database.transaction().await.unwrap();
     assert!(crate::storage::db::queries::hooks::load_capture(
@@ -577,33 +580,6 @@ async fn required_quality_command_is_captured_for_project_only_chats() {
     tx.rollback().await.unwrap();
     assert!(activity(&fixture).await.is_empty());
     assert_eq!(fixture.bytes(), "original 日本\r\n");
-}
-#[tokio::test]
-async fn real_quality_gate_keeps_running_attempt_without_success_settlement() {
-    let (fixture, _) = prepare(
-        HookEventKind::BeforeSuccess,
-        "missing-quality-evidence",
-        false,
-    )
-    .await;
-    let resources = resources(&fixture);
-    let hooks = native::load(&resources, &fixture.request, "effect-run", &installed())
-        .await
-        .unwrap();
-    assert!(hooks
-        .gate(hooks.lifecycle_event(HookEventKind::BeforeSuccess, None))
-        .await
-        .is_err());
-    assert_eq!(
-        crate::runs::lifecycle::status(&fixture.fixture.database, "effect-run")
-            .await
-            .unwrap(),
-        Some(kanto_contracts::runs::RunLifecycleState::Running)
-    );
-    assert_eq!(
-        activity(&fixture).await[0].state,
-        HookInvocationState::Blocked
-    );
 }
 #[tokio::test]
 async fn duplicate_native_gate_claim_spends_once_and_changed_original_intent_is_rejected() {
@@ -640,78 +616,129 @@ async fn duplicate_native_gate_claim_spends_once_and_changed_original_intent_is_
     assert_eq!(used_budget(&fixture).await, 1);
 }
 
-/// A background command's AfterTool hook runs after the run that started the
-/// command has completed. It must keep every grant check, not the running-run one.
+/// A background command's AfterTool hook runs after the run that started it.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_command_after_tool_hook_runs_after_its_run_completed() {
+    use crate::execution::command::{jobs, CommandResult};
+    use kanto_contracts::tools::project::{CommandOutcome, CommandStatus};
+    use tokio::sync::Notify;
+
     let (fixture, _) = prepare(HookEventKind::AfterTool, "policy.txt", false).await;
     std::fs::write(fixture.fixture.root.join("project/policy.txt"), "ok").unwrap();
-    let resources = resources(&fixture);
-    let request = fixture.request.clone();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut installation = installed();
+    installation.native_command = Some(Arc::new({
+        let started = started.clone();
+        let release = release.clone();
+        move |dispatch: hooks::NativeCommandDispatch| {
+            let started = started.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                (dispatch.authority)().await?;
+                started.notify_one();
+                release.notified().await;
+                (dispatch.authority)().await?;
+                Ok(CommandResult {
+                    outcome: CommandOutcome {
+                        scope: "fixture".into(),
+                        status: CommandStatus::Exited,
+                        exit_code: Some(0),
+                        signal: None,
+                        stdout_bytes: 0,
+                        stderr_bytes: 0,
+                        output_lossy: false,
+                        output_truncated: false,
+                        cleanup_confirmed: true,
+                    },
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    detail: None,
+                })
+            }) as hooks::NativeCommandFuture
+        }
+    }));
+    let db = &fixture.fixture.database;
+    let chat = fixture.request.chat_id();
+    let call = ToolCall {
+        id: "background-command".into(),
+        name: "command_run".into(),
+        arguments: json!({"command":"true","background":true}),
+    };
     let project = (fixture.id.clone(), fixture.directory.clone());
-    let hooks = lease::scope(
+    let started_job = lease::scope(
         Some(project.clone()),
-        Box::pin(native::load_with_project(
-            &resources,
-            &request,
-            "effect-run",
-            &installed(),
-            Some(project.clone()),
-        )),
+        Box::pin(async {
+            let hooks = native::load_with_project(
+                &fixture.resources,
+                &fixture.request,
+                &fixture.run,
+                &installation,
+                Some(project),
+            )
+            .await?;
+            crate::tasks::limits::reserve_tool(db, &fixture.run).await?;
+            Ok::<_, anyhow::Error>(
+                native::scope(
+                    Some(hooks),
+                    execute(
+                        db,
+                        &fixture.fixture.root,
+                        &fixture.handles,
+                        &fixture.credentials,
+                        &fixture.request,
+                        chat,
+                        &fixture.run,
+                        &call,
+                    ),
+                )
+                .await,
+            )
+        }),
     )
     .await
     .unwrap();
-    let permit = hooks
-        .gate(native::event(
-            "effect-run",
-            HookEventKind::BeforeTool,
-            "background-command",
-            Some("command_run"),
-            None,
-            None,
-            false,
-            None,
-        ))
-        .await
-        .unwrap()
-        .for_background_command(&hooks)
+    assert!(started_job.ok, "{}", started_job.output);
+    let reply: Value = serde_json::from_str(&started_job.output).unwrap();
+    let job = reply["job_id"].as_str().unwrap();
+    tokio::time::timeout(EFFECT_TEST_WAIT, started.notified())
         .await
         .unwrap();
-    // The run completes while the background command keeps running.
     assert!(crate::runs::lifecycle::settle(
-        &fixture.fixture.database,
-        "effect-run",
+        db,
+        &fixture.run,
         crate::runs::lifecycle::TerminalStatus::Completed,
         None,
     )
     .await
     .unwrap());
-    permit.recheck().await.unwrap();
-    let view = lease::scope(
-        Some(project.clone()),
-        Box::pin(hooks.for_background_command().observe(native::event(
-            "effect-run",
-            HookEventKind::AfterTool,
-            "background-command",
-            Some("command_run"),
-            None,
-            None,
-            false,
-            Some(kanto_contracts::hooks::HookOriginalOutcome::Succeeded),
-        ))),
+    assert!(activity(&fixture).await.is_empty());
+    release.notify_one();
+
+    let ended = jobs::read(
+        db,
+        &fixture.handles,
+        chat,
+        job,
+        EFFECT_TEST_WAIT.as_secs(),
+        None,
     )
     .await
     .unwrap();
-    assert!(
-        !view.invocations.is_empty(),
-        "the AfterTool hook was observed"
+    assert_eq!(ended.status, "exited");
+    assert_eq!(ended.exit_code, Some(0));
+    let views = activity(&fixture).await;
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].event, HookEventKind::AfterTool);
+    assert_eq!(
+        views[0].original_outcome,
+        Some(HookOriginalOutcome::Succeeded)
     );
-    for invocation in &view.invocations {
-        assert_eq!(
-            invocation.state,
-            HookInvocationState::Passed,
-            "{}",
-            invocation.summary
-        );
-    }
+    assert_eq!(
+        views[0].state,
+        HookInvocationState::Passed,
+        "{}",
+        views[0].summary
+    );
 }

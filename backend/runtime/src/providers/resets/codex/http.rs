@@ -10,10 +10,10 @@ use crate::{
     },
     storage::db::Database,
 };
-use futures_util::StreamExt;
 use kanto_contracts::providers::quota::{MeasuredWindow, ResetBenefit, SubjectSnapshot};
 use reqwest::header::{HeaderMap, AUTHORIZATION};
 use serde_json::Value;
+use std::time::Duration;
 
 const BASE: &str = "https://chatgpt.com/backend-api/wham";
 const MAX_BODY: usize = 128 * 1024;
@@ -96,14 +96,14 @@ impl CodexResetBridge {
         );
         Ok(())
     }
-    async fn read(&self, path: &str) -> anyhow::Result<Value> {
+    async fn read(&self, path: &str, timeout: Duration) -> anyhow::Result<Value> {
         self.current().await?;
         let request = self
             .transport
             .get(self.endpoint(path))
             .headers(self.headers.clone())
             .guarded(std::sync::Arc::new(self.proof.clone()));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(timeout, async {
             let response = request
                 .send()
                 .await
@@ -113,6 +113,15 @@ impl CodexResetBridge {
         .await
         .map_err(|_| anyhow::anyhow!("Codex reset metadata timed out."))?
     }
+    async fn read_verified_usage(&self) -> anyhow::Result<Value> {
+        let raw = self.read("usage", Duration::from_secs(15)).await?;
+        anyhow::ensure!(
+            raw.get("account_id").and_then(Value::as_str) == Some(self.upstream.as_str()),
+            "Codex reset account identity is unverified or mismatched."
+        );
+        Ok(raw)
+    }
+
     /// Metadata only; never spends a reset. The account owner passes the real
     /// successful CAS revision and publishes this sample AFTER its ordinary
     /// observation commit. A failed details read preserves unknown benefits.
@@ -120,8 +129,11 @@ impl CodexResetBridge {
         &self,
         publication_revision: u64,
     ) -> anyhow::Result<SubjectSnapshot> {
-        let raw = self.read("usage").await?;
-        let details = self.read("rate-limit-reset-credits").await.ok();
+        let raw = self.read_verified_usage().await?;
+        let details = self
+            .read("rate-limit-reset-credits", Duration::from_secs(10))
+            .await
+            .ok();
         normalize_usage(
             &raw,
             details.as_ref(),
@@ -202,6 +214,9 @@ impl ResetBridge for CodexResetBridge {
         );
         bounded(operation)?;
         bounded(benefit)?;
+        if self.read_verified_usage().await.is_err() {
+            return Ok(ResetResult::NotConsumed);
+        }
         let request = self
             .transport
             .post(self.endpoint("rate-limit-reset-credits/consume"))
@@ -212,7 +227,7 @@ impl ResetBridge for CodexResetBridge {
         // again after the final transport wait, just before physical execute.
         // A refusal there is positively unsent even though effect_at committed.
         let permitted = std::sync::atomic::AtomicBool::new(false);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
             self.current().await?;
             let response = request
                 .send_with_final_guard(
@@ -258,7 +273,10 @@ impl ResetBridge for CodexResetBridge {
             )
             .await?
             .ok_or_else(|| anyhow::anyhow!("Reset operation binding missing."))?;
-        let raw = self.read("rate-limit-reset-credits").await?;
+        self.read_verified_usage().await?;
+        let raw = self
+            .read("rate-limit-reset-credits", Duration::from_secs(10))
+            .await?;
         // The current public GET lists status but not the redeem_request_id.
         // Redeemed by somebody else is not proof of THIS operation. No POST is
         // sent even though the upstream consume supports idempotency keys.
@@ -277,22 +295,9 @@ async fn bounded_json(response: reqwest::Response) -> anyhow::Result<Value> {
         response.status().is_success(),
         "Codex reset response was not confirmed."
     );
-    anyhow::ensure!(
-        response
-            .content_length()
-            .is_none_or(|n| n <= MAX_BODY as u64),
-        "Codex reset response exceeds bound."
-    );
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| anyhow::anyhow!("Codex reset response interrupted."))?;
-        anyhow::ensure!(
-            bytes.len().saturating_add(chunk.len()) <= MAX_BODY,
-            "Codex reset response exceeds bound."
-        );
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = crate::providers::inference::network::read_bounded_bytes(response, MAX_BODY, None)
+        .await
+        .map_err(|_| anyhow::anyhow!("Codex reset response unavailable."))?;
     serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Codex reset response shape unavailable."))
 }
@@ -362,40 +367,8 @@ fn normalize_usage(
         })
         .collect::<Vec<_>>();
     // Display all supported windows, but only ordinary allowances are resettable.
-    let mut benefits = None;
-    let mut available = count(raw.pointer("/rate_limit_reset_credits/available_count"))?;
-    if let Some(details) = details {
-        available = count(details.get("available_count"))?;
-        let rows = details
-            .get("credits")
-            .and_then(Value::as_array)
-            .ok_or_else(|| anyhow::anyhow!("Codex reset details unavailable."))?;
-        anyhow::ensure!(rows.len() <= 100, "Codex reset benefit bound exceeded.");
-        let effects = windows
-            .iter()
-            .filter(|w| matches!(w.window.id.as_str(), "primary" | "secondary"))
-            .map(|w| w.window.id.clone())
-            .collect::<Vec<_>>();
-        let mut parsed = vec![];
-        for row in rows {
-            let id = row
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("Codex reset benefit identity missing."))?;
-            bounded(id)?;
-            parsed.push(ResetBenefit {
-                id: id.into(),
-                expires_at: timestamp(row.get("expires_at"))?,
-                affected_windows: effects.clone(),
-                available: verified.is_some()
-                    && !effects.is_empty()
-                    && row.get("reset_type").and_then(Value::as_str) == Some("codex_rate_limits")
-                    && row.get("status").and_then(Value::as_str) == Some("available"),
-            });
-        }
-        benefits = Some(parsed);
-    }
-    let snapshot = SubjectSnapshot {
+    let available = count(raw.pointer("/rate_limit_reset_credits/available_count"))?;
+    let mut snapshot = SubjectSnapshot {
         provider_id: "openai".into(),
         account_id: account.into(),
         verified_subject: verified.map(str::to_owned),
@@ -406,11 +379,66 @@ fn normalize_usage(
         ordinary_usage_allowed: verified
             .and_then(|_| raw.pointer("/rate_limit/allowed").and_then(Value::as_bool)),
         windows,
-        benefits,
+        benefits: None,
         available_reset_count: available,
     };
+    if let Some((count, benefits)) = details
+        .and_then(|details| normalize_details(details, &snapshot.windows, verified.is_some()).ok())
+    {
+        // Only a count from the same response can authorize spending these benefits.
+        snapshot.available_reset_count = count;
+        snapshot.benefits = Some(benefits);
+        if crate::providers::usage_reporting::validate_quota(&snapshot).is_ok() {
+            return Ok(snapshot);
+        }
+        snapshot.available_reset_count = available;
+        snapshot.benefits = None;
+    }
     crate::providers::usage_reporting::validate_quota(&snapshot)?;
     Ok(snapshot)
+}
+
+fn normalize_details(
+    details: &Value,
+    windows: &[MeasuredWindow],
+    verified: bool,
+) -> anyhow::Result<(Option<u64>, Vec<ResetBenefit>)> {
+    let available = count(details.get("available_count"))?;
+    let rows = details
+        .get("credits")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("Codex reset details unavailable."))?;
+    anyhow::ensure!(rows.len() <= 100, "Codex reset benefit bound exceeded.");
+    let effects: Vec<_> = windows
+        .iter()
+        .filter(|w| matches!(w.window.id.as_str(), "primary" | "secondary"))
+        .map(|w| w.window.id.clone())
+        .collect();
+    let mut benefits = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Codex reset benefit identity missing."))?;
+        let reset_type = row
+            .get("reset_type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Codex reset benefit type missing."))?;
+        let status = row
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Codex reset benefit status missing."))?;
+        benefits.push(ResetBenefit {
+            id: id.into(),
+            expires_at: timestamp(row.get("expires_at"))?,
+            affected_windows: effects.clone(),
+            available: verified
+                && !effects.is_empty()
+                && reset_type == "codex_rate_limits"
+                && status == "available",
+        });
+    }
+    Ok((available, benefits))
 }
 
 #[cfg(test)]
@@ -458,6 +486,23 @@ mod tests {
             ["primary", "secondary"]
         );
         assert!(row.benefits.as_ref().unwrap()[0].expires_at.is_some());
+        let mut uncounted = details.clone();
+        uncounted["available_count"] = Value::Null;
+        let uncounted =
+            normalize_usage(&usage, Some(&uncounted), "local", "upstream", 7, 100).unwrap();
+        assert!(uncounted.benefits.unwrap()[0].available);
+        assert_eq!(uncounted.available_reset_count, None);
+        for malformed in [
+            serde_json::json!({"available_count": 1}),
+            serde_json::json!({"available_count": 1, "credits": [{"id": ""}]}),
+        ] {
+            let ordinary =
+                normalize_usage(&usage, Some(&malformed), "local", "upstream", 7, 100).unwrap();
+            assert_eq!(ordinary.ordinary_usage_allowed, row.ordinary_usage_allowed);
+            assert_eq!(ordinary.windows, row.windows);
+            assert_eq!(ordinary.available_reset_count, Some(2));
+            assert!(ordinary.benefits.is_none());
+        }
         assert!(normalize_usage(&usage, Some(&details), "local", "other", 7, 100).is_err());
         let mut no_binding = usage.clone();
         no_binding.as_object_mut().unwrap().remove("account_id");

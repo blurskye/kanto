@@ -80,12 +80,6 @@ impl RuntimeState {
         self.selected_thinking_variant = variant;
         self.thinking_override = Some(variant);
     }
-
-    pub(crate) fn reset_thinking_to_agent(&mut self, variant: ThinkingVariant) {
-        self.selection_epoch = Default::default();
-        self.selected_thinking_variant = variant;
-        self.thinking_override = None;
-    }
 }
 
 impl Default for RuntimeState {
@@ -148,9 +142,8 @@ impl AuthStore {
     }
     pub(crate) fn select_provider(&mut self, provider: &str, changed: bool) {
         self.selection_epoch = Default::default();
-        let ready = |account: &&ProviderAccount| {
-            account.provider_id == provider && account.status == ProviderAccountStatus::Ready
-        };
+        let ready =
+            |account: &&ProviderAccount| account.provider_id == provider && account.usable();
         // A removed or signed-out account stops being the selection.
         let kept = self
             .active_account_id
@@ -191,7 +184,92 @@ pub(crate) struct ProviderAccount {
     pub(crate) region: String,
 }
 
+impl ProviderAccount {
+    pub(crate) fn usable(&self) -> bool {
+        self.status == ProviderAccountStatus::Ready && self.credential_present
+    }
+}
+
 pub(crate) use kanto_frontend_shared::presentation::provider_accounts::AccountStatus as ProviderAccountStatus;
+
+/// The account a send needs to sign in to again: the provider it runs on,
+/// named for people, and the saved account to open (none when no account for
+/// it is saved).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SignIn {
+    pub(crate) provider_id: String,
+    pub(crate) provider_label: String,
+    pub(crate) account_id: Option<String>,
+}
+
+impl SignIn {
+    /// "<Provider> is signed out", the transcript's line under the message.
+    pub(crate) fn line(&self) -> String {
+        format!("{} is signed out", self.provider_label)
+    }
+
+    /// Settings › Providers at that account, or the list when none is saved.
+    pub(crate) fn route(&self) -> crate::routes::AppRoute {
+        match &self.account_id {
+            Some(item) => crate::routes::AppRoute::SettingsDetail {
+                section: "providers".into(),
+                item: item.clone(),
+            },
+            None => crate::routes::AppRoute::SettingsSection {
+                section: "providers".into(),
+            },
+        }
+    }
+}
+
+impl From<&kanto_client::connection::ProviderSignInRequired> for SignIn {
+    fn from(refusal: &kanto_client::connection::ProviderSignInRequired) -> Self {
+        Self {
+            provider_id: refusal.provider_id.clone(),
+            provider_label: refusal.provider_label.clone(),
+            account_id: Some(refusal.account_id.clone()).filter(|id| !id.is_empty()),
+        }
+    }
+}
+
+impl From<&kanto_contracts::conversations::transcript::SignedOutSend> for SignIn {
+    fn from(kept: &kanto_contracts::conversations::transcript::SignedOutSend) -> Self {
+        Self {
+            provider_id: kept.provider_id.clone(),
+            provider_label: kept.provider_label.clone(),
+            account_id: Some(kept.account_id.clone()).filter(|id| !id.is_empty()),
+        }
+    }
+}
+
+/// The sign-in a send to `provider` needs when no account for it can run.
+/// `None` while an account can run, or before any provider is chosen. A
+/// provider id that no longer resolves is named by its account's label.
+pub(crate) fn signed_out(accounts: &[ProviderAccount], provider: &str) -> Option<SignIn> {
+    if provider.is_empty() {
+        return None;
+    }
+    let known = kanto_contracts::providers::inventory::find_provider(provider);
+    // A provider that needs no key runs on any ready account.
+    let keyless = known.is_some_and(|p| !p.requires_credential);
+    let mut saved = accounts.iter().filter(|a| a.provider_id == provider);
+    if saved
+        .clone()
+        .any(|a| a.usable() || (keyless && a.status == ProviderAccountStatus::Ready))
+    {
+        return None;
+    }
+    let account = saved.next();
+    let provider_label = known
+        .map(|p| p.label.to_owned())
+        .or_else(|| account.map(|a| a.label.clone()).filter(|l| !l.is_empty()))
+        .unwrap_or_else(|| provider.to_owned());
+    Some(SignIn {
+        provider_id: provider.to_owned(),
+        provider_label,
+        account_id: account.map(|a| a.id.clone()),
+    })
+}
 
 pub(crate) fn thinking_options_for_model(
     app: &AppState,
@@ -232,5 +310,99 @@ pub(crate) fn provider_account_from_auth(auth: ProviderAccountView) -> ProviderA
         label: auth.label,
         credential_present: auth.credential_present,
         status,
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    fn account(id: &str, provider: &str, label: &str, usable: bool) -> ProviderAccount {
+        ProviderAccount {
+            id: id.into(),
+            provider_id: provider.into(),
+            label: label.into(),
+            credential_present: usable,
+            status: if usable {
+                ProviderAccountStatus::Ready
+            } else {
+                ProviderAccountStatus::Unavailable
+            },
+            detail: None,
+            method: String::new(),
+            region: String::new(),
+        }
+    }
+
+    fn sign_in(provider: &str, label: &str, account: Option<&str>) -> SignIn {
+        SignIn {
+            provider_id: provider.into(),
+            provider_label: label.into(),
+            account_id: account.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn a_send_names_the_signed_out_provider_and_opens_its_account() {
+        let label = kanto_contracts::providers::inventory::find_provider("openai")
+            .unwrap()
+            .label;
+        assert_eq!(signed_out(&[], ""), None);
+        assert_eq!(
+            signed_out(&[account("a1", "openai", "Work", true)], "openai"),
+            None
+        );
+        // One usable account is enough, even next to a signed-out one.
+        assert_eq!(
+            signed_out(
+                &[
+                    account("a1", "openai", "Work", false),
+                    account("a2", "openai", "Home", true)
+                ],
+                "openai"
+            ),
+            None
+        );
+        let out = signed_out(&[account("a1", "openai", "Work", false)], "openai").unwrap();
+        assert_eq!(out, sign_in("openai", label, Some("a1")));
+        assert_eq!(out.line(), format!("{label} is signed out"));
+        assert_eq!(
+            out.route(),
+            crate::routes::AppRoute::SettingsDetail {
+                section: "providers".into(),
+                item: "a1".into()
+            }
+        );
+        let none = signed_out(&[], "openai").unwrap();
+        assert_eq!(none, sign_in("openai", label, None));
+        assert_eq!(
+            none.route(),
+            crate::routes::AppRoute::SettingsSection {
+                section: "providers".into()
+            }
+        );
+        // A provider id that no longer resolves is named by its account.
+        assert_eq!(
+            signed_out(
+                &[account("a9", "gone-provider", "Old key", false)],
+                "gone-provider"
+            ),
+            Some(sign_in("gone-provider", "Old key", Some("a9")))
+        );
+    }
+
+    #[test]
+    fn the_runtime_refusal_names_the_account_it_refused() {
+        let refusal = kanto_client::connection::ProviderSignInRequired {
+            provider_id: "anthropic".into(),
+            account_id: "acct-7".into(),
+            provider_label: "Anthropic".into(),
+            saved: None,
+        };
+        assert_eq!(
+            SignIn::from(&refusal),
+            sign_in("anthropic", "Anthropic", Some("acct-7"))
+        );
+        assert_eq!(SignIn::from(&refusal).line(), "Anthropic is signed out");
     }
 }

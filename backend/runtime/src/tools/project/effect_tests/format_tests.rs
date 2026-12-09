@@ -22,16 +22,35 @@ async fn project(on: bool) -> TestProject {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn project_only_edits_run_formatters() {
-    let project = project_with_access(true, AccessScope::WorkspaceWrite).await;
-    let written = add_file(&project, "lib.rs", "fn  main( ){}\n").await;
+async fn auto_review_reports_skipped_formatting_when_the_reviewer_cannot_allow_it() {
+    let project = project_with_access(true, AccessScope::AutoReview).await;
+    std::fs::write(
+        project.fixture.root.join("project/lib.rs"),
+        "fn main() {}\n",
+    )
+    .unwrap();
+    let source = "fn  main( ){}\n";
+    let written = project
+        .dispatch_call(
+            false,
+            ToolCall {
+                id: "format-write".into(),
+                name: "file_write".into(),
+                arguments: json!({"path": "lib.rs", "content": source}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
     assert!(written.ok, "{}", written.output);
     assert!(
-        written.output.contains("Formatted lib.rs with rustfmt."),
+        written.output.starts_with(
+            "wrote 1 lines to lib.rs\n\nNot formatted lib.rs: review blocked the formatter:"
+        ),
         "{}",
         written.output
     );
-    assert_eq!(read(&project, "lib.rs"), "fn main() {}\n");
+    assert_eq!(read(&project, "lib.rs"), source);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -41,7 +60,9 @@ async fn read_only_edits_do_not_launch_formatters() {
     std::fs::write(project.fixture.root.join("project/lib.rs"), source).unwrap();
     let result = super::super::format::after_edit(
         &project.fixture.database,
+        &project.fixture.root,
         &project.handles,
+        &project.credentials,
         &project.request,
         project.request.chat_id,
         &project.run,
@@ -54,13 +75,7 @@ async fn read_only_edits_do_not_launch_formatters() {
         },
     )
     .await;
-    assert!(
-        result
-            .output
-            .contains("formatting requires workspace write access"),
-        "{}",
-        result.output
-    );
+    assert_eq!(result.output, "Edited lib.rs");
     assert_eq!(read(&project, "lib.rs"), source);
 }
 
@@ -105,6 +120,7 @@ async fn deleted_and_moved_sources_are_not_sent_to_formatters() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires real rustfmt commands in a non-root user-systemd session"]
 async fn edited_files_are_formatted_and_a_failure_keeps_the_edit() {
     let project = project(true).await;
     let written = add_file(&project, "lib.rs", "fn  main( ){}\n").await;
@@ -146,46 +162,51 @@ async fn with_the_setting_off_edits_are_left_as_written() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn workspace_write_formatting_preserves_a_newer_edit() {
-    let project = project_with_access(true, AccessScope::WorkspaceWrite).await;
-    let newer = "fn  user_edit( ){}\n";
-    std::fs::write(project.fixture.root.join("project/lib.rs"), newer).unwrap();
-    let result = lease::scope(
-        Some((project.id.clone(), Arc::clone(&project.directory))),
-        async {
-            Ok::<_, anyhow::Error>(
-                super::super::format::after_edit(
-                    &project.fixture.database,
-                    &project.handles,
-                    &project.request,
-                    project.request.chat_id,
-                    &project.run,
-                    vec![("lib.rs".into(), "fn  agent_edit( ){}\n".into())],
-                    ProjectToolResult {
-                        ok: true,
-                        output: "Edited lib.rs".into(),
-                        sources: None,
-                        project_details: None,
-                    },
+async fn formatting_preserves_a_newer_edit() {
+    for access in [AccessScope::WorkspaceWrite, AccessScope::FullAccess] {
+        let project = project_with_access(true, access).await;
+        let newer = "fn  user_edit( ){}\n";
+        std::fs::write(project.fixture.root.join("project/lib.rs"), newer).unwrap();
+        let result = lease::scope(
+            Some((project.id.clone(), Arc::clone(&project.directory))),
+            async {
+                Ok::<_, anyhow::Error>(
+                    super::super::format::after_edit(
+                        &project.fixture.database,
+                        &project.fixture.root,
+                        &project.handles,
+                        &project.credentials,
+                        &project.request,
+                        project.request.chat_id,
+                        &project.run,
+                        vec![("lib.rs".into(), "fn  agent_edit( ){}\n".into())],
+                        ProjectToolResult {
+                            ok: true,
+                            output: "Edited lib.rs".into(),
+                            sources: None,
+                            project_details: None,
+                        },
+                    )
+                    .await,
                 )
-                .await,
-            )
-        },
-    )
-    .await
-    .unwrap();
-    assert!(result.ok);
-    assert!(
-        result
-            .output
-            .contains("the file changed after the agent's edit"),
-        "{}",
-        result.output
-    );
-    assert_eq!(read(&project, "lib.rs"), newer);
+            },
+        )
+        .await
+        .unwrap();
+        assert!(result.ok);
+        assert!(
+            result
+                .output
+                .contains("the file changed after the agent's edit"),
+            "{}",
+            result.output
+        );
+        assert_eq!(read(&project, "lib.rs"), newer);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires real rustfmt commands in a non-root user-systemd session"]
 async fn rustfmt_respects_package_and_formatter_editions() {
     let project = project(true).await;
     let root = project.fixture.root.join("project");
@@ -220,6 +241,7 @@ async fn rustfmt_respects_package_and_formatter_editions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires real rustfmt commands in a non-root user-systemd session"]
 async fn edits_larger_than_the_diff_preview_are_also_formatted() {
     let project = project(true).await;
     let input = format!("//{}\nfn  old( ){{}}\n", "x".repeat(300 * 1024));

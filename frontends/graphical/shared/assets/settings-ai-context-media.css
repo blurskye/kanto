@@ -1,26 +1,15 @@
-/* Context & memory and Media & voice pages, from the crisp mock (ContextPanel, MediaPanel, MemoryRecord). */
+/* Media & voice page, from the crisp mock (MediaPanel). */
 .kanto-app[data-phone=false] .settings-release:not([data-compact="true"]) {
   .sk-form { display: grid; gap: 12px; }
 
   /* A field with its unit inside: Speed [ 100  % ]. */
-  .sk-suffix { position: relative; display: flex; align-items: center; }
-  .sk-suffix > .sk-input { padding-right: 56px; }
-  .sk-suffix > small { position: absolute; right: 10px; color: var(--muted); font-size: var(--text-small); pointer-events: none; }
 
   /* A control that can't be used yet stays in place, dimmed. */
   .sk-off { opacity: .5; }
 
   /* A problem line with its fix beside it. */
-  .sk-media-alert, .sk-context-alert { display: flex; align-items: center; gap: 12px; }
-  .sk-media-alert > .sk-alert, .sk-context-alert > .sk-alert { flex: 1; }
+  .sk-media-alert { display: flex; align-items: center; gap: 12px; }
+  .sk-media-alert > .sk-alert { flex: 1; }
   .sk-media-note { margin-top: 8px; }
 
-  /* Back to the list from one saved memory. */
-  .sk-back { display: inline-flex; align-items: center; gap: 6px; width: fit-content; padding: 0; border: 0; background: none; color: var(--muted); font-size: 12px; cursor: pointer; }
-  .sk-back:hover { color: var(--text); }
-  .sk-spacer { flex: 1; }
-
-  /* Pool aliases sit under the agent model, folded until needed. */
-  .sk-memory-pool > summary { color: var(--secondary); font-size: var(--text-small); cursor: pointer; }
-  .sk-memory-pool[open] > summary { margin-bottom: 8px; }
 }

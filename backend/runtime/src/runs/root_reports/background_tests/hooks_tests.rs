@@ -65,22 +65,20 @@ async fn save_enabled(
             path: "marker".into(),
         },
     };
-    let owner = harness.caller.principal();
     let saved = hooks::save(
-        harness.database(),
-        owner,
+        &harness.caller,
         HookSaveRequest {
             id: id.into(),
             expected_revision: 0,
             mutation_id: format!("save-{id}"),
             draft,
         },
+        &Default::default(),
     )
     .await
     .unwrap();
     hooks::enable(
-        harness.database(),
-        owner,
+        &harness.caller,
         HookEnableRequest {
             id: saved.id,
             expected_revision: saved.revision,
@@ -127,9 +125,8 @@ async fn hooked_with(
     (harness, commands)
 }
 
-/// How many times `hook` passed for `run`.
-async fn passed(harness: &Harness, hook: &str, run: &str) -> usize {
-    hooks::activity(
+async fn invocations(harness: &Harness, hook: &str, run: &str) -> Vec<HookInvocationView> {
+    let page = hooks::activity(
         harness.database(),
         harness.caller.principal(),
         HookActivityRequest {
@@ -139,28 +136,52 @@ async fn passed(harness: &Harness, hook: &str, run: &str) -> usize {
         },
     )
     .await
-    .unwrap()
-    .invocations
-    .iter()
-    .filter(|v| v.run_id.as_deref() == Some(run) && v.state == HookInvocationState::Passed)
-    .count()
+    .unwrap();
+    assert!(
+        page.next_before.is_none(),
+        "fixture exceeded its hook activity page"
+    );
+    page.invocations
+        .into_iter()
+        .filter(|invocation| invocation.run_id.as_deref() == Some(run))
+        .collect()
+}
+
+async fn assert_passed(harness: &Harness, hook: &str, event: HookEventKind, run: &str) {
+    let invocations = invocations(harness, hook, run).await;
+    assert_eq!(invocations.len(), 1, "{hook} for {run}");
+    assert_eq!(invocations[0].event, event);
+    assert_eq!(invocations[0].state, HookInvocationState::Passed);
+}
+
+async fn wait_for_run_end(harness: &Harness, run: &str) {
+    until!(
+        harness,
+        "the run-end hook to pass while the command is held",
+        invocations(harness, "run-end", run)
+            .await
+            .iter()
+            .any(|invocation| invocation.event == HookEventKind::Finished
+                && invocation.state == HookInvocationState::Passed)
+    );
+}
+
+async fn drain(harness: &Harness) {
+    until!(
+        harness,
+        "commands, runs and hooks to finish",
+        harness.resources.handles.lifecycle.outstanding() == 0
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hooks_fire_for_a_foreground_command_and_the_run_end() {
     let (harness, commands) = hooked(Scenario::Command(json!({"command":"echo hi"})), false).await;
     original_fixture::terminal(harness.database(), ROOT).await;
-    until!(
-        harness,
-        "the after-command hook",
-        passed(&harness, "after-command", ROOT).await == 1
-    );
-    until!(
-        harness,
-        "the run-end hook",
-        passed(&harness, "run-end", ROOT).await == 1
-    );
     assert_eq!(commands.started.load(Ordering::SeqCst), 1);
+    drain(&harness).await;
+    assert_passed(&harness, "after-command", HookEventKind::AfterTool, ROOT).await;
+    assert_passed(&harness, "run-end", HookEventKind::Finished, ROOT).await;
     harness.close().await;
 }
 
@@ -172,21 +193,22 @@ async fn a_background_command_hook_runs_after_the_starting_run_has_finished() {
     )
     .await;
     original_fixture::terminal(harness.database(), ROOT).await;
-    until!(
-        harness,
-        "the run-end hook",
-        passed(&harness, "run-end", ROOT).await == 1
-    );
     let job = harness.job().await;
     assert_eq!(job.status, "running");
-    assert_eq!(passed(&harness, "after-command", ROOT).await, 0);
-    commands.release.send_replace(true);
-    assert_eq!(harness.job_ended(&job.id).await.status, "exited");
     until!(
         harness,
-        "the after-command hook",
-        passed(&harness, "after-command", ROOT).await == 1
+        "the background command to reach its gate",
+        commands.started.load(Ordering::SeqCst) > 0
     );
+    wait_for_run_end(&harness, ROOT).await;
+    assert!(invocations(&harness, "after-command", ROOT)
+        .await
+        .is_empty());
+    commands.release.send_replace(true);
+    assert_eq!(harness.job_ended(&job.id).await.status, "exited");
+    drain(&harness).await;
+    assert_passed(&harness, "after-command", HookEventKind::AfterTool, ROOT).await;
+    assert_passed(&harness, "run-end", HookEventKind::Finished, ROOT).await;
     harness.close().await;
 }
 
@@ -206,16 +228,9 @@ async fn hooks_fire_for_a_worker_run_and_its_foreground_command() {
             .unwrap()
             .is_some_and(lifecycle::is_terminal)
     );
-    until!(
-        harness,
-        "the worker's after-command hook",
-        passed(&harness, "after-command", &worker).await == 1
-    );
-    until!(
-        harness,
-        "the worker's run-end hook",
-        passed(&harness, "run-end", &worker).await == 1
-    );
+    drain(&harness).await;
+    assert_passed(&harness, "after-command", HookEventKind::AfterTool, &worker).await;
+    assert_passed(&harness, "run-end", HookEventKind::Finished, &worker).await;
     harness.close().await;
 }
 
@@ -230,16 +245,17 @@ async fn a_worker_background_command_hook_runs_after_the_worker_has_finished() {
     original_fixture::terminal(harness.database(), &worker).await;
     until!(
         harness,
-        "the worker's run-end hook",
-        passed(&harness, "run-end", &worker).await == 1
+        "the background command to reach its gate",
+        commands.started.load(Ordering::SeqCst) > 0
     );
-    assert_eq!(passed(&harness, "after-command", &worker).await, 0);
+    wait_for_run_end(&harness, &worker).await;
+    assert!(invocations(&harness, "after-command", &worker)
+        .await
+        .is_empty());
     commands.release.send_replace(true);
-    until!(
-        harness,
-        "the worker's after-command hook",
-        passed(&harness, "after-command", &worker).await == 1
-    );
+    drain(&harness).await;
+    assert_passed(&harness, "after-command", HookEventKind::AfterTool, &worker).await;
+    assert_passed(&harness, "run-end", HookEventKind::Finished, &worker).await;
     harness.close().await;
 }
 
@@ -254,10 +270,8 @@ async fn a_background_command_that_cannot_run_still_fires_its_hook() {
     original_fixture::terminal(harness.database(), ROOT).await;
     let job = harness.job().await;
     assert_eq!(harness.job_ended(&job.id).await.status, "interrupted");
-    until!(
-        harness,
-        "the after-command hook",
-        passed(&harness, "after-command", ROOT).await == 1
-    );
+    drain(&harness).await;
+    assert_passed(&harness, "after-command", HookEventKind::AfterTool, ROOT).await;
+    assert_passed(&harness, "run-end", HookEventKind::Finished, ROOT).await;
     harness.close().await;
 }

@@ -162,12 +162,69 @@ fn typed_payload_rejects_missing_extra_duplicate_or_noninteger_fields() {
 }
 #[test]
 fn dropping_subscription_does_not_read_or_resubmit_anything() {
-    let body = Chunks {
-        bytes: VecDeque::new(),
-        dropped: Rc::new(Cell::new(false)),
-    };
-    let dropped = body.dropped.clone();
-    drop(DraftSnapshots::new(body, 0, 0));
+    use crate::service::Deadline;
+    use std::cell::RefCell;
+
+    struct Wire<'a> {
+        requests: &'a RefCell<Vec<(String, serde_json::Value, bool)>>,
+        reads: Rc<Cell<usize>>,
+        dropped: Rc<Cell<bool>>,
+    }
+    struct RecordedBody {
+        reads: Rc<Cell<usize>>,
+        dropped: Rc<Cell<bool>>,
+    }
+    impl Body for RecordedBody {
+        async fn chunk(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
+            self.reads.set(self.reads.get() + 1);
+            Ok(None)
+        }
+    }
+    impl Drop for RecordedBody {
+        fn drop(&mut self) {
+            self.dropped.set(true);
+        }
+    }
+    impl Transport for Wire<'_> {
+        type Body = RecordedBody;
+        async fn post(
+            &self,
+            path: &str,
+            body: serde_json::Value,
+            deadline: Deadline,
+        ) -> Result<Self::Body, ClientError> {
+            self.requests.borrow_mut().push((
+                path.to_owned(),
+                body,
+                matches!(deadline, Deadline::Stream),
+            ));
+            Ok(RecordedBody {
+                reads: self.reads.clone(),
+                dropped: self.dropped.clone(),
+            })
+        }
+    }
+
+    let requests = RefCell::new(vec![]);
+    let reads = Rc::new(Cell::new(0));
+    let dropped = Rc::new(Cell::new(false));
+    let connection = ServiceConnection(Wire {
+        requests: &requests,
+        reads: reads.clone(),
+        dropped: dropped.clone(),
+    });
+    let reader = ready(connection.subscribe_composer_draft(7, 2)).unwrap();
+    assert!(!dropped.get());
+    drop(reader);
+    assert_eq!(
+        *requests.borrow(),
+        vec![(
+            "/api/conversations/draft/stream".to_owned(),
+            json!({"chat_id":7,"after_revision":2}),
+            true,
+        )]
+    );
+    assert_eq!(reads.get(), 0);
     assert!(dropped.get());
 }
 
@@ -250,6 +307,65 @@ async fn captured_typed_operations_use_registered_paths_and_preserve_errors() {
     assert_eq!(reader.next().await.unwrap().unwrap().text, " \r\n中🙂\n");
     assert_eq!(
         connection.load_composer_draft(-1).await,
+        Err(ClientError::InvalidRequest)
+    );
+}
+
+#[cfg(feature = "in-process-client")]
+#[tokio::test]
+async fn recovered_pages_must_be_newest_first_below_the_cursor() {
+    use crate::in_process::{InProcessBody, InProcessConnection};
+    use kanto_contracts::conversations::drafts::RecoveredDraft;
+    fn row(id: i64) -> RecoveredDraft {
+        RecoveredDraft {
+            id,
+            chat_id: 0,
+            chat_title: None,
+            project_id: None,
+            text: format!("lost {id}"),
+            saved_at: 1,
+            provider_id: None,
+            model_id: None,
+            interrupted: false,
+            unconfirmed_text: None,
+        }
+    }
+    for (before, ids, next, ok) in [
+        (None, vec![9, 8, 7, 6, 5, 4, 3, 2], Some(2), true),
+        (Some(2), vec![1], None, true),
+        // Not below the cursor, or not newest first.
+        (Some(2), vec![2], None, false),
+        (None, vec![1, 3], None, false),
+        // A next cursor on a short page.
+        (None, vec![3], Some(3), false),
+    ] {
+        let page = RecoveredDraftPage {
+            drafts: ids.into_iter().map(row).collect(),
+            next,
+            total: 9,
+        };
+        let bytes = serde_json::to_vec(&page).unwrap();
+        let connection = InProcessConnection::from_dispatch(move |path, body, _| {
+            assert_eq!(path, "/api/conversations/draft/recovered");
+            assert_eq!(body["before"], serde_json::json!(before));
+            let bytes = bytes.clone();
+            Box::pin(async move { Ok(InProcessBody::from_bytes(bytes)) })
+        });
+        let result = connection.recovered_drafts(before).await;
+        if ok {
+            assert_eq!(result.unwrap(), page);
+        } else {
+            assert_eq!(result, Err(ClientError::InvalidResponse));
+        }
+    }
+    let connection = InProcessConnection::from_dispatch(move |path, body, _| {
+        assert_eq!(path, "/api/conversations/draft/recovered/discard");
+        assert_eq!(body["id"], 4);
+        Box::pin(async { Ok(InProcessBody::from_bytes(b"null".to_vec())) })
+    });
+    connection.discard_recovered_draft(4).await.unwrap();
+    assert_eq!(
+        connection.discard_recovered_draft(0).await,
         Err(ClientError::InvalidRequest)
     );
 }

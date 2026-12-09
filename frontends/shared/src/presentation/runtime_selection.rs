@@ -4,9 +4,9 @@
 use kanto_contracts::providers::accounts::ProviderAccountView;
 use kanto_contracts::providers::inventory;
 
-/// An account whose models can be read: enabled, with its credential present and no claim pending.
+/// An account whose models can be used without more setup.
 pub fn is_ready(account: &ProviderAccountView) -> bool {
-    account.enabled && account.credential_present && !account.claim_required
+    account.is_ready()
 }
 
 /// The account a provider's models are read through: its only ready account. With none, or

@@ -15,15 +15,11 @@ pub async fn load_tool_policy() -> Result<ToolPolicyView, ServerFnError> {
         unreachable!("generated transport")
     }
 }
-#[post("/api/settings/permissions/save", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/permissions/save", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn save_tool_policy(request: SaveToolPolicy) -> Result<ToolPolicyView, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        owner()
-            .await?
-            .save(&principal, request)
-            .await
-            .map_err(error)
+        owner().await?.save(&caller, request).await.map_err(error)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -39,9 +35,20 @@ async fn owner() -> Result<kanto_runtime::policy::settings::ToolPolicies, Server
     ))
 }
 #[cfg(feature = "server")]
-fn error(_: anyhow::Error) -> ServerFnError {
+fn error(error: anyhow::Error) -> ServerFnError {
+    if error.is::<kanto_runtime::policy::settings::InvalidToolPolicy>() {
+        return ServerFnError::ServerError {
+            code: 400,
+            message: "Check the tool restrictions and try again.".into(),
+            details: None,
+        };
+    }
     ServerFnError::ServerError {
-        code: 409,
+        code: if error.is::<kanto_runtime::policy::settings::ToolPolicyRevisionConflict>() {
+            409
+        } else {
+            503
+        },
         message:
             "Couldn't confirm the tool permissions. Your edits were kept; reload and try again."
                 .into(),

@@ -1,6 +1,8 @@
 //! Genuine one-operation admission for direct provider ingress. This delegates
 //! inference to the SAME client and lifecycle; no agent run/loop is fabricated.
-use crate::providers::usage_reporting::{AttemptObservation, UsageReporting};
+use crate::providers::usage_reporting::{
+    observe_token_count, valid_token_count, AttemptObservation, UsageReporting,
+};
 use crate::{
     configuration::network::{HttpDispatchEffect, HttpDispatchGuard},
     identity::caller::AuthenticatedCaller,
@@ -9,13 +11,72 @@ use crate::{
     storage::db::queries::providers::{inference as queries, pools as route_queries},
 };
 use kanto_contracts::providers::usage::reporting::{AttemptView, Origin, Outcome, Route, Tokens};
-use kanto_contracts::providers::wire::{ChatRequest, ChatStreamEvent};
+use kanto_contracts::providers::wire::{ChatRequest, ChatResponse, ChatStreamEvent, ToolChoice};
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
+    io::Write,
     pin::Pin,
     sync::{Arc, Mutex},
 };
+
+/// Interactive and serving callers share capacity/usage handling without
+/// granting serving keys any of the interactive caller's other privileges.
+#[derive(Clone)]
+pub(crate) enum InferenceCaller {
+    Interactive(AuthenticatedCaller),
+    Serving(crate::model_serving::ServingGrant),
+}
+impl InferenceCaller {
+    pub(crate) fn principal_id(&self) -> &str {
+        match self {
+            Self::Interactive(caller) => caller.principal().user_id(),
+            Self::Serving(grant) => grant.principal(),
+        }
+    }
+    fn runtime_matches(&self, resources: &RuntimeResources) -> bool {
+        match self {
+            Self::Interactive(caller) => caller.runtime_matches(resources),
+            Self::Serving(grant) => grant.runtime_matches(resources),
+        }
+    }
+    async fn verify(&self) -> anyhow::Result<()> {
+        match self {
+            Self::Interactive(caller) => caller.verify().await,
+            Self::Serving(grant) => grant.verify().await,
+        }
+    }
+    async fn verify_in_transaction(
+        &self,
+        tx: &mut crate::storage::db::Transaction<'_>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Interactive(caller) => caller.verify_in_transaction(tx).await,
+            Self::Serving(grant) => grant.verify_in(tx).await,
+        }
+    }
+    async fn admit(&self, resources: &RuntimeResources) -> anyhow::Result<Admission> {
+        match self {
+            Self::Interactive(caller) => {
+                caller
+                    .admit_for(
+                        &resources.store.database,
+                        self.principal_id(),
+                        &resources.credentials,
+                    )
+                    .await
+            }
+            Self::Serving(grant) => {
+                grant.verify().await?;
+                resources
+                    .handles
+                    .lifecycle
+                    .try_admit()
+                    .ok_or_else(|| anyhow::anyhow!("Runtime stopped before admission."))
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Binding {
@@ -34,7 +95,7 @@ struct Binding {
 #[derive(Clone)]
 pub struct AcceptedOperation {
     resources: RuntimeResources,
-    caller: AuthenticatedCaller,
+    caller: InferenceCaller,
     operation: String,
     hash: String,
     binding: Binding,
@@ -43,26 +104,110 @@ pub struct AcceptedOperation {
     started: std::time::Instant,
 }
 
+fn intent_hash(request: &ChatRequest, elapsed_seconds: u32) -> anyhow::Result<String> {
+    struct BoundedHash {
+        hash: Sha256,
+        remaining: usize,
+    }
+    impl Write for BoundedHash {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.remaining = self.remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                std::io::Error::other("Provider intent exceeds the supported bound.")
+            })?;
+            self.hash.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = BoundedHash {
+        hash: Sha256::new(),
+        remaining: 8 * 1024 * 1024,
+    };
+    // Keep the JSON tuple framing so previously accepted IDs compare the same.
+    writer.hash.update(b"[");
+    serde_json::to_writer(&mut writer, request)?;
+    writer
+        .hash
+        .update(format!(",{elapsed_seconds}]").as_bytes());
+    Ok(data_encoding::HEXLOWER.encode(&writer.hash.finalize()))
+}
+
+/// The stable operation ID and elapsed limit supplied at provider ingress.
+pub struct IntentBounds {
+    operation: String,
+    elapsed_seconds: u32,
+}
+
+impl IntentBounds {
+    /// Checks the operation ID syntax and elapsed limit without looking up an account.
+    pub fn new(operation: &str, elapsed_seconds: u32) -> Result<Self, InvalidIntentBounds> {
+        if operation.is_empty()
+            || operation.len() > 128
+            || !operation
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(InvalidIntentBounds(
+                "Choose a stable provider operation identity.",
+            ));
+        }
+        if !(1..=3600).contains(&elapsed_seconds) {
+            return Err(InvalidIntentBounds(
+                "Choose an explicit provider elapsed bound from 1 to 3600 seconds.",
+            ));
+        }
+        Ok(Self {
+            operation: operation.to_owned(),
+            elapsed_seconds,
+        })
+    }
+}
+
+/// Invalid operation identity or elapsed limit at provider ingress.
+#[derive(Debug)]
+pub struct InvalidIntentBounds(&'static str);
+
+impl std::fmt::Display for InvalidIntentBounds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidIntentBounds {}
+
 /// Explicit elapsed bound and stable operation identity are intent, not grants.
 /// Any existing identity is inspect-only: neither failed ACK nor Unknown replay.
 pub async fn accept(
     resources: &RuntimeResources,
     caller: &AuthenticatedCaller,
-    operation: &str,
-    elapsed_seconds: u32,
+    bounds: IntentBounds,
     request: &ChatRequest,
 ) -> anyhow::Result<(AcceptedOperation, Admission)> {
+    accept_for(
+        resources,
+        &InferenceCaller::Interactive(caller.clone()),
+        bounds,
+        request,
+    )
+    .await
+}
+
+pub(crate) async fn accept_for(
+    resources: &RuntimeResources,
+    caller: &InferenceCaller,
+    bounds: IntentBounds,
+    request: &ChatRequest,
+) -> anyhow::Result<(AcceptedOperation, Admission)> {
+    let operation = bounds.operation.as_str();
+    let elapsed_seconds = bounds.elapsed_seconds;
     anyhow::ensure!(
         caller.runtime_matches(resources),
         "Provider caller belongs to another installed runtime."
     );
-    let admission = caller
-        .admit_for(
-            &resources.store.database,
-            caller.principal().user_id(),
-            &resources.credentials,
-        )
-        .await?;
+    let admission = caller.admit(resources).await?;
     anyhow::ensure!(
         std::sync::Arc::ptr_eq(
             resources.credentials.operations(),
@@ -74,33 +219,13 @@ pub async fn accept(
         "Provider request and captured runtime custody do not match."
     );
     anyhow::ensure!(
-        !operation.is_empty()
-            && operation.len() <= 128
-            && operation
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
-        "Choose a stable provider operation identity."
-    );
-    anyhow::ensure!(
-        (1..=3600).contains(&elapsed_seconds),
-        "Choose an explicit provider elapsed bound from 1 to 3600 seconds."
-    );
-    anyhow::ensure!(
         request.api_key.is_empty()
             && request.cache_key.is_none()
             && request.messages.iter().all(|m| m.native.is_none()),
         "Direct provider intent cannot supply credentials or protected continuation."
     );
-    let json = serde_json::to_string(request)?;
-    anyhow::ensure!(
-        json.len() <= 8 * 1024 * 1024,
-        "Provider intent exceeds the supported bound."
-    );
-    let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(serde_json::to_vec(&(
-        request,
-        elapsed_seconds,
-    ))?));
-    let principal = caller.principal().user_id();
+    let hash = intent_hash(request, elapsed_seconds)?;
+    let principal = caller.principal_id();
     // Reconcile accepted identity BEFORE resolving today's account/model.
     let mut tx = resources.store.database.write_transaction().await?;
     if let Some((old_hash, _)) = queries::existing(&mut tx, principal, operation).await? {
@@ -111,6 +236,19 @@ pub async fn accept(
         anyhow::bail!("This provider request was already sent.");
     }
     tx.rollback().await?;
+    match &request.tool_choice {
+        ToolChoice::Required => {
+            anyhow::ensure!(
+                !request.tools.is_empty(),
+                "Required tool choice needs tools."
+            );
+        }
+        ToolChoice::Tool(name) => anyhow::ensure!(
+            request.tools.iter().any(|tool| &tool.name == name),
+            "The chosen tool is not in the request."
+        ),
+        ToolChoice::Auto => {}
+    }
     let model = client::selected_model(&resources.store.database, request, principal, None).await?;
     let adapter = crate::providers::adapters::account_adapter(
         &resources.store.database,
@@ -119,28 +257,13 @@ pub async fn accept(
     )
     .await?;
     crate::providers::session::require_http(adapter, &model)?;
-    crate::providers::model_settings::validate_selection(
-        &request.provider_id,
-        adapter.connection_method(),
-        &model,
-        &request.model_settings,
-        request.thinking_variant,
-    )?;
-    crate::providers::adapters::account_adapter(
-        &resources.store.database,
-        &request.provider_id,
-        request.account_id.as_deref(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("Provider is unavailable."))?;
     crate::providers::require_model_operation(
         &model,
         crate::providers::ProviderOperation::Conversation,
     )?;
     // No exact tokenizer is installed. Conservatively reserve the real model's
     // full known input ceiling, not a caller-declared small token measurement.
-    let ceilings =
-        pools::direct_reservation_ceilings(&model, request.model_settings.max_output_tokens)?;
+    let ceilings = pools::direct_reservation_ceilings(&model, request.operation_output_budget)?;
     let (input, output) = (ceilings.input, ceilings.output);
     let account = request
         .account_id
@@ -171,7 +294,7 @@ pub async fn accept(
         .await?
         .filter(|a| a.provider_id == request.provider_id && a.enabled && a.valid)
         .ok_or_else(|| anyhow::anyhow!("The provider account changed. Try again."))?;
-    let observed: crate::providers::accounts::observation::Observation = serde_json::from_str(
+    let observed = crate::providers::accounts::observation::Observation::from_persisted(
         snapshot
             .observation
             .as_deref()
@@ -204,7 +327,7 @@ pub async fn accept(
         account_capacity_revision,
         subject_capacity_revision,
     };
-    capacity(&mut tx, &binding, false, now).await?;
+    capacity(&mut tx, &binding, pools::CapacityCheck::Reserving, now).await?;
     queries::accept(
         &mut tx,
         &queries::AcceptedIntent {
@@ -266,6 +389,7 @@ pub async fn accept(
             generation_ms: None,
             tokens: Tokens::default(),
             costs: vec![],
+            cost_parts: None,
             failover_reason: None,
         },
     };
@@ -290,72 +414,56 @@ pub async fn accept(
 async fn capacity(
     tx: &mut crate::storage::db::Transaction<'_>,
     binding: &Binding,
-    included: bool,
+    check: pools::CapacityCheck,
     now: i64,
 ) -> anyhow::Result<()> {
+    use kanto_contracts::providers::pools::RouteUnavailable;
+
     let account =
         route_queries::capacity_facts(tx, &format!("account:{}", binding.account)).await?;
-    if included {
+    let subject = match &binding.subject {
+        Some(key) => route_queries::capacity_facts(tx, key).await?,
+        None => None,
+    };
+    if matches!(check, pools::CapacityCheck::Dispatching) {
         anyhow::ensure!(
             account.as_ref().map(|facts| facts.revision) == binding.account_capacity_revision,
             "Captured provider account capacity changed."
         );
+        anyhow::ensure!(
+            subject.as_ref().map(|facts| facts.revision) == binding.subject_capacity_revision,
+            "Captured provider quota-subject capacity changed."
+        );
     }
-    let pressure = route_queries::pressure(tx, Some(&binding.account), None, None).await?;
-    let limit = u64::from(account.as_ref().map_or(1, |f| f.max_concurrent));
-    anyhow::ensure!(
-        if included {
-            pressure.active <= limit
-        } else {
-            pressure.active < limit
-        },
-        "Provider shared account capacity is committed."
-    );
-    let subject = match &binding.subject {
-        Some(key) => {
-            let facts = route_queries::capacity_facts(tx, key).await?;
-            if included {
-                anyhow::ensure!(
-                    facts.as_ref().map(|facts| facts.revision) == binding.subject_capacity_revision,
-                    "Captured provider quota-subject capacity changed."
-                );
-            }
-            if let Some(facts) = &facts {
-                let pressure = route_queries::pressure(tx, None, Some(key), None).await?;
-                let limit = u64::from(facts.max_concurrent);
-                anyhow::ensure!(
-                    if included {
-                        pressure.active <= limit
-                    } else {
-                        pressure.active < limit
-                    },
-                    "Provider shared quota-subject capacity is committed."
-                );
-            }
-            facts
-        }
-        None => None,
+    let account_active = route_queries::active_slots(tx, Some(&binding.account), None).await?;
+    let subject_active = match &binding.subject {
+        Some(key) if subject.is_some() => route_queries::active_slots(tx, None, Some(key)).await?,
+        _ => 0,
     };
-    let target = pools::target_capacity_key(&pools::ExactRoute {
+    let route = pools::ExactRoute {
         provider_id: binding.provider.clone(),
         account_id: binding.account.clone(),
         model_id: binding.model.clone(),
         protocol: binding.protocol,
-    })?;
-    for key in [format!("provider:{}", binding.provider), target] {
-        anyhow::ensure!(
-            !route_queries::capacity_facts(tx, &key)
-                .await?
-                .is_some_and(|f| f.cooldown_until.is_some_and(|until| now < until)),
-            "This account is rate limited. Try again later."
-        );
-    }
-    for facts in [account, subject].into_iter().flatten() {
-        anyhow::ensure!(
-            facts.quota_blocked != Some(true)
-                && !facts.cooldown_until.is_some_and(|until| now < until),
-            "This account's usage limit is reached. Try again later."
-        );
+    };
+    let reasons = pools::capacity_reasons(
+        tx,
+        &route,
+        (account.as_ref(), account_active),
+        (subject.as_ref(), subject_active),
+        check,
+        now,
+    )
+    .await?;
+    if let Some(reason) = reasons.first() {
+        anyhow::bail!(match reason {
+            RouteUnavailable::SharedCapacity => "Provider shared capacity is committed.",
+            RouteUnavailable::QuotaExhausted => {
+                "This account's usage limit is reached. Try again later."
+            }
+            RouteUnavailable::CoolingDown => "This account is rate limited. Try again later.",
+            _ => "The provider account is unavailable.",
+        });
     }
     Ok(())
 }
@@ -376,7 +484,7 @@ impl AcceptedOperation {
     pub async fn cancel(&self) -> anyhow::Result<()> {
         queries::cancel(
             &self.resources.store.database,
-            self.caller.principal().user_id(),
+            self.caller.principal_id(),
             &self.operation,
             now()?,
         )
@@ -387,7 +495,7 @@ impl AcceptedOperation {
         let mut tx = self.resources.store.database.write_transaction().await?;
         if let Some(state) = queries::settle_in(
             &mut tx,
-            self.caller.principal().user_id(),
+            self.caller.principal_id(),
             &self.operation,
             completed,
             now,
@@ -417,61 +525,79 @@ impl AcceptedOperation {
         }
         tx.commit().await
     }
-    pub async fn record(&self, event: &ChatStreamEvent) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !matches!(event, ChatStreamEvent::NativeReplay { .. }),
-            "Protected replay cannot enter direct provider evidence."
-        );
-        queries::receive(
-            &self.resources.store.database,
-            self.caller.principal().user_id(),
-            &self.operation,
-            &serde_json::to_string(event)?,
-        )
-        .await?;
-        if let ChatStreamEvent::Usage {
+    pub async fn record(&self, event: &mut ChatStreamEvent) -> anyhow::Result<()> {
+        let ChatStreamEvent::Usage {
             input_tokens,
             output_tokens,
             cache_read_tokens,
             cache_write_tokens,
         } = event
-        {
+        else {
+            anyhow::ensure!(
+                !matches!(event, ChatStreamEvent::NativeReplay { .. }),
+                "Protected replay cannot enter direct provider evidence."
+            );
+            return Ok(());
+        };
+        let usage = {
             let mut observation = self
                 .observation
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Provider observation custody unavailable."))?;
             let tokens = &mut observation.attempt.tokens;
-            tokens.input = input_tokens.or(tokens.input);
-            tokens.output = output_tokens.or(tokens.output);
-            tokens.cached_input = cache_read_tokens.or(tokens.cached_input);
-            tokens.cache_write = cache_write_tokens.or(tokens.cache_write);
+            observe_token_count(&mut tokens.input, *input_tokens);
+            observe_token_count(&mut tokens.output, *output_tokens);
+            observe_token_count(&mut tokens.cached_input, *cache_read_tokens);
+            observe_token_count(&mut tokens.cache_write, *cache_write_tokens);
             tokens.source =
                 "Provider stream; cache/reasoning subset semantics and billed total unavailable"
                     .into();
+            ChatStreamEvent::Usage {
+                input_tokens: tokens.input,
+                output_tokens: tokens.output,
+                cache_read_tokens: tokens.cached_input,
+                cache_write_tokens: tokens.cache_write,
+            }
+        };
+        for count in [
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        ] {
+            *count = count.filter(valid_token_count);
         }
-        Ok(())
+        queries::receive_usage(
+            &self.resources.store.database,
+            self.caller.principal_id(),
+            &self.operation,
+            &serde_json::to_string(&usage)?,
+        )
+        .await
     }
-    pub async fn record_response(
-        &self,
-        response: &kanto_contracts::providers::wire::ChatResponse,
-    ) -> anyhow::Result<()> {
-        if let Some(usage) = &response.usage {
-            self.record(&ChatStreamEvent::Usage {
+    pub async fn record_response(&self, response: &mut ChatResponse) -> anyhow::Result<()> {
+        if let Some(usage) = &mut response.usage {
+            let mut event = ChatStreamEvent::Usage {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
                 cache_read_tokens: usage.cache_read_tokens,
                 cache_write_tokens: usage.cache_write_tokens,
-            })
-            .await?;
+            };
+            self.record(&mut event).await?;
+            if let ChatStreamEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+            } = event
+            {
+                usage.input_tokens = input_tokens;
+                usage.output_tokens = output_tokens;
+                usage.cache_read_tokens = cache_read_tokens;
+                usage.cache_write_tokens = cache_write_tokens;
+            }
         }
-        // Store the full accepted answer/tool intent; this does not execute tools.
-        queries::receive(
-            &self.resources.store.database,
-            self.caller.principal().user_id(),
-            &self.operation,
-            &serde_json::to_string(response)?,
-        )
-        .await
+        Ok(())
     }
 }
 impl AcceptedOperation {
@@ -481,7 +607,7 @@ impl AcceptedOperation {
             "Provider operation runtime changed."
         );
         self.caller.verify().await?;
-        let principal = self.caller.principal().user_id();
+        let principal = self.caller.principal_id();
         let mut tx = self.resources.store.database.write_transaction().await?;
         // Waiting for the writer cannot borrow a fresh equal login. Claim,
         // capacity, exact binding and original session/device epochs agree.
@@ -506,7 +632,13 @@ impl AcceptedOperation {
                 && subject.map(|(_, revision)| revision) == self.binding.subject_revision,
             "Captured quota subject changed."
         );
-        capacity(&mut tx, &self.binding, true, now()?).await?;
+        capacity(
+            &mut tx,
+            &self.binding,
+            pools::CapacityCheck::Dispatching,
+            now()?,
+        )
+        .await?;
         match effect {
             HttpDispatchEffect::Current | HttpDispatchEffect::TransportProbe => {
                 queries::check_current_in(&mut tx, principal, &self.operation, &self.hash, now()?)

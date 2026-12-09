@@ -1,6 +1,58 @@
-//! Publish verified capacity constraints and record exact rejection cooldowns.
+//! Record exact rejection cooldowns.
 
 use super::*;
+
+#[derive(Clone, Copy)]
+pub(crate) enum CapacityCheck {
+    Reserving,
+    Dispatching,
+}
+
+pub(crate) async fn capacity_reasons(
+    tx: &mut Transaction<'_>,
+    route: &ExactRoute,
+    account: (Option<&CapacityFacts>, u64),
+    subject: (Option<&CapacityFacts>, u64),
+    check: CapacityCheck,
+    now: i64,
+) -> anyhow::Result<Vec<RouteUnavailable>> {
+    let (account_facts, account_active) = account;
+    let (subject_facts, subject_active) = subject;
+    let full = |active, limit: u16| match check {
+        CapacityCheck::Reserving => active >= u64::from(limit),
+        // Dispatch is already included in pressure; equality is permitted.
+        CapacityCheck::Dispatching => active > u64::from(limit),
+    };
+    let cooling_down =
+        |facts: &CapacityFacts| facts.cooldown_until.is_some_and(|until| now < until);
+    let mut reasons = Vec::new();
+    if full(
+        account_active,
+        account_facts.map_or(1, |facts| facts.max_concurrent),
+    ) || subject_facts.is_some_and(|facts| full(subject_active, facts.max_concurrent))
+    {
+        reasons.push(RouteUnavailable::SharedCapacity);
+    }
+    let facts = || [account_facts, subject_facts].into_iter().flatten();
+    // A predicted reset or stale availability TTL does not clear exhaustion.
+    if facts().any(|facts| facts.quota_blocked == Some(true)) {
+        reasons.push(RouteUnavailable::QuotaExhausted);
+    }
+    let mut cooling = facts().any(cooling_down);
+    for key in [
+        format!("provider:{}", route.provider_id),
+        target_capacity_key(route)?,
+    ] {
+        cooling |= queries::capacity_facts(tx, &key)
+            .await?
+            .as_ref()
+            .is_some_and(cooling_down);
+    }
+    if cooling {
+        reasons.push(RouteUnavailable::CoolingDown);
+    }
+    Ok(reasons)
+}
 
 pub(crate) fn target_capacity_key(exact: &ExactRoute) -> anyhow::Result<String> {
     Ok(format!(
@@ -46,48 +98,4 @@ pub(crate) async fn record_rejection_cooldown_in(
         .await?;
     }
     Ok(())
-}
-
-/// Adapter/usage publication seam, backend-only. Must represent every applicable
-/// constraint; stale exhaustion remains blocked until refreshed, never auto-reset.
-pub(crate) async fn publish_capacity(
-    database: &Database,
-    principal: &str,
-    provider: &str,
-    account: &str,
-    mut facts: CapacityFacts,
-    verified_subject: Option<&VerifiedQuotaSubject>,
-    expected_revision: i64,
-) -> anyhow::Result<()> {
-    let mut tx = database.write_transaction().await?;
-    authorize(&mut tx, principal).await?;
-    if !queries::account_snapshots(&mut tx, principal)
-        .await?
-        .iter()
-        .any(|a| a.account_id == account && a.provider_id == provider)
-        || !(1..=256).contains(&facts.max_concurrent)
-        || facts.valid_until < facts.observed_at
-        || facts.valid_until.saturating_sub(facts.observed_at) > 3600
-        || facts.remaining_ppm.is_some_and(|p| p > 1_000_000)
-        || facts.remaining_ppm.is_some() != facts.comparison_group.is_some()
-        || expected_revision < 0
-        || expected_revision == i64::MAX
-    {
-        return Err(Failure::Denied.into());
-    }
-    facts.key = match verified_subject {
-        Some(subject) => {
-            let key = subject.key()?;
-            if !queries::bind_subject(&mut tx, account, &key).await? {
-                return Err(Failure::Conflict.into());
-            }
-            key
-        }
-        None => format!("account:{account}"),
-    };
-    facts.revision = expected_revision + 1;
-    if !queries::publish_capacity(&mut tx, &facts, expected_revision).await? {
-        return Err(Failure::Conflict.into());
-    }
-    tx.commit().await
 }

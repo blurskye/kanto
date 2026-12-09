@@ -1,5 +1,5 @@
-//! Factory for the primary Codex backend-client HTTP reset bridge. Read-only
-//! account identity confirmation is required; labels/JWT hints are not proof.
+//! Factory for the primary Codex backend-client HTTP reset bridge. The bridge
+//! verifies upstream identity with authenticated usage before reading or spending allowance.
 //! This factory never consumes a credit or retries unknown external effects.
 //! Every request and every credential write carries the reset's original proof.
 use crate::{
@@ -24,6 +24,13 @@ pub(crate) async fn reset_bridge(
     let owned =
         crate::providers::accounts::service::own_account(database, principal, "openai", account)
             .await?;
+    anyhow::ensure!(
+        matches!(
+            crate::providers::resets::support(&owned.provider_id, &owned.method),
+            kanto_contracts::providers::usage::reporting::ResetSupport::Supported { .. }
+        ),
+        "This account connection does not support banked resets."
+    );
     anyhow::ensure!(
         owned.enabled && owned.credential_present,
         "Codex reset account is disabled or missing its credential."
@@ -79,6 +86,8 @@ pub(crate) async fn reset_bridge(
         )
         .await?;
     }
+    drop(refresh);
+    drop(operation);
     let upstream = credential
         .account_id
         .as_deref()
@@ -93,30 +102,6 @@ pub(crate) async fn reset_bridge(
     );
     capture.apply_user_agent_to(&mut headers);
     let headers = crate::providers::inference::headers_from_pairs(headers)?;
-    // Header selection is not proof. Require the authenticated metadata response
-    // to confirm this exact subject before installing a spending-capable bridge.
-    let response = client
-        .get("https://chatgpt.com/backend-api/wham/usage")
-        .headers(headers.clone())
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await?;
-    anyhow::ensure!(
-        response.status().is_success(),
-        "Codex account identity could not be confirmed."
-    );
-    let raw = crate::providers::discovery::read_bounded_json(response)
-        .await
-        .map_err(|_| anyhow::anyhow!("Codex account identity response unavailable."))?;
-    anyhow::ensure!(
-        raw.get("account_id").and_then(serde_json::Value::as_str) == Some(upstream),
-        "Codex reset account identity is unverified or mismatched; no reset was sent."
-    );
-    capture
-        .for_dispatch(i64::try_from(crate::storage::unix_timestamp()?)?)
-        .await?;
-    drop(operation);
-    drop(refresh);
     CodexResetBridge::from_authenticated(
         database.clone(),
         capture,

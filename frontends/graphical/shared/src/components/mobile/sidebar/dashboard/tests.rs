@@ -2,31 +2,34 @@
 use super::timeline::{axis, lane, PhoneTimeline, RunSheet};
 use super::*;
 use crate::features::{
-    attention::needs::Band,
+    attention::requests::{Kind, Settle},
     workspace::timeline::{Ghost, TimelineView, HOUR, MINUTE},
 };
-use kanto_contracts::{
-    bots::BotChangeTarget,
-    runs::history::{RunKind, RunOrigin},
-};
+use kanto_contracts::runs::history::{RunKind, RunOrigin};
 use std::rc::Rc;
 
 /// 2026-11-15 20:10 UTC.
 const NOW: f64 = 1_794_773_400_000.0;
 
-fn need(id: &str, band: Band, act: Act, detail: &str) -> Need {
-    Need {
+fn question(id: &str) -> Request {
+    Request {
         id: id.into(),
-        band,
-        actor: Actor::Agent(None),
+        kind: Kind::Question,
+        who: format!("Who {id}"),
+        place: "Kanto".into(),
+        text: "Which branch?".into(),
+        command: None,
+        cut: false,
         bot_id: None,
-        headline: format!("Who {id}"),
-        meta: "Kanto".into(),
-        detail: detail.into(),
-        diff: None,
-        since: 0,
+        logo: None,
         chat_id: Some(4),
-        act,
+        at: 0,
+        urgency: 0,
+        settle: Settle::Answer {
+            question_id: format!("q-{id}"),
+            options: vec!["main".into(), "dev".into()],
+            other: true,
+        },
     }
 }
 
@@ -38,6 +41,8 @@ fn run(id: &str, title: &str, from: f64, to: Option<f64>, status: RunLifecycleSt
         kind: RunKind::Chat,
         title: title.into(),
         agent_id: None,
+        agent_name: None,
+        assignment: None,
         model: None,
         project_id: None,
         bot_id: None,
@@ -96,11 +101,23 @@ fn mount(
             let board = use_board(app, true);
             let notice = use_signal(|| None::<String>);
             let scheduled = use_signal(|| false);
+            let dashboard_open = use_signal(|| true);
+            use_phone_rows(
+                app,
+                board.live,
+                notice,
+                EventHandler::new(|_| {}),
+                wide::Phone {
+                    on_close: EventHandler::new(|_| {}),
+                    on_scheduled: EventHandler::new(|_| {}),
+                },
+            );
             use_context_provider(|| Ctx {
                 app,
                 board,
-                on_load_chat: EventHandler::new(|_| {}),
+                on_load_chat: Callback::new(|_| false),
                 on_close: EventHandler::new(|_| {}),
+                dashboard_open,
                 notice,
                 scheduled,
             });
@@ -110,16 +127,12 @@ fn mount(
     )
 }
 
-fn needs_html(rows: Vec<Need>, quiet: &str) -> String {
-    let quiet = quiet.to_owned();
-    render(move || rsx! { Needs { rows: rows.clone(), now: 0, quiet: quiet.clone() } })
-}
-
 #[test]
 fn phone_dashboard_header_has_back_title_and_no_count_until_read() {
     let mut dom = VirtualDom::new(|| {
         let mut app = use_context_provider(|| Signal::new(AppState::default()));
-        rsx! { Dashboard { app, on_close: |_| {}, on_load_chat: |_| {} } }
+        let dashboard_open = use_signal(|| true);
+        rsx! { Dashboard { app, dashboard_open, on_close: |_| {}, on_load_chat: |_| false } }
     });
     dom.rebuild_in_place();
     let html = dioxus::ssr::render(&dom);
@@ -139,144 +152,9 @@ fn phone_dashboard_header_has_back_title_and_no_count_until_read() {
 }
 
 #[test]
-fn phone_dashboard_rows_have_three_lines_and_their_actions() {
-    let rows = vec![
-        need(
-            "a",
-            Band::Waiting,
-            Act::BotAsk {
-                ask_id: "q1".into(),
-            },
-            "git status",
-        ),
-        need(
-            "b",
-            Band::Waiting,
-            Act::BotAsk {
-                ask_id: "q2".into(),
-            },
-            "cargo test --locked -p kanto-ui --lib -- dashboard mobile",
-        ),
-        need(
-            "c",
-            Band::Changes,
-            Act::Changes {
-                target: BotChangeTarget {
-                    bot_id: "kanto".into(),
-                    project_id: "1".into(),
-                },
-                merge: false,
-            },
-            "4 files",
-        ),
-    ];
-    let html = needs_html(rows, "");
-    assert_eq!(html.matches("class=\"pd-need\"").count(), 3, "{html}");
-    assert_eq!(html.matches("class=\"pd-line\"").count(), 3);
-    assert_eq!(html.matches("class=\"pd-foot\"").count(), 3);
-    assert!(
-        html.contains("<strong>Who a</strong><span> · Kanto</span>"),
-        "{html}"
-    );
-    assert!(
-        html.contains("class=\"pd-detail code\""),
-        "an approval's command is code"
-    );
-    assert!(html.contains(">Deny</button>"));
-    assert!(
-        html.contains(">Allow</button>"),
-        "a short command is allowed inline"
-    );
-    assert!(
-        html.contains(">Allow…</button>"),
-        "a cut-off command can be expanded before allowing"
-    );
-    assert!(html.contains(">Discard</button>") && html.contains(">Review</button>"));
-    assert!(
-        !html.contains(">Merge</button>"),
-        "a plain copy never offers Merge"
-    );
-    assert!(
-        html.contains("<h2 class=\"pd-band\">Waiting</h2>"),
-        "two bands get headers: {html}"
-    );
-}
-
-#[test]
-fn phone_dashboard_merge_shows_only_when_allowed() {
-    let rows = vec![need(
-        "c",
-        Band::Changes,
-        Act::Changes {
-            target: BotChangeTarget {
-                bot_id: "kanto".into(),
-                project_id: "1".into(),
-            },
-            merge: true,
-        },
-        "4 files",
-    )];
-    let html = needs_html(rows, "");
-    assert!(html.contains(">Merge</button>"), "{html}");
-    assert!(!html.contains("pd-band"), "one band, no header");
-}
-
-#[test]
-fn phone_dashboard_folds_past_four_rows() {
-    let rows = |count: usize| -> Vec<Need> {
-        (0..count)
-            .map(|index| need(&index.to_string(), Band::Waiting, Act::Answer, "Which one?"))
-            .collect()
-    };
-    let html = needs_html(rows(6), "");
-    assert_eq!(html.matches("class=\"pd-need\"").count(), 4, "{html}");
-    assert!(html.contains("2 more"), "{html}");
-    assert!(html.contains("aria-expanded=\"false\""));
-
-    let html = needs_html(rows(5), "");
-    assert_eq!(
-        html.matches("class=\"pd-need\"").count(),
-        5,
-        "hiding one row is not worth a fold"
-    );
-    assert!(!html.contains("pd-more"));
-}
-
-#[test]
-fn phone_dashboard_empty_says_nothing_needs_you_and_whats_on() {
-    let html = needs_html(Vec::new(), "1 running · next: Digest at 09:00");
-    assert!(html.contains("Nothing needs you."), "{html}");
-    assert!(html.contains("1 running · next: Digest at 09:00"));
-    assert!(!html.contains("pd-need"));
-}
-
-#[test]
-fn phone_dashboard_answer_sheet_lists_options_and_other() {
-    let sheet = |other: bool| {
-        render(move || {
-            rsx! {
-                AnswerSheet { who: "Ada".to_string(), question: "Which branch?".to_string(),
-                    options: vec!["main".to_string(), "dev".to_string()], other,
-                    on_close: |_| {}, on_answer: |_| {}, on_other: |_| {} }
-            }
-        })
-    };
-    let html = sheet(true);
-    assert!(html.contains("data-variant=\"dashboard\""), "{html}");
-    assert!(html.contains("aria-label=\"Ada asked\""));
-    assert!(html.contains("<h2 class=\"pd-sheet-title\">Which branch?</h2>"));
-    assert!(html.contains(">main</button>") && html.contains(">dev</button>"));
-    assert!(html.contains("Other…"), "{html}");
-    assert!(
-        !sheet(false).contains("Other…"),
-        "no typed answer, no Other…"
-    );
-}
-
-#[test]
 fn phone_dashboard_timeline_lane_packs_rows_and_lists_later() {
     use RunLifecycleState::*;
-    let view = TimelineView::new(NOW, 0);
+    let view = TimelineView::new(NOW, Some(0));
     let runs = vec![
         run("a", "Long one", -2.0 * HOUR, None, Running),
         run(
@@ -291,6 +169,7 @@ fn phone_dashboard_timeline_lane_packs_rows_and_lists_later() {
     let (drawn, later) = lane(&view, &runs, &ghosts, 351.0);
     let drawn = drawn.expect("a machine with runs has a lane");
     assert_eq!(drawn.rows.iter().filter(|row| !row.is_empty()).count(), 2);
+    // The mock joins the lane counts with a dot (Timeline.svelte).
     assert_eq!(drawn.counts, "1 running · 1 done");
     assert_eq!(drawn.near.len(), 1);
     assert!(drawn.labelled.contains("near"));
@@ -313,7 +192,7 @@ fn phone_dashboard_timeline_lane_packs_rows_and_lists_later() {
 
 #[test]
 fn phone_dashboard_axis_labels_every_other_tick_and_clears_the_now_tag() {
-    let mut view = TimelineView::new(NOW, 0);
+    let mut view = TimelineView::new(NOW, Some(0));
     view.span = 8.0 * HOUR;
     view.start = NOW - view.span * 0.78;
     let width = 351.0;
@@ -339,10 +218,10 @@ fn phone_dashboard_timeline_draws_the_machine_lane_bars_and_now_tag() {
     use RunLifecycleState::*;
     let timeline = |runs: Vec<RunRecord>| {
         render(move || {
-            let view = use_signal(|| TimelineView::new(NOW, 0));
+            let view = use_signal(|| TimelineView::new(NOW, Some(0)));
             rsx! {
-                PhoneTimeline { view, runs: runs.clone(), ghosts: Vec::new(), machine: "desync".to_string(),
-                    groups: Groups::default(), offset: 0 }
+                PhoneTimeline { view, runs: runs.clone().into(), ghosts: Vec::new(), machine: "workshop".to_string(),
+                    groups: Groups::default() }
             }
         })
     };
@@ -359,7 +238,7 @@ fn phone_dashboard_timeline_draws_the_machine_lane_bars_and_now_tag() {
         ),
         run("bad", "Deploy", -4.0 * HOUR, Some(-3.5 * HOUR), Failed),
     ]);
-    assert!(html.contains("<strong>desync</strong>"), "{html}");
+    assert!(html.contains("<strong>workshop</strong>"), "{html}");
     assert!(html.contains("class=\"pt-bar live\""), "{html}");
     assert!(html.contains("class=\"pt-bar failed\""), "{html}");
     assert!(
@@ -385,7 +264,7 @@ fn phone_dashboard_run_sheet_has_facts_open_chat_and_stop() {
     let sheet = |record: RunRecord| {
         render(move || {
             rsx! {
-                RunSheet { run: record.clone(), groups: Groups::default(), now: NOW, offset: 0,
+                RunSheet { run: record.clone(), groups: Groups::default(), now: NOW, view: TimelineView::new(NOW, Some(0)),
                     on_close: |_| {} }
             }
         })
@@ -420,6 +299,32 @@ fn phone_dashboard_run_sheet_has_facts_open_chat_and_stop() {
     assert!(!html.contains("Stop"), "a finished run has no Stop");
 }
 
+fn blank() -> Snapshot {
+    Snapshot {
+        now: (NOW / 1000.0) as i64,
+        requests: None,
+        upkeep: Vec::new(),
+        agenda: Vec::new(),
+        blank: true,
+        count: None,
+        groups: Groups::default(),
+        ghosts: Vec::new(),
+        all_runs: Rc::new(Vec::new()),
+        running: Vec::new(),
+        today_view: true,
+        day_name: "Today".into(),
+        finished: Vec::new(),
+        stopped: 0,
+        summary: String::new(),
+        loaded: true,
+        running_loaded: true,
+        history_failed: false,
+        partial: false,
+        none: String::new(),
+        machine: "workshop".into(),
+    }
+}
+
 #[test]
 fn phone_dashboard_page_shows_the_day_running_and_done() {
     use RunLifecycleState::*;
@@ -434,27 +339,56 @@ fn phone_dashboard_page_shows_the_day_running_and_done() {
     done.report = Some("Notes saved".into());
     let snapshot = Snapshot {
         now: (NOW / 1000.0) as i64,
-        offset: 0,
-        list: Some(Vec::new()),
+        requests: Some(Vec::new()),
+        upkeep: vec![Upkeep {
+            id: "secret:k".into(),
+            icon: "key",
+            name: "Deploy key".into(),
+            text: "Expires in 3d".into(),
+            action: "Replace",
+            section: "secrets",
+        }],
+        agenda: Vec::new(),
+        blank: false,
         count: None,
         groups: Groups::default(),
         ghosts: Vec::new(),
-        all_runs: vec![live.clone(), done.clone()],
+        all_runs: vec![live.clone(), done.clone()].into(),
         running: vec![live],
         today_view: true,
         day_name: "Today".into(),
         finished: vec![done],
         stopped: 0,
-        summary: "1 running · 1 done".into(),
-        quiet: String::new(),
+        summary: "1 running, 1 done".into(),
         loaded: true,
-        none: "Nothing finished yet today.".into(),
-        machine: "desync".into(),
+        running_loaded: true,
+        history_failed: false,
+        partial: false,
+        none: "Nothing finished yet today".into(),
+        machine: "workshop".into(),
     };
-    let html = render(move || rsx! { Page { snapshot: snapshot.clone() } });
-    assert!(html.contains("Nothing needs you."), "{html}");
+    let page = move |needs: Option<Vec<Request>>| {
+        let snapshot = snapshot.clone();
+        render(
+            move || rsx! { Page { snapshot: snapshot.clone(), needs: needs.clone(), usage: Default::default() } },
+        )
+    };
+    let html = page(Some(Vec::new()));
     assert!(
-        html.contains("<p class=\"pd-summary\">1 running · 1 done</p>"),
+        !html.contains("Needs you"),
+        "nothing waiting, no section: {html}"
+    );
+    assert!(
+        html.contains("<h2 class=\"pd-title\">Upkeep</h2>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<strong>Deploy key</strong><small>Expires in 3d</small>"),
+        "{html}"
+    );
+    assert!(html.contains(">Replace</span>"), "{html}");
+    assert!(
+        html.contains("<p class=\"pd-summary\">1 running, 1 done</p>"),
         "{html}"
     );
     assert!(html.contains("aria-label=\"Running\""));
@@ -462,96 +396,29 @@ fn phone_dashboard_page_shows_the_day_running_and_done() {
     assert!(html.contains("aria-label=\"Done\""));
     assert!(html.contains("<small>Notes saved</small>"), "{html}");
     assert!(
-        html.contains("<h3 class=\"pd-band\">Other · 1 done</h3>"),
+        html.contains("<h3 class=\"pd-band\">Other (1 done)</h3>"),
         "{html}"
     );
     assert!(!html.contains("pd-now"), "following the clock, no Now chip");
-    assert!(!html.contains("Nothing finished yet today."));
+    assert!(!html.contains("Nothing finished yet today"));
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "server", not(feature = "desktop-client"))
-))]
-mod resets {
-    use super::*;
-    use kanto_client::in_process::{InProcessBody, InProcessConnection};
-    use serde_json::json;
-
-    fn connection() -> InProcessConnection {
-        InProcessConnection::from_dispatch(move |path, body, _| {
-            let now = crate::platform::clock::now_seconds();
-            let result = match path {
-                "/api/auth/status" => {
-                    json!({"has_password":true, "setup_required":false, "authenticated":true,
-                    "principal_id":"owner", "username":null, "runtime_id":"a".repeat(32),
-                    "binding":{"runtime_id":"a".repeat(32), "principal_id":"owner", "session_id":"b".repeat(64)}})
-                }
-                "/api/provider/usage/accounts" => {
-                    json!([{"account_id":"exact", "provider_id":"openai", "label":"Same", "enabled":true,
-                    "plan":null, "cached_usage":null, "unpriced_credit_quantity":null,
-                    "reset_support":{"status":"supported", "protocol":"test"}, "latest_reset":null,
-                    "quota":{"provider_id":"openai", "account_id":"exact", "verified_subject":null,
-                        "revision":7, "observed_at":now - 1, "fresh_until":now + 3600, "source":"test",
-                        "ordinary_usage_allowed":false, "available_reset_count":1,
-                        "windows":[{"window":{"id":"weekly", "label":"Weekly", "kind":"requests", "period":{"kind":"weekly"}},
-                            "unit":"requests", "semantics":"test", "model_ids":[], "operation":null}],
-                        "benefits":[{"id":"benefit", "expires_at":4_000_000_000_i64, "affected_windows":["weekly"], "available":true}]}}])
-                }
-                "/api/attention/list" => {
-                    let rows = [json!(
-                    {"event_id":"quota:q", "kind":{"kind":"quota_low", "account_id":"exact", "window":"Weekly", "used_percent":100, "resets_at":null}}), json!(
-                    {"event_id":"reset:r", "kind":{"kind":"reset_expiring", "account_id":"exact", "benefit_id":"benefit", "expires_at":4_000_000_000_i64}}), json!(
-                    {"event_id":"quota:bad", "kind":{"kind":"quota_low", "account_id":"other", "window":"Weekly", "used_percent":100, "resets_at":null}})
-                    ].map(|mut row| { row["seen"] = json!(false); row["since"] = json!(0); row });
-                    json!({"count":3, "rows":rows})
-                }
-                _ => {
-                    return Box::pin(async {
-                        Err(kanto_client::connection::ClientError::Incompatible)
-                    })
-                }
-            };
-            Box::pin(async move {
-                Ok(InProcessBody::from_bytes(
-                    serde_json::to_vec(&result).unwrap(),
-                ))
-            })
-        })
-    }
-
-    #[test]
-    fn compact_reset_action_order_and_exact_eligibility() {
-        let mut dom = mount(
-            || {
-                rsx! { Needs { rows: vec![
-                    need("quota:q", Band::Upkeep, Act::Quota, "quota"),
-                    need("reset:r", Band::Upkeep, Act::Reset { event_id: "reset:r".into() }, "reset"),
-                    need("quota:bad", Band::Upkeep, Act::Quota, "other"),
-                ], now: crate::platform::clock::now_seconds(), quiet: String::new() } }
-            },
-            Some(connection()),
-        );
-        dom.rebuild_in_place();
-        for _ in 0..16 {
-            dom.render_immediate_to_vec();
+#[test]
+fn phone_dashboard_shows_the_wide_needs_rows_with_their_count() {
+    let rows: Vec<_> = (0..4).map(|index| question(&index.to_string())).collect();
+    let html = render(move || {
+        rsx! {
+            Page { snapshot: Snapshot { requests: None, ..blank() }, needs: Some(rows.clone()), usage: Default::default() }
         }
-        let html = dioxus::ssr::render(&dom);
-        let footers: Vec<_> = html
-            .split("class=\"pd-actions\"")
-            .skip(1)
-            .map(|part| part.split("</span>").next().unwrap())
-            .collect();
-        assert!(
-            footers[0].find(">Usage</button>").expect(&html)
-                < footers[0].find(">Use reset</button>").expect(&html),
-            "{html}"
-        );
-        assert!(
-            footers[1].find(">Ignore</button>").expect(&html)
-                < footers[1].find(">Use reset</button>").expect(&html),
-            "{html}"
-        );
-        assert!(!footers[2].contains("Use reset"), "{html}");
-    }
+    });
+    assert!(
+        html.contains("<h2 class=\"pd-title\">Needs you<span>4</span></h2>"),
+        "{html}"
+    );
+    assert_eq!(
+        html.matches("class=\"need-row\"").count(),
+        3,
+        "three rows, then Show all: {html}"
+    );
+    assert!(html.contains("Show all 4"), "{html}");
 }

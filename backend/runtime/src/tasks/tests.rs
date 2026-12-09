@@ -1,6 +1,5 @@
 use super::*;
-#[path = "../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
+use crate::accepted_fixture;
 mod controls;
 #[path = "../runs/admission/tests/original_fixture.rs"]
 mod original_fixture;
@@ -52,7 +51,8 @@ async fn admit(
     prepared: AdmittedRunRequest,
 ) -> anyhow::Result<TaskHandle> {
     let context = original_fixture::context(&fixture.resources, &fixture.caller);
-    super::admit(&context, principal, input, prepared).await
+    let hash = intent_hash(input)?;
+    super::admit(&context, principal, input, &hash, prepared).await
 }
 fn input(id: &str) -> SubmitTask {
     SubmitTask {
@@ -88,7 +88,7 @@ fn prepared(input: &SubmitTask) -> AdmittedRunRequest {
 }
 
 #[test]
-fn different_access_choices_are_different_idempotent_intent() {
+fn different_execution_choices_are_different_idempotent_intent() {
     use kanto_contracts::runs::access::AccessScope;
     let mut request = input("scope-hash");
     let project = intent_hash(&request).unwrap();
@@ -99,6 +99,12 @@ fn different_access_choices_are_different_idempotent_intent() {
     assert_ne!(project, read);
     assert_ne!(project, full);
     assert_ne!(read, full);
+
+    request.request.worktree = Some("tree".into());
+    let worktree = intent_hash(&request).unwrap();
+    assert_ne!(full, worktree);
+    request.request.codemode = Some(kanto_contracts::configuration::Codemode::Off);
+    assert_ne!(worktree, intent_hash(&request).unwrap());
 }
 
 #[tokio::test]
@@ -123,6 +129,8 @@ async fn accepted_task_retains_unicode_crlf_and_final_newlines_exactly() {
 
 #[tokio::test]
 async fn task_admission_preserves_notes_and_reconciles_without_duplicate_history() {
+    use sha2::{Digest as _, Sha256};
+
     let db = database().await;
     let owner = || db.caller.principal().clone();
     let note = crate::storage::db::queries::registry::create_sidebar_item(
@@ -184,6 +192,48 @@ async fn task_admission_preserves_notes_and_reconciles_without_duplicate_history
         .await
         .is_err());
     assert!(inspect(&db, db.other.principal(), a.task_id).await.is_err());
+
+    // A receipt from before both choices were hashed still matches a request
+    // that leaves both unspecified, but cannot prove any explicit choice.
+    let old_intent = br#"[0,null,"Verify the assigned result","build","workspace_write",null,null,null,null,null,null,null,[],null,["Observed verification output"],{"model_attempts":3,"tool_calls":2,"parallel_workers":1,"elapsed_seconds":60}]"#;
+    let old_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(old_intent));
+    sqlx::query("update task_executions set intent_hash=$2 where task_id=$1")
+        .bind(a.task_id)
+        .bind(&old_hash)
+        .execute(p)
+        .await
+        .unwrap();
+    let hash = intent_hash(&input).unwrap();
+    assert_eq!(hash, old_hash);
+    assert_eq!(
+        reconcile_submission(&db, &principal, &input.operation_id, &hash)
+            .await
+            .unwrap(),
+        Some(a.clone())
+    );
+    let mut explicit = input.clone();
+    explicit.request.codemode = Some(kanto_contracts::configuration::Codemode::Off);
+    let explicit_hash = intent_hash(&explicit).unwrap();
+    assert!(
+        reconcile_submission(&db, &principal, &input.operation_id, &explicit_hash)
+            .await
+            .is_err()
+    );
+    assert!(admit(&db, &principal, &explicit, prepared(&explicit))
+        .await
+        .is_err());
+    assert_eq!(
+        lookup_submission(&db, &principal, &input.operation_id)
+            .await
+            .unwrap(),
+        Some(a.clone())
+    );
+    assert_eq!(
+        lookup_submission(&db, db.other.principal(), &input.operation_id)
+            .await
+            .unwrap(),
+        None
+    );
     assert!(
         sqlx::query("delete from chats where id=$1")
             .bind(a.chat_id)
@@ -201,9 +251,16 @@ async fn failure_after_message_and_run_insertion_rolls_back_every_record() {
     let p = db.sqlite_pool().expect("sqlite fixture");
     sqlx::query("create trigger reject_task before insert on task_executions begin select raise(abort,'fixture rejection'); end").execute(p).await.unwrap();
     let input = input("rollback");
-    assert!(admit(&db, &owner(), &input, prepared(&input))
+    let error = admit(&db, &owner(), &input, prepared(&input))
         .await
-        .is_err());
+        .unwrap_err();
+    assert!(
+        error.chain().any(|cause| cause
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .is_some_and(|error| error.message() == "fixture rejection")),
+        "{error:#}"
+    );
     for query in [
         "select count(*) from tasks",
         "select count(*) from task_executions",
@@ -222,6 +279,13 @@ async fn failure_after_message_and_run_insertion_rolls_back_every_record() {
             "{query}"
         );
     }
+    sqlx::query("drop trigger reject_task")
+        .execute(p)
+        .await
+        .unwrap();
+    admit(&db, &owner(), &input, prepared(&input))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -248,9 +312,16 @@ async fn operation_and_model_reservations_are_atomic_and_do_not_grant_acceptance
     )
     .await
     .unwrap();
-    let task = super::admit(&context, caller.principal(), &input, prepared.request)
-        .await
-        .unwrap();
+    let hash = intent_hash(&input).unwrap();
+    let task = super::admit(
+        &context,
+        caller.principal(),
+        &input,
+        &hash,
+        prepared.request,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         crate::runs::lifecycle::status(&db, &task.run_id)
             .await
@@ -321,9 +392,16 @@ async fn expired_running_task_keeps_reporting_expiry_after_its_reason_is_recorde
     )
     .await
     .unwrap();
-    let task = super::admit(&context, caller.principal(), &input, prepared.request)
-        .await
-        .unwrap();
+    let hash = intent_hash(&input).unwrap();
+    let task = super::admit(
+        &context,
+        caller.principal(),
+        &input,
+        &hash,
+        prepared.request,
+    )
+    .await
+    .unwrap();
     assert!(crate::runs::lifecycle::mark_running(&db, &task.run_id)
         .await
         .unwrap());
@@ -362,13 +440,18 @@ async fn expired_running_task_keeps_reporting_expiry_after_its_reason_is_recorde
 async fn discovery_pages_have_bounded_previews_without_losing_the_full_objective() {
     let db = database().await;
     let principal = db.caller.principal().clone();
+    let mut admitted = Vec::new();
     for n in 0..35 {
         let mut input = input(&format!("page-{n}"));
         input.request.prompt = "界".repeat(1024);
-        admit(&db, &principal, &input, prepared(&input))
-            .await
-            .unwrap();
+        admitted.push(
+            admit(&db, &principal, &input, prepared(&input))
+                .await
+                .unwrap()
+                .task_id,
+        );
     }
+    admitted.sort_unstable_by(|a, b| b.cmp(a));
     let page = list(&db, &principal, None).await.unwrap();
     assert_eq!(page.tasks.len(), 32);
     assert!(page.next_before.is_some());
@@ -379,6 +462,13 @@ async fn discovery_pages_have_bounded_previews_without_losing_the_full_objective
     let rest = list(&db, &principal, page.next_before).await.unwrap();
     assert_eq!(rest.tasks.len(), 3);
     assert!(rest.next_before.is_none());
+    let returned: Vec<_> = page
+        .tasks
+        .iter()
+        .chain(&rest.tasks)
+        .map(|task| task.handle.task_id)
+        .collect();
+    assert_eq!(returned, admitted);
     assert_eq!(
         inspect(&db, &principal, rest.tasks[0].handle.task_id)
             .await
@@ -403,7 +493,10 @@ async fn bot_tasks_keep_provenance_without_replacing_the_bots_conversation() {
         &db,
         &principal,
         &kanto_contracts::bots::NewBot {
+            id: None,
+            memory: None,
             secrets: Vec::new(),
+
             name: "Task bot".into(),
             icon: "◆".into(),
             avatar_seed: String::new(),
@@ -416,6 +509,8 @@ async fn bot_tasks_keep_provenance_without_replacing_the_bots_conversation() {
             engine: Default::default(),
             projects: Default::default(),
             ask_first: vec![kanto_contracts::bots::BotScope::Commands],
+            tag: None,
+            browser: false,
         },
     )
     .await
@@ -446,8 +541,17 @@ async fn bot_tasks_keep_provenance_without_replacing_the_bots_conversation() {
     let other = db.other.principal();
     assert!(authorize_run(&db, other, &task.run_id).await.is_err());
     assert!(authorize_chat(&db, other, task.chat_id).await.is_err());
-    assert!(cancel(&db, other, task.task_id).await.is_err());
-    let view = cancel(&db, &principal, task.task_id).await.unwrap();
+    crate::bots::delete(&db, &principal, &bot.id, Default::default())
+        .await
+        .unwrap();
+    assert!(inspect(&db, &principal, task.task_id).await.is_ok());
+    assert!(
+        crate::runs::cancellation::request_cancellation_by(&db.caller, &task.run_id)
+            .await
+            .is_err()
+    );
+    assert!(cancel(&db.other, task.task_id).await.is_err());
+    let view = cancel(&db.caller, task.task_id).await.unwrap();
     assert_eq!(
         view.execution_status,
         kanto_contracts::tasks::TaskExecutionStatus::Cancelling
@@ -487,6 +591,9 @@ async fn revoked_principal_cannot_admit_or_reconcile_a_task() {
         0
     );
     assert!(inspect(&db, &owner(), task.task_id).await.is_err());
+    assert!(lookup_submission(&db, &owner(), &input.operation_id)
+        .await
+        .is_err());
     assert!(reconcile_submission(
         &db,
         &owner(),
@@ -526,4 +633,79 @@ async fn plain_chat_runs_are_not_steering_targets_for_non_admin_principals() {
             .await
             .unwrap();
     assert_eq!((status.as_str(), phase.as_str()), ("running", "running"));
+}
+
+#[tokio::test]
+async fn scheduled_tasks_can_append_twice_to_the_same_existing_chat() {
+    use crate::schedules::admission::ScheduledSubmission;
+    use crate::storage::db::{queries::schedules as q, test_support::seed_chat};
+    use kanto_contracts::schedules::{OccurrenceState, RunScheduleNow, ScheduleMutation};
+    let db = database().await;
+    let chat = 81;
+    seed_chat(&db, chat).await;
+    let mut definition = q::tests::definition();
+    definition.selection = q::tests::available_direct_selection(&db).await;
+    definition.target_chat_id = Some(chat);
+    let row = q::tests::insert_definition(&db, definition).await;
+    let context = original_fixture::context(&db.resources, &db.caller);
+    let principal = db.caller.principal();
+    for key in ["first-target-run", "second-target-run"] {
+        let view = crate::schedules::run_now_at(
+            &db.caller,
+            RunScheduleNow {
+                target: ScheduleMutation {
+                    id: row.id.clone(),
+                    expected_revision: row.revision,
+                },
+                operation_id: key.into(),
+            },
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.state, OccurrenceState::Queued);
+        let mut tx = db.write_transaction().await.unwrap();
+        let occurrence = q::find_occurrence(&mut tx, principal.user_id(), &view.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let submission = ScheduledSubmission::capture(&mut tx, occurrence.clone())
+            .await
+            .unwrap();
+        assert!(q::begin_admission(&mut tx, &occurrence).await.unwrap());
+        tx.commit().await.unwrap();
+        let mut prepared = prepared(submission.intent());
+        prepared.chat_id = chat;
+        prepared.preferred_provider_id = Some("openai".into());
+        prepared.preferred_account_id = Some("original-account".into());
+        prepared.preferred_model_id = Some("original-model".into());
+        let work = admit_scheduled(&context, principal, &submission, prepared)
+            .await
+            .unwrap();
+        assert_eq!(work.chat_id, chat);
+        q::bind_work(&db, &view.id, &work).await.unwrap();
+        crate::runs::lifecycle::settle(
+            &db,
+            &work.run_id,
+            crate::runs::lifecycle::TerminalStatus::Completed,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(!authorize_chat(&db, principal, chat).await.unwrap());
+    let count: i64 =
+        sqlx::query_scalar("select count(*) from messages where chat_id=$1 and role='user'")
+            .bind(chat)
+            .fetch_one(db.sqlite_pool().expect("sqlite fixture"))
+            .await
+            .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(
+        q::activity_page(&db, principal.user_id(), &row.id, None)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
 }

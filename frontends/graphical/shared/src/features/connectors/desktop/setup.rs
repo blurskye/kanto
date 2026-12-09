@@ -1,5 +1,7 @@
-//! Add connection: a three-step dialog over the bot's page.
+//! Add connection: a three-step dialog over the bot's page. Step 2 saves the
+//! connection so step 3 can hand out its pairing code.
 use super::*;
+use crate::features::connectors::state::Pairing;
 
 /// Add connection: tokens, then who answers and how, then people.
 #[component]
@@ -9,19 +11,19 @@ pub(super) fn ConnectionSetup(app: Signal<AppState>, connections: Connections) -
     };
     let mut panel = connections.panel;
     let mut step_signal = connections.step;
-    let (mut token, mut app_token, mut person) =
-        (connections.token, connections.app_token, connections.person);
+    let (mut token, mut app_token) = (connections.token, connections.app_token);
     let state = panel.read();
     let Some(editor) = state.editor.clone() else {
         return rsx! {};
     };
     let bots = state.bots.clone();
     let pending = state.pending;
-    let error = state.error.clone();
     drop(state);
     let service = editor.draft.service;
     let slack = service == ConnectorService::Slack;
-    let missing_token = token().trim().is_empty() || (slack && app_token().trim().is_empty());
+    // A saved connection keeps its tokens; typing new ones replaces them.
+    let missing_token = editor.id.is_none()
+        && (token().trim().is_empty() || (slack && app_token().trim().is_empty()));
     let (steps, link, placeholder) = match service {
         ConnectorService::Telegram => (
             [
@@ -60,17 +62,26 @@ pub(super) fn ConnectionSetup(app: Signal<AppState>, connections: Connections) -
         .collect::<Vec<_>>();
     let mention = editor.draft.access.response_mode == ResponseMode::MentionOrDirect;
     let all_messages = service != ConnectorService::Discord;
-    let people = senders(&editor.senders);
+    let saved = editor.id.clone().map(|id| {
+        let handle = panel
+            .peek()
+            .saved_connection(&id)
+            .and_then(|view| view.platform_identity.clone())
+            .filter(|handle| !handle.is_empty())
+            .unwrap_or_else(|| "the bot".to_owned());
+        (id, editor.revision.unwrap_or_default(), handle)
+    });
     let footer = rsx! {
         if step > 1 { Button { r#type: "button", class: "sk-btn ghost", disabled: pending, onclick: move |_| step_signal.set(Some(step - 1)), "Back" } }
         span { class: "grow" }
         if step == 1 {
             Button { r#type: "button", class: "sk-btn primary", disabled: missing_token, onclick: move |_| step_signal.set(Some(2)), "Next" }
         } else if step == 2 {
-            Button { r#type: "button", class: "sk-btn primary", disabled: editor.draft.bot_id.is_empty(), onclick: move |_| step_signal.set(Some(3)), "Next" }
+            Button { r#type: "button", class: "sk-btn primary", disabled: pending || editor.draft.bot_id.is_empty(),
+                onclick: move |_| connections.save_then(app, 3), if pending { "Saving…" } else { "Next" } }
         } else {
             Button { r#type: "button", class: "sk-btn primary", disabled: pending,
-                onclick: move |_| controller::save(app, panel, token, app_token), if pending { "Adding…" } else { "Add" } }
+                onclick: move |_| connections.save_then(app, 0), if pending { "Adding…" } else { "Add" } }
         }
     };
     rsx! {
@@ -129,29 +140,127 @@ pub(super) fn ConnectionSetup(app: Signal<AppState>, connections: Connections) -
                                 strong { "Every message" } small { if all_messages { "From allowed people" } else { "Not on {service.label()}" } } }
                         }
                     }
-                } else {
-                    div { class: "sk-field", span { "Who can message this bot" }
-                        if people.is_empty() {
-                            div { class: "sk-empty", "No people" }
-                        } else {
-                            SkCard {
-                                for sender in people {
-                                    SkRow { key: "{sender}", title: sender.clone(), icon: "users",
-                                        end: rsx! { Button { r#type: "button", class: "sk-modal-close", aria_label: "Remove {sender}",
-                                            onclick: { let sender = sender.clone(); move |_| panel.write().edit(|editor| editor.senders = senders(&editor.senders).into_iter().filter(|row| row != &sender).collect::<Vec<_>>().join("\n")) },
-                                            SkIcon { name: "x" } } } }
-                                }
-                            }
-                        }
+                } else if let Some((id, revision, handle)) = saved {
+                    PairStep { key: "{id}", app, connections, id: id.clone(), revision, handle }
+                }
+            }
+        }
+    }
+}
+
+/// Step 3: the bot's pairing code. Each person who sends it from a chat is
+/// added with that chat; Add by hand takes a user ID.
+#[component]
+fn PairStep(
+    app: Signal<AppState>,
+    connections: Connections,
+    id: String,
+    revision: i64,
+    handle: String,
+) -> Element {
+    let mut panel = connections.panel;
+    let mut person = connections.person;
+    let mut pairing = use_signal(Pairing::default);
+    let mut task = use_signal({
+        let id = id.clone();
+        move || {
+            let request = ConnectorRevision {
+                id,
+                expected_revision: revision,
+            };
+            controller::pair(app, panel, request, pairing)
+        }
+    });
+    let restart = move |_: MouseEvent| {
+        task.peek().cancel();
+        pairing.with_mut(|pairing| {
+            pairing.code = None;
+            pairing.failed = false;
+            pairing.expired = false;
+        });
+        let expected_revision = panel
+            .peek()
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.revision)
+            .unwrap_or(revision);
+        let request = ConnectorRevision {
+            id: id.clone(),
+            expected_revision,
+        };
+        task.set(controller::pair(app, panel, request, pairing));
+    };
+    let state = pairing.read();
+    let (code, failed, expired) = (state.code.clone(), state.failed, state.expired);
+    let found = state.found.clone();
+    drop(state);
+    let people = panel
+        .read()
+        .editor
+        .as_ref()
+        .map(|editor| senders(&editor.senders))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|sender| {
+            let chat = found
+                .iter()
+                .find(|candidate| candidate.sender_id == sender)
+                .map(|candidate| {
+                    if candidate.destination.direct {
+                        "Direct chat".to_owned()
+                    } else {
+                        destination_name(&candidate.destination)
                     }
-                    Form { class: "sk-toolbar",
-                        onsubmit: move |event: FormEvent| { event.prevent_default(); add_person(connections); },
-                        Input { class: "sk-input mono", aria_label: "User ID", placeholder: "User ID", value: person(),
+                })
+                .unwrap_or_default();
+            (sender, chat)
+        })
+        .collect::<Vec<_>>();
+    let pair_line = code.as_ref().map(|code| format!("/pair {code}"));
+    rsx! {
+        div { class: "sk-field", span { "Send this to {handle} from each chat you want to use" }
+            if failed || expired {
+                div { class: "sk-copy",
+                    span { class: "sk-empty-line grow", if failed { "Couldn't make a code" } else { "This code expired" } }
+                    Button { r#type: "button", class: "sk-btn ghost", onclick: restart, "Create a new code" }
+                }
+            } else if let Some(line) = pair_line {
+                div { class: "sk-copy",
+                    code { "{line}" }
+                    crate::components::shared::copy_button::CopyButton { content: line.clone(), label: "Copy", copied_label: "Copied", show_label: true, class: "sk-btn ghost" }
+                }
+            } else {
+                div { class: "sk-copy", span { class: "sk-empty-line grow", "Making a code…" } }
+            }
+        }
+        if people.is_empty() {
+            p { class: "sk-empty", "Waiting for your message…" }
+        } else {
+            SkCard {
+                for (sender, chat) in people {
+                    SkRow { key: "{sender}", title: sender.clone(), icon: "users", meta: chat,
+                        end: rsx! { Button { r#type: "button", class: "sk-modal-close", aria_label: "Remove {sender}",
+                            onclick: {
+                                let (sender, found) = (sender.clone(), found.clone());
+                                move |_| {
+                                    panel.write().edit(|editor| editor.remove_person(&sender, &found));
+                                    pairing.write().removed.push(sender.clone());
+                                }
+                            },
+                            SkIcon { name: "x" } } } }
+                }
+            }
+        }
+        details { class: "sk-disclosure",
+            summary { SkIcon { name: "right" } "Add by hand" }
+            Form { onsubmit: move |event: FormEvent| { event.prevent_default(); add_person(connections); },
+                div { class: "sk-field", span { "User ID" }
+                    span { class: "sk-field-pair",
+                        Input { class: "sk-input mono", aria_label: "User ID", value: person(),
                             oninput: move |event: FormEvent| person.set(event.value()) }
                         Button { r#type: "submit", class: "sk-btn", disabled: person().trim().is_empty(), "Add" }
                     }
                 }
-                if let Some(error) = error { p { class: "sk-alert", role: "alert", "{error}" } }
             }
         }
     }

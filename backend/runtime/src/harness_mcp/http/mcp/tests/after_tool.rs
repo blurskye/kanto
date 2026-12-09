@@ -4,7 +4,10 @@
 
 use super::*;
 use crate::hooks::{self, native};
-use crate::storage::db::queries::{conversations, runs::submissions::tests as budget};
+use crate::storage::db::{
+    queries::{conversations, runs::submissions::tests as budget},
+    test_support::TestDirectory,
+};
 use kanto_contracts::{
     hooks::*,
     providers::wire::{ChatMessage, ToolCall},
@@ -27,11 +30,13 @@ async fn known_before_tool_denial_and_unknown_after_tool_warning_both_drain() {
             installation.command = Some(Arc::new(|_| {
                 Box::pin(async { Ok(hooks::HookEffectResult::Unknown) })
             }));
+            draft.scope = HookScope::Project {
+                directory_id: project.clone(),
+            };
             draft.action = HookAction::Command {
                 command: HookCommand {
                     executable: "/bin/sh".into(),
                     arguments: vec![],
-                    directory_id: project.clone(),
                     cwd: ".".into(),
                     secrets: vec![],
                 },
@@ -129,6 +134,10 @@ async fn two_effects(f: &original::Fixture) {
 async fn project(f: &original::Fixture) -> (String, String) {
     let root = f.resources.data_dir.join("after-tool-project");
     std::fs::create_dir(&root).unwrap();
+    project_at(f, &root).await
+}
+
+async fn project_at(f: &original::Fixture, root: &std::path::Path) -> (String, String) {
     std::fs::write(root.join("policy.txt"), PRIVATE).unwrap();
     let project = bounded(
         crate::projects::Projects::new(f.resources.store.database.clone())
@@ -174,21 +183,20 @@ async fn save_enabled(
 ) -> HookDefinition {
     assert!(hooks::support(&draft, installation).available);
     let definition = bounded(hooks::save(
-        &f.resources.store.database,
-        f.caller.principal(),
+        &f.caller,
         HookSaveRequest {
             id: id.into(),
             expected_revision: 0,
             mutation_id: format!("save-{id}"),
             draft,
         },
+        installation,
     ))
     .await
     .unwrap();
     assert!(!definition.enabled, "saving is not enablement");
     bounded(hooks::enable(
-        &f.resources.store.database,
-        f.caller.principal(),
+        &f.caller,
         HookEnableRequest {
             id: definition.id,
             expected_revision: definition.revision,
@@ -292,7 +300,7 @@ async fn canonical_snapshot(
     f: &original::Fixture,
     run: &str,
     request: &AdmittedRunRequest,
-) -> (Value, Value) {
+) -> (Value, Vec<crate::conversations::StoredMessage>) {
     let database = &f.resources.store.database;
     (
         serde_json::to_value(
@@ -301,12 +309,9 @@ async fn canonical_snapshot(
                 .unwrap(),
         )
         .unwrap(),
-        serde_json::to_value(
-            bounded(conversations::load_chat(database, request.chat_id()))
-                .await
-                .unwrap(),
-        )
-        .unwrap(),
+        bounded(conversations::load_chat(database, request.chat_id()))
+            .await
+            .unwrap(),
     )
 }
 
@@ -331,6 +336,7 @@ async fn assert_settled_recovery(f: &original::Fixture, run: &str, request: &Adm
             database,
             request.chat_id(),
             run,
+            crate::runs::lifecycle::TerminalStatus::Interrupted,
             "Run interrupted by a backend restart; accepted work was not replayed.",
         ))
         .await
@@ -373,7 +379,6 @@ fn shared_after_tool_constructor_maps_unknown_without_claiming_genuine_external_
     ] {
         let event = native::after_tool_event("original-run", &call, outcome);
         assert_eq!(event.kind, HookEventKind::AfterTool);
-        assert!(matches!(event.origin, hooks::HookOrigin::Native));
         assert_eq!(
             event.id,
             native::event_id("original-run", HookEventKind::AfterTool, &call.id, None)
@@ -403,7 +408,9 @@ async fn saved_frozen_after_tool_maps_success_and_failure_once_with_two_shared_e
     for succeeded in [true, false] {
         let f = bounded(original::fixture()).await;
         two_effects(&f).await;
-        let (project, listed) = project(&f).await;
+        // A bot's copy cannot be made from inside protected runtime storage.
+        let source = TestDirectory::new();
+        let (project, listed) = project_at(&f, &source).await;
         let installation = installed();
         let (name, output, outcome, hook_outcome, check_path, state, summary) = if succeeded {
             (
@@ -453,6 +460,10 @@ async fn saved_frozen_after_tool_maps_success_and_failure_once_with_two_shared_e
             false,
         ))
         .await;
+        if succeeded {
+            // The frozen check must still warn: only the live source has this file.
+            std::fs::write(source.join(check_path), PRIVATE).unwrap();
+        }
         let database = &f.resources.store.database;
         let admitted = bounded(budget::execution_facts(database, &run)).await;
         assert_eq!(
@@ -475,14 +486,14 @@ async fn saved_frozen_after_tool_maps_success_and_failure_once_with_two_shared_e
         )
         .action;
         let current = bounded(hooks::save(
-            database,
-            f.caller.principal(),
+            &f.caller,
             HookSaveRequest {
                 id: definition.id.clone(),
                 expected_revision: definition.revision,
                 mutation_id: "edit-after-admission".into(),
                 draft: changed,
             },
+            &installation,
         ))
         .await
         .unwrap();
@@ -540,7 +551,7 @@ async fn saved_frozen_after_tool_maps_success_and_failure_once_with_two_shared_e
             expected
         );
         assert_eq!(
-            std::fs::read(f.resources.data_dir.join("after-tool-project/policy.txt")).unwrap(),
+            std::fs::read(source.join("policy.txt")).unwrap(),
             PRIVATE.as_bytes()
         );
         bounded(tools.finish()).await.unwrap();
@@ -550,6 +561,197 @@ async fn saved_frozen_after_tool_maps_success_and_failure_once_with_two_shared_e
         assert_eq!(f.calls.load(Ordering::SeqCst), 0);
         bounded(f.close()).await;
     }
+}
+
+/// A bot copy's command and formatter hooks reach their adapters with the copy and
+/// the run's engine, so they run in the bot's sandbox on the copy, never the source.
+/// The write is a real admitted file mutation: its blocking worker re-runs the bot's
+/// live grant checks through the runtime handle while the runtime serves the MCP call
+/// and the hooks, so it needs worker threads, as in the daemon and the sibling tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_copy_hooks_run_in_the_copy_sandbox() {
+    for event in [HookEventKind::BeforeTool, HookEventKind::AfterFileEdit] {
+        let f = bounded(original::fixture()).await;
+        two_effects(&f).await;
+        let source = TestDirectory::new();
+        let (project, _) = project_at(&f, &source).await;
+        let mut installation = installed();
+        let adapter_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sandboxes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = adapter_calls.clone();
+        let seen = sandboxes.clone();
+        installation.command = Some(Arc::new(move |dispatch: hooks::HookCommandDispatch| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            seen.lock().unwrap().push(dispatch.sandbox);
+            Box::pin(async { Ok(hooks::HookEffectResult::Passed) })
+        }));
+        let calls = adapter_calls.clone();
+        let seen = sandboxes.clone();
+        installation.formatter = Some(Arc::new(move |dispatch: hooks::HookFormatterDispatch| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            seen.lock().unwrap().push(dispatch.sandbox);
+            Box::pin(async { Ok(hooks::HookEffectResult::Passed) })
+        }));
+        let mut draft = hooks::tests::draft(event);
+        draft.scope = HookScope::Project {
+            directory_id: project.clone(),
+        };
+        draft.filter.tool_kinds = vec!["file_patch".into()];
+        let command = HookCommand {
+            executable: "/bin/sh".into(),
+            arguments: vec![],
+            cwd: ".".into(),
+            secrets: vec![],
+        };
+        let gate = event == HookEventKind::BeforeTool;
+        draft.action = if gate {
+            HookAction::Command { command }
+        } else {
+            HookAction::ManagedFormatter { command }
+        };
+        save_enabled(&f, &installation, "copy-process", draft).await;
+        let mut intent = original::intent();
+        intent.project_directory_id = Some(project.clone());
+        let intent = bot_intent(&f, intent).await;
+        let bot = intent.bot_id.clone().expect("fixture created a bot");
+        let (run, _, lease, tools) = bounded(owned_with_hooks(
+            &f,
+            "mcp-copy-process",
+            intent,
+            Some(installation),
+            false,
+        ))
+        .await;
+
+        let (proof, session) = bounded(ready(&f, &tools)).await;
+        let body = rpc(
+            2,
+            "tools/call",
+            json!({"name":"file_patch","arguments":add_file("original.txt", PRIVATE)}),
+        );
+        let response = bounded(proof.receive(&body, Some(&session)))
+            .await
+            .unwrap()
+            .payload
+            .unwrap();
+        assert_eq!(response["result"]["isError"], false);
+        let views = activity(&f).await;
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].event, event);
+        assert_eq!(views[0].state, HookInvocationState::Passed);
+        assert_eq!(adapter_calls.load(Ordering::SeqCst), 1);
+        let (copy, _) =
+            crate::bots::grants::open_recorded_copy(&f.resources.store.database, &bot, &project)
+                .await
+                .expect("recorded copy lookup succeeds")
+                .expect("first use provisioned a copy");
+        assert_eq!(
+            std::fs::read_to_string(copy.join("original.txt")).unwrap(),
+            PRIVATE
+        );
+        assert!(!source.join("original.txt").exists());
+        let sandbox = sandboxes
+            .lock()
+            .unwrap()
+            .pop()
+            .flatten()
+            .expect("the hook was given the copy's sandbox");
+        assert_eq!(
+            sandbox
+                .directory
+                .read_optional("original.txt")
+                .unwrap()
+                .as_deref(),
+            Some(PRIVATE),
+            "the sandbox is the copy, not the source"
+        );
+
+        bounded(tools.finish()).await.unwrap();
+        drop(proof);
+        drop(lease);
+        bounded(end(&f, &run)).await;
+        bounded(f.close()).await;
+    }
+}
+
+/// A hook for everywhere runs in the project of the run that set it off, through that
+/// run's engine: a run in project B gets B's folder, never another project's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn everywhere_hooks_run_in_the_runs_own_project() {
+    let f = bounded(original::fixture()).await;
+    two_effects(&f).await;
+    let other = TestDirectory::new();
+    let (project_a, _) = project_at(&f, &other).await;
+    let folder = TestDirectory::new();
+    let (project_b, _) = project_at(&f, &folder).await;
+    let mut installation = installed();
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = dispatched.clone();
+    installation.command = Some(Arc::new(move |dispatch: hooks::HookCommandDispatch| {
+        seen.lock()
+            .unwrap()
+            .push((dispatch.project, dispatch.sandbox));
+        Box::pin(async { Ok(hooks::HookEffectResult::Passed) })
+    }));
+    let mut draft = hooks::tests::draft(HookEventKind::BeforeTool);
+    assert_eq!(draft.scope, HookScope::Machine);
+    draft.filter.tool_kinds = vec!["file_patch".into()];
+    draft.action = HookAction::Command {
+        command: HookCommand {
+            executable: "/bin/sh".into(),
+            arguments: vec![],
+            cwd: ".".into(),
+            secrets: vec![],
+        },
+    };
+    save_enabled(&f, &installation, "everywhere", draft).await;
+    let mut intent = original::intent();
+    intent.project_directory_id = Some(project_b.clone());
+    let (run, _, lease, tools) = bounded(owned_with_hooks(
+        &f,
+        "mcp-everywhere",
+        intent,
+        Some(installation),
+        false,
+    ))
+    .await;
+
+    let (proof, session) = bounded(ready(&f, &tools)).await;
+    let body = rpc(
+        2,
+        "tools/call",
+        json!({"name":"file_patch","arguments":add_file("original.txt", PRIVATE)}),
+    );
+    let response = bounded(proof.receive(&body, Some(&session)))
+        .await
+        .unwrap()
+        .payload
+        .unwrap();
+    assert_eq!(response["result"]["isError"], false);
+    let views = activity(&f).await;
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].state, HookInvocationState::Passed);
+    let (project, sandbox) = dispatched.lock().unwrap().pop().expect("the hook ran once");
+    assert_eq!(project, project_b);
+    assert_ne!(project, project_a);
+    let sandbox = sandbox.expect("an everywhere hook runs through the run's engine");
+    // The edit landed in B after the hook passed; the hook's folder is B's, not A's.
+    assert_eq!(
+        sandbox
+            .directory
+            .read_optional("original.txt")
+            .unwrap()
+            .as_deref(),
+        Some(PRIVATE)
+    );
+    assert!(folder.join("original.txt").exists());
+    assert!(!other.join("original.txt").exists());
+
+    bounded(tools.finish()).await.unwrap();
+    drop(proof);
+    drop(lease);
+    bounded(end(&f, &run)).await;
+    bounded(f.close()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -772,12 +974,14 @@ async fn actual_owner_abort_keeps_same_pending_and_run_owner_until_real_after_to
         "list_projects",
         "policy.txt",
     );
+    draft.scope = HookScope::Project {
+        directory_id: project.clone(),
+    };
     draft.action = HookAction::Check {
         check: HookCheck::Command {
             command: HookCommand {
                 executable: "/fixture/not-executed".into(),
                 arguments: vec![],
-                directory_id: project.clone(),
                 cwd: ".".into(),
                 secrets: vec![],
             },
@@ -940,7 +1144,6 @@ async fn actual_owner_abort_keeps_same_pending_and_run_owner_until_real_after_to
             &run,
             &request,
             recovery_owner.clone(),
-            PluginEngine::ProviderSession,
             "native-original",
         ))
         .await

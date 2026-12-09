@@ -7,16 +7,16 @@ use super::{
 };
 use crate::{
     identity::{IdentityService, Principal},
-    resources::{OwnedWork, RuntimeLifecycle},
+    resources::{DispatchLoop, OwnedWork, RuntimeLifecycle},
     runs::coordinator::RunContext,
     storage::{db::Database, unix_timestamp},
 };
-use kanto_contracts::schedules::OccurrenceState;
+use kanto_contracts::schedules::{OccurrenceState, ScheduleOutcome, ScheduleSelection};
 use std::{sync::Arc, time::Duration};
 #[cfg(test)]
 mod tests;
 pub struct Dispatcher {
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: DispatchLoop,
 }
 impl Dispatcher {
     /// Admission closure retains daemon's installed hooks/tool policy/resources.
@@ -34,115 +34,174 @@ impl Dispatcher {
         let lifecycle = context.handles.lifecycle.clone();
         let owner = lifecycle.clone();
         let task = owner.spawn(OwnedWork::Effect, None, async move {
-            let mut due_after = String::new(); let mut ready_after = 0; let mut startup_reconciled = false;
-            loop {
-                if lifecycle.is_stopping() { break; }
-                if !startup_reconciled {
-                    let result = async { q::recover(&database).await?; q::resolve_absent_after_restart(&database).await }.await;
-                    match result { Ok(changed) => startup_reconciled = changed < 32, Err(_) => tracing::warn!("Schedule startup reconciliation could not be confirmed") }
-                    if !startup_reconciled {
-                        tokio::select! { _ = tokio::time::sleep(Duration::from_secs(1)) => {}, _ = lifecycle.wait_for_stop() => break }
-                        continue;
+            let due = async {
+                let online_since = match unix_timestamp() {
+                    Ok(now) => now as i64,
+                    Err(error) => {
+                        tracing::warn!(%error, "Schedule startup clock could not be read");
+                        return;
+                    }
+                };
+                let mut after = String::new();
+                while !lifecycle.is_stopping() {
+                    let result = async {
+                        observe_due_at(
+                            &database,
+                            &lifecycle,
+                            calendar.as_ref(),
+                            &after,
+                            unix_timestamp()? as i64,
+                            online_since,
+                        )
+                        .await
+                    }
+                    .await;
+                    match result {
+                        Ok(next) => after = next,
+                        Err(error) => {
+                            tracing::warn!(%error, "Schedule due discovery could not be confirmed");
+                            after.clear();
+                        }
+                    }
+                    if !wait_for_tick(&lifecycle).await {
+                        break;
                     }
                 }
-                match tick(&database, &lifecycle, calendar.as_ref(), &admission, &due_after, ready_after).await {
-                    Ok((due, ready)) => { due_after = due; ready_after = ready; },
-                    Err(_) => { tracing::warn!("Schedule reconciliation could not be confirmed"); due_after.clear(); ready_after = 0; },
+            };
+            let ready = async {
+                let mut after = 0;
+                let mut receipt_after = 0;
+                let mut resume_after = 0;
+                while !lifecycle.is_stopping() {
+                    // Only this loop may reconcile absent tasks, and only
+                    // between admission attempts.
+                    match q::recover(&database, receipt_after).await {
+                        Ok(next) => receipt_after = next,
+                        Err(error) => {
+                            tracing::warn!(%error, "Schedule reconciliation could not be confirmed");
+                        }
+                    }
+                    if let Err(error) = q::resolve_absent_after_restart(&database).await {
+                        tracing::warn!(%error, "Absent schedule admissions could not be resolved");
+                    }
+                    match admit_ready(&database, &lifecycle, &admission, after).await {
+                        Ok(next) => after = next,
+                        Err(error) => {
+                            tracing::warn!(%error, "Schedule admission discovery could not be confirmed");
+                            after = 0;
+                        }
+                    }
+                    let resume = async {
+                        crate::runs::admission::resume::tick_at(
+                            &resume_context.borrowed(),
+                            unix_timestamp()? as i64,
+                            &mut resume_after,
+                        )
+                        .await
+                    };
+                    if resume.await.is_err() {
+                        tracing::debug!("Reset continuation discovery could not be confirmed");
+                    }
+                    if !wait_for_tick(&lifecycle).await {
+                        break;
+                    }
                 }
-                let resume = async {
-                    crate::runs::admission::resume::tick_at(
-                        &resume_context.borrowed(), unix_timestamp()? as i64,
-                    ).await
-                };
-                if resume.await.is_err() {
-                    tracing::debug!("Reset continuation discovery could not be confirmed");
-                }
-                tokio::select! { _ = tokio::time::sleep(Duration::from_secs(1)) => {}, _ = lifecycle.wait_for_stop() => break }
-            }
+            };
+            tokio::join!(due, ready);
         });
-        Self { task }
+        Self {
+            task: DispatchLoop::new("Schedule dispatcher", task),
+        }
     }
-    pub async fn stop(mut self, bound: Duration) -> bool {
-        let Some(mut task) = self.task.take() else {
-            return true;
-        };
-        match tokio::time::timeout(bound, &mut task).await {
-            Ok(result) => result.is_ok(),
-            Err(_) => {
-                task.abort();
-                let _ = task.await;
-                false
+
+    pub async fn stop(self, bound: Duration) -> bool {
+        self.task.stop(bound).await
+    }
+}
+async fn wait_for_tick(lifecycle: &RuntimeLifecycle) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(1)) => true,
+        _ = lifecycle.wait_for_stop() => false,
+    }
+}
+
+async fn observe_due_at(
+    database: &Database,
+    lifecycle: &RuntimeLifecycle,
+    calendar: &dyn Calendar,
+    after: &str,
+    now: i64,
+    online_since: i64,
+) -> anyhow::Result<String> {
+    let mut next = String::new();
+    for (id, row) in q::due_page(database, now, after).await? {
+        if lifecycle.is_stopping() {
+            break;
+        }
+        next = id;
+        match row {
+            Ok(row) => {
+                if let Err(error) = claim_due(database, calendar, &row, now, online_since).await {
+                    tracing::warn!(schedule_id=%next, %error, "Schedule due calculation/claim could not be confirmed");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(schedule_id=%next, %error, "Ignoring an unreadable due schedule");
             }
         }
     }
+    Ok(next)
 }
-impl Drop for Dispatcher {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-    }
-}
-pub async fn tick(
+
+async fn admit_ready(
     database: &Database,
     lifecycle: &Arc<RuntimeLifecycle>,
-    calendar: &dyn Calendar,
     admission: &ScheduleAdmission,
-    due_after: &str,
-    ready_after: i64,
-) -> anyhow::Result<(String, i64)> {
-    tick_at(
-        database,
-        lifecycle,
-        calendar,
-        admission,
-        due_after,
-        ready_after,
-        unix_timestamp()? as i64,
+    after: i64,
+) -> anyhow::Result<i64> {
+    let mut next = 0;
+    for (sequence, id, occurrence) in q::ready_page(database, after).await? {
+        if lifecycle.is_stopping() {
+            break;
+        }
+        next = sequence;
+        let result = match occurrence {
+            Ok(occurrence) => admit_occurrence(database, lifecycle, admission, &occurrence).await,
+            Err(error) => {
+                tracing::warn!(occurrence_id=%id, %error, "Ignoring an unreadable queued occurrence");
+                async {
+                    let Some(_admission) = lifecycle.try_admit() else {
+                        return Ok(());
+                    };
+                    let mut tx = database.write_transaction().await?;
+                    block_unreadable_occurrence(&mut tx, &id).await?;
+                    tx.commit().await
+                }
+                .await
+            }
+        };
+        if let Err(error) = result {
+            tracing::warn!(occurrence_id=%id, %error, "Schedule admission reconciliation could not be confirmed");
+        }
+    }
+    Ok(next)
+}
+
+async fn block_unreadable_occurrence(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    id: &str,
+) -> anyhow::Result<()> {
+    q::mark(
+        tx,
+        id,
+        OccurrenceState::Queued,
+        OccurrenceState::Blocked,
+        Some("Saved schedule data could not be read."),
     )
-    .await
+    .await?;
+    Ok(())
 }
-/// Clock injection is fixture-only observation, never a second timer or wall
-/// clock fallback. Occurrence IDs still derive from persisted due cursors.
-pub(crate) async fn tick_at(
-    database: &Database,
-    lifecycle: &Arc<RuntimeLifecycle>,
-    calendar: &dyn Calendar,
-    admission: &ScheduleAdmission,
-    due_after: &str,
-    ready_after: i64,
-    now: i64,
-) -> anyhow::Result<(String, i64)> {
-    q::recover(database).await?;
-    // This sole dispatcher awaits each attempt. At the next tick no previous
-    // admission future can still publish a task, so a confirmed absence is final.
-    q::resolve_absent_after_restart(database).await?;
-    let due = q::due_page(database, now, due_after).await?;
-    for row in &due {
-        if lifecycle.is_stopping() {
-            break;
-        }
-        if claim_due(database, calendar, row, now).await.is_err() {
-            tracing::warn!(schedule_id=%row.id, "Schedule due calculation/claim could not be confirmed");
-        }
-    }
-    let ready = q::ready_page(database, ready_after).await?;
-    for occurrence in &ready {
-        if lifecycle.is_stopping() {
-            break;
-        }
-        if admit_occurrence(database, lifecycle, admission, occurrence)
-            .await
-            .is_err()
-        {
-            tracing::warn!(occurrence_id=%occurrence.view.id, "Schedule admission reconciliation could not be confirmed");
-        }
-    }
-    Ok((
-        due.last().map(|r| r.id.clone()).unwrap_or_default(),
-        ready.last().map(|r| r.sequence).unwrap_or(0),
-    ))
-}
+
 async fn admit_occurrence(
     database: &Database,
     lifecycle: &Arc<RuntimeLifecycle>,
@@ -153,13 +212,36 @@ async fn admit_occurrence(
         return Ok(());
     };
     let mut tx = database.write_transaction().await?;
-    let current = q::find_occurrence(&mut tx, &occurrence.principal, &occurrence.view.id)
-        .await?
-        .ok_or(Failure::Unavailable)?;
+    let current =
+        match q::find_occurrence(&mut tx, &occurrence.principal, &occurrence.view.id).await {
+            Err(error) if error.is::<q::InvalidDefinition>() => {
+                block_unreadable_occurrence(&mut tx, &occurrence.view.id).await?;
+                return tx.commit().await;
+            }
+            result => result?.ok_or(Failure::Unavailable)?,
+        };
     if current.view.state != OccurrenceState::Queued {
         return Ok(());
     }
-    let schedule = q::load(&mut tx, &current.principal, &current.view.schedule_id).await?;
+    if !q::enabled(&mut tx, &current.principal).await? {
+        q::mark(
+            &mut tx,
+            &current.view.id,
+            OccurrenceState::Queued,
+            OccurrenceState::Blocked,
+            Some("Schedule owner was revoked before normal admission."),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(());
+    }
+    let schedule = match q::load(&mut tx, &current.principal, &current.view.schedule_id).await {
+        Err(error) if error.is::<q::InvalidDefinition>() => {
+            block_unreadable_occurrence(&mut tx, &current.view.id).await?;
+            return tx.commit().await;
+        }
+        result => result?,
+    };
     if schedule.as_ref().is_none_or(|s| {
         s.retired
             || s.revision != current.view.schedule_revision
@@ -169,8 +251,8 @@ async fn admit_occurrence(
             &mut tx,
             &current.view.id,
             OccurrenceState::Queued,
-            OccurrenceState::Blocked,
-            Some("Schedule/principal authority changed before admission."),
+            OccurrenceState::Skipped,
+            Some("Schedule changed or was paused before admission."),
         )
         .await?;
         tx.commit().await?;
@@ -214,17 +296,24 @@ async fn admit_occurrence(
     // Saved schedule owner authenticated by current runtime identity, NOT an
     // external connector sender and NOT a caller-asserted administrator label.
     let principal = Principal::verified(current.principal.clone(), role);
-    if super::validate_selection(database, &principal, &current.definition.selection)
-        .await
-        .is_err()
-    {
+    if needs_sign_in(database, &principal, &current.definition.selection).await? {
         mark(
             database,
             &current.view.id,
             OccurrenceState::Blocked,
-            "Saved exact pool/alias revision is unavailable; no account/model was substituted.",
+            "Sign in to the provider.",
         )
         .await?;
+        return Ok(());
+    }
+    if let Err(error) = super::check_run(database, &principal, &current.definition).await {
+        if let Some(Failure::Unsupported(reason) | Failure::Invalid(reason)) =
+            error.downcast_ref::<Failure>()
+        {
+            mark(database, &current.view.id, OccurrenceState::Blocked, reason).await?;
+        } else {
+            settle_failed_admission(database, &current, &principal).await?;
+        }
         return Ok(());
     }
     if lifecycle.is_stopping() {
@@ -239,20 +328,48 @@ async fn admit_occurrence(
     }
     match admission(principal.clone(), submission).await {
         Ok(handle) => q::bind_work(database, &current.view.id, &handle).await?,
-        Err(error) => settle_failed_admission(database, &current, &principal, error).await?,
+        Err(_) => settle_failed_admission(database, &current, &principal).await?,
     }
     Ok(())
 }
 
+/// A missing credential or an account awaiting claim is a human prerequisite,
+/// not a failed provider request. Do not diagnose another owner's account.
+async fn needs_sign_in(
+    database: &Database,
+    principal: &Principal,
+    selection: &ScheduleSelection,
+) -> anyhow::Result<bool> {
+    use crate::storage::db::queries::providers;
+    let ScheduleSelection::Direct {
+        provider_id,
+        account_id,
+        ..
+    } = selection
+    else {
+        return Ok(false);
+    };
+    let Some(account) = providers::account(database, provider_id, account_id).await? else {
+        return Ok(false);
+    };
+    let owner = providers::account_owner(database, account_id).await?;
+    Ok(match owner.as_deref() {
+        None => true,
+        Some(owner) if owner == principal.user_id() => {
+            !crate::providers::accounts::service::account_view(account).credential_present
+        }
+        _ => false,
+    })
+}
+
 /// A failed admission may still have committed its task before it failed. The
 /// task is looked up by the occurrence's operation ID: found means accepted, and
-/// absent means nothing was accepted, so the occurrence is blocked instead of
+/// absent means nothing was accepted, so the occurrence fails instead of
 /// waiting for a restart.
 async fn settle_failed_admission(
     database: &Database,
     occurrence: &q::Occurrence,
     principal: &Principal,
-    error: anyhow::Error,
 ) -> anyhow::Result<()> {
     // Same identity as the task writer, including any pinned workflow version.
     let found = match super::request_hash(&occurrence.definition) {
@@ -265,13 +382,22 @@ async fn settle_failed_admission(
     match found {
         Ok(Some(handle)) => q::bind_work(database, &occurrence.view.id, &handle).await,
         Ok(None) => {
-            mark(
-                database,
-                &occurrence.view.id,
-                OccurrenceState::Blocked,
-                &format!("Scheduled work was refused before a task was accepted: {error}"),
-            )
-            .await
+            let mut tx = database.write_transaction().await?;
+            let paused = !occurrence.view.manual
+                && q::load(&mut tx, &occurrence.principal, &occurrence.view.schedule_id)
+                    .await?
+                    .is_some_and(|schedule| schedule.definition.paused);
+            if paused {
+                q::mark(&mut tx, &occurrence.view.id, OccurrenceState::Admitting,
+                    OccurrenceState::Skipped, Some("Schedule paused before the run could start.")).await?;
+            } else {
+                tracing::debug!(occurrence_id=%occurrence.view.id, "Scheduled admission failed");
+                if q::mark(&mut tx, &occurrence.view.id, OccurrenceState::Admitting,
+                    OccurrenceState::Blocked, Some("The run could not start.")).await? {
+                    q::save_outcome_in(&mut tx, &occurrence.view.id, ScheduleOutcome::Failed).await?;
+                }
+            }
+            tx.commit().await
         }
         Err(_) => {
             mark(database, &occurrence.view.id, OccurrenceState::CheckingAdmission, "Common acceptance outcome is unconfirmed. Reconcile the same occurrence/task identity; no prompt was replayed.").await

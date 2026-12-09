@@ -1,6 +1,7 @@
 //! Real stdio peers and the native agent loop against a disposable scripted provider.
-use super::settings::McpSettings;
+use super::{settings::McpSettings, stdio::WorkingDirectory, DispatchGuard};
 use crate::{
+    credentials::named::NamedSecrets,
     identity::caller::AuthenticatedCaller,
     resources::RuntimeResources,
     runs::{coordinator, lifecycle},
@@ -21,8 +22,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // Shared fixture; this module uses only its resource and consent helpers.
 #[allow(dead_code)]
-#[path = "../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
+use crate::accepted_fixture;
+
+const MCP_SECRET_PREFIX: &str = "stdio-custody-";
+const MCP_SECRET_VALUE: &str = "stdio-custody-private-value\"\\\nline";
 
 struct Harness {
     fixture: Fixture,
@@ -43,7 +46,8 @@ impl Harness {
             crate::configuration::service::load(&fixture.database, caller.principal())
                 .await
                 .unwrap();
-        configuration.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
+        configuration.preferences.model_rules.all.codemode =
+            Some(kanto_contracts::configuration::Codemode::Off);
         crate::configuration::service::save_verified(&resources, &caller, configuration)
             .await
             .unwrap();
@@ -96,12 +100,9 @@ impl Harness {
         };
         if secret {
             for (id, slot, value) in [
-                ("mcp-prefix", "AAA_TOKEN", "fixture-"),
-                (
-                    "mcp-secret",
-                    "MCP_SECRET",
-                    "fixture-private-value\"\\\nline",
-                ),
+                // Keep the overlapping secret patterns, but not in the public model ID.
+                ("mcp-prefix", "AAA_TOKEN", MCP_SECRET_PREFIX),
+                ("mcp-secret", "MCP_SECRET", MCP_SECRET_VALUE),
             ] {
                 let stored = crate::credentials::named::NamedSecrets::new(
                     fixture.database.clone(),
@@ -113,8 +114,9 @@ impl Harness {
                         id: id.into(),
                         expected_revision: None,
                         definition: SecretDefinition {
+                            owner: kanto_contracts::secrets::SecretOwner::You,
+                            metadata: None,
                             name: "MCP test secret".into(),
-                            project_id: None,
                             expires_at: None,
                             consumers: vec![SecretConsumer {
                                 kind: SecretConsumerKind::McpEnvironment,
@@ -138,7 +140,7 @@ impl Harness {
         }
         let view = settings
             .save(
-                caller.principal(),
+                &caller,
                 SaveMcpServer {
                     expected_revision: None,
                     definition,
@@ -162,11 +164,13 @@ impl Harness {
         self.view = self
             .settings
             .configure(
-                self.caller.principal(),
+                &self.caller,
                 ConfigureMcpServer {
                     reference: self.view.reference.clone(),
+                    policy_revision: self.view.policy_revision,
+                    expected_discovery: None,
                     enabled: true,
-                    granted_tools: vec![],
+                    allowed_tools: vec![],
                 },
             )
             .await
@@ -184,23 +188,35 @@ impl Harness {
             .unwrap();
         assert_eq!(self.view.discovery, DiscoveryState::Confirmed);
         assert!(
-            self.view.granted_tools.is_empty(),
+            self.view.allowed_tools.is_empty(),
             "discovery is not a grant"
         );
         self.view = self
             .settings
             .configure(
-                self.caller.principal(),
+                &self.caller,
                 ConfigureMcpServer {
                     reference: self.view.reference.clone(),
+                    policy_revision: self.view.policy_revision,
+                    expected_discovery: None,
                     enabled: true,
-                    granted_tools: vec!["echo".into()],
+                    allowed_tools: vec!["echo".into()],
                 },
             )
             .await
             .unwrap();
     }
-    async fn run(&self, action: &str, scope: AccessScope, project: Option<String>) -> String {
+    fn run<'a>(
+        &'a self,
+        action: &'a str,
+        scope: AccessScope,
+        project: Option<String>,
+    ) -> impl std::future::Future<Output = String> + 'a {
+        // Race tests keep more than one fixture operation in their debug frame.
+        Box::pin(self.run_inner(action, scope, project))
+    }
+
+    async fn run_inner(&self, action: &str, scope: AccessScope, project: Option<String>) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         // A chat without a project gets its own scratch folder, and with it its
         // own server process. These runs share the fixture folder instead.
@@ -264,7 +280,7 @@ impl Harness {
                 .fetch_one(self.fixture.database.sqlite_pool().unwrap())
                 .await
                 .unwrap();
-        assert_eq!(state, "completed", "{error:?}");
+        assert_eq!(state, "completed", "{action}: {error:?}");
         sqlx::query_scalar("select content from messages where chat_id=$1 and role='assistant' order by id desc limit 1")
             .bind(request.chat_id).fetch_one(self.fixture.database.sqlite_pool().unwrap()).await.unwrap()
     }
@@ -327,8 +343,8 @@ async fn provider(listener: tokio::net::TcpListener, requests: Arc<Mutex<Vec<Val
                         .as_str()
                         .is_some_and(|name| name.starts_with("mcp_"))
                 });
-            // Installed tools wait behind `tool_search`: the first turn searches,
-            // the next calls the tool that was loaded, the last reports its result.
+            // Without scripting the installed tool is declared up front: the first
+            // turn calls it and the last reports its result.
             let result = messages
                 .iter()
                 .rev()
@@ -387,27 +403,59 @@ async fn provider(listener: tokio::net::TcpListener, requests: Arc<Mutex<Vec<Val
 fn pid(result: &Value) -> i32 {
     result["pid"].as_i64().unwrap() as i32
 }
-async fn stopped(pid: i32) {
+pub(super) async fn wait_for_leader_reaped(pid: i32) {
+    wait_for_exit(pid, false).await;
+}
+
+pub(super) async fn wait_for_descendant_exit(pid: i32) {
+    wait_for_exit(pid, true).await;
+}
+
+async fn wait_for_exit(pid: i32, orphan: bool) {
+    let path = format!("/proc/{pid}/stat");
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            // Orphan descendants may briefly remain zombies until the host reaps them.
-            let status = std::fs::read_to_string(format!("/proc/{pid}/stat"));
-            if status.as_ref().map_or(true, |s| {
-                s.rsplit_once(") ").is_some_and(|(_, s)| s.starts_with('Z'))
-            }) {
-                break;
+            match std::fs::read_to_string(&path) {
+                // The PID may disappear after open but before read.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    break;
+                }
+                Err(error) => panic!("Could not read {path}: {error}"),
+                Ok(stat) => {
+                    let (_, state) = stat.rsplit_once(") ").expect("process state missing");
+                    // Only an orphan descendant is reaped by somebody else.
+                    if orphan && state.starts_with("Z ") {
+                        break;
+                    }
+                }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("MCP process {pid} did not exit and get reaped"));
 }
 
 #[tokio::test]
 async fn stdio_agent_loop_reuses_server_and_restricted_runs_do_not_get_tools() {
-    let h = Harness::new(false).await;
+    let mut h = Harness::new(false).await;
     let first = h.echo("echo", None).await;
+    let unchanged = h
+        .settings
+        .save(
+            &h.caller,
+            SaveMcpServer {
+                expected_revision: Some(h.view.reference.revision),
+                definition: h.view.definition.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged, h.view);
+    enable_with_echo(&mut h).await;
     let second = h.echo("echo", None).await;
     assert_eq!(pid(&first), pid(&second));
     let flood = h.echo("stderr-flood", None).await;
@@ -415,6 +463,11 @@ async fn stdio_agent_loop_reuses_server_and_restricted_runs_do_not_get_tools() {
     assert_eq!(first["cwd"], h.fixture.root.display().to_string());
     assert_eq!(first["text"], "hello 雪");
     assert_eq!(first["argv"][0], "argument with spaces 雪");
+    let mixed = h.echo("mixed", None).await;
+    assert_eq!(mixed["structuredContent"]["answer"], 42);
+    assert_eq!(mixed["content"][0]["text"], "Fixture caption");
+    assert_eq!(mixed["content"][1]["mimeType"], "image/png");
+    assert_eq!(mixed["content"][1]["dataOmitted"], true);
     for access in [AccessScope::WorkspaceWrite, AccessScope::ReadOnly] {
         assert_eq!(h.run("echo", access, None).await, "NO-MCP-TOOLS");
     }
@@ -437,9 +490,9 @@ async fn stdio_agent_loop_reuses_server_and_restricted_runs_do_not_get_tools() {
     let parent = pid(&in_project);
     let child = in_project["child"].as_i64().unwrap() as i32;
     h.close().await;
-    stopped(first_pid).await;
-    stopped(parent).await;
-    stopped(child).await;
+    wait_for_leader_reaped(first_pid).await;
+    wait_for_leader_reaped(parent).await;
+    wait_for_descendant_exit(child).await;
 }
 
 #[tokio::test]
@@ -455,7 +508,7 @@ async fn aggregate_grants_are_refused_without_replacing_the_working_catalog() {
         let view = h
             .settings
             .save(
-                h.caller.principal(),
+                &h.caller,
                 SaveMcpServer {
                     expected_revision: None,
                     definition,
@@ -466,11 +519,13 @@ async fn aggregate_grants_are_refused_without_replacing_the_working_catalog() {
         let view = h
             .settings
             .configure(
-                h.caller.principal(),
+                &h.caller,
                 ConfigureMcpServer {
                     reference: view.reference,
+                    policy_revision: view.policy_revision,
+                    expected_discovery: None,
                     enabled: true,
-                    granted_tools: vec![],
+                    allowed_tools: vec![],
                 },
             )
             .await
@@ -490,11 +545,13 @@ async fn aggregate_grants_are_refused_without_replacing_the_working_catalog() {
         let result = h
             .settings
             .configure(
-                h.caller.principal(),
+                &h.caller,
                 ConfigureMcpServer {
                     reference: view.reference.clone(),
+                    policy_revision: view.policy_revision,
+                    expected_discovery: None,
                     enabled: true,
-                    granted_tools: view.tools.iter().map(|t| t.name.clone()).collect(),
+                    allowed_tools: view.tools.iter().map(|t| t.name.clone()).collect(),
                 },
             )
             .await;
@@ -546,7 +603,7 @@ async fn project_bound_servers_are_not_advertised_to_other_projects() {
     h.view = h
         .settings
         .save(
-            h.caller.principal(),
+            &h.caller,
             SaveMcpServer {
                 expected_revision: Some(h.view.reference.revision),
                 definition,
@@ -568,27 +625,24 @@ async fn stdio_crash_restarts_and_definition_disable_remove_stop_processes() {
     let mut h = Harness::new(true).await;
     let saved =
         serde_json::to_value(h.settings.list(h.caller.principal(), None).await.unwrap()).unwrap();
-    assert!(!saved.to_string().contains("fixture-private-value"));
-    assert!(h.view.tools[0].input_schema["properties"]
-        .get("[REDACTED]")
-        .is_some());
+    assert!(!saved.to_string().contains(MCP_SECRET_PREFIX));
+    assert_eq!(
+        h.view.tools[0].input_schema["properties"]["text"]["type"],
+        "string"
+    );
     let first = h.echo("echo", None).await;
     assert_eq!(first["secret"], "[REDACTED]");
     let requests = h.requests.lock().unwrap().clone();
     let declared = requests
         .iter()
         .flat_map(|r| r["tools"].as_array().into_iter().flatten())
-        .find(|tool| {
-            tool["function"]["parameters"]["properties"]
-                .get("[REDACTED]")
-                .is_some()
-        })
-        .expect("provider received the redacted MCP schema");
-    assert!(!declared.to_string().contains("fixture-private-value"));
+        .find(|tool| tool["function"]["parameters"]["properties"]["text"]["type"] == "string")
+        .expect("provider received the MCP schema");
+    assert!(!declared.to_string().contains(MCP_SECRET_PREFIX));
 
     let error = h.run("crash", AccessScope::FullAccess, None).await;
     assert!(error.contains("fixture crash"), "{error}");
-    assert!(!error.contains("fixture-private-value"));
+    assert!(!error.contains(MCP_SECRET_PREFIX));
     assert!(error.len() < 16 * 1024, "stderr excerpt must be bounded");
     let second = h.echo("child", None).await;
     assert_ne!(pid(&first), pid(&second));
@@ -599,7 +653,7 @@ async fn stdio_crash_restarts_and_definition_disable_remove_stop_processes() {
     h.view = h
         .settings
         .save(
-            h.caller.principal(),
+            &h.caller,
             SaveMcpServer {
                 expected_revision: Some(h.view.reference.revision),
                 definition: changed,
@@ -607,31 +661,84 @@ async fn stdio_crash_restarts_and_definition_disable_remove_stop_processes() {
         )
         .await
         .unwrap();
-    stopped(pid(&second)).await;
-    stopped(second["child"].as_i64().unwrap() as i32).await;
+    wait_for_leader_reaped(pid(&second)).await;
+    wait_for_descendant_exit(second["child"].as_i64().unwrap() as i32).await;
     h.enable().await;
     let third = h.echo("echo", None).await;
     assert_eq!(third["argv"][1], "changed");
     h.view = h
         .settings
         .configure(
-            h.caller.principal(),
+            &h.caller,
             ConfigureMcpServer {
                 reference: h.view.reference.clone(),
+                policy_revision: h.view.policy_revision,
+                expected_discovery: None,
                 enabled: false,
-                granted_tools: vec![],
+                allowed_tools: vec![],
             },
         )
         .await
         .unwrap();
-    stopped(pid(&third)).await;
+    wait_for_leader_reaped(pid(&third)).await;
     h.enable().await;
     let fourth = h.echo("echo", None).await;
-    h.settings
-        .remove(h.caller.principal(), h.view.reference.clone())
+    h.view = h
+        .settings
+        .discover(
+            &h.caller,
+            DiscoverMcpTools {
+                reference: h.view.reference.clone(),
+                operation_id: "unchanged-schema".into(),
+            },
+        )
         .await
         .unwrap();
-    stopped(pid(&fourth)).await;
+    assert_eq!(pid(&fourth), pid(&h.echo("echo", None).await));
+    std::fs::write(h.fixture.root.join("secret-annotation"), "").unwrap();
+    h.view = h
+        .settings
+        .discover(
+            &h.caller,
+            DiscoverMcpTools {
+                reference: h.view.reference.clone(),
+                operation_id: "secret-annotation".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.view.tools[0].input_schema["properties"]["text"]["description"],
+        "Example: [REDACTED]"
+    );
+    wait_for_leader_reaped(pid(&fourth)).await;
+    enable_with_echo(&mut h).await;
+    let fifth = h.echo("echo", None).await;
+    std::fs::write(h.fixture.root.join("secret-schema"), "").unwrap();
+    let error = h
+        .settings
+        .discover(
+            &h.caller,
+            DiscoverMcpTools {
+                reference: h.view.reference.clone(),
+                operation_id: "secret-schema".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("schema contains a configured secret"));
+    let page = h.settings.list(h.caller.principal(), None).await.unwrap();
+    assert_eq!(page.items[0].tools, h.view.tools);
+    assert!(!serde_json::to_string(&page)
+        .unwrap()
+        .contains(MCP_SECRET_PREFIX));
+    h.settings
+        .remove(&h.caller, h.view.reference.clone())
+        .await
+        .unwrap();
+    wait_for_leader_reaped(pid(&fifth)).await;
     h.close().await;
 }
 
@@ -675,7 +782,7 @@ async fn stdio_startup_failure_reports_stderr() {
     h.view = h
         .settings
         .save(
-            h.caller.principal(),
+            &h.caller,
             SaveMcpServer {
                 expected_revision: Some(h.view.reference.revision),
                 definition,
@@ -686,11 +793,13 @@ async fn stdio_startup_failure_reports_stderr() {
     h.view = h
         .settings
         .configure(
-            h.caller.principal(),
+            &h.caller,
             ConfigureMcpServer {
                 reference: h.view.reference.clone(),
+                policy_revision: h.view.policy_revision,
+                expected_discovery: None,
                 enabled: true,
-                granted_tools: vec![],
+                allowed_tools: vec![],
             },
         )
         .await
@@ -732,15 +841,6 @@ fn starts(h: &Harness) -> Vec<i32> {
         .map(|line| line.parse().unwrap())
         .collect()
 }
-async fn wait_for_starts(h: &Harness, count: usize) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while starts(h).len() < count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-}
 async fn register_project(h: &Harness, name: &str) -> (String, std::path::PathBuf) {
     let path = h.fixture.root.join(name);
     std::fs::create_dir(&path).unwrap();
@@ -755,11 +855,13 @@ async fn disable_then_enable(h: &mut Harness) {
     h.view = h
         .settings
         .configure(
-            h.caller.principal(),
+            &h.caller,
             ConfigureMcpServer {
                 reference: h.view.reference.clone(),
+                policy_revision: h.view.policy_revision,
+                expected_discovery: None,
                 enabled: false,
-                granted_tools: vec![],
+                allowed_tools: vec![],
             },
         )
         .await
@@ -771,15 +873,27 @@ async fn enable_with_echo(h: &mut Harness) {
     h.view = h
         .settings
         .configure(
-            h.caller.principal(),
+            &h.caller,
             ConfigureMcpServer {
                 reference: h.view.reference.clone(),
+                policy_revision: h.view.policy_revision,
+                expected_discovery: None,
                 enabled: true,
-                granted_tools: vec!["echo".into()],
+                allowed_tools: vec!["echo".into()],
             },
         )
         .await
         .unwrap();
+}
+
+struct AllowDispatch;
+
+impl DispatchGuard for AllowDispatch {
+    fn before_dispatch(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 #[tokio::test]
@@ -787,9 +901,40 @@ async fn stdio_concurrent_first_use_shares_one_process() {
     let mut h = Harness::new(false).await;
     disable_then_enable(&mut h).await;
     let before = starts(&h).len();
-    std::fs::write(h.fixture.root.join("slow-start"), "").unwrap();
-    let (first, second) = tokio::join!(h.echo("echo", None), h.echo("echo", None));
-    std::fs::remove_file(h.fixture.root.join("slow-start")).unwrap();
+    let root = &h.fixture.root;
+    std::fs::write(root.join("hold-initialize"), "").unwrap();
+
+    let pool = &h.resources.handles.mcp_stdio;
+    let cwd = WorkingDirectory::new(&crate::projects::Directory::at(root).unwrap()).unwrap();
+    let (first, second) = {
+        let first = h.echo("echo", None);
+        tokio::pin!(first);
+        tokio::select! {
+            first = &mut first => panic!("The first call finished during initialize: {first}"),
+            () = wait_for_fixture_marker(&h, "initialize-entered") => {}
+        }
+
+        let second = pool.connect(
+            h.caller.principal().user_id(),
+            &h.view.definition,
+            h.view.reference.revision,
+            &cwd,
+            &[],
+            Arc::new(AllowDispatch),
+        );
+        tokio::pin!(second);
+        // The pool looks up the slot before awaiting its lock. A single poll
+        // reaches that wait while the first caller is still initializing.
+        assert!(futures_util::poll!(&mut second).is_pending());
+        std::fs::write(root.join("release-initialize"), "").unwrap();
+        tokio::join!(first, second)
+    };
+    let second = second
+        .unwrap()
+        .call_tool("echo", &json!({}), Arc::new(AllowDispatch))
+        .await
+        .unwrap();
+    let second = serde_json::from_str(second["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(pid(&first), pid(&second));
     assert_eq!(
         starts(&h).len(),
@@ -805,22 +950,24 @@ async fn stdio_disable_during_startup_stops_the_starting_process() {
     disable_then_enable(&mut h).await;
     let before = starts(&h).len();
     std::fs::write(h.fixture.root.join("hold-initialize"), "").unwrap();
-    let disable = async {
+    let disable = Box::pin(async {
         wait_for_fixture_marker(&h, "initialize-entered").await;
         tokio::time::timeout(
             Duration::from_secs(15),
             h.settings.configure(
-                h.caller.principal(),
+                &h.caller,
                 ConfigureMcpServer {
                     reference: h.view.reference.clone(),
+                    policy_revision: h.view.policy_revision,
+                    expected_discovery: None,
                     enabled: false,
-                    granted_tools: vec![],
+                    allowed_tools: vec![],
                 },
             ),
         )
         .await
         .expect("Disable waited for the MCP handshake to time out")
-    };
+    });
     let disabled = {
         let pending = h.run("echo", AccessScope::FullAccess, None);
         tokio::pin!(pending);
@@ -837,7 +984,7 @@ async fn stdio_disable_during_startup_stops_the_starting_process() {
     let pids = starts(&h);
     assert_eq!(pids.len(), before + 1);
     let starting = pids[before];
-    stopped(starting).await;
+    wait_for_leader_reaped(starting).await;
     enable_with_echo(&mut h).await;
     let fresh = h.echo("echo", None).await;
     assert_ne!(pid(&fresh), starting);
@@ -849,13 +996,161 @@ async fn stdio_projects_run_in_their_own_processes_without_stopping_each_other()
     let h = Harness::new(false).await;
     let (first_id, first_path) = register_project(&h, "first").await;
     let (second_id, second_path) = register_project(&h, "second").await;
-    // The first project's call is still running when the second project's call starts.
-    let (slow, quick) = tokio::join!(
-        h.echo("slow", Some(first_id)),
-        h.echo("echo", Some(second_id))
-    );
+    let (slow, quick) = {
+        let slow = h.echo("late", Some(first_id));
+        tokio::pin!(slow);
+        let quick = tokio::select! {
+            slow = &mut slow => panic!("The first project's call settled before release: {slow}"),
+            quick = async {
+                wait_for_fixture_marker(&h, "late-started").await;
+                h.echo("echo", Some(second_id)).await
+            } => quick,
+        };
+        std::fs::write(h.fixture.root.join("release-late"), "").unwrap();
+        (slow.await, quick)
+    };
     assert_eq!(slow["cwd"], first_path.display().to_string());
     assert_eq!(quick["cwd"], second_path.display().to_string());
     assert_ne!(pid(&slow), pid(&quick));
     h.close().await;
+}
+
+#[tokio::test]
+async fn editing_and_removing_mcp_uses_the_same_revisioned_rules_as_permissions() {
+    use kanto_contracts::tools::policy::{SaveToolPolicy, ToolApproval};
+    let h = Harness::new(false).await;
+    let policies = crate::policy::settings::ToolPolicies::new(h.fixture.database.clone());
+    let owner = h.caller.principal();
+    let key = h.view.reference.tool_policy_key("echo");
+    let mut policy = policies.load(owner).await.unwrap();
+    assert_eq!(policy.policy.approval(&key), ToolApproval::Default);
+    policy
+        .policy
+        .rules
+        .iter_mut()
+        .find(|rule| rule.tool == key)
+        .unwrap()
+        .set_approval(ToolApproval::AlwaysAllow);
+    let saved_policy = policies
+        .save(
+            &h.caller,
+            SaveToolPolicy {
+                expected_revision: policy.revision,
+                policy: policy.policy,
+            },
+        )
+        .await
+        .unwrap();
+    let stale = h
+        .settings
+        .configure(
+            &h.caller,
+            ConfigureMcpServer {
+                reference: h.view.reference.clone(),
+                expected_discovery: None,
+                enabled: true,
+                policy_revision: h.view.policy_revision,
+                allowed_tools: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(stale.is::<super::settings::RevisionConflict>());
+    let mut definition = h.view.definition.clone();
+    definition.label.push_str(" renamed");
+    let saved = h
+        .settings
+        .save(
+            &h.caller,
+            SaveMcpServer {
+                definition,
+                expected_revision: Some(h.view.reference.revision),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(saved.enabled);
+    assert_eq!(saved.allowed_tools, ["echo"]);
+    assert_eq!(saved.policy_revision, saved_policy.revision);
+    let discovered = h
+        .settings
+        .discover(
+            &h.caller,
+            DiscoverMcpTools {
+                reference: saved.reference,
+                operation_id: "renamed-server".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(discovered.allowed_tools, ["echo"]);
+    h.settings
+        .remove(&h.caller, discovered.reference)
+        .await
+        .unwrap();
+    let policy = policies.load(owner).await.unwrap();
+    assert!(policy.revision > saved_policy.revision);
+    assert!(policy.policy.rules.iter().all(|rule| rule.tool != key));
+}
+
+#[tokio::test]
+async fn json_import_moves_environment_to_named_secrets_and_rolls_back_as_a_batch() {
+    use kanto_contracts::mcp_settings::ImportMcpServers;
+    let h = Harness::new(false).await;
+    let owner = h.caller.principal();
+    let input = |json: &str| ImportMcpServers {
+        json: SecretInput::new(json.into()),
+        project_id: None,
+    };
+    let rejected = h
+        .settings
+        .import(
+            &h.caller,
+            input(
+                r#"{"mcpServers":{
+        "first":{"command":"fixture","env":{"TOKEN":"first-private"}},
+        "second":{"command":"fixture","env":{"PATH":"refused-private"}}
+    }}"#,
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(!format!("{rejected:#}").contains("private"));
+    let page = h.settings.list(owner, None).await.unwrap();
+    assert!(!page
+        .items
+        .iter()
+        .any(|server| server.reference.id == "first"));
+    let views = h
+        .settings
+        .import(
+            &h.caller,
+            input(
+                r#"{"mcpServers":{
+        "files":{"command":"fixture","env":{"TOKEN":"runtime-private"}}
+    }}"#,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(!views[0].enabled);
+    assert!(!serde_json::to_string(&views)
+        .unwrap()
+        .contains("runtime-private"));
+    let McpTransport::Stdio { environment, .. } = &views[0].definition.transport else {
+        panic!("expected imported stdio transport");
+    };
+    let named = NamedSecrets::new(h.fixture.database.clone(), h.resources.credentials.clone());
+    let secret = named
+        .load(owner, &environment[0].secret.id, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(secret.definition.name, "FILES_TOKEN");
+    assert_eq!(secret.reference, environment[0].secret);
+    let page = named.list(owner, None, None, 1).await.unwrap();
+    assert!(!page
+        .items
+        .iter()
+        .any(|secret| secret.definition.name == "FIRST_TOKEN"));
 }

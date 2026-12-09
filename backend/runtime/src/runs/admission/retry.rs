@@ -196,7 +196,7 @@ async fn prepare(
     request: RetryRequest,
     source: repo::SourceTurn,
 ) -> anyhow::Result<(super::PreparedChat, Capture)> {
-    let original = AdmittedRunRequest::decode_stored_snapshot(&source.snapshot)?;
+    let mut original = AdmittedRunRequest::decode_stored_snapshot(&source.snapshot)?;
     if original.chat_id != request.chat_id
         || original.prompt != source.prompt
         || original.user_attachments()? != source.attachments
@@ -270,10 +270,11 @@ async fn prepare(
         codemode: original
             .configuration
             .as_ref()
-            .map(|c| c.preferences.codemode),
+            .map(|c| c.preferences.model_rules.all.codemode()),
         worktree: original.worktree.as_ref().map(|t| t.path.clone()),
     };
-    let prepared = super::prepare_context(
+    super::validate_intent(&intent).map_err(crate::tasks::InvalidInput)?;
+    let mut prepared = super::prepare_context(
         context.database,
         &context.data_dir,
         &context.credential_store,
@@ -287,6 +288,14 @@ async fn prepare(
         true,
     )
     .await?;
+    if let (Some(original), Some(next)) = (&mut original.worktree, &mut prepared.request.worktree) {
+        // Keep the recorded owner. An older checkout can get its first identity
+        // from the verified descriptor opened for this retry.
+        next.owner.clone_from(&original.owner);
+        if original.directory_identity.is_none() {
+            original.directory_identity = next.directory_identity;
+        }
+    }
     let next = &prepared.request;
     if next.bot_id != original.bot_id
         || next.agent_id != original.agent_id
@@ -295,7 +304,8 @@ async fn prepare(
         || next.preferred_account_id.as_ref() != Some(&account)
         || next.preferred_model_id.as_ref() != Some(&model)
         || next.model_selection.as_ref() != Some(&selection)
-        || next.worktree != original.worktree
+        || next.worktree.as_ref().map(|tree| &tree.path)
+            != original.worktree.as_ref().map(|tree| &tree.path)
         || next.thinking_variant != original.thinking_variant
         || next.speed_variant != original.speed_variant
         || next.access_scope != Some(access)
@@ -303,6 +313,7 @@ async fn prepare(
     {
         return Err(Refusal::Ineligible.into());
     }
+    prepared.request.worktree = original.worktree;
     Ok((
         prepared,
         Capture {

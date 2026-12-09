@@ -3,88 +3,131 @@
 //! reach and hands them to the runtime feed; `dismiss_attention` records a seen mark.
 //! It does not decide what needs attention or answer anything;
 //! `kanto_runtime::attention` owns the rows and each domain owns its own action.
+#[cfg(feature = "server")]
+use crate::resources::RuntimeResources;
 use dioxus::prelude::*;
 #[cfg(feature = "server")]
-use dioxus::server::axum::Extension;
+use dioxus::{logger::tracing, server::axum::Extension};
 use kanto_contracts::attention::*;
 #[cfg(feature = "server")]
-use kanto_runtime::{identity::Principal, integrations::communication::ConnectorRuntime};
+use kanto_runtime::{
+    identity::{caller::AuthenticatedCaller, Principal},
+    integrations::communication::ConnectorRuntime,
+};
 
-#[post("/api/attention/list", principal: Extension<Principal>, connectors: Extension<ConnectorRuntime>)]
-pub async fn attention_list() -> Result<AttentionFeed, ServerFnError> {
+#[post("/api/attention/list", principal: Extension<Principal>, connectors: Option<Extension<ConnectorRuntime>>)]
+pub async fn attention_list(
+    after: Option<AttentionCursor>,
+) -> Result<AttentionPage, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        current_feed(&principal, Some(&connectors)).await
+        if after
+            .as_ref()
+            .is_some_and(|cursor| cursor.band > 4 || !valid_event_id(&cursor.event_id))
+        {
+            return Err(ServerFnError::ServerError {
+                code: 400,
+                message: "Couldn't load the next page.".into(),
+                details: None,
+            });
+        }
+        let feed = current_feed(&principal, connectors.as_ref().map(|value| &value.0)).await?;
+        kanto_runtime::attention::page(feed, after.as_ref()).map_err(unavailable)
     }
     #[cfg(not(feature = "server"))]
-    unreachable!("generated transport")
+    {
+        let _ = after;
+        unreachable!("generated transport")
+    }
 }
-/// The list as this person sees it now. Shared with the event stream, whose first
-/// event on every connection is built from it.
+/// The list as this person sees it now. The event stream also reads it for the
+/// initial count and after missing events.
 #[cfg(feature = "server")]
 pub(crate) async fn current_feed(
     principal: &Principal,
     connectors: Option<&ConnectorRuntime>,
 ) -> Result<AttentionFeed, ServerFnError> {
-    let store = crate::resources::store().await.map_err(unavailable)?;
+    let resources = crate::resources::current().map_err(unavailable)?;
     let now = now()?;
     // Custody can be locked or missing; that must not hide an approval that waits.
     // Settings > Secrets shows the fault itself.
     let secrets = crate::secrets::owner().await.ok();
-    let outside = outside(principal, connectors, secrets.as_ref(), now).await?;
-    kanto_runtime::attention::feed(&store.database, principal, outside, now)
+    let outside = outside(
+        &resources.handles,
+        principal,
+        connectors,
+        secrets.as_ref(),
+        now,
+    )
+    .await;
+    kanto_runtime::attention::feed(&resources.store.database, principal, outside, now)
         .await
         .map_err(unavailable)
 }
 /// The connector and secret views for one person, as only this layer can read them.
 #[cfg(feature = "server")]
 async fn outside(
+    handles: &kanto_runtime::resources::RuntimeHandles,
     principal: &Principal,
     connectors: Option<&ConnectorRuntime>,
     secrets: Option<&kanto_runtime::credentials::named::NamedSecrets>,
     now: i64,
-) -> Result<kanto_runtime::attention::Outside, ServerFnError> {
+) -> kanto_runtime::attention::Outside {
     let mut outside = kanto_runtime::attention::Outside::default();
     if principal.is_admin() {
+        outside.browser_takeovers = handles.browsers.takeovers(principal.user_id());
         if let Some(connectors) = connectors {
-            outside.connectors = connectors.list(principal).await.map_err(unavailable)?;
+            match connectors.list(principal).await {
+                Ok(rows) => outside.connectors = rows,
+                Err(error) => {
+                    tracing::warn!(%error, "Connector rows were left out of the attention feed");
+                }
+            }
         }
         if let Some(secrets) = secrets {
-            outside.secrets = secrets.list_every(principal, now).await.unwrap_or_default();
+            match secrets.list_every(principal, now).await {
+                Ok(rows) => outside.secrets = rows,
+                Err(error) => {
+                    tracing::warn!(%error, "Secret rows were left out of the attention feed")
+                }
+            }
         }
     }
-    Ok(outside)
+    outside
 }
 /// What the machine's attention watcher reads for each person it checks. It owns its
 /// handles because no request is running; a read that fails counts as nothing to
 /// report, so a missing connector never hides a question.
 #[cfg(feature = "server")]
 pub fn outside_source(
-    resources: &kanto_runtime::resources::RuntimeResources,
+    resources: &RuntimeResources,
     connectors: Option<std::sync::Arc<ConnectorRuntime>>,
 ) -> kanto_runtime::attention::OutsideSource {
     let secrets = std::sync::Arc::new(kanto_runtime::credentials::named::NamedSecrets::new(
         resources.store.database.clone(),
         resources.credentials.clone(),
     ));
-    std::sync::Arc::new(move |principal: Principal| {
-        let (connectors, secrets) = (connectors.clone(), secrets.clone());
+    let handles = resources.handles.clone();
+    std::sync::Arc::new(move |principal: Principal, now| {
+        let (handles, connectors, secrets) = (handles.clone(), connectors.clone(), secrets.clone());
         Box::pin(async move {
-            let Ok(now) = now() else {
-                return Default::default();
-            };
-            outside(&principal, connectors.as_deref(), Some(&secrets), now)
-                .await
-                .unwrap_or_default()
+            outside(
+                &handles,
+                &principal,
+                connectors.as_deref(),
+                Some(&secrets),
+                now,
+            )
+            .await
         })
     })
 }
-#[post("/api/attention/dismiss", principal: Extension<Principal>)]
+#[post("/api/attention/dismiss", caller: Extension<AuthenticatedCaller>)]
 pub async fn dismiss_attention(event_id: String) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let store = crate::resources::store().await.map_err(unavailable)?;
-        kanto_runtime::attention::dismiss(&store.database, &principal, &event_id, now()?)
+        let now = now()?;
+        kanto_runtime::attention::dismiss(&caller, &event_id, now)
             .await
             .map_err(
                 |error| match error.downcast_ref::<kanto_runtime::attention::NotAnEvent>() {

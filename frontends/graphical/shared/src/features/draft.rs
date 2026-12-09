@@ -33,10 +33,18 @@ impl Activity {
 }
 
 pub(crate) fn submit_key(event: &dioxus::prelude::KeyboardEvent) -> bool {
-    use dioxus::prelude::{Key, Modifiers, ModifiersInteraction};
+    enter_key(event, dioxus::prelude::Modifiers::empty())
+}
+
+pub(crate) fn enter_key(
+    event: &dioxus::prelude::KeyboardEvent,
+    modifiers: dioxus::prelude::Modifiers,
+) -> bool {
+    use dioxus::prelude::{Key, ModifiersInteraction};
     !event.is_composing()
+        && !event.is_auto_repeating()
         && event.key() == Key::Enter
-        && !event.modifiers().contains(Modifiers::SHIFT)
+        && event.modifiers() == modifiers
 }
 
 #[cfg(test)]
@@ -46,6 +54,7 @@ mod tests {
     struct Keys {
         modifiers: Modifiers,
         composing: bool,
+        repeat: bool,
     }
     impl ModifiersInteraction for Keys {
         fn modifiers(&self) -> Modifiers {
@@ -63,7 +72,7 @@ mod tests {
             Location::Standard
         }
         fn is_auto_repeating(&self) -> bool {
-            false
+            self.repeat
         }
         fn is_composing(&self) -> bool {
             self.composing
@@ -73,19 +82,27 @@ mod tests {
         }
     }
     #[test]
-    fn enter_submission_preserves_composition_and_shift_enter() {
+    fn form_submission_requires_a_plain_non_repeating_enter_outside_composition() {
         for composing in [false, true] {
-            for shifted in [false, true] {
-                let data = Keys {
-                    modifiers: if shifted {
-                        Modifiers::SHIFT
-                    } else {
-                        Modifiers::empty()
-                    },
-                    composing,
-                };
-                let event = Event::new(Rc::new(KeyboardData::new(data)), true);
-                assert_eq!(submit_key(&event), !composing && !shifted);
+            for repeat in [false, true] {
+                for modifiers in [
+                    Modifiers::empty(),
+                    Modifiers::SHIFT,
+                    Modifiers::ALT,
+                    Modifiers::META,
+                    Modifiers::CONTROL,
+                ] {
+                    let data = Keys {
+                        modifiers,
+                        composing,
+                        repeat,
+                    };
+                    let event = Event::new(Rc::new(KeyboardData::new(data)), true);
+                    assert_eq!(
+                        submit_key(&event),
+                        !composing && !repeat && modifiers.is_empty()
+                    );
+                }
             }
         }
     }

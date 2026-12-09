@@ -26,7 +26,7 @@ fn agent_documents(f: &Fixture) -> usize {
         .lock()
         .unwrap()
         .values()
-        .filter(|document| document.scope.client_epoch == "agent")
+        .filter(|document| document.owner == DocumentOwner::Agent)
         .count()
 }
 
@@ -39,7 +39,8 @@ async fn cpp_only_registration_opens_agent_headers_as_cpp() {
     registry[0].file_extensions = vec!["h".into(), "hpp".into(), "cpp".into()];
     lsp::write_registry(&f.root, &registry).unwrap();
     std::fs::write(f.root.join("project/a.h"), "class Example {};\n").unwrap();
-    let result = hover(&f, &f.caller().await, "a.h").await;
+    let caller = f.agent_caller(7).await;
+    let result = hover(&f, &caller, "a.h").await;
     assert_eq!(result["language"], "cpp");
     f.finish().await;
 }
@@ -57,7 +58,7 @@ async fn idle_servers_are_reclaimed_across_chats_without_losing_buffers() {
         let opened = f
             .service
             .open(
-                &f.principal,
+                &f.caller().await,
                 OpenDocument {
                     scope,
                     path,
@@ -93,6 +94,84 @@ async fn idle_servers_are_reclaimed_across_chats_without_losing_buffers() {
 }
 
 #[tokio::test]
+async fn a_bot_language_server_stays_in_the_bots_recorded_copy() {
+    use kanto_contracts::bots::{BotProjects, EngineConfig, NewBot};
+
+    let f = Fixture::new().await;
+    f.install_fake();
+    let source = f.root.join("project");
+    let bot = crate::bots::create(
+        &f.service.database,
+        &f.principal,
+        &NewBot {
+            name: "Language fixture".into(),
+            engine: EngineConfig::Host,
+            projects: BotProjects {
+                any_project: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let copy = f.root.join("recorded-copy");
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::write(copy.join("main.rs"), "copy text").unwrap();
+    let (device, inode) = Directory::identity(copy.to_str().unwrap()).unwrap();
+    let mut project = f.agent_project(7).await;
+    crate::storage::db::queries::bots::save_copy(
+        &f.service.database,
+        f.principal.user_id(),
+        &bot.id,
+        &project.id,
+        (copy.to_str().unwrap(), &device, &inode),
+    )
+    .await
+    .unwrap();
+    Arc::make_mut(&mut project.request).bot_id = Some(bot.id);
+    let source_binding = project.clone();
+    project.directory = Arc::new(Directory::at(&copy).unwrap());
+    let caller_for = |project| {
+        LiveLanguageCaller::for_run(
+            f.service.runtime_id().into(),
+            f.identity.clone(),
+            f.principal.user_id(),
+            Some(kanto_contracts::runs::access::AccessScope::FullAccess),
+            Arc::new(|| Box::pin(async { Ok(()) })),
+            project,
+        )
+    };
+    let caller = caller_for(project).await.unwrap();
+    let result = hover(&f, &caller, "main.rs").await;
+    assert_eq!(result["text"], "copy text");
+    assert_eq!(result["cwd"], copy.to_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(source.join("main.rs")).unwrap(),
+        "disk content\n"
+    );
+
+    let wrong = caller_for(source_binding).await.unwrap();
+    let refused = f
+        .service
+        .on_disk(
+            &wrong,
+            &f.scope.project_directory_id,
+            7,
+            "main.rs",
+            |_| Ok(LanguageOperation::Diagnostics),
+            Duration::from_secs(10),
+            &|_: &str| true,
+        )
+        .await;
+    assert!(refused
+        .unwrap_err()
+        .to_string()
+        .contains("physical run directory"));
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn a_stopped_agent_cannot_start_language_work() {
     let f = Fixture::new().await;
     f.install_fake();
@@ -113,6 +192,7 @@ async fn a_stopped_agent_cannot_start_language_work() {
                 Ok(())
             })
         }),
+        f.agent_project(7).await,
     )
     .await
     .unwrap();
@@ -139,16 +219,25 @@ async fn a_stopped_agent_cannot_start_language_work() {
 async fn a_document_follows_the_file_and_each_chat_keeps_a_few() {
     let f = Fixture::new().await;
     f.install_fake();
-    let caller = LiveLanguageCaller::for_run(
-        f.service.runtime_id().into(),
-        f.identity.clone(),
-        f.principal.user_id(),
-        Some(kanto_contracts::runs::access::AccessScope::FullAccess),
-        Arc::new(|| Box::pin(async { Ok(()) })),
-    )
-    .await
-    .unwrap();
-    let editor = f.open("main.rs", "unsaved", "rust").await.document;
+    let caller = f.agent_caller(7).await;
+    let mut editor_scope = f.scope.clone();
+    editor_scope.chat_id = Some(7);
+    editor_scope.client_epoch = "agent".into();
+    let editor = f
+        .service
+        .open(
+            &f.caller().await,
+            OpenDocument {
+                scope: editor_scope,
+                path: "a.rs".into(),
+                language: "rust".into(),
+                revision: u64::MAX,
+                content: "unsaved".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .document;
 
     let project = f.root.join("project");
     std::fs::write(project.join("a.rs"), "first").unwrap();
@@ -172,8 +261,13 @@ async fn a_document_follows_the_file_and_each_chat_keeps_a_few() {
         hover(&f, &caller, name).await;
     }
     assert_eq!(agent_documents(&f), 4);
-    // The editor's own document is not the agent's to close.
-    assert!(f.service.document(&f.principal, &editor).await.is_ok());
+    // Matching public scope and path must not let the agent change or evict the editor buffer.
+    let retained = f
+        .service
+        .document(&f.caller().await, &editor)
+        .await
+        .unwrap();
+    assert_eq!(retained.state.lock().await.syntax.text, "unsaved");
 
     let missing = f
         .service

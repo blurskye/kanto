@@ -20,6 +20,7 @@ pub mod inspection;
 pub mod lifecycle;
 pub(crate) mod observation;
 pub(crate) mod original_authority;
+pub(crate) mod project_chats;
 pub(crate) mod provider_sessions;
 pub(crate) mod questions;
 pub mod reasoning;
@@ -32,10 +33,13 @@ pub mod workers;
 mod tests;
 
 pub use admission::{agent_run_execution, load_agent_run, rebind_queued_run};
-pub use cancellation::{descendant_agent_runs, request_agent_run_cancellation};
-pub use context_usage::{copy_context_usage, load_chat_context_usage, persist_context_usage};
-pub use events::{agent_events_after, append_agent_event, count_completed_turns};
-pub use inspection::{inspect_agent_run, latest_active_agent_run};
+pub use cancellation::descendant_agent_runs;
+pub(crate) use cancellation::request_agent_run_cancellation_in;
+pub use context_usage::{load_chat_context_usage, persist_context_usage};
+#[cfg(any(test, feature = "test-support"))]
+pub use events::agent_events_after;
+pub use events::{append_agent_event, count_completed_turns};
+pub use inspection::inspect_agent_run;
 #[cfg(test)]
 pub use lifecycle::finish_agent_run;
 pub use lifecycle::{agent_run_status, update_agent_run_phase, update_agent_run_status};

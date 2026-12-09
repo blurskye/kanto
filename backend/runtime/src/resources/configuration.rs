@@ -9,14 +9,16 @@ pub(super) fn environment_value(key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 pub fn ensure_supported_installation_configuration(_data_dir: &Path) -> anyhow::Result<()> {
-    if let Some(url) = environment_value("KANTO_DATABASE_URL") {
-        crate::storage::installed::ensure_application_database_supported(&url)?;
-    }
+    installation_database_override().map(|_| ())
+}
+
+pub(super) fn installation_database_override() -> anyhow::Result<Option<String>> {
+    let url = crate::storage::installed::database_url_override()?;
     if let Some(kind) = environment_value("KANTO_STORAGE_KIND") {
         anyhow::ensure!(
             kind == "embedded",
             "Only local attachment storage is supported."
         );
     }
-    Ok(())
+    Ok(url)
 }

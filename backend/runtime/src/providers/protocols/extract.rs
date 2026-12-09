@@ -6,16 +6,16 @@ mod tests {
     #[test]
     fn anthropic_non_stream_input_includes_both_cache_counts() {
         for (input, cache_read, cache_write, total) in [
-            (10, 100, 20, 130),
-            (10, 0, 0, 10),
-            (u64::MAX, 1, 1, u64::MAX),
+            (10, 100, 20, Some(130)),
+            (10, 0, 0, Some(10)),
+            (u64::MAX, 1, 1, None),
         ] {
             let raw = json!({"content":[{"type":"text", "text":"ok"}], "usage":{"input_tokens":input,"output_tokens":3,"cache_read_input_tokens":cache_read,"cache_creation_input_tokens":cache_write}});
             let usage = normalize_response(ModelProtocol::AnthropicMessages, &raw, &[])
                 .unwrap()
                 .usage
                 .unwrap();
-            assert_eq!(usage.input_tokens, Some(total));
+            assert_eq!(usage.input_tokens, total);
             assert_eq!(usage.output_tokens, Some(3));
             assert_eq!(usage.cache_read_tokens, Some(cache_read));
             assert_eq!(usage.cache_write_tokens, Some(cache_write));
@@ -58,16 +58,19 @@ mod tests {
 }
 
 use super::stream::normalize_tool_call_arguments;
+use super::usage::{bounded_tokens, cache_read_tokens, cache_write_tokens, token_count};
 use crate::providers::wire::{ToolCall, ToolDefinition};
 use kanto_contracts::providers::catalog::ModelProtocol;
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 
 pub fn normalize_response(
     protocol: ModelProtocol,
     raw: &Value,
     tools: &[ToolDefinition],
 ) -> anyhow::Result<crate::providers::wire::ChatResponse> {
-    let tool_calls = extract_tool_calls(protocol, raw, tools);
+    let tool_calls = extract_tool_calls(protocol, raw, tools)?;
     let text = match extract_text(protocol, raw) {
         Ok(text) => text,
         Err(_) if !tool_calls.is_empty() => String::new(),
@@ -147,25 +150,29 @@ pub fn normalize_response(
             .flatten()
         })
         .map(|usage| ChatUsage {
-            input_tokens: usage
-                .get("prompt_tokens")
-                .or_else(|| usage.get("input_tokens"))
-                .and_then(Value::as_u64)
-                .map(|tokens| {
-                    if protocol == ModelProtocol::AnthropicMessages {
+            input_tokens: token_count(
+                usage
+                    .get("prompt_tokens")
+                    .or_else(|| usage.get("input_tokens")),
+            )
+            .and_then(|tokens| {
+                if protocol == ModelProtocol::AnthropicMessages {
+                    bounded_tokens(
                         tokens
-                            .saturating_add(super::usage::cache_read_tokens(usage).unwrap_or(0))
-                            .saturating_add(super::usage::cache_write_tokens(usage).unwrap_or(0))
-                    } else {
-                        tokens
-                    }
-                }),
-            output_tokens: usage
-                .get("completion_tokens")
-                .or_else(|| usage.get("output_tokens"))
-                .and_then(Value::as_u64),
-            cache_read_tokens: super::usage::cache_read_tokens(usage),
-            cache_write_tokens: super::usage::cache_write_tokens(usage),
+                            + cache_read_tokens(usage).unwrap_or(0)
+                            + cache_write_tokens(usage).unwrap_or(0),
+                    )
+                } else {
+                    Some(tokens)
+                }
+            }),
+            output_tokens: token_count(
+                usage
+                    .get("completion_tokens")
+                    .or_else(|| usage.get("output_tokens")),
+            ),
+            cache_read_tokens: cache_read_tokens(usage),
+            cache_write_tokens: cache_write_tokens(usage),
         });
     Ok(ChatResponse {
         text,
@@ -227,71 +234,81 @@ pub fn extract_text(protocol: ModelProtocol, raw: &Value) -> anyhow::Result<Stri
     }
 }
 
-pub fn extract_tool_calls(
+fn extract_tool_calls(
     protocol: ModelProtocol,
     raw: &Value,
     tools: &[ToolDefinition],
-) -> Vec<ToolCall> {
-    let mut calls = match protocol {
-        ModelProtocol::ClaudeAgentSdk => return Vec::new(),
-        ModelProtocol::OpenAiCompatible | ModelProtocol::AlibabaChatCompletions => raw
-            .pointer("/choices/0/message/tool_calls")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(openai_tool_call)
-            .collect(),
-        ModelProtocol::OpenAiResponses => raw
-            .get("output")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(responses_tool_call)
-            .collect(),
-        ModelProtocol::AnthropicMessages => raw
-            .get("content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(anthropic_tool_call)
-            .collect(),
-        ModelProtocol::RadiusMessages => raw
-            .get("content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(pi_tool_call)
-            .collect(),
+) -> anyhow::Result<Vec<ToolCall>> {
+    let entries = match protocol {
+        ModelProtocol::ClaudeAgentSdk => return Ok(Vec::new()),
+        ModelProtocol::OpenAiCompatible | ModelProtocol::AlibabaChatCompletions => {
+            raw.pointer("/choices/0/message/tool_calls")
+        }
+        ModelProtocol::OpenAiResponses => raw.get("output"),
+        ModelProtocol::AnthropicMessages | ModelProtocol::RadiusMessages => raw.get("content"),
     };
-
-    for call in &mut calls {
-        normalize_tool_call_arguments(call, tools);
+    let Some(entries) = entries.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let entries = entries
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("Invalid provider response item list"))?;
+    let mut calls = Vec::new();
+    for entry in entries {
+        let kind = entry.get("type").and_then(Value::as_str);
+        let mut call = match protocol {
+            ModelProtocol::OpenAiCompatible | ModelProtocol::AlibabaChatCompletions => {
+                let function = entry
+                    .get("function")
+                    .ok_or_else(|| anyhow::anyhow!("Provider tool call has no function"))?;
+                decode_call(
+                    entry.get("id").and_then(Value::as_str),
+                    function,
+                    "arguments",
+                )?
+            }
+            ModelProtocol::OpenAiResponses if kind == Some("function_call") => {
+                let id = responses_call_id(entry);
+                let has_call_id = entry["call_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty());
+                decode_call(has_call_id.then_some(id.as_str()), entry, "arguments")?
+            }
+            ModelProtocol::AnthropicMessages if kind == Some("tool_use") => {
+                decode_call(entry.get("id").and_then(Value::as_str), entry, "input")?
+            }
+            ModelProtocol::RadiusMessages if kind == Some("toolCall") => {
+                decode_call(entry.get("id").and_then(Value::as_str), entry, "arguments")?
+            }
+            _ => continue,
+        };
+        normalize_tool_call_arguments(&mut call, tools);
+        calls.push(call);
     }
-
-    calls
+    Ok(calls)
 }
 
-fn openai_tool_call(value: &Value) -> Option<ToolCall> {
-    let function = value.get("function")?;
-    Some(ToolCall {
-        id: value
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        name: function.get("name")?.as_str()?.to_owned(),
-        arguments: parse_arguments(function.get("arguments")),
-    })
-}
-
-fn responses_tool_call(value: &Value) -> Option<ToolCall> {
-    if value.get("type").and_then(Value::as_str) != Some("function_call") {
-        return None;
-    }
-    Some(ToolCall {
-        id: responses_call_id(value),
-        name: value.get("name")?.as_str()?.to_owned(),
-        arguments: parse_arguments(value.get("arguments")),
+fn decode_call(id: Option<&str>, fields: &Value, key: &str) -> anyhow::Result<ToolCall> {
+    let id = id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Provider tool call has no ID"))?;
+    let name = fields["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Provider tool call has no name"))?;
+    let arguments = match &fields[key] {
+        Value::String(raw) => serde_json::from_str(raw)
+            .map_err(|_| anyhow::anyhow!("Provider tool call arguments are not valid JSON"))?,
+        value => value.clone(),
+    };
+    anyhow::ensure!(
+        arguments.is_object(),
+        "Provider tool call arguments are not an object"
+    );
+    Ok(ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
     })
 }
 
@@ -309,18 +326,6 @@ pub(super) fn responses_call_id(value: &Value) -> String {
     }
 }
 
-fn anthropic_tool_call(value: &Value) -> Option<ToolCall> {
-    if value.get("type").and_then(Value::as_str) != Some("tool_use") {
-        return None;
-    }
-
-    Some(ToolCall {
-        id: value.get("id")?.as_str()?.to_owned(),
-        name: value.get("name")?.as_str()?.to_owned(),
-        arguments: value.get("input").cloned().unwrap_or(Value::Null),
-    })
-}
-
 pub(super) fn pi_tool_call(value: &Value) -> Option<ToolCall> {
     if value.get("type").and_then(Value::as_str) != Some("toolCall") {
         return None;
@@ -330,16 +335,6 @@ pub(super) fn pi_tool_call(value: &Value) -> Option<ToolCall> {
         name: value.get("name")?.as_str()?.to_owned(),
         arguments: value.get("arguments").cloned().unwrap_or(Value::Null),
     })
-}
-
-fn parse_arguments(value: Option<&Value>) -> Value {
-    match value {
-        Some(Value::String(arguments)) => {
-            serde_json::from_str(arguments).unwrap_or_else(|_| json!({ "raw": arguments }))
-        }
-        Some(arguments) => arguments.clone(),
-        None => Value::Null,
-    }
 }
 
 fn non_empty_string(value: Option<&Value>) -> Option<String> {

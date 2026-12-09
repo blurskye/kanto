@@ -31,7 +31,7 @@ pub(super) struct WorkingDirectory {
 }
 impl WorkingDirectory {
     #[cfg(unix)]
-    pub(super) fn new(directory: crate::projects::Directory) -> anyhow::Result<Self> {
+    pub(super) fn new(directory: &crate::projects::Directory) -> anyhow::Result<Self> {
         Ok(Self {
             directory: directory.protection_root()?,
         })
@@ -48,7 +48,7 @@ impl WorkingDirectory {
             )))
         }
         #[cfg(not(unix))]
-        anyhow::bail!("Pinned MCP directories are unavailable on this platform.")
+        anyhow::bail!("Local MCP servers are not available on this system yet.")
     }
     fn path(&self) -> anyhow::Result<PathBuf> {
         #[cfg(target_os = "linux")]
@@ -67,12 +67,15 @@ impl WorkingDirectory {
 
 pub struct Pool {
     state: Mutex<PoolState>,
+    // A new connection cannot select a slot between a settings commit and detachment.
+    pub(super) settings_commit: tokio::sync::Mutex<()>,
     shutdown: watch::Sender<bool>,
 }
 impl Default for Pool {
     fn default() -> Self {
         Self {
             state: Mutex::new(PoolState::default()),
+            settings_commit: tokio::sync::Mutex::new(()),
             shutdown: watch::channel(false).0,
         }
     }
@@ -80,7 +83,7 @@ impl Default for Pool {
 #[derive(Default)]
 struct PoolState {
     stopped: bool,
-    slots: HashMap<(String, String, PathBuf), Arc<SlotCell>>,
+    slots: HashMap<(String, String, PathBuf), (i64, Arc<SlotCell>)>,
 }
 
 struct SlotCell {
@@ -109,11 +112,15 @@ impl Pool {
         &self,
         principal: &str,
         definition: &McpDefinition,
+        revision: i64,
         cwd: &WorkingDirectory,
         environment: &[(String, String)],
         guard: Arc<dyn DispatchGuard>,
     ) -> anyhow::Result<Arc<Session>> {
-        let (cell, mut invalidated) = self.slot(principal, &definition.id, &cwd.key()?)?;
+        let (cell, mut invalidated) = {
+            let _settings = self.settings_commit.lock().await;
+            self.slot(principal, &definition.id, revision, &cwd.key()?)?
+        };
         let mut slot = cell.slot.lock().await;
         // A change committed before the lock is refused by the guard. A later
         // invalidation stops this attempt without waiting for the handshake deadline.
@@ -147,37 +154,41 @@ impl Pool {
         slot.running = Some((definition.clone(), session.clone()));
         Ok(session)
     }
-    /// Stops this server's running and starting processes in every directory.
-    pub(super) async fn remove(&self, principal: &str, id: &str) {
-        let cells: Vec<_> = self
-            .state
-            .lock()
-            .unwrap()
-            .slots
-            .iter()
-            .filter(|((owner, server, _), _)| owner.as_str() == principal && server.as_str() == id)
-            .map(|(_, cell)| {
-                cell.invalidated.send_replace(());
-                cell.clone()
-            })
-            .collect();
-        for cell in cells {
-            stop_slot(&cell).await;
-        }
-        self.state
-            .lock()
-            .unwrap()
-            .slots
-            .retain(|(owner, server, _), cell| {
-                owner != principal || server != id || Arc::strong_count(cell) != 1
+    /// Detach retired revisions before waiting for their processes, so cleanup
+    /// cannot see or stop a session opened under a newer settings revision.
+    /// The caller holds settings_commit until the retired slots are detached.
+    pub(super) fn remove(
+        &self,
+        principal: &str,
+        id: &str,
+        through_revision: i64,
+    ) -> impl std::future::Future<Output = ()> + use<> {
+        let cells = {
+            let mut state = self.state.lock().unwrap();
+            let mut cells = Vec::new();
+            state.slots.retain(|(owner, server, _), (revision, cell)| {
+                if owner == principal && server == id && *revision <= through_revision {
+                    cell.invalidated.send_replace(());
+                    cells.push(cell.clone());
+                    false
+                } else {
+                    true
+                }
             });
+            cells
+        };
+        async move {
+            for cell in cells {
+                stop_slot(&cell).await;
+            }
+        }
     }
     pub async fn shutdown(&self) {
         self.shutdown.send_replace(true);
         let cells: Vec<_> = {
             let mut state = self.state.lock().unwrap();
             state.stopped = true;
-            state.slots.drain().map(|(_, cell)| cell).collect()
+            state.slots.drain().map(|(_, (_, cell))| cell).collect()
         };
         for cell in cells {
             stop_slot(&cell).await;
@@ -187,13 +198,14 @@ impl Pool {
         &self,
         principal: &str,
         id: &str,
+        revision: i64,
         cwd: &Path,
     ) -> anyhow::Result<(Arc<SlotCell>, watch::Receiver<()>)> {
         let mut state = self.state.lock().unwrap();
         anyhow::ensure!(!state.stopped, "MCP runtime has stopped.");
         let key = (principal.to_owned(), id.to_owned(), cwd.to_owned());
         if !state.slots.contains_key(&key) && state.slots.len() >= MAX_SESSIONS {
-            let idle = state.slots.iter().find_map(|(key, cell)| {
+            let idle = state.slots.iter().find_map(|(key, (_, cell))| {
                 if Arc::strong_count(cell) != 1 {
                     return None;
                 }
@@ -210,7 +222,10 @@ impl Pool {
                 anyhow::bail!("All MCP process slots are busy; try again after a call finishes.");
             }
         }
-        let cell = state.slots.entry(key).or_default();
+        let (_, cell) = state
+            .slots
+            .entry(key)
+            .or_insert_with(|| (revision, Arc::default()));
         Ok((cell.clone(), cell.invalidated.subscribe()))
     }
     fn stopped(&self) -> bool {
@@ -282,7 +297,7 @@ impl Session {
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(not(unix))]
-        anyhow::bail!("Stdio MCP process groups are unavailable on this platform.");
+        anyhow::bail!("Local MCP servers are not available on this system yet.");
         guard.before_dispatch().await?;
         let child = command.spawn().context("MCP server failed to start")?;
         let (requests, receiver) = mpsc::channel(32);
@@ -324,7 +339,7 @@ impl Session {
     pub(super) async fn list_tools(
         &self,
         guard: Arc<dyn DispatchGuard>,
-    ) -> anyhow::Result<Vec<Value>> {
+    ) -> anyhow::Result<Vec<protocol::ListedTool>> {
         let mut list = protocol::ToolList::default();
         loop {
             let page = self
@@ -435,14 +450,24 @@ impl Drop for Writer {
     }
 }
 
+async fn write_protocol_reply(
+    input: &mut tokio::process::ChildStdin,
+    response: Value,
+) -> anyhow::Result<()> {
+    let mut line = serde_json::to_vec(&response)?;
+    line.push(b'\n');
+    tokio::time::timeout(Duration::from_secs(2), input.write_all(&line)).await??;
+    Ok(())
+}
+
 async fn serve(
     mut process: Process,
     mut requests: mpsc::Receiver<Request>,
     mut stop: watch::Receiver<bool>,
     failure: Arc<Mutex<Option<String>>>,
 ) {
-    let input = Arc::new(tokio::sync::Mutex::new(process.child.stdin.take().unwrap()));
-    let writer_input = input.clone();
+    let mut input = process.child.stdin.take().unwrap();
+    let (protocol_replies, mut outgoing_replies) = mpsc::channel::<Value>(8);
     let mut output = process.child.stdout.take().unwrap();
     let mut stderr = process.child.stderr.take().unwrap();
     let pending = Arc::new(Mutex::new(HashMap::<u64, Reply>::new()));
@@ -450,12 +475,32 @@ async fn serve(
     // Runs may overlap on one process: writes are serialized and replies are matched by id.
     let mut writer = Writer(tokio::spawn(async move {
         let mut next_id = 1u64;
-        while let Some(request) = requests.recv().await {
+        loop {
+            let request = tokio::select! {
+                biased;
+                Some(response) = outgoing_replies.recv() => {
+                    write_protocol_reply(&mut input, response).await?;
+                    continue;
+                }
+                request = requests.recv() => request.context("MCP client closed.")?,
+            };
             if request.reply.is_closed() {
                 continue;
             }
-            let authorized =
-                tokio::time::timeout_at(request.deadline, request.guard.before_dispatch()).await;
+            let authorized = {
+                let check =
+                    tokio::time::timeout_at(request.deadline, request.guard.before_dispatch());
+                tokio::pin!(check);
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut check => break result,
+                        Some(response) = outgoing_replies.recv() => {
+                            write_protocol_reply(&mut input, response).await?;
+                        }
+                    }
+                }
+            };
             match authorized {
                 Ok(Ok(())) if !request.reply.is_closed() => {}
                 result => {
@@ -491,15 +536,11 @@ async fn serve(
             };
             // A partial timed-out frame cannot be reused; stop the process rather than
             // transmitting later queued calls behind an indefinitely blocked write.
-            tokio::time::timeout_at(request.deadline, async {
-                writer_input.lock().await.write_all(&line).await
-            })
-            .await??;
+            tokio::time::timeout_at(request.deadline, input.write_all(&line)).await??;
             if let Some(reply) = notification {
                 let _ = reply.send(Ok(Value::Null));
             }
         }
-        anyhow::bail!("MCP client closed.")
     }));
     let mut bytes = vec![];
     let mut buffer = [0u8; 8192];
@@ -507,56 +548,105 @@ async fn serve(
     let mut tail = VecDeque::new();
     let mut stderr_open = true;
     let mut exited = false;
+    let mut writer_error = None;
     let mut drain_deadline = tokio::time::Instant::now();
+    // The retained incomplete frame has no newline; only scan newly read bytes.
+    let mut scanned = 0;
+    let mut protocol_reply = None;
     let result: anyhow::Result<()> = async {
         loop {
+            if exited || writer_error.is_some() {
+                protocol_reply = None;
+            }
+            if protocol_reply.is_none() {
+                let mut start = 0;
+                while let Some(offset) = bytes[scanned..].iter().position(|b| *b == b'\n') {
+                    let end = scanned + offset;
+                    anyhow::ensure!(end - start <= MAX_RESPONSE, "MCP response exceeds bound");
+                    let value: Value = serde_json::from_slice(&bytes[start..end])?;
+                    start = end + 1;
+                    scanned = start;
+                    anyhow::ensure!(value["jsonrpc"] == "2.0", "Invalid MCP JSON-RPC version");
+                    // Server requests and notifications carry a method. Their ids are not ours to settle.
+                    if let Some((method, id)) = value["method"].as_str().zip(
+                        value.get("id").filter(|id| id.is_string() || id.is_number()),
+                    ) {
+                        let response = super::server_response(method, id.clone());
+                        if !exited && writer_error.is_none() {
+                            if let Err(mpsc::error::TrySendError::Full(response)) =
+                                protocol_replies.try_send(response)
+                            {
+                                protocol_reply = Some(response);
+                                break;
+                            }
+                        }
+                    } else if let Some(id) = value
+                        .get("id")
+                        .filter(|_| value.get("method").is_none())
+                        .and_then(Value::as_u64)
+                    {
+                        if let Some(reply) = pending.lock().unwrap().remove(&id) {
+                            let result = if value.get("error").is_some() {
+                                Err("MCP request failed; upstream message withheld".into())
+                            } else {
+                                value
+                                    .get("result")
+                                    .cloned()
+                                    .ok_or_else(|| "MCP response omitted result".into())
+                            };
+                            let _ = reply.send(result);
+                        }
+                    }
+                }
+                bytes.drain(..start);
+                anyhow::ensure!(bytes.len() <= MAX_RESPONSE, "MCP response exceeds bound");
+                // A full queue can leave complete frames in the current read.
+                scanned = if protocol_reply.is_some() { 0 } else { bytes.len() };
+            }
             tokio::select! {
                 _ = stop.changed() => anyhow::bail!("MCP server stopped."),
                 status = process.child.wait(), if !exited => {
                     status?;
                     exited = true;
                     // stdout can still contain the peer's final complete response.
-                    drain_deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+                    if writer_error.is_none() {
+                        drain_deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+                    }
                 },
-                _ = tokio::time::sleep_until(drain_deadline), if exited => anyhow::bail!("MCP server exited."),
-                result = &mut writer.0 => { result??; anyhow::bail!("MCP writer stopped."); },
+                _ = tokio::time::sleep_until(drain_deadline), if exited || writer_error.is_some() => {
+                    return Err(writer_error.take().unwrap_or_else(|| anyhow::anyhow!("MCP server exited.")));
+                },
+                result = &mut writer.0, if writer_error.is_none() => {
+                    writer_error = Some(match result {
+                        Err(error) => error.into(),
+                        Ok(Err(error)) => error,
+                        Ok(Ok(())) => anyhow::anyhow!("MCP writer stopped."),
+                    });
+                    if !exited {
+                        drain_deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+                    }
+                },
                 read = stderr.read(&mut errors), if stderr_open => {
                     let count = read?;
                     stderr_open = count != 0;
                     append_stderr(&mut tail, &errors[..count]);
                 }
-                read = output.read(&mut buffer) => {
-                    let count = read?;
-                    anyhow::ensure!(count != 0, "MCP server closed stdout.");
-                    bytes.extend_from_slice(&buffer[..count]);
-                    while let Some(end) = bytes.iter().position(|b| *b == b'\n') {
-                        anyhow::ensure!(end <= MAX_RESPONSE, "MCP response exceeds bound");
-                        let value: Value = serde_json::from_slice(&bytes[..end])?;
-                        bytes.drain(..=end);
-                        anyhow::ensure!(value["jsonrpc"] == "2.0", "Invalid MCP JSON-RPC version");
-                        // Server requests and notifications carry a method. Their ids are not ours to settle.
-                        if let Some(response) = super::server_response(&value) {
-                            let mut line = serde_json::to_vec(&response)?;
-                            line.push(b'\n');
-                            tokio::time::timeout(Duration::from_secs(2), async {
-                                input.lock().await.write_all(&line).await
-                            }).await??;
-                        } else if value.get("method").is_none() {
-                            if let Some(id) = value.get("id").and_then(Value::as_u64) {
-                            if let Some(reply) = pending.lock().unwrap().remove(&id) {
-                                let result = if value.get("error").is_some() {
-                                    Err("MCP request failed; upstream message withheld".into())
-                                } else { value.get("result").cloned().ok_or_else(|| "MCP response omitted result".into()) };
-                                let _ = reply.send(result);
-                            }
-                            }
-                        }
+                permit = protocol_replies.reserve(), if protocol_reply.is_some() => {
+                    if let (Ok(permit), Some(response)) = (permit, protocol_reply.take()) {
+                        permit.send(response);
                     }
-                    anyhow::ensure!(bytes.len() <= MAX_RESPONSE, "MCP response exceeds bound");
+                }
+                read = output.read(&mut buffer), if protocol_reply.is_none() => {
+                    let count = read?;
+                    if count == 0 {
+                        return Err(writer_error.take().unwrap_or_else(|| anyhow::anyhow!("MCP server closed stdout.")));
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
                 }
             }
         }
-    }.await;
+    }
+    .await;
     process.kill();
     let _ = process.child.wait().await;
     let _ = tokio::time::timeout(Duration::from_millis(100), async {
@@ -587,7 +677,7 @@ async fn serve(
         let _ = reply.send(Err(message.clone()));
     }
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 fn append_stderr(tail: &mut VecDeque<u8>, bytes: &[u8]) {

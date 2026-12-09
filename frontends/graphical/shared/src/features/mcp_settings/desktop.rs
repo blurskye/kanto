@@ -1,9 +1,10 @@
 //! Wide MCP servers section under Extensions: rows open the server, its tools
-//! and grants; adding happens from the Extensions "Add" menu.
+//! and grants; the card ends in "Add server" (a new server or a JSON import).
 use super::*;
 use crate::components::shared::dropdown::{Dropdown, DropdownOption};
-use crate::features::hooks::{join_command, split_command};
-use crate::features::settings::kit::{SkCard, SkRow, SkSection, SkSeg, SkSwitch};
+use crate::features::settings::kit::{
+    MenuButton, MenuItem, SkCard, SkRow, SkSection, SkSeg, SkSwitch,
+};
 use crate::features::settings_controls::SettingsModal;
 
 pub(super) struct Page {
@@ -22,14 +23,19 @@ pub(super) struct Page {
     pub loads: Signal<Edit>,
     pub flight: Signal<Edit>,
     pub action: Signal<Option<(run_view::Source, Action)>>,
-    pub last_discovery: Signal<Option<(run_view::Source, String)>>,
-    pub discovery_receipt: Signal<Option<McpDiscoveryView>>,
+    pub discovery_status: Option<DiscoveryStatus>,
     pub blocked: bool,
     pub retained: bool,
     pub stale: bool,
     pub save: EventHandler<()>,
     pub save_grants: EventHandler<()>,
+    pub set_approval: EventHandler<(String, ToolApproval)>,
+    pub policy: Option<ToolPolicyView>,
     pub operations: Element,
+    /// A new server (`false`) or a JSON import (`true`).
+    pub add: EventHandler<bool>,
+    /// A row's switch: the server and whether it is now on.
+    pub set_enabled: EventHandler<(McpServerView, bool)>,
 }
 
 /// A tool's id as words: `mcp:notes:search_notes` → "Search notes".
@@ -73,8 +79,8 @@ pub(super) fn location(definition: &McpDefinition) -> String {
 pub(super) fn row_meta(view: &McpServerView) -> String {
     if view.discovery == DiscoveryState::Confirmed {
         return format!(
-            "{} of {} tools allowed",
-            view.granted_tools.len(),
+            "{} of {} tools on",
+            view.allowed_tools.len(),
             view.tools.len()
         );
     }
@@ -97,36 +103,35 @@ pub(super) fn page(page: Page) -> Element {
         mut editor_open,
         mut grants,
         mut search,
-        mut error,
+        error,
         mut pending,
         mut refresh,
         loads,
         mut flight,
         action,
-        last_discovery,
-        discovery_receipt,
+        discovery_status,
         blocked,
         retained,
         stale,
         save,
         save_grants,
+        set_approval,
+        policy,
         operations,
+        add,
+        set_enabled,
     } = page;
     let busy = pending();
     let query = search().to_lowercase();
     let listed = page();
-    let unconfirmed = last_discovery().is_some()
-        && discovery_receipt().is_none()
-        && listed.as_ref().is_some_and(|p| {
-            p.items.iter().any(|v| {
-                v.discovery == DiscoveryState::Pending || v.discovery == DiscoveryState::Unknown
-            })
-        });
     let open_definition = editor_open().then(|| draft()).flatten();
     let open_grants = (editor_open() && open_definition.is_none())
         .then(|| grants())
         .flatten();
     let close_definition = move |_| {
+        if *pending.peek() && draft.peek().as_ref().is_some_and(|d| d.source.current()) {
+            return;
+        }
         flight.set(Default::default());
         pending.set(false);
         draft.set(None);
@@ -134,6 +139,9 @@ pub(super) fn page(page: Page) -> Element {
         refresh += 1;
     };
     let close_grants = move |_| {
+        if *pending.peek() && grants.peek().as_ref().is_some_and(|g| g.source.current()) {
+            return;
+        }
         flight.set(Default::default());
         pending.set(false);
         grants.set(None);
@@ -141,117 +149,80 @@ pub(super) fn page(page: Page) -> Element {
         refresh += 1;
     };
     rsx! {
-        section { class: "sk-page mcp-page", inert: (!active).then_some(""),
-            SkSection { title: "MCP servers",
-                if listed.as_ref().is_some_and(|p| p.items.len() > 4) || !query.is_empty() {
-                    Input { class: "sk-input sk-list-search", r#type: "search", aria_label: "Search configured MCP servers", placeholder: "Search servers",
-                        value: search(), oninput: move |e: FormEvent| search.set(e.value()) }
-                }
-                if let Some(listed) = listed.clone() {
-                    SkCard {
-                        if listed.items.is_empty() { div { class: "sk-empty", "No servers" } }
-                        for v in listed.items.into_iter().filter(|v| format!("{} {}", v.definition.label, v.reference.id).to_lowercase().contains(&query)) {
-                            SkRow { key: "{v.reference.id}", title: v.definition.label.clone(), icon: "plug", meta: row_meta(&v),
-                                onclick: (!blocked && !retained).then(|| { let v = v.clone(); EventHandler::new(move |()| {
-                                    editor_open.set(true);
-                                    grants.set(Some(Grants { source: run_view::capture(app), activity: Default::default(), enabled: v.enabled, tools: v.granted_tools.clone(), view: v.clone() }));
-                                }) }),
-                                end: rsx! {
-                                    if location(&v.definition).is_empty() { span { class: "sk-chip warn", "Needs a command" } }
-                                    else if !v.enabled { span { class: "sk-chip", "Off" } }
-                                },
-                            }
-                        }
-                    }
-                    if let Some(after) = listed.next_after {
-                        Button { r#type: "button", class: "sk-btn ghost sk-more", disabled: busy,
-                            onclick: move |_| {
-                                let source = run_view::capture(app);
-                                let after = after.clone();
-                                let generation = loads.peek().clone();
-                                let mut page = page;
-                                spawn(async move {
-                                    let r = match source.endpoint() { Ok(e) => e.list_mcp_settings(Some(after)).await, Err(e) => Err(e) };
-                                    if !source.current() || *loads.peek() != generation { return; }
-                                    match r {
-                                        Ok(next) => page.with_mut(|p| if let Some(p) = p {
-                                            for row in next.items { if !p.items.iter().any(|v| v.reference.id == row.reference.id) { p.items.push(row) } }
-                                            p.next_after = next.next_after
-                                        }),
-                                        Err(e) => error.set(Some(e.to_string())),
-                                    }
-                                });
-                            },
-                            "Show more"
-                        }
-                    }
-                } else if error().is_none() {
-                    p { role: "status", class: "sk-note", "Loading…" }
-                }
-                if unconfirmed {
-                    div { class: "sk-card sk-more",
-                        SkRow { title: "Finding tools wasn't confirmed", icon: "info",
-                            end: rsx! { {check_status(last_discovery, discovery_receipt, error, pending, flight, busy)} } }
-                    }
-                }
-                if stale {
-                    div { class: "sk-toolbar sk-more",
-                        p { role: "alert", class: "sk-alert", "The machine changed. Discard your edits to continue." }
-                        Button { r#type: "button", class: "sk-btn", onclick: move |_| { draft.set(None); grants.set(None); editor_open.set(false); refresh += 1; }, "Reload" }
-                    }
-                } else if let Some(message) = error().filter(|_| open_definition.is_none() && open_grants.is_none()) {
-                    div { class: "sk-toolbar sk-more",
-                        p { role: "alert", class: "sk-alert", "{message}" }
-                        Button { r#type: "button", class: "sk-btn", disabled: busy, onclick: move |_| refresh += 1, "Retry" }
-                    }
-                }
-            }
-        }
-        if let Some(d) = open_definition {
-            DefinitionModal { key: "{d.definition.id}", app, draft, refs, partial, error, blocked, busy, stale,
-                on_cancel: close_definition, on_save: move |_| save.call(()) }
-        }
-        if let Some(g) = open_grants {
-            {grants_modal(app, g, draft, grants, action, error, blocked, busy && !stale, close_grants, save_grants)}
-        }
-        {operations}
-    }
-}
-
-fn check_status(
-    last_discovery: Signal<Option<(run_view::Source, String)>>,
-    mut discovery_receipt: Signal<Option<McpDiscoveryView>>,
-    mut error: Signal<Option<String>>,
-    mut pending: Signal<bool>,
-    mut flight: Signal<Edit>,
-    busy: bool,
-) -> Element {
-    let Some((source, id)) = last_discovery() else {
-        return rsx! {};
-    };
-    let current = source.current();
-    rsx! {
-        Button { r#type: "button", class: "sk-btn", disabled: busy || !current,
-            onclick: move |_| {
-                let source = source.clone();
-                let id = id.clone();
-                if !source.current() || pending() { return; }
-                let operation = Edit::default();
-                flight.set(operation.clone());
-                pending.set(true);
-                spawn(async move {
-                    let result = match source.endpoint() { Ok(e) => e.inspect_mcp_discovery(id).await, Err(e) => Err(e) };
-                    if !source.current() || *flight.peek() != operation { return; }
-                    pending.set(false);
-                    match result {
-                        Ok(view) => discovery_receipt.set(Some(view)),
-                        Err(e) => error.set(Some(format!("Couldn't confirm discovery: {e}"))),
-                    }
-                });
-            },
-            "Check status"
-        }
-    }
+           section { class: "sk-page mcp-page", inert: (!active).then_some(""),
+               SkSection { title: "MCP servers",
+                   if listed.as_ref().is_some_and(|p| p.items.len() > 4) || !query.is_empty() {
+                       Input { class: "sk-input sk-list-search", r#type: "search", aria_label: "Search configured MCP servers", placeholder: "Search servers",
+                           value: search(), oninput: move |e: FormEvent| search.set(e.value()) }
+                   }
+                   if let Some(listed) = listed.clone() {
+                       SkCard {
+                           for v in listed.items.iter().cloned().filter(|v| format!("{} {}", v.definition.label, v.reference.id).to_lowercase().contains(&query)) {
+                               SkRow { key: "{v.reference.id}", title: v.definition.label.clone(), icon: "plug", meta: row_meta(&v),
+                                   onclick: (!blocked && !retained).then(|| { let v = v.clone(); EventHandler::new(move |()| {
+                                       editor_open.set(true);
+                                       grants.set(Some(Grants { source: run_view::capture(app), activity: Default::default(), enabled: v.enabled, tools: v.allowed_tools.clone(), view: v.clone() }));
+                                   }) }),
+                                   end: rsx! {
+                                       if location(&v.definition).is_empty() { span { class: "sk-chip warn", "Needs a command" } }
+                                       else { SkSwitch { label: format!("Use {}", v.definition.label), value: v.enabled, disabled: blocked || retained,
+                                           on_change: { let v = v.clone(); move |on: bool| set_enabled.call((v.clone(), on)) } } }
+                                   },
+                               }
+                           }
+                           if listed.items.is_empty() { p { class: "sk-empty-line", "No servers yet" } }
+                           MenuButton { label: "Add server", row: true, disabled: blocked || retained, pick_moves_focus: true,
+                               items: vec![MenuItem::new("server", "New server").icon("plug"), MenuItem::new("json", "Import JSON…").icon("download")],
+                               on_pick: move |value: String| add.call(value == "json") }
+                       }
+                       if let Some(after) = listed.next_after {
+                           Button { r#type: "button", class: "sk-btn ghost sk-more", disabled: busy,
+                               onclick: move |_| {
+                                   let source = run_view::capture(app);
+                                   let after = after.clone();
+                                   let generation = loads.peek().clone();
+                                   let mut page = page;
+                                   spawn(async move {
+                                       let r = match source.endpoint() { Ok(e) => e.list_mcp_settings(Some(after)).await, Err(e) => Err(e) };
+                                       if !source.current() || *loads.peek() != generation { return; }
+                                       match r {
+                                           Ok(next) => page.with_mut(|p| if let Some(p) = p {
+                                               for row in next.items { if !p.items.iter().any(|v| v.reference.id == row.reference.id) { p.items.push(row) } }
+                                               p.next_after = next.next_after
+                                           }),
+                                           Err(e) => crate::features::notice::show(app, e.to_string()),
+                                       }
+                                   });
+                               },
+                               "Show more"
+                           }
+                       }
+                   } else if error().is_none() {
+                       crate::components::shared::loading::Loading { label: "Loading" }
+                   }
+                   if stale {
+                       div { class: "sk-toolbar sk-more",
+                           p { role: "alert", class: "sk-alert", "The machine changed. Discard your edits to continue." }
+                           Button { r#type: "button", class: "sk-btn", onclick: move |_| { flight.set(Default::default()); pending.set(false); draft.set(None); grants.set(None); editor_open.set(false); refresh += 1; }, "Reload" }
+                       }
+                   } else if let Some(message) = error().filter(|_| open_definition.is_none() && open_grants.is_none()) {
+                       div { class: "sk-toolbar sk-more",
+                           p { role: "alert", class: "sk-alert", "{message}" }
+                           Button { r#type: "button", class: "sk-btn", disabled: busy, onclick: move |_| refresh += 1, "Retry" }
+                       }
+                   }
+               }
+           }
+           if let Some(d) = open_definition {
+               DefinitionModal { key: "{d.definition.id}", app, draft, refs, partial, blocked, busy, stale,
+                   on_cancel: close_definition, on_save: move |_| save.call(()) }
+           }
+           if let Some(g) = open_grants {
+               {grants_modal(app, g, draft, grants, action, blocked,
+    busy && !stale, close_grants, save_grants, set_approval, policy.as_ref(), discovery_status.as_ref())}
+           }
+           {operations}
+       }
 }
 
 /// Add, edit or import a server. Starts off; nothing is allowed until its tools are.
@@ -261,31 +232,15 @@ fn DefinitionModal(
     draft: Signal<Option<Draft>>,
     refs: Signal<Vec<SecretView>>,
     partial: Signal<bool>,
-    error: Signal<Option<String>>,
     blocked: bool,
     busy: bool,
     stale: bool,
     on_cancel: EventHandler<()>,
     on_save: EventHandler<()>,
 ) -> Element {
-    // The command as one line; it saves as a program and its arguments.
-    let mut command = use_signal(move || {
-        match draft
-            .peek()
-            .as_ref()
-            .map(|d| (&d.definition.transport, &d.arguments))
-        {
-            Some((McpTransport::Stdio { executable, .. }, arguments)) if !executable.is_empty() => {
-                let arguments = arguments.lines().map(str::to_owned).collect::<Vec<_>>();
-                join_command(executable, &arguments)
-            }
-            _ => String::new(),
-        }
-    });
     let Some(d) = draft() else {
         return rsx! {};
     };
-    let command_error = split_command(&command()).err();
     let title = if d.expected.is_some() {
         "Edit definition"
     } else if d.json.is_some() {
@@ -296,7 +251,7 @@ fn DefinitionModal(
     let local = matches!(d.definition.transport, McpTransport::Stdio { .. });
     let mut projects = vec![DropdownOption {
         value: String::new(),
-        label: "No project".into(),
+        label: "Any project".into(),
     }];
     projects.extend(
         app.read()
@@ -309,11 +264,11 @@ fn DefinitionModal(
             }),
     );
     rsx! {
-        SettingsModal { title, open: true, large: d.json.is_some(), on_close: move |_| on_cancel.call(()),
+        SettingsModal { title, open: true, large: d.json.is_some(), close_disabled: busy && !stale, on_close: move |_| on_cancel.call(()),
             footer: rsx! {
                 span { class: "settings-modal-grow" }
                 Button { r#type: "button", class: "sk-btn", disabled: busy && !stale, onclick: move |_| on_cancel.call(()), "Cancel" }
-                Button { r#type: "button", class: "sk-btn primary", disabled: blocked || d.activity.composing || command_error.is_some(), onclick: move |_| on_save.call(()),
+                Button { r#type: "button", class: "sk-btn primary", disabled: blocked || d.activity.composing, onclick: move |_| on_save.call(()),
                     if d.expected.is_some() { "Save" } else { "Add" } }
             },
             div { class: "sk-form",
@@ -329,40 +284,28 @@ fn DefinitionModal(
                     }
                     div { class: "sk-field", span { "Runs" }
                         SkSeg { label: "Where it runs", labels: vec!["Remote", "Local command"], selected: Some(usize::from(local)), disabled: blocked,
-                            on_change: move |index: usize| edit(draft, |d| {
-                                d.definition.transport = if index == 1 {
-                                    McpTransport::Stdio { executable: String::new(), arguments: vec![], project_id: String::new(), environment: vec![] }
-                                } else {
-                                    McpTransport::StreamableHttp { endpoint: String::new(), bearer: None }
-                                };
-                                d.arguments.clear();
-                            }) }
+                            on_change: move |index: usize| edit(draft, |d| d.set_local(index == 1)) }
                     }
-                    if let McpTransport::Stdio { project_id, .. } = d.definition.transport.clone() {
+                    if let McpTransport::Stdio { executable, arguments, project_id, .. } = d.definition.transport.clone() {
                         label { class: "sk-field", span { "Command" }
-                            Input { class: "sk-input mono", placeholder: "npx -y @modelcontextprotocol/server-filesystem ~/docs", value: command(), disabled: blocked,
-                                oninput: move |e: FormEvent| {
-                                    let text = e.value();
-                                    command.set(text.clone());
-                                    if let Ok(words) = split_command(&text) {
-                                        edit(draft, |d| {
-                                            let mut words = words.into_iter();
-                                            if let McpTransport::Stdio { executable, .. } = &mut d.definition.transport {
-                                                *executable = words.next().unwrap_or_default();
-                                            }
-                                            d.arguments = words.collect::<Vec<_>>().join("\n");
-                                        });
+                            Input { class: "sk-input mono", placeholder: "npx -y @modelcontextprotocol/server-filesystem ~/docs",
+                                value: d.command.clone().unwrap_or_else(|| {
+                                    if executable.is_empty() && arguments.is_empty() {
+                                        String::new()
+                                    } else {
+                                        join_command(&executable, &arguments)
                                     }
-                                } }
+                                }), disabled: blocked,
+                                oninput: move |e: FormEvent| edit(draft, |d| d.command = Some(e.value())) }
                         }
-                        if let Some(message) = command_error.clone() { p { role: "alert", class: "sk-alert", "{message}" } }
-                        div { class: "sk-field", span { "Project" }
+                        div { class: "sk-field", span { "Project scope" }
                             div { inert: blocked.then_some(""),
-                                Dropdown { value: project_id, options: projects, aria_label: "Project",
+                                Dropdown { value: project_id, options: projects, aria_label: "Project scope",
                                     on_change: move |next: String| edit(draft, |d| if let McpTransport::Stdio { project_id, .. } = &mut d.definition.transport { *project_id = next.clone() }) }
                             }
-                            small { "Local commands run in this project's folder." }
+                            small { "Choosing a project limits use to that project and excludes isolated checkouts. Tool discovery runs in the project's folder." }
                         }
+                        EnvironmentEditor { draft, value: d.environment.clone(), blocked }
                     }
                     if let McpTransport::StreamableHttp { endpoint, bearer } = d.definition.transport.clone() {
                         label { class: "sk-field", span { "Address" }
@@ -381,8 +324,8 @@ fn DefinitionModal(
                         }
                     }
                 }
-                if let Some(message) = error() { p { role: "alert", class: "sk-alert", "{message}" } }
             }
+
         }
     }
 }
@@ -410,7 +353,49 @@ fn sign_in_options(
     options
 }
 
-/// One server: turn it on, find its tools, allow them one by one.
+/// The choice for one MCP tool: off until turned on; On follows the chat's
+/// access level; Always allow never asks.
+pub(super) fn approval_options() -> Vec<DropdownOption> {
+    [
+        ToolApproval::Off,
+        ToolApproval::Default,
+        ToolApproval::AlwaysAllow,
+    ]
+    .into_iter()
+    .map(|approval| DropdownOption {
+        value: approval_key(approval).into(),
+        label: approval_label(approval).into(),
+    })
+    .collect()
+}
+
+pub(super) fn approval_label(approval: ToolApproval) -> &'static str {
+    match approval {
+        ToolApproval::Off => "Off",
+        ToolApproval::Default => "On",
+        ToolApproval::AlwaysAllow => "Always allow",
+    }
+}
+
+pub(super) fn approval_key(approval: ToolApproval) -> &'static str {
+    match approval {
+        ToolApproval::Off => "off",
+        ToolApproval::Default => "default",
+        ToolApproval::AlwaysAllow => "always_allow",
+    }
+}
+
+pub(super) fn parse_approval(key: &str) -> Option<ToolApproval> {
+    [
+        ToolApproval::Off,
+        ToolApproval::Default,
+        ToolApproval::AlwaysAllow,
+    ]
+    .into_iter()
+    .find(|approval| approval_key(*approval) == key)
+}
+
+/// One server: turn it on, find its tools, pick what each may do. Each change saves at once.
 #[allow(clippy::too_many_arguments)]
 fn grants_modal(
     app: Signal<AppState>,
@@ -418,12 +403,14 @@ fn grants_modal(
     mut draft: Signal<Option<Draft>>,
     mut grants: Signal<Option<Grants>>,
     mut action: Signal<Option<(run_view::Source, Action)>>,
-    error: Signal<Option<String>>,
     blocked: bool,
     // Busy saving, and the view is still current.
     cancel_locked: bool,
     on_close: impl FnMut(()) + Clone + 'static,
     save_grants: EventHandler<()>,
+    set_approval: EventHandler<(String, ToolApproval)>,
+    policy: Option<&ToolPolicyView>,
+    discovery_status: Option<&DiscoveryStatus>,
 ) -> Element {
     let dirty = g.dirty();
     let at = location(&g.view.definition);
@@ -441,14 +428,18 @@ fn grants_modal(
     let confirmed = g.view.discovery == DiscoveryState::Confirmed;
     let reference = g.view.reference.clone();
     let removal = g.view.reference.clone();
+    let server = g.view.reference.clone();
     let view = g.view.clone();
     let mut close = on_close.clone();
     let mut cancel = on_close;
     rsx! {
-        SettingsModal { title: g.view.definition.label.clone(), subtitle, open: true, on_close: move |_| close(()),
+        SettingsModal { title: g.view.definition.label.clone(), subtitle, open: true, close_disabled: cancel_locked, on_close: move |_| close(()),
             head_end: rsx! {
                 SkSwitch { label: "On", value: g.enabled, disabled: blocked || !runnable,
-                    on_change: move |on: bool| grants.with_mut(|g| if let Some(g) = g { g.enabled = on; g.activity.edited() }) }
+                    on_change: move |on: bool| {
+                        grants.with_mut(|g| if let Some(g) = g { g.enabled = on; g.activity.edited() });
+                        save_grants.call(());
+                    } }
             },
             footer: rsx! {
                 Button { r#type: "button", class: "sk-btn danger", disabled: blocked || dirty,
@@ -456,15 +447,10 @@ fn grants_modal(
                 span { class: "settings-modal-grow" }
                 Button { r#type: "button", class: "sk-btn", disabled: blocked || dirty || draft.peek().is_some(),
                     onclick: move |_| {
-                        let (arguments, environment) = match &view.definition.transport {
-                            McpTransport::Stdio { arguments, environment, .. } => (arguments.join("\n"), serde_json::to_string_pretty(environment).unwrap_or_else(|_| "[]".into())),
-                            _ => (String::new(), "[]".into()),
-                        };
-                        draft.set(Some(Draft { source: run_view::capture(app), activity: Default::default(), expected: Some(view.reference.revision), definition: view.definition.clone(), json: None, arguments, environment }));
+                        draft.set(Some(Draft::from_server(run_view::capture(app), &view)));
                     },
                     "Edit definition" }
-                Button { r#type: "button", class: "sk-btn", disabled: cancel_locked, onclick: move |_| cancel(()), "Cancel" }
-                Button { r#type: "button", class: "sk-btn primary", disabled: blocked || !dirty || g.activity.composing, onclick: move |_| save_grants.call(()), "Save" }
+                Button { r#type: "button", class: "sk-btn", disabled: cancel_locked, onclick: move |_| cancel(()), "Close" }
             },
             div { class: "sk-form mcp-tools",
                 SkCard {
@@ -476,23 +462,26 @@ fn grants_modal(
                                 "Find tools" }
                         } }
                 }
+                if let Some(status) = discovery_status {
+                    {status.render()}
+                }
                 if !g.view.tools.is_empty() {
                     SkCard {
                         for tool in g.view.tools.clone() {
                             SkRow { key: "{tool.name}", title: tool_label(&tool.name), icon: "wrench", meta: tool.description.clone(),
                                 end: rsx! {
-                                    SkSwitch { label: format!("Allow {}", tool_label(&tool.name)), value: g.tools.contains(&tool.name), disabled: blocked || !confirmed,
-                                        on_change: { let name = tool.name.clone(); move |on: bool| grants.with_mut(|g| if let Some(g) = g {
-                                            g.tools.retain(|v| v != &name);
-                                            if on { g.tools.push(name.clone()) }
-                                            g.activity.edited()
-                                        }) } }
+                                    Dropdown { value: approval_key(policy.map_or(ToolApproval::Off, |p| p.policy.approval(&server.tool_policy_key(&tool.name)))).to_owned(),
+                                        options: approval_options(), aria_label: tool_label(&tool.name),
+                                        disabled: blocked || dirty || !confirmed || policy.is_none(),
+                                        on_change: { let name = tool.name.clone(); move |next: String| if let Some(approval) = parse_approval(&next) {
+                                            set_approval.call((name.clone(), approval));
+                                        } } }
                                 } }
                         }
                     }
                 }
-                if let Some(message) = error() { p { role: "alert", class: "sk-alert", "{message}" } }
             }
+
         }
     }
 }

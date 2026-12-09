@@ -2,11 +2,12 @@
 
 use super::*;
 
+/// The saved action was rejected before its test was captured.
 #[derive(Debug)]
 pub struct TestRefused;
 impl std::fmt::Display for TestRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Saved hook changed; inspect a fresh test preview. No test started.")
+        f.write_str("Saved hook changed or is unavailable. Inspect a fresh test preview.")
     }
 }
 impl std::error::Error for TestRefused {}
@@ -43,17 +44,26 @@ pub async fn test(
     } else {
         let hook = q::load(&mut tx, principal.user_id(), &request.id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Saved hook unavailable."))?;
+            .ok_or(TestRefused)?;
         ensure!(
             hook.definition.revision == request.expected_revision,
             TestRefused
         );
-        validation::validate(&hook.definition.draft)?;
-        configuration::authority(&mut tx, principal, &hook.definition.draft).await?;
-        let supported = validation::support(&hook.definition.draft, installation);
-        ensure!(supported.available, "{}", supported.reason);
-        ensure!(!matches!(hook.definition.draft.action, HookAction::ManagedFormatter { .. } | HookAction::ConnectorNotification { .. } | HookAction::Check { check: HookCheck::FileRevisionUnchanged }),
-            "This test requires a captured exact file or original connector binding. Test through its owning workflow; no guessed target.");
+        validation::validate(&hook.definition.draft).map_err(|error| error.context(TestRefused))?;
+        configuration::authority(&mut tx, principal, &hook.definition.draft)
+            .await
+            .map_err(|error| {
+                if matches!(
+                    error.downcast_ref::<configuration::HookWriteError>(),
+                    Some(configuration::HookWriteError::Invalid(_))
+                ) {
+                    error.context(TestRefused)
+                } else {
+                    error
+                }
+            })?;
+        let supported = validation::test_support(&hook.definition.draft, installation);
+        ensure!(supported.available, TestRefused);
         let directory_id = match &hook.definition.draft.scope {
             HookScope::Project { directory_id } => Some(directory_id.clone()),
             _ => None,
@@ -91,9 +101,14 @@ pub async fn test(
     let context = HookContext {
         background_job: false,
         checkout: None,
+        #[cfg(unix)]
+        project_copy: None,
+        #[cfg(unix)]
+        run_sandbox: None,
         resources: resources.clone(),
         principal: principal.clone(),
-        capture: captured,
+        file_directory_id: captured.directory_id.clone(),
+        capture: Arc::new(captured),
         tool_policy_revision,
         live,
         reserve: Arc::new(|seconds| {
@@ -110,10 +125,11 @@ pub async fn test(
         HookEvent {
             id: request.operation_id,
             kind: event_kind,
-            origin: HookOrigin::Native,
             tool_kind: None,
+            command: None,
             file: None,
             file_targets_observable: true,
+            file_absent: false,
             file_target: None,
             intent_fingerprint: None,
             original_outcome: None,

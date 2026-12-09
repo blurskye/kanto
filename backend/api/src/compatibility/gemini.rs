@@ -32,14 +32,20 @@ pub(super) async fn compat_gemini_generate(
         return Err(bad_request("unsupported Gemini model action"));
     }
     let selected = selected.trim_start_matches("models/");
-    let (provider_id, model_id) =
-        resolve_compat_model(&state, principal.user_id(), selected).await?;
     let lowered = lower_gemini(&raw)?;
+    let bounds = provider_intent_headers(&headers)?;
+    let (provider_id, model_id) = resolve_compat_model(
+        &state,
+        principal.user_id(),
+        selected,
+        lowered.account_id.as_deref(),
+    )
+    .await?;
     let request = chat_request(&provider_id, &model_id, lowered);
     let result = dispatch_compat(
         &resources,
         &caller,
-        &headers,
+        bounds,
         &provider_id,
         &model_id,
         request,
@@ -53,22 +59,31 @@ pub(super) async fn compat_gemini_generate(
 }
 
 pub(super) fn gemini_tool_choice(raw: &Value) -> Result<(ToolChoice, bool), ApiError> {
-    let config = raw.pointer("/toolConfig/functionCallingConfig");
-    let mode = config
-        .and_then(|c| c.get("mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("AUTO");
+    let Some(config) = object_field(raw, "toolConfig")? else {
+        return Ok((ToolChoice::Auto, true));
+    };
+    let Some(config) = object_field(config, "functionCallingConfig")? else {
+        return Ok((ToolChoice::Auto, true));
+    };
+    let mode = match config.get("mode") {
+        None => "AUTO",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| bad_request("functionCallingConfig mode must be text"))?,
+    };
+    let names = array_field(config, "allowedFunctionNames")?.unwrap_or_default();
+    if names.iter().any(|name| !name.is_string()) {
+        return Err(bad_request("allowed function names must be text"));
+    }
+    if !names.is_empty() && mode != "ANY" {
+        return Err(bad_request("allowed function names require ANY mode"));
+    }
     match mode {
         "AUTO" => Ok((ToolChoice::Auto, true)),
         "NONE" => Ok((ToolChoice::Auto, false)),
-        "ANY" => match items(config.and_then(|c| c.get("allowedFunctionNames"))) {
+        "ANY" => match names {
             [] => Ok((ToolChoice::Required, true)),
-            [only] => {
-                let name = only
-                    .as_str()
-                    .ok_or_else(|| bad_request("allowed function names must be text"))?;
-                Ok((ToolChoice::Tool(name.into()), true))
-            }
+            [Value::String(name)] => Ok((ToolChoice::Tool(name.clone()), true)),
             _ => Err(bad_request("only one allowed function name is supported")),
         },
         _ => Err(bad_request("unsupported functionCallingConfig mode")),
@@ -76,7 +91,8 @@ pub(super) fn gemini_tool_choice(raw: &Value) -> Result<(ToolChoice, bool), ApiE
 }
 
 pub(super) fn lower_gemini(raw: &Value) -> Result<Lowered, ApiError> {
-    if let Some(count) = raw.pointer("/generationConfig/candidateCount") {
+    let config = object_field(raw, "generationConfig")?;
+    if let Some(count) = config.and_then(|config| config.get("candidateCount")) {
         if count.as_u64() != Some(1) {
             return Err(bad_request(
                 "candidateCount must be the integer 1; only one candidate is supported",
@@ -85,23 +101,20 @@ pub(super) fn lower_gemini(raw: &Value) -> Result<Lowered, ApiError> {
     }
     let (tool_choice, offer_tools) = gemini_tool_choice(raw)?;
     let mut messages = Vec::new();
-    if let Some(system) = raw.get("systemInstruction") {
-        messages.push(ChatMessage::text(ChatRole::System, gemini_text(system)?));
-    }
-    for content in items(raw.get("contents")) {
-        let role = match content
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("user")
-        {
-            "model" => ChatRole::Assistant,
-            "user" => ChatRole::User,
+    for content in required_array(raw, "contents")? {
+        let role = match content.get("role") {
+            None => ChatRole::User,
+            Some(role) if role.as_str() == Some("model") => ChatRole::Assistant,
+            Some(role) if role.as_str() == Some("user") => ChatRole::User,
             _ => return Err(bad_request("unsupported content role")),
         };
         let mut parts = Vec::new();
         let mut calls = Vec::new();
         let mut results = Vec::new();
-        for part in items(content.get("parts")) {
+        for part in required_array(content, "parts")? {
+            if gemini_thought(part, role)? {
+                continue;
+            }
             if let Some(value) = part.get("text").and_then(Value::as_str) {
                 parts.push(ChatContentPart::Text {
                     text: value.to_owned(),
@@ -165,64 +178,68 @@ pub(super) fn lower_gemini(raw: &Value) -> Result<Lowered, ApiError> {
             messages.push(turn);
         }
     }
-    let config = raw.get("generationConfig");
-    let mut fields = Map::new();
-    put(
-        &mut fields,
-        "max_output_tokens",
-        config.and_then(|c| c.get("maxOutputTokens")),
-    );
-    put(
-        &mut fields,
-        "temperature",
-        config.and_then(|c| c.get("temperature")),
-    );
-    put(&mut fields, "top_p", config.and_then(|c| c.get("topP")));
-    put(
-        &mut fields,
-        "presence_penalty",
-        config.and_then(|c| c.get("presencePenalty")),
-    );
-    put(
-        &mut fields,
-        "frequency_penalty",
-        config.and_then(|c| c.get("frequencyPenalty")),
-    );
-    let stop = stop_list(config.and_then(|c| c.get("stopSequences")));
-    put(&mut fields, "stop", stop.as_ref());
-    if config
-        .and_then(|c| c.get("responseMimeType"))
-        .and_then(Value::as_str)
-        == Some("application/json")
-    {
-        let format = match config.and_then(|c| c.get("responseSchema")) {
-            Some(schema) => json!({"kind":"json_schema","name":"response","schema":schema}),
-            None => json!({"kind":"json"}),
-        };
-        put(&mut fields, "format", Some(&format));
+    if messages.is_empty() {
+        return Err(bad_request("contents must contain a message"));
     }
-    let declarations: Vec<Value> = items(raw.get("tools"))
-        .iter()
-        .flat_map(|tool| items(tool.get("functionDeclarations")).iter().cloned())
-        .collect();
+    if let Some(system) = raw.get("systemInstruction") {
+        messages.insert(0, ChatMessage::text(ChatRole::System, gemini_text(system)?));
+    }
+    let mut tools = Vec::new();
+    for tool in array_field(raw, "tools")?.unwrap_or_default() {
+        if !tool
+            .as_object()
+            .is_some_and(|fields| fields.len() == 1 && fields.contains_key("functionDeclarations"))
+        {
+            return Err(bad_request("only functionDeclarations tools are supported"));
+        }
+        for declaration in required_array(tool, "functionDeclarations")? {
+            let schema = match (
+                declaration.get("parameters"),
+                declaration.get("parametersJsonSchema"),
+            ) {
+                (Some(_), Some(_)) => return Err(bad_request("send only one function schema")),
+                (None, Some(_)) => "parametersJsonSchema",
+                _ => "parameters",
+            };
+            tools.push(function_definition(declaration, schema, false)?);
+        }
+    }
+    let thinking_config = match config {
+        Some(config) => object_field(config, "thinkingConfig")?,
+        None => None,
+    };
+    let effort = thinking_config.and_then(|config| config.get("thinkingLevel"));
     Ok(Lowered {
-        account_id: account_id(raw),
+        account_id: account_id(raw)?,
         messages,
-        tools: if offer_tools {
-            normalize_tools(&declarations)
-        } else {
-            Vec::new()
-        },
+        tools: offered_tools(tools, &tool_choice, offer_tools)?,
         tool_choice,
-        thinking_variant: thinking(raw.pointer("/generationConfig/thinkingConfig/thinkingLevel")),
-        settings: settings_from(fields)?,
+        thinking_variant: thinking(effort)?,
     })
 }
 
+fn gemini_thought(part: &Value, role: ChatRole) -> Result<bool, ApiError> {
+    if part.get("thoughtSignature").is_some() {
+        return Err(bad_request("Gemini thought signatures are not supported"));
+    }
+    match part.get("thought") {
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true))
+            if role == ChatRole::Assistant
+                && part.get("text").is_some_and(Value::is_string)
+                && part.as_object().is_some_and(|fields| fields.len() == 2) =>
+        {
+            Ok(true)
+        }
+        _ => Err(bad_request("unsupported Gemini thought part")),
+    }
+}
+
 pub(super) fn gemini_text(system: &Value) -> Result<String, ApiError> {
-    let parts = items(system.get("parts"));
+    let parts = required_array(system, "parts")?;
     let mut text = Vec::new();
     for part in parts {
+        gemini_thought(part, ChatRole::System)?;
         text.push(string_field(part, "text")?);
     }
     Ok(text.join("\n"))

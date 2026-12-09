@@ -44,12 +44,16 @@ async fn access_requires_an_actual_unit_acknowledgement_and_keeps_session_epoch(
         project_directory_id: None,
     };
     let captured = crate::connection::ClientSession::new(connection.clone(), context.clone());
-    let reply = captured.reply(
-        captured
-            .connection()
-            .save_chat_access(7, AccessScope::WorkspaceWrite)
-            .await,
-    );
+    let save = || async {
+        captured.reply(
+            captured
+                .connection()
+                .save_chat_access(7, AccessScope::WorkspaceWrite)
+                .await,
+        )
+    };
+    assert_eq!(save().await.into_current(&captured), Ok(()));
+    let reply = save().await;
     let current = crate::connection::ClientSession::new(connection, context);
     assert_eq!(reply.into_current(&current), Err(ClientError::StaleContext));
     let malformed = InProcessConnection::from_dispatch(|_, _, _| {

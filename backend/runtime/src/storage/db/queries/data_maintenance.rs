@@ -47,7 +47,7 @@ pub(crate) struct PreviewRecord {
     pub result: Option<String>,
 }
 
-/// Current role is checked inside the same writer boundary as each effect.
+/// Check the current role in the same transaction as the read or effect.
 /// The user ID here came from runtime Principal, not public request data.
 pub(crate) async fn authorize(
     tx: &mut Transaction<'_>,
@@ -89,10 +89,27 @@ pub(crate) async fn active_work(tx: &mut Transaction<'_>) -> anyhow::Result<bool
     Ok(sqlx::query_scalar("select exists(select 1 from agent_runs where lifecycle_status not in('completed','failed','cancelled','interrupted') or phase not in('terminal','completed','failed','cancelled','interrupted'))")
         .fetch_one(&mut **tx.transaction_mut()).await?)
 }
+macro_rules! attachment_body_groups {
+    () => {
+        "group by a.storage_backend, a.object_key,
+                  case when nullif(a.object_key,'') is null then a.id end"
+    };
+}
+
 pub(crate) async fn attachment_usage(tx: &mut Transaction<'_>) -> anyhow::Result<(u64, u64, u64)> {
     // Saved is an independent, non-retired scoped attachment, not a cache.
-    let (count, bytes, saved): (i64,i64,i64) = sqlx::query_as("select count(*),coalesce(sum(coalesce(a.compressed_size,length(a.compressed_data))),0),coalesce(sum(case when s.retired=0 then 1 else 0 end),0) from attachments a left join attachment_scopes s on s.id=a.id")
-        .fetch_one(&mut **tx.transaction_mut()).await?;
+    let (count, bytes, saved): (i64, i64, i64) = sqlx::query_as(concat!(
+        "with bodies as (
+            select max(coalesce(a.compressed_size,length(a.compressed_data))) as bytes
+            from attachments a ",
+        attachment_body_groups!(),
+        ")
+        select count(*),(select coalesce(sum(bytes),0) from bodies),
+               count(case when s.retired=0 then 1 end)
+        from attachments a left join attachment_scopes s on s.id=a.id"
+    ))
+    .fetch_one(&mut **tx.transaction_mut())
+    .await?;
     Ok((
         u64::try_from(count)?,
         u64::try_from(bytes)?,
@@ -106,18 +123,17 @@ pub(crate) async fn saved_content_bytes(
     tx: &mut Transaction<'_>,
     principal: &str,
 ) -> anyhow::Result<Option<u64>> {
-    let bytes: Option<i64> = sqlx::query_scalar(
+    let bytes: Option<i64> = sqlx::query_scalar(concat!(
         "with bodies as (
              select min(a.original_size) as smallest, max(a.original_size) as largest
              from attachments a join attachment_scopes s on s.id=a.id
-             where s.principal_id=$1 and s.retired=0
-             group by a.storage_backend, a.object_key,
-                      case when nullif(a.object_key,'') is null then a.id end
-         )
+             where s.principal_id=$1 and s.retired=0 ",
+        attachment_body_groups!(),
+        ")
          select case when count(*)=count(case when smallest=largest and smallest>=0 then 1 end)
                      then coalesce(sum(smallest),0) end
-         from bodies",
-    )
+         from bodies"
+    ))
     .bind(principal)
     .fetch_one(&mut **tx.transaction_mut())
     .await?;
@@ -243,6 +259,19 @@ mod preview_tests {
             tx.commit().await.unwrap();
         }
     }
+}
+
+pub(crate) async fn discard_expired_import_payloads(database: &Database) -> anyhow::Result<()> {
+    let now = i64::try_from(crate::storage::unix_timestamp()?)?;
+    let mut tx = database.write_transaction().await?;
+    sqlx::query(
+        "update maintenance_previews set payload=''
+         where kind='import' and state='preview' and expires_at<=$1 and payload<>''",
+    )
+    .bind(now)
+    .execute(&mut **tx.transaction_mut())
+    .await?;
+    tx.commit().await
 }
 
 pub(crate) async fn put_preview(

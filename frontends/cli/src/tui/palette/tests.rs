@@ -78,6 +78,7 @@ fn account(id: &str) -> ProviderAccountView {
 }
 fn model(id: &str, modalities: &[&str]) -> CatalogModelView {
     CatalogModelView {
+        family: None,
         id: id.into(),
         label: format!("Model {id}"),
         protocol: ModelProtocol::OpenAiResponses,
@@ -94,7 +95,6 @@ fn model(id: &str, modalities: &[&str]) -> CatalogModelView {
                     ThinkingVariant::Default,
                     ThinkingVariant::Low,
                     ThinkingVariant::XHigh,
-                    ThinkingVariant::Low,
                 ],
                 wire_format: CapabilityStatus::available(
                     ReasoningWireFormat::OpenAiResponsesEffort,
@@ -507,7 +507,14 @@ fn real_chat_server_search_keeps_body_matches_and_replaces_bounded_pages() {
     assert!(ui.load(
         current,
         PickerData::Chats(ChatPage {
+            project_count: None,
+            solo_threads: Vec::new(),
             chats: vec![StoredChatSummary {
+                started_by: None,
+                running_since: None,
+                queued: false,
+                unread: 0,
+                order: None,
                 id: 9,
                 title: "Title does not contain query".into(),
                 updated_at: "today".into(),
@@ -539,7 +546,14 @@ fn real_chat_server_search_keeps_body_matches_and_replaces_bounded_pages() {
     assert!(ui.load(
         next,
         PickerData::Chats(ChatPage {
+            project_count: None,
+            solo_threads: Vec::new(),
             chats: vec![StoredChatSummary {
+                started_by: None,
+                running_since: None,
+                queued: false,
+                unread: 0,
+                order: None,
                 id: 10,
                 title: "Next page".into(),
                 updated_at: "now".into(),
@@ -843,8 +857,12 @@ fn backend_agent_and_bot_rows_are_distinct_real_identities_not_fixture_labels() 
             thinking_variant: "Low".into(),
             engine: Default::default(),
             ask_first: vec![kanto_contracts::bots::BotScope::Commands],
+            tag: None,
+            browser: false,
             secrets: Vec::new(),
+
             projects: Default::default(),
+            memory: kanto_contracts::memory::MemoryLayers::bot_default(),
             revision: 1,
             created_at: 123,
         }])
@@ -883,7 +901,7 @@ fn attachment_pick_retains_project_and_upload_provenance_without_inventing_claim
 }
 
 #[test]
-fn errors_wrong_data_type_and_wrong_catalog_identity_do_not_become_empty_success() {
+fn errors_and_wrong_data_types_do_not_become_empty_success() {
     let mut ui = Fixture::default();
     let request = ui.open(PickerKind::Projects).unwrap();
     assert!(ui.reply(
@@ -901,8 +919,9 @@ fn errors_wrong_data_type_and_wrong_catalog_identity_do_not_become_empty_success
         Some(PROJECT_LOAD_FAILED)
     );
     let request = ui.open(PickerKind::Models).unwrap();
+    // The client refuses misbound catalogs before the picker receives them.
     let mut wrong = models("a", 2, vec![model("real", &["text"])]);
-    wrong.catalog.as_mut().unwrap().account_id = "b".into();
+    wrong.catalog = Err(ClientError::InvalidResponse);
     assert!(ui.load(
         request,
         PickerData::Models(ModelData {
@@ -978,12 +997,13 @@ fn navigation_project_pick_browses_real_chat_group_without_changing_project_sele
     assert!(ui.load(
         request,
         PickerData::ProjectRecords(vec![StoredProject {
+            made_by: None,
             id: 51,
             title: "Actual project".into(),
             location: Some("/runtime/project".into())
         }])
     ));
-    ui.key(KeyCode::End);
+    ui.key(KeyCode::Home);
     assert_eq!(
         ui.choose(),
         Some(PaletteAction::BrowseChats(ChatGroup::Project(51)))
@@ -1087,6 +1107,7 @@ fn query_change_while_navigation_catalog_loads_recaptures_once_and_rejects_old_r
     assert!(ui.load(
         current,
         PickerData::ProjectRecords(vec![StoredProject {
+            made_by: None,
             id: 51,
             title: "Alpha".into(),
             location: None
@@ -1141,13 +1162,7 @@ fn command_catalog_has_only_real_contextual_actions_and_searchable_metadata() {
         for word in ["settings", "navigation", "open", "app.settings.open"] {
             assert!(settings.search.contains(word));
         }
-        assert_eq!(
-            rows.iter()
-                .find(|row| row.label == "Model options")
-                .unwrap()
-                .action,
-            Some(PaletteAction::ModelSettings)
-        );
+        assert!(rows.iter().all(|row| row.label != "Model options"));
     }
     assert!(catalog::command_choices(&PickerContext::default())
         .iter()
@@ -1165,7 +1180,6 @@ fn command_catalog_has_only_real_contextual_actions_and_searchable_metadata() {
         .iter()
         .any(|row| row.label == "/sidebar" && row.trailing == "Ctrl+B"));
     let mut app = crate::tui::TuiApp::new(crate::tui::TuiState {
-        extension_count: 0,
         connection: session(),
         runtime: None,
         no_color: false,
@@ -1407,9 +1421,31 @@ fn control_numbers_pick_only_visible_models_with_exact_pins_and_reject_unavailab
 
 #[test]
 fn control_d_saves_the_highlighted_model_and_filters_favorites_through_the_live_catalog() {
-    let dir = std::env::temp_dir().join(format!("kanto-picker-favorites-{}", std::process::id()));
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = (0_u64..)
+        .find_map(|slot| {
+            let path = std::env::temp_dir().join(format!(
+                "kanto-picker-favorites-{}-{slot}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => Some(TempDir(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => panic!("cannot create favorites fixture: {error}"),
+            }
+        })
+        .expect("allocate a temporary favorites directory");
     let mut ui = Fixture::default();
-    ui.favorites = ModelFavorites::load(Some(dir.clone()));
+    ui.favorites = super::super::device_preferences::DeviceSettings::load_path(Some(
+        dir.0.join("terminal-preferences.json"),
+    ))
+    .favorites;
     let request = ui
         .scoped(
             PickerKind::Models,
@@ -1460,7 +1496,10 @@ fn control_d_saves_the_highlighted_model_and_filters_favorites_through_the_live_
     ui.event(favorite_key.clone());
     ui.close();
     ui.palette = Palette {
-        favorites: ModelFavorites::load(Some(dir.clone())),
+        favorites: super::super::device_preferences::DeviceSettings::load_path(Some(
+            dir.0.join("terminal-preferences.json"),
+        ))
+        .favorites,
         ..Default::default()
     };
     let request = ui
@@ -1496,7 +1535,7 @@ fn control_d_saves_the_highlighted_model_and_filters_favorites_through_the_live_
     ui.key(KeyCode::Right);
     ui.event(favorite_key.clone());
     assert!(ui.choose().is_none(), "disabled accounts stay unselectable");
-    assert!(ui.favorites.contains(&ModelFavorite {
+    assert!(ui.favorites.borrow().contains(&ModelFavorite {
         machine: "fixture".into(),
         provider: "provider".into(),
         account: "a".into(),
@@ -1506,7 +1545,6 @@ fn control_d_saves_the_highlighted_model_and_filters_favorites_through_the_live_
     ui.palette
         .handle_event(&favorite_key, TabId(2), &current, 3, 7);
     assert!(!ui.is_open(), "stale dispatch cannot change a favorite");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

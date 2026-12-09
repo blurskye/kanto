@@ -1,6 +1,3 @@
-//! OpenCode Go subscription route. Models come from Go's authenticated catalog.
+//! OpenCode Go subscription usage.
 
-pub(crate) mod quota;
-
-
-pub use kanto_contracts::providers::inventory::OPENCODE_GO as CONFIG;
+pub(super) mod quota;

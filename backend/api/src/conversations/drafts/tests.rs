@@ -19,12 +19,11 @@ struct Fixture {
     security: HttpState,
     token: String,
     chat: i64,
+    _root: crate::test_directory::TestDirectory,
 }
 impl Fixture {
     async fn new() -> Self {
-        let root =
-            std::env::temp_dir().join(format!("kanto-composer-ingress-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
+        let root = crate::test_directory::TestDirectory::new("kanto-composer-ingress");
         // File-backed: continuation revalidation uses the same live store but
         // another pooled connection while the writer reservation is held.
         let store = DurableStore::connect(&format!(
@@ -42,7 +41,8 @@ impl Fixture {
         let token = identity.issue_session("owner", now()).await.unwrap().token;
         let chat = store.create_chat("Fixture").await.unwrap();
         let resources = RuntimeResources::from_store(store, &root).unwrap();
-        let security = HttpState::new(&resources.store, root, "http://localhost").unwrap();
+        let security =
+            HttpState::new(&resources.store, root.to_path_buf(), "http://localhost").unwrap();
         let app = crate::host::router(
             crate::host::headless_frontend(),
             resources.clone(),
@@ -54,6 +54,7 @@ impl Fixture {
             security,
             token,
             chat,
+            _root: root,
         }
     }
     fn request(&self, path: &str, body: Value) -> Request<Body> {
@@ -79,11 +80,6 @@ impl Fixture {
             json!({"request": {"chat_id": self.chat, "expected_revision": expected, "text": text}}),
         )
         .await
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.resources.data_dir);
     }
 }
 fn now() -> i64 {
@@ -331,21 +327,17 @@ mod paired {
     #[tokio::test]
     async fn paired_router_draft_stream_rechecks_real_device_revocation() {
         let f = Fixture::new().await;
-        let owner = f
-            .resources
-            .store
-            .identity()
-            .authenticate(&f.token, now())
-            .await
-            .unwrap()
-            .unwrap();
+        let pairing_caller =
+            kanto_runtime::identity::caller::test_support::caller(&f.resources, "owner")
+                .await
+                .unwrap();
         let machines = f.resources.store.machines();
         let peer = SecretKey::from_bytes(&[7; 32]).public();
-        let device = "device_AAAAAAAAAAAAAAAAAAAA";
+        let device = "dev_AAAAAAAAAAAAAAAAAAAA";
         let invite = "invite_AAAAAAAAAAAAAAAAAAAA";
         machines
             .create_pairing_invitation(
-                &owner,
+                &pairing_caller,
                 invite,
                 &kanto_runtime::machines::secret_hash(&[1; 32]),
                 now() + 60,
@@ -398,13 +390,16 @@ mod paired {
             .starts_with("application/stream+json"));
         let bytes = response.body.next().await.unwrap().unwrap();
         assert_eq!(dioxus::fullstack::decode_stream_frame::<ComposerDraft, dioxus::fullstack::JsonEncoding>(bytes.into()).unwrap().revision, 0);
-        machines.revoke_device(&owner, device, now()).await.unwrap();
+        machines
+            .revoke_device(&pairing_caller, device)
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(3), response.body.next())
                 .await
                 .unwrap()
                 .is_none()
         );
-        assert!(!rpc.authorized(peer, &auth).await);
+        assert_eq!(rpc.authorized(peer, &auth).await, Err(401));
     }
 }

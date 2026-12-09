@@ -4,7 +4,7 @@ pub mod accounts;
 pub mod catalog;
 pub mod inventory;
 pub mod metadata;
-pub mod model_settings;
+pub mod model_rules;
 pub mod operations;
 pub mod payg;
 pub mod pools;

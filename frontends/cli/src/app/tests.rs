@@ -11,14 +11,16 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 /// Scripted HTTP runtime for the goal wire route. Replies with status and a
-/// JSON body, a framed `application/stream+json` body, or a dropped
-/// connection; records every `(path, body)` seen.
+/// JSON body or a framed `application/stream+json` body, and can drop or
+/// withhold a reply. Records every `(path, body)` seen.
 pub(super) enum ScriptReply {
     Json(u16, serde_json::Value),
     Stream(Vec<u8>),
     /// The daemon saw the request and closed without a response, so the
     /// client cannot tell acceptance from rejection.
     Lost,
+    /// Leave the request open without blocking other requests on the listener.
+    Hold(Arc<tokio::sync::Notify>),
 }
 
 pub(super) struct ScriptedDaemon {
@@ -100,6 +102,12 @@ impl ScriptedDaemon {
                         let _ = stream.flush();
                     }
                     ScriptReply::Lost => drop(stream),
+                    ScriptReply::Hold(started) => {
+                        std::thread::spawn(move || {
+                            started.notify_one();
+                            let _ = stream.read(&mut [0; 1]);
+                        });
+                    }
                 }
             }
         });
@@ -130,12 +138,26 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// One Dioxus stream frame carrying a single JSON event.
-pub(super) fn stream_frame(event: serde_json::Value) -> Vec<u8> {
+pub(crate) fn stream_frame(event: impl serde::Serialize) -> Vec<u8> {
     let payload = serde_json::to_vec(&event).unwrap();
-    assert!(payload.len() < 126, "fixture frame must stay short");
-    let mut frame = vec![0x82, payload.len() as u8];
-    frame.extend_from_slice(&payload);
+    let mut frame = vec![0x82];
+    if payload.len() < 126 {
+        frame.push(u8::try_from(payload.len()).unwrap());
+    } else if let Ok(size) = u16::try_from(payload.len()) {
+        frame.push(126);
+        frame.extend(size.to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend(u64::try_from(payload.len()).unwrap().to_be_bytes());
+    }
+    frame.extend(payload);
     frame
+}
+
+pub(super) fn local_target() -> crate::connection::Target {
+    crate::connection::Target::ThisComputer {
+        installation_id: "1234567890abcdef1234567890abcdef".into(),
+    }
 }
 
 pub(super) fn fixture_session(origin: &str) -> Session {
@@ -191,7 +213,7 @@ fn human_chat_and_workflow_lists_strip_terminal_controls_from_titles() {
         } else {
             ScriptReply::Json(
                 200,
-                serde_json::json!({"chats": [{"id": 7, "title": title, "updated_at": "today"}], "next": null, "revision": 1}),
+                serde_json::json!({"chats": [{"id": 7, "title": title, "updated_at": "today", "order": {"bucket":0,"position":0}}], "next": null, "revision": 1}),
             )
         }
     });
@@ -221,38 +243,74 @@ fn human_chat_and_workflow_lists_strip_terminal_controls_from_titles() {
 
 #[test]
 fn sessions_prints_chats_beyond_the_first_page() {
-    let daemon = ScriptedDaemon::start(|path, body| {
-        assert_eq!(path, "/api/conversations/page");
-        let first = body["request"]["after"].is_null();
-        ScriptReply::Json(
-            200,
-            serde_json::json!({
-                "chats": (if first { 1..=100 } else { 101..=101 }).map(|id|
-                    serde_json::json!({"id": id, "title": format!("Chat {id}"), "updated_at": "today"})
-                ).collect::<Vec<_>>(),
-                "next": first.then(|| serde_json::json!({"bucket":0,"position":100,"updated_at":"today","id":100,"revision":1})),
-                "revision":1,
-            }),
-        )
-    });
-    let mut output = Vec::new();
-    runtime()
-        .block_on(dispatch::list_sessions(
+    use kanto_client::connection::ClientError;
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for cyclic in [false, true] {
+        let requests = AtomicUsize::new(0);
+        let daemon = ScriptedDaemon::start(move |path, body| {
+            assert_eq!(path, "/api/conversations/page");
+            let a = json!({"bucket":0,"position":0,"updated_at":"today","id":101,"revision":1});
+            let b = json!({"bucket":0,"position":0,"updated_at":"today","id":100,"revision":1});
+            let (expected, ids, next) = match requests.fetch_add(1, Ordering::SeqCst) {
+                0 => (Value::Null, 101..=200, a),
+                1 => (a, 100..=100, if cyclic { b } else { Value::Null }),
+                2 if cyclic => (b, 99..=99, a),
+                _ => panic!("unexpected chat page"),
+            };
+            assert_eq!(body["request"]["after"], expected);
+            ScriptReply::Json(
+                200,
+                json!({
+                    "chats": ids.rev().map(|id|
+                        json!({"id": id, "title": format!("Chat {id}"), "updated_at": "today",
+                            "order": {"bucket": 0, "position": 0}})
+                    ).collect::<Vec<_>>(),
+                    "next": next,
+                    "revision":1,
+                }),
+            )
+        });
+        let mut output = Vec::new();
+        let result = runtime().block_on(dispatch::list_sessions(
             &fixture_session(&daemon.origin),
             &mut output,
-        ))
-        .unwrap();
-    let text = String::from_utf8(output).unwrap();
-    assert_eq!(text.lines().count(), 101);
-    assert!(text.contains("101 · Chat 101 · today"));
+        ));
+        if cyclic {
+            let failure = result.unwrap_err();
+            assert_eq!(
+                failure.downcast_ref::<ClientError>(),
+                Some(&ClientError::InvalidResponse)
+            );
+            assert!(output.is_empty());
+            assert_eq!(daemon.requests().len(), 3);
+        } else {
+            result.unwrap();
+            let text = String::from_utf8(output).unwrap();
+            assert_eq!(text.lines().count(), 101);
+            assert!(text.contains("100 · Chat 100 · today"));
+            assert_eq!(daemon.requests().len(), 2);
+        }
+    }
 }
 
 #[test]
 fn memory_command_reads_scoped_records_through_the_daemon() {
     let daemon = ScriptedDaemon::start(|path, _| match path {
-        "/api/settings/context/memory/inspect" => {
-            ScriptReply::Json(200, serde_json::json!({"records": [], "more": false}))
-        }
+        "/api/settings/context/memory/inspect" => ScriptReply::Json(
+            200,
+            serde_json::json!({
+                "records": [{
+                    "id": "memory-1", "version": 1, "scope": "session", "scope_id": 7,
+                    "owner_id": "", "title": "Release checklist", "folder": "", "kind": "fact",
+                    "when": null, "content": "Ask before tagging.", "pinned": false,
+                    "lifecycle": "active", "provenance": "manual", "sources": [],
+                    "updated_at": "today"
+                }],
+                "more": true
+            }),
+        ),
         _ => ScriptReply::Json(404, serde_json::Value::Null),
     });
     let session = fixture_session(&daemon.origin);
@@ -268,11 +326,14 @@ fn memory_command_reads_scoped_records_through_the_daemon() {
     let requests = daemon.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].0, "/api/settings/context/memory/inspect");
-    assert!(requests[0].1.to_string().contains("private"));
     assert_eq!(
-        String::from_utf8(output).unwrap(),
-        format!("{}\n", crate::app::format_memories(&[]))
+        requests[0].1,
+        serde_json::json!({"chat_id": 7, "query": "private", "after": null})
     );
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("Release checklist"));
+    assert!(text.contains("Ask before tagging."));
+    assert!(text.contains("More memories match; narrow the search."));
 }
 
 #[test]
@@ -324,7 +385,7 @@ fn account_refresh_waits_for_original_outcome_then_reports_model_count() {
         .unwrap();
     assert!(String::from_utf8(output)
         .unwrap()
-        .ends_with("Refreshed: 14 models\n"));
+        .ends_with("Refresh complete.\n14 models\n"));
     assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(
         daemon
@@ -364,47 +425,75 @@ fn account_refresh_prints_the_stored_provider_reason() {
     );
 }
 
-#[test]
-fn account_refresh_polls_past_provider_timeout_without_replaying() {
-    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let seen = polls.clone();
-    let daemon = ScriptedDaemon::start(move |path, body| match path {
-        "/api/provider/accounts/list" => ScriptReply::Json(
-            200,
-            serde_json::json!([{"id":"a","provider_id":"custom","label":"Fixture","enabled":true,"credential_present":true,"revision":2}]),
-        ),
-        "/api/provider/accounts/refresh" => {
-            std::thread::sleep(std::time::Duration::from_secs(31));
-            ScriptReply::Lost
-        }
-        "/api/provider/accounts/operation" => {
-            let pending = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-            ScriptReply::Json(
+#[tokio::test]
+async fn account_refresh_polls_after_unconfirmed_provider_reply_without_replaying() {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    for blocked in [false, true] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let seen = polls.clone();
+        let held = Arc::new(tokio::sync::Notify::new());
+        let started = held.clone();
+        let daemon = ScriptedDaemon::start(move |path, body| match path {
+            "/api/provider/accounts/list" => ScriptReply::Json(
                 200,
-                serde_json::json!({"kind":"observation_refresh","id":body["id"],"provider_id":"custom","account_id":"a","status":if pending {"outcome_unknown"} else {"failed"},"error":if pending {None} else {Some("The provider didn't answer in 30 s")}}),
-            )
+                serde_json::json!([{"id":"a","provider_id":"custom","label":"Fixture","enabled":true,"credential_present":true,"revision":2}]),
+            ),
+            "/api/provider/accounts/refresh" if blocked => ScriptReply::Hold(started.clone()),
+            "/api/provider/accounts/refresh" => ScriptReply::Json(
+                500,
+                serde_json::json!({"data":{"ServerError":{"code":500,"message":"Couldn't confirm the provider change. Reload to check before trying again."}}}),
+            ),
+            "/api/provider/accounts/operation" => {
+                let pending = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                ScriptReply::Json(
+                    200,
+                    serde_json::json!({"kind":"observation_refresh","id":body["id"],"provider_id":"custom","account_id":"a","status":if pending {"outcome_unknown"} else {"failed"},"error":if pending {None} else {Some("The provider didn't answer in 30 s")}}),
+                )
+            }
+            _ => ScriptReply::Json(404, serde_json::Value::Null),
+        });
+
+        let session = fixture_session(&daemon.origin);
+        let mut output = Vec::new();
+        let refresh = dispatch::refresh_account(&session, "custom", "a".into(), &mut output);
+        tokio::pin!(refresh);
+        if blocked {
+            tokio::select! {
+                () = held.notified() => {},
+                result = &mut refresh => panic!("refresh returned before the client deadline: {result:?}"),
+            }
+            // The POST is still open. Advance only the client clock, leaving time
+            // for the independent status requests to complete on the loopback.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(45)).await;
+            tokio::time::resume();
         }
-        _ => ScriptReply::Json(404, serde_json::Value::Null),
-    });
-    let error = runtime()
-        .block_on(dispatch::refresh_account(
-            &fixture_session(&daemon.origin),
-            "custom",
-            "a".into(),
-            &mut Vec::new(),
-        ))
-        .unwrap_err();
-    assert_eq!(
-        super::failure_message(&error),
-        "error: The provider didn't answer in 30 s"
-    );
-    assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert_eq!(
-        daemon
-            .requests()
+        let error = refresh.await.unwrap_err();
+        assert_eq!(
+            super::failure_message(&error),
+            "error: The provider didn't answer in 30 s"
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        let requests = daemon.requests();
+        let refreshes: Vec<_> = requests
             .iter()
             .filter(|(path, _)| path == "/api/provider/accounts/refresh")
-            .count(),
-        1
-    );
+            .collect();
+        assert_eq!(refreshes.len(), 1);
+        let operation_id = refreshes[0].1["request"]["operation_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .expect("refresh operation ID");
+        let receipt_id = format!("observation-refresh:{operation_id}");
+        for (_, body) in requests
+            .iter()
+            .filter(|(path, _)| path == "/api/provider/accounts/operation")
+        {
+            assert_eq!(body["id"], receipt_id);
+        }
+    }
 }

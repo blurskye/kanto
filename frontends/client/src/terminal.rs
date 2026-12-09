@@ -11,21 +11,23 @@ use std::future::Future;
 pub enum TerminalCallError {
     Transport(ClientError),
     Runtime(TerminalError),
+    Unconfirmed(ClientError),
 }
 impl std::fmt::Display for TerminalCallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport(e) => std::fmt::Display::fmt(e, f),
+            Self::Transport(e) | Self::Unconfirmed(e) => std::fmt::Display::fmt(e, f),
             Self::Runtime(e) => std::fmt::Display::fmt(e, f),
         }
     }
 }
 impl TerminalCallError {
-    /// Whether the runtime or the transport says the call did not run. Such a request is dropped,
-    /// not kept for a retry.
+    /// Whether the runtime or the transport says this attempt did not run. An earlier attempt
+    /// of the same request may still be uncertain.
     pub fn definitely_not_run(&self) -> bool {
         match self {
             Self::Transport(error) => error.definitely_rejected(),
+            Self::Unconfirmed(_) => false,
             Self::Runtime(error) => matches!(
                 error,
                 TerminalError::Unauthorized
@@ -38,6 +40,7 @@ impl TerminalCallError {
         }
     }
 }
+/// Successful replies have been checked for shape and request scope.
 pub trait TerminalConnection {
     fn start_terminal(
         &self,
@@ -64,6 +67,7 @@ pub async fn execute<C: TerminalConnection>(client: &C, request: TerminalRequest
         message: error.to_string(),
         definite: error.definitely_not_run(),
         missing: matches!(error, TerminalCallError::Runtime(TerminalError::NotFound)),
+        not_running: matches!(error, TerminalCallError::Runtime(TerminalError::NotRunning)),
     });
     TerminalReply { request, result }
 }

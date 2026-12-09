@@ -11,6 +11,7 @@
 
 mod buffer;
 mod language;
+pub mod link;
 mod text;
 
 pub use buffer::{Buffer, BufferError, Motion, SaveTicket, Selection, ViewState};

@@ -7,6 +7,9 @@ use kanto_frontend_shared::editor::{incremental_edit, language_id};
 /// editable and plain.
 pub(crate) const MAX_FAILURES: u32 = 60;
 
+/// Additional requests for a report that is not ready yet.
+const DIAGNOSTICS_RETRIES: u8 = 3;
+
 /// The server's copy of the file: the revision and text it holds.
 #[derive(Clone)]
 pub(crate) struct Acknowledged {
@@ -47,7 +50,9 @@ pub(crate) struct LanguageState {
     /// Highlight spans for the acknowledged text, for the visible range.
     pub syntax: Option<SyntaxView>,
     /// The one open, change or highlight call that is out now.
-    pub syncing: bool,
+    pub sync_pending: Option<Edit>,
+    /// The retry waiting for the same session to reconnect.
+    pub sync_retry: Option<Edit>,
     /// Failed open, change and highlight calls since the last answer.
     pub failures: u32,
     pub error: Option<String>,
@@ -57,6 +62,8 @@ pub(crate) struct LanguageState {
     /// The registered servers for this file's language.
     pub servers: Vec<TrustedServerView>,
     pub registry_pending: Option<Edit>,
+    /// A retry is scheduled, but no registry request is in flight.
+    pub registry_waiting: bool,
     pub registry_loaded: bool,
     /// The server Editor & terminal settings chose for this file's language.
     pub selected_server: Option<String>,
@@ -68,6 +75,8 @@ pub(crate) struct LanguageState {
     pub queued: Option<(LanguageOperation, u64)>,
     /// Set when the server's copy changes, so diagnostics are asked for again.
     pub diagnostics_due: bool,
+    pub diagnostics_retry: Option<Edit>,
+    pub diagnostics_retries_left: u8,
     pub diagnostics: Vec<LanguageDiagnostic>,
     pub hover: Option<Hover>,
     pub completion: Option<Completion>,
@@ -95,6 +104,10 @@ impl LanguageState {
     /// The file closed. Its server copy is returned to close, and the next open starts from the text.
     pub fn forget(&mut self) -> Option<DocumentVersion> {
         let retired = self.acknowledged.take().map(|a| a.document);
+        self.sync_pending = None;
+        self.sync_retry = None;
+        self.registry_pending = None;
+        self.registry_waiting = false;
         self.syntax = None;
         self.lsp = None;
         self.queued = None;
@@ -102,10 +115,32 @@ impl LanguageState {
         self.completion = None;
         self.diagnostics.clear();
         self.diagnostics_due = false;
+        self.diagnostics_retry = None;
+        self.diagnostics_retries_left = 0;
         self.failures = 0;
         self.error = None;
         retired
     }
+    /// Discard an expired copy without touching a newer document or the retained source.
+    pub fn expire_document(&mut self, expired: &DocumentVersion) -> bool {
+        if self
+            .acknowledged
+            .as_ref()
+            .is_none_or(|ack| ack.document != *expired)
+        {
+            return false;
+        }
+        self.acknowledged = None;
+        self.syntax = None;
+        self.diagnostics.clear();
+        self.diagnostics_retry = None;
+        self.hover = None;
+        self.completion = None;
+        self.failures = 0;
+        self.error = None;
+        true
+    }
+
     pub fn protocol_scope(&self) -> Option<LanguageScope> {
         let scope = self.scope.as_ref()?;
         Some(LanguageScope {
@@ -117,7 +152,11 @@ impl LanguageState {
     }
     /// The next document call the buffer needs, or None when the server's copy is current.
     pub fn plan(&self, buffer: &Buffer, range: ByteRange) -> Option<SyncRequest> {
-        if self.syncing || self.error.is_some() || buffer.composing() {
+        if self.sync_pending.is_some()
+            || self.sync_retry.is_some()
+            || self.error.is_some()
+            || buffer.composing()
+        {
             return None;
         }
         let scope = self.protocol_scope()?;
@@ -173,7 +212,7 @@ impl LanguageState {
             support: reply.syntax,
         });
         self.syntax = None;
-        self.diagnostics_due = true;
+        self.refresh_diagnostics();
         self.failures = 0;
         true
     }
@@ -197,10 +236,18 @@ impl LanguageState {
         ack.document = reply;
         ack.text = text;
         self.syntax = None;
-        self.diagnostics_due = true;
+        self.refresh_diagnostics();
         self.failures = 0;
         true
     }
+
+    /// A new revision, save or settings change needs a fresh report.
+    pub fn refresh_diagnostics(&mut self) {
+        self.diagnostics_due = true;
+        self.diagnostics_retry = None;
+        self.diagnostics_retries_left = DIAGNOSTICS_RETRIES;
+    }
+
     /// The highlight call's answer. It is shown only for the text it was asked about.
     pub fn parsed(&mut self, request: &SyntaxRequest, reply: SyntaxView, buffer: &Buffer) -> bool {
         let Some(ack) = &self.acknowledged else {
@@ -289,26 +336,25 @@ impl LanguageState {
         }
         let shape = matches!(
             (&request.operation, &reply.result),
-            (_, LanguageResult::Unavailable { .. })
-                | (
-                    LanguageOperation::Hover { .. },
-                    LanguageResult::Hover { .. }
-                )
-                | (
-                    LanguageOperation::Completion { .. },
-                    LanguageResult::Completion { .. }
-                )
-                | (
-                    LanguageOperation::Locate {
-                        target: LocateTarget::Definition,
-                        ..
-                    },
-                    LanguageResult::Places(_)
-                )
-                | (
-                    LanguageOperation::Diagnostics,
-                    LanguageResult::Diagnostics { .. }
-                )
+            (
+                _,
+                LanguageResult::Pending { .. } | LanguageResult::Unavailable { .. }
+            ) | (
+                LanguageOperation::Hover { .. },
+                LanguageResult::Hover { .. }
+            ) | (
+                LanguageOperation::Completion { .. },
+                LanguageResult::Completion { .. }
+            ) | (
+                LanguageOperation::Locate {
+                    target: LocateTarget::Definition,
+                    ..
+                },
+                LanguageResult::Places(_)
+            ) | (
+                LanguageOperation::Diagnostics,
+                LanguageResult::Diagnostics { .. }
+            )
         );
         if !shape || !valid_result(&reply, &buffer.source()) {
             return false;
@@ -330,7 +376,7 @@ impl LanguageState {
                 }
             }
             LanguageResult::Diagnostics { items, .. } => self.diagnostics = items,
-            LanguageResult::Unavailable { reason } => {
+            LanguageResult::Pending { reason } | LanguageResult::Unavailable { reason } => {
                 // Only a request the user made says why nothing came back.
                 if !matches!(
                     request.operation,
@@ -371,7 +417,7 @@ fn valid_result(reply: &LanguageReply, source: &str) -> bool {
             items.len() <= 4096 && items.iter().all(|d| valid_range(source, d.range))
         }
         LanguageResult::Places(places) => places.len() <= 128,
-        LanguageResult::Unavailable { .. } => true,
+        LanguageResult::Pending { .. } | LanguageResult::Unavailable { .. } => true,
         // The editor never asks for these, so a reply of their shape is refused.
         LanguageResult::Definitions(_)
         | LanguageResult::Symbols(_)

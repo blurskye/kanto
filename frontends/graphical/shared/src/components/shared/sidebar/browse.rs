@@ -19,9 +19,27 @@ pub(crate) fn PagedChatList(
     /// What an empty list says instead of "No chats yet.".
     #[props(default)]
     empty_note: Option<String>,
+    /// What follows the rows inside the list's scroll, like the phone's Show all.
+    #[props(default)]
+    children: Element,
 ) -> Element {
-    let mut pager = use_pages(group.clone(), query.clone(), None);
+    let pager = use_pages(group.clone(), query.clone(), None);
+    rsx! { ChatList { pager, group, label, selected_chat, on_load_chat, query, empty_note, {children} } }
+}
+
+#[component]
+pub(super) fn ChatList(
+    mut pager: Pager,
+    group: ChatGroup,
+    label: String,
+    selected_chat: usize,
+    on_load_chat: EventHandler<usize>,
+    query: String,
+    #[props(default)] empty_note: Option<String>,
+    #[props(default)] children: Element,
+) -> Element {
     let state = pager.snapshot(&group, &query);
+    let refresh_failed = state.refresh_failed();
     let project = match group {
         ChatGroup::Project(id) => Some(id as usize),
         _ => None,
@@ -33,31 +51,10 @@ pub(crate) fn PagedChatList(
             if empty {
                 p { class:"sidebar-empty-note", role:"status", if !query.trim().is_empty() { "No matching chats." } else if let Some(note) = &empty_note { "{note}" } else { "No chats yet." } }
             }
-            super::reorder::ReorderList { rows:state.rows, selected_chat, on_load_chat, group:project, revision:state.revision }
+            super::reorder::ReorderList { rows:state.rows, selected_chat, on_load_chat, group:project, revision:state.revision, refresh_failed }
             span { class:"block h-px shrink-0", aria_hidden:"true", onmounted:move |event:MountedEvent| {pager.end.set(Some(event.data()));pager.check();} }
             PageStatus {pager}
-        }
-    }
-}
-
-#[component]
-pub(crate) fn ProjectPreview(
-    project_id: usize,
-    selected_chat: usize,
-    on_load_chat: EventHandler<usize>,
-) -> Element {
-    let pager = use_pages(
-        ChatGroup::Project(project_id as i64),
-        String::new(),
-        Some(2),
-    );
-    let state = pager.snapshot(&ChatGroup::Project(project_id as i64), "");
-    rsx! {
-        Div { onmounted:move |event|pager.mount(event),
-            Div {class:"sidebar-chat-list m-0 ml-[25px] p-0",
-                super::reorder::ReorderList { rows:state.rows, selected_chat, on_load_chat, group:Some(project_id), revision:state.revision }
-            }
-            PageStatus {pager}
+            {children}
         }
     }
 }
@@ -82,6 +79,8 @@ pub(crate) fn PageStatus(pager: Pager) -> Element {
     rsx! {
         if !state.has_loaded && cold_loading(state.loading, state.rows.is_empty()) {
             LoadingRows {}
+        } else if state.error.is_some() {
+            Button { class: "kanto-button", onclick: move |_| pager.retry(), "Retry loading chats" }
         }
     }
 }
@@ -138,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_reads_keep_rows_without_a_skeleton_or_refresh_action() {
+    fn failed_reads_keep_rows_and_offer_retry_without_a_skeleton() {
         assert!(cold_loading(true, true));
         assert!(!cold_loading(true, false));
         assert!(!cold_loading(false, true));
@@ -168,9 +167,7 @@ mod tests {
         let html = dioxus::ssr::render(&dom);
         assert!(html.contains("Retained"));
         assert!(!html.contains("Offline"));
-        // The mock has no read-error/Refresh row. Retry now belongs to the
-        // captured read and existing list invalidation, not a rendered action.
-        assert!(!html.contains("Refresh"));
+        assert!(html.contains("Retry loading chats"));
         assert!(!html.contains("sidebar-loading-row"));
     }
 }

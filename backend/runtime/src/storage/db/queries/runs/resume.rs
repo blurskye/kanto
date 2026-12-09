@@ -4,9 +4,10 @@ use kanto_contracts::runs::{ResumeTrigger, ResumedRun, UsageLimitResume};
 // The settlement event is the source of the stopped route and reset time,
 // including for runs that stopped before this migration.
 pub(crate) const STOP: &str = "(select json_extract(e.event_json,'$.stop') from agent_run_events e where e.run_id=r.id and json_extract(e.event_json,'$.type')='run_failed' and json_extract(e.event_json,'$.user_started')=1 and json_extract(e.event_json,'$.stop.type')='usage_limit' order by e.sequence desc limit 1)";
-const ELIGIBLE: &str = "r.lifecycle_status='failed' and r.parent_run_id is null and r.resumed_at is null
+pub(super) const ELIGIBLE: &str = "r.lifecycle_status='failed' and r.parent_run_id is null and r.resumed_at is null
+    and r.resumed_account_label is null and r.cancel_requested_at is null
     and r.rowid=(select max(l.rowid) from agent_runs l where l.chat_id=r.chat_id and l.parent_run_id is null)
-    and not exists(select 1 from task_executions t join agent_runs a on a.id=t.run_id where a.chat_id=r.chat_id)";
+    and not exists(select 1 from task_executions t where t.chat_id=r.chat_id or t.run_id=r.id)";
 
 pub(crate) async fn target_in(
     tx: &mut Transaction<'_>,
@@ -21,28 +22,30 @@ pub(crate) async fn target_in(
         .fetch_optional(&mut **tx.transaction_mut())
         .await?;
     row.map(|(chat, request, stop, on)| {
-        Ok((chat, request, state(&stop, on, None, None, "unknown")?))
+        Ok((chat, request, state(&stop, true, on, None, None, None)?))
     })
     .transpose()
 }
 
 pub(crate) fn state(
     raw: &str,
+    can_resume: bool,
     resume_at_reset: bool,
     at: Option<i64>,
     account_label: Option<String>,
-    trigger: &str,
+    trigger: Option<&str>,
 ) -> anyhow::Result<UsageLimitResume> {
     Ok(UsageLimitResume {
         stop: serde_json::from_str(raw)?,
+        can_resume,
         resume_at_reset,
-        resumed: at.zip(account_label).map(|(at, account_label)| ResumedRun {
+        resumed: (at.is_some() || account_label.is_some()).then(|| ResumedRun {
             at,
             account_label,
             trigger: match trigger {
-                "at_reset" => ResumeTrigger::AtReset,
-                "other_account" => ResumeTrigger::OtherAccount,
-                _ => ResumeTrigger::Unknown,
+                Some("at_reset") => Some(ResumeTrigger::AtReset),
+                Some("other_account") => Some(ResumeTrigger::OtherAccount),
+                _ => None,
             },
         }),
     })
@@ -55,16 +58,17 @@ pub(crate) async fn transcript_notice(
     chat: i64,
     message: i64,
 ) -> anyhow::Result<Option<kanto_contracts::conversations::transcript::UsageLimitNotice>> {
-    let mut sql = sqlx::QueryBuilder::new(format!("select r.id,{STOP},r.resume_at_reset,r.resumed_at,r.resumed_account_label,r.resumed_trigger
+    let mut sql = sqlx::QueryBuilder::new(format!("select r.id,{STOP},({ELIGIBLE}),(r.resume_at_reset and r.cancel_requested_at is null),r.resumed_at,r.resumed_account_label,r.resumed_trigger
         from agent_runs r where r.terminal_message_id=$1 and r.chat_id=$2
         and json_extract(r.request_json,'$.execution_principal')=$3 and r.parent_run_id is null"));
     let value: Option<(
         String,
         Option<String>,
         bool,
+        bool,
         Option<i64>,
         Option<String>,
-        String,
+        Option<String>,
     )> = sql
         .build_query_as()
         .bind(message)
@@ -73,10 +77,10 @@ pub(crate) async fn transcript_notice(
         .fetch_optional(database.pool())
         .await?;
     match value {
-        Some((run_id, Some(raw), on, at, label, trigger)) => Ok(Some(
+        Some((run_id, Some(raw), can_resume, on, at, label, trigger)) => Ok(Some(
             kanto_contracts::conversations::transcript::UsageLimitNotice {
                 run_id,
-                state: state(&raw, on, at, label, &trigger)?,
+                state: state(&raw, can_resume, on, at, label, trigger.as_deref())?,
             },
         )),
         _ => Ok(None),
@@ -108,13 +112,18 @@ pub(crate) async fn continued_after_reset(
         .await?)
 }
 
-pub(crate) async fn due(database: &Database, now: i64) -> anyhow::Result<Vec<String>> {
+pub(crate) async fn due(
+    database: &Database,
+    now: i64,
+    after: i64,
+) -> anyhow::Result<Vec<(i64, String)>> {
     let mut q = sqlx::QueryBuilder::new(format!(
-        "select r.id from agent_runs r where r.resume_at_reset=1 and {ELIGIBLE}
-         and json_extract({STOP},'$.resets_at')<=$1 order by r.rowid limit 32"
+        "select r.rowid,r.id from agent_runs r where r.resume_at_reset=1 and {ELIGIBLE}
+         and json_extract({STOP},'$.resets_at')<=$1 and r.rowid>$2 order by r.rowid limit 32"
     ));
-    Ok(q.build_query_scalar()
+    Ok(q.build_query_as()
         .bind(now)
+        .bind(after)
         .fetch_all(database.pool())
         .await?)
 }
@@ -124,7 +133,7 @@ pub(crate) async fn set_flag_in(
     run: &str,
     on: bool,
 ) -> anyhow::Result<()> {
-    let changed = sqlx::query("update agent_runs set resume_at_reset=$2 where id=$1 and resumed_at is null and resume_at_reset<>$2")
+    let changed = sqlx::query("update agent_runs set resume_at_reset=$2 where id=$1 and resumed_at is null and resumed_account_label is null and resume_at_reset<>$2")
         .bind(run).bind(on).execute(&mut **tx.transaction_mut()).await?.rows_affected();
     if changed != 0 {
         super::super::live::announce_run_change_in(tx, run).await?;
@@ -136,17 +145,16 @@ pub(crate) async fn record_in(
     tx: &mut Transaction<'_>,
     run: &str,
     next: &str,
-    resumed: &ResumedRun,
+    at: i64,
+    account_label: &str,
+    trigger: ResumeTrigger,
 ) -> anyhow::Result<()> {
-    let trigger = match resumed.trigger {
+    let trigger = match trigger {
         ResumeTrigger::AtReset => "at_reset",
         ResumeTrigger::OtherAccount => "other_account",
-        ResumeTrigger::Unknown => {
-            anyhow::bail!("A new usage continuation must record its trigger.")
-        }
     };
     sqlx::query("update agent_runs set resume_at_reset=0,resumed_at=$2,resumed_account_label=$3,resumed_trigger=$4 where id=$1")
-        .bind(run).bind(resumed.at).bind(&resumed.account_label).bind(trigger)
+        .bind(run).bind(at).bind(account_label).bind(trigger)
         .execute(&mut **tx.transaction_mut()).await?;
     super::super::live::announce_run_change_in(tx, run).await?;
     super::super::live::announce_run_in(tx, next).await

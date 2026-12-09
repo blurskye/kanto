@@ -22,6 +22,10 @@ impl<T, W> RetainedSessions<T, W> {
         self.slots.iter().map(Box::as_ref)
     }
 
+    pub(crate) fn states_mut(&mut self) -> impl Iterator<Item = &mut SessionState<T, W>> {
+        self.slots.iter_mut().map(Box::as_mut)
+    }
+
     fn selected_state(&self) -> Option<&SessionState<T, W>> {
         self.selected.and_then(|id| self.get(id))
     }

@@ -11,7 +11,7 @@ use kanto_client::{
 };
 use kanto_contracts::{
     mcp_settings::*,
-    secrets::{SecretRef, SecretState, SecretView},
+    secrets::{SecretConsumerKind, SecretOwner, SecretRef, SecretState, SecretView},
 };
 
 mod mount;
@@ -29,8 +29,14 @@ pub(in crate::tui) struct Owner {
     pending: Option<Pending>,
     loaded: bool,
     reread_before_change: bool,
+    unconfirmed_configure: Option<ConfigureMcpServer>,
     page: Vec<McpServerView>,
     secrets: Vec<SecretView>,
+    secret_projects: Vec<Option<String>>,
+    catalog_failed: bool,
+    rebind: Vec<McpEnvironmentRef>,
+    reselect: Vec<(String, String)>,
+    reselect_changed_secrets: bool,
     next_after: Option<String>,
     view: Option<McpServerView>,
     local: bool,
@@ -42,6 +48,7 @@ pub(in crate::tui) struct Owner {
     confirm: Option<Operation>,
     confirm_cancel: bool,
     status: String,
+    read_error: &'static str,
 }
 type Pending = Request<Operation>;
 type Action = PanelAction<Operation>;
@@ -53,13 +60,25 @@ pub(in crate::tui) enum Operation {
     Discover(DiscoverMcpTools),
     Remove(McpRef),
 }
-pub(in crate::tui) type Job = Request<Operation>;
+pub(in crate::tui) struct Job {
+    owner: RequestOwner,
+    operation: Operation,
+    projects: Vec<String>,
+}
 pub(in crate::tui) type Outcome = Reply<Data>;
 pub(in crate::tui) enum Data {
-    Page(McpPage, Vec<SecretView>),
+    Page(McpPage, Option<SecretCatalog>),
     Server(McpServerView),
     Removed,
 }
+pub(in crate::tui) struct SecretCatalog {
+    items: Vec<SecretView>,
+    projects: Vec<Option<String>>,
+}
+
+const CATALOG_ERROR: &str = "Couldn't load secret names. F5 retries.";
+const CONFIGURE_UNCONFIRMED: &str = "Couldn't confirm the server change.";
+
 impl Operation {
     fn read(&self) -> bool {
         matches!(self, Self::Load(_))
@@ -67,11 +86,11 @@ impl Operation {
 
     fn failure(&self) -> &'static str {
         match self {
-            Self::Load(_) => "",
-            Self::Save(_) => "Couldn't save. Try again.",
-            Self::Configure(_) => "Couldn't change the server. Try again.",
-            Self::Remove(_) => "Couldn't remove the server. Try again.",
-            Self::Discover(_) => "Couldn't find tools. Try again.",
+            Self::Load(_) => "Couldn't load servers. F5 retries.",
+            Self::Save(_) => "Couldn't save.",
+            Self::Configure(_) => "Couldn't change the server.",
+            Self::Remove(_) => "Couldn't remove the server.",
+            Self::Discover(_) => "Couldn't find tools.",
         }
     }
 }
@@ -81,35 +100,12 @@ impl Job {
         match self.operation.clone() {
             Operation::Load(after) => {
                 let page = connection.list_mcp_settings(after).await?;
-                let mut projects = vec![None];
-                projects.extend(
-                    self.owner
-                        .session
-                        .context()
-                        .project_directory_id
-                        .clone()
-                        .map(Some),
-                );
-                for server in &page.items {
-                    if let McpTransport::Stdio { project_id, .. } = &server.definition.transport {
-                        let project = Some(project_id.clone());
-                        if !project_id.is_empty() && !projects.contains(&project) {
-                            projects.push(project);
-                        }
-                    }
+                let mut catalog = self.load_catalog(&page).await;
+                if catalog.as_ref().is_err_and(|error| !super::refused(error)) {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    catalog = self.load_catalog(&page).await;
                 }
-                let mut secrets = Vec::new();
-                for project in projects {
-                    let mut next = None;
-                    while let Ok(list) = connection.list_secrets(project.clone(), next).await {
-                        secrets.extend(list.items);
-                        next = list.next_after;
-                        if next.is_none() {
-                            break;
-                        }
-                    }
-                }
-                Ok(Data::Page(page, secrets))
+                Ok(Data::Page(page, catalog.ok()))
             }
             Operation::Save(request) => connection
                 .save_mcp_settings(request)
@@ -129,6 +125,46 @@ impl Job {
                 .map(|()| Data::Removed),
         }
     }
+    async fn load_catalog(&self, page: &McpPage) -> Result<SecretCatalog, ClientError> {
+        let connection = self.owner.session.connection();
+        let mut projects = vec![None];
+        projects.extend(
+            self.owner
+                .session
+                .context()
+                .project_directory_id
+                .clone()
+                .map(Some),
+        );
+        for project in &self.projects {
+            let scope = Some(project.clone());
+            if !projects.contains(&scope) {
+                projects.push(scope);
+            }
+        }
+        for server in &page.items {
+            if let McpTransport::Stdio { project_id, .. } = &server.definition.transport {
+                let project = Some(project_id.clone());
+                if !project_id.is_empty() && !projects.contains(&project) {
+                    projects.push(project);
+                }
+            }
+        }
+        let mut items = Vec::new();
+        for project in &projects {
+            let mut next = None;
+            loop {
+                let list = connection.list_secrets(project.clone(), next).await?;
+                items.extend(list.items);
+                next = list.next_after;
+                if next.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(SecretCatalog { items, projects })
+    }
+
     async fn execute(self) -> Outcome {
         let mut result = self.read_or_change().await;
         if matches!(self.operation, Operation::Load(_))
@@ -175,6 +211,7 @@ impl Owner {
             && (!self.form || self.view.is_some())
             && self.confirm.is_none()
             && self.status.is_empty()
+            && self.read_error.is_empty()
             && !self.blockers().pending_effect
     }
 
@@ -185,7 +222,11 @@ impl Owner {
                 self.fields
                     .iter()
                     .zip(&self.baseline)
-                    .filter(|(field, base)| field.text() != *base)
+                    .enumerate()
+                    .filter(|(i, (field, base))| {
+                        field.text() != *base
+                            || (*i == self.secret_field() && !self.rebind.is_empty())
+                    })
                     .count(),
             )
         } else {
@@ -207,12 +248,33 @@ impl Owner {
             .map_or("Saved secret", |secret| secret.definition.name.as_str())
     }
 
-    fn named_secret(&self, name: &str, project: &str) -> Option<SecretRef> {
+    fn eligible(&self, secret: &SecretView, slot: &str) -> bool {
+        let id = self
+            .view
+            .as_ref()
+            .map_or(self.fields[0].text(), |view| view.reference.id.as_str());
+        secret.state == SecretState::Configured
+            && secret.definition.consumers.iter().any(|consumer| {
+                consumer.kind == SecretConsumerKind::McpEnvironment
+                    && consumer.id == id
+                    && consumer.slot == slot
+            })
+    }
+
+    fn owner_matches(owner: &SecretOwner, project: Option<&str>) -> bool {
+        match owner {
+            SecretOwner::You => project.is_none(),
+            SecretOwner::Project { id } => project == Some(id.as_str()),
+            SecretOwner::Bot { .. } | SecretOwner::Space { .. } => false,
+        }
+    }
+
+    fn named_secret(&self, name: &str, project: &str, slot: &str) -> Option<SecretRef> {
         let in_place = |place: Option<&str>| {
             let mut matches = self.secrets.iter().filter(|secret| {
-                secret.state == SecretState::Configured
+                self.eligible(secret, slot)
                     && secret.definition.name == name
-                    && secret.definition.project_id.as_deref() == place
+                    && Self::owner_matches(&secret.definition.owner, place)
             });
             let secret = matches.next()?;
             matches.next().is_none().then(|| secret.reference.clone())
@@ -223,40 +285,219 @@ impl Owner {
             .or_else(|| in_place(None))
     }
 
-    fn environment(&self, text: &str, project: &str) -> Option<Vec<McpEnvironmentRef>> {
-        let saved = self
-            .view
-            .as_ref()
-            .and_then(|view| match &view.definition.transport {
-                McpTransport::Stdio { environment, .. } => Some(environment.as_slice()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        shlex::split(text)?
+    fn current_secret(&self, saved: &SecretRef, project: &str, slot: &str) -> Option<&SecretRef> {
+        self.secrets
             .iter()
+            .find(|secret| {
+                secret.reference.id == saved.id
+                    && (secret.definition.owner == SecretOwner::You
+                        || Self::owner_matches(&secret.definition.owner, Some(project)))
+                    && self.eligible(secret, slot)
+            })
+            .map(|secret| &secret.reference)
+    }
+
+    fn saved_bindings(&self) -> impl Iterator<Item = (&str, &SecretRef)> {
+        let (environment, bearer) = match self.view.as_ref().map(|v| &v.definition.transport) {
+            Some(McpTransport::Stdio { environment, .. }) => (environment.as_slice(), None),
+            Some(McpTransport::StreamableHttp { bearer, .. }) => (&[][..], bearer.as_ref()),
+            None => (&[][..], None),
+        };
+        environment
+            .iter()
+            .map(|slot| (slot.name.as_str(), &slot.secret))
+            .chain(bearer.map(|secret| ("BEARER_TOKEN", secret)))
+    }
+
+    fn secret_field(&self) -> usize {
+        if self.local {
+            4
+        } else {
+            6
+        }
+    }
+
+    fn draft_secret_names(&self) -> Option<Vec<(String, String, bool)>> {
+        if !self.local {
+            let bearer = self.fields[6].text();
+            return Some(if bearer.is_empty() {
+                Vec::new()
+            } else {
+                vec![(
+                    "BEARER_TOKEN".into(),
+                    bearer.into(),
+                    bearer == self.baseline[6],
+                )]
+            });
+        }
+        let baseline = shlex::split(&self.baseline[4])?;
+        shlex::split(self.fields[4].text())?
+            .into_iter()
             .map(|entry| {
-                let (name, secret) = entry.split_once('=')?;
-                let reference = saved
-                    .iter()
-                    .find(|slot| slot.name == name && self.secret_name(&slot.secret) == secret)
-                    .map(|slot| slot.secret.clone())
-                    .or_else(|| self.named_secret(secret, project))?;
+                let (slot, name) = entry.split_once('=')?;
+                Some((slot.to_owned(), name.to_owned(), baseline.contains(&entry)))
+            })
+            .collect()
+    }
+
+    fn catalog_has_project(&self, project: &str) -> bool {
+        let scope = (!project.is_empty()).then_some(project);
+        self.secret_projects
+            .iter()
+            .any(|loaded| loaded.as_deref() == scope)
+    }
+
+    fn replace_catalog(&mut self, catalog: SecretCatalog) {
+        let project = self.fields[5].text();
+        let mut previous = Vec::new();
+        if self.form && self.dirty() {
+            match self.draft_secret_names() {
+                Some(names) if self.catalog_has_project(project) => {
+                    for (slot, name, unchanged) in names {
+                        if !unchanged {
+                            if let Some(reference) = self.named_secret(&name, project, &slot) {
+                                previous.push((slot, name, reference));
+                            }
+                        }
+                    }
+                }
+                // An unfinished entry can hide changed bindings elsewhere in the field.
+                None => self.reselect_changed_secrets = true,
+                Some(_) => {}
+            }
+        }
+        self.secrets = catalog.items;
+        self.secret_projects = catalog.projects;
+        for (slot, name, reference) in previous {
+            if self.named_secret(&name, project, &slot).as_ref() != Some(&reference)
+                && !self.needs_reselection(&slot, &name)
+            {
+                self.reselect.push((slot, name));
+            }
+        }
+    }
+
+    fn needs_reselection(&self, slot: &str, name: &str) -> bool {
+        self.reselect_changed_secrets
+            || self
+                .reselect
+                .iter()
+                .any(|entry| entry.0 == slot && entry.1 == name)
+    }
+
+    fn replacement_secret(
+        &self,
+        saved: &SecretRef,
+        name: &str,
+        project: &str,
+        slot: &str,
+    ) -> Option<SecretRef> {
+        self.current_secret(saved, project, slot)
+            .cloned()
+            .or_else(|| self.named_secret(name, project, slot))
+    }
+
+    fn reselect_secrets(&mut self) -> Option<Action> {
+        let project = self.fields[5].text();
+        if self.fields[self.secret_field()].is_empty() {
+            return None;
+        }
+        if self.catalog_failed || !self.catalog_has_project(project) {
+            self.status = "Press F7 again after secret names load.".into();
+            return Some(Action::Request(Operation::Load(None)));
+        }
+        let Some(names) = self.draft_secret_names() else {
+            self.status = "Check the secret names.".into();
+            return None;
+        };
+        let mut rebind = Vec::new();
+        let mut reselect = std::mem::take(&mut self.reselect);
+        let reselect_changed = std::mem::take(&mut self.reselect_changed_secrets);
+        let mut changed = false;
+        for (slot, name, unchanged) in names {
+            if unchanged {
+                if let Some((_, saved)) = self.saved_bindings().find(|(key, _)| *key == slot) {
+                    if let Some(secret) = self.replacement_secret(saved, &name, project, &slot) {
+                        if secret != *saved {
+                            rebind.push(McpEnvironmentRef { name: slot, secret });
+                        }
+                    }
+                }
+            } else if self.named_secret(&name, project, &slot).is_some() {
+                let before = reselect.len();
+                reselect.retain(|entry| entry.0 != slot || entry.1 != name);
+                changed |= reselect_changed || reselect.len() != before;
+            } else if reselect_changed {
+                let entry = (slot, name);
+                if !reselect.contains(&entry) {
+                    reselect.push(entry);
+                }
+            }
+        }
+        self.reselect = reselect;
+        self.rebind = rebind;
+        if changed || !self.rebind.is_empty() {
+            self.status = "Ctrl+S saves the selected secrets.".into();
+        }
+        None
+    }
+
+    fn selected_secret(
+        &self,
+        name: &str,
+        project: &str,
+        slot: &str,
+        unchanged: bool,
+    ) -> Option<SecretRef> {
+        if unchanged {
+            if let Some((_, saved)) = self.saved_bindings().find(|(name, _)| *name == slot) {
+                if let Some(choice) = self.rebind.iter().find(|binding| binding.name == slot) {
+                    // A later refresh cannot silently replace a choice made by the owner.
+                    return (self.replacement_secret(saved, name, project, slot).as_ref()
+                        == Some(&choice.secret))
+                    .then(|| choice.secret.clone());
+                }
+                let in_scope = self.secrets.iter().any(|secret| {
+                    secret.reference.id == saved.id
+                        && (secret.definition.owner == SecretOwner::You
+                            || Self::owner_matches(&secret.definition.owner, Some(project)))
+                });
+                return (self.baseline[5] == project || in_scope).then(|| saved.clone());
+            }
+        }
+        if self.needs_reselection(slot, name) {
+            return None;
+        }
+        self.named_secret(name, project, slot)
+    }
+
+    fn environment(&self, text: &str, project: &str) -> Option<Vec<McpEnvironmentRef>> {
+        let baseline = shlex::split(&self.baseline[4])?;
+        shlex::split(text)?
+            .into_iter()
+            .map(|entry| {
+                let (slot, name) = entry.split_once('=')?;
                 Some(McpEnvironmentRef {
-                    name: name.to_owned(),
-                    secret: reference,
+                    name: slot.to_owned(),
+                    secret: self.selected_secret(name, project, slot, baseline.contains(&entry))?,
                 })
             })
             .collect()
     }
 
+    #[cfg(test)]
     fn raw(&self) -> [String; 8] {
         std::array::from_fn(|i| self.fields[i].text().to_owned())
     }
     fn dirty(&self) -> bool {
-        self.raw() != self.baseline
+        self.definition_dirty() || self.fields[7].text() != self.baseline[7]
     }
     fn definition_dirty(&self) -> bool {
-        self.raw()[..7] != self.baseline[..7]
+        !self.rebind.is_empty()
+            || self.fields[..7]
+                .iter()
+                .zip(&self.baseline[..7])
+                .any(|(field, baseline)| field.text() != baseline)
     }
     pub(in crate::tui) fn blockers(&self) -> ResourceBlockers {
         ResourceBlockers {
@@ -285,7 +526,7 @@ impl Owner {
         if let Some(view) = &view {
             values[0] = view.definition.id.clone();
             values[1] = view.definition.label.clone();
-            values[7] = words(view.granted_tools.iter().map(String::as_str));
+            values[7] = words(view.allowed_tools.iter().map(String::as_str));
             match &view.definition.transport {
                 McpTransport::Stdio {
                     executable,
@@ -313,9 +554,12 @@ impl Owner {
             }
         }
         for (editor, value) in self.fields.iter_mut().zip(&values) {
-            editor.set(value);
+            editor.set_exact(value);
         }
         self.baseline = values;
+        self.rebind.clear();
+        self.reselect.clear();
+        self.reselect_changed_secrets = false;
         if let Some(index) = view.as_ref().and_then(|view| {
             self.page
                 .iter()
@@ -326,37 +570,33 @@ impl Owner {
         self.view = view;
         self.selected = 0;
         self.confirm = None;
+        self.status.clear();
     }
     fn save(&self) -> Result<SaveMcpServer, String> {
-        let fields = self.raw();
+        let fields = self.fields.each_ref().map(Editor::text);
         let transport = if self.local {
             McpTransport::Stdio {
-                executable: fields[2].clone(),
-                arguments: shlex::split(&fields[3]).ok_or("Check the arguments.")?,
+                executable: fields[2].to_owned(),
+                arguments: shlex::split(fields[3]).ok_or("Check the arguments.")?,
                 environment: self
-                    .environment(&fields[4], &fields[5])
+                    .environment(fields[4], fields[5])
                     .ok_or("Check the secret names.")?,
-                project_id: fields[5].clone(),
+                project_id: fields[5].to_owned(),
             }
         } else {
             McpTransport::StreamableHttp {
-                endpoint: fields[2].clone(),
+                endpoint: fields[2].to_owned(),
                 bearer: if fields[6].is_empty() {
                     None
                 } else {
-                    let previous =
-                        self.view
-                            .as_ref()
-                            .and_then(|view| match &view.definition.transport {
-                                McpTransport::StreamableHttp { bearer, .. } => bearer.as_ref(),
-                                _ => None,
-                            });
                     Some(
-                        previous
-                            .filter(|secret| self.secret_name(secret) == fields[6])
-                            .cloned()
-                            .or_else(|| self.named_secret(&fields[6], ""))
-                            .ok_or("Check the sign-in details.")?,
+                        self.selected_secret(
+                            fields[6],
+                            "",
+                            "BEARER_TOKEN",
+                            fields[6] == self.baseline[6],
+                        )
+                        .ok_or("Check the sign-in details.")?,
                     )
                 },
             }
@@ -367,8 +607,8 @@ impl Owner {
                 id: self
                     .view
                     .as_ref()
-                    .map_or_else(|| fields[0].clone(), |view| view.reference.id.clone()),
-                label: fields[1].clone(),
+                    .map_or_else(|| fields[0].to_owned(), |view| view.reference.id.clone()),
+                label: fields[1].to_owned(),
                 transport,
             },
         })
@@ -393,9 +633,19 @@ impl Owner {
             operation: operation.clone(),
         });
         if !operation.read() {
+            self.unconfirmed_configure = None;
             self.status.clear();
         }
-        Ok(Job { owner, operation })
+        let project = self.fields[5].text();
+        let projects = (self.form && self.local && !project.is_empty())
+            .then(|| project.to_owned())
+            .into_iter()
+            .collect();
+        Ok(Job {
+            owner,
+            operation,
+            projects,
+        })
     }
     /// A read is valid only for the navigation that issued it. Once that navigation is gone, its reply is
     /// refused by the registry, so clear the read here or the form stays blocked. Effects are kept.
@@ -413,35 +663,65 @@ impl Owner {
             return false;
         };
         match outcome.result {
-            Ok(Data::Page(page, secrets)) => {
+            Ok(Data::Page(page, catalog)) => {
                 let dirty = self.dirty();
-                // Keep the names used by the active draft; changing the catalog must not change its meaning.
-                if !dirty {
-                    for secret in secrets {
-                        self.secrets
-                            .retain(|current| current.reference.id != secret.reference.id);
-                        self.secrets.push(secret);
-                    }
+                self.catalog_failed = catalog.is_none();
+                self.read_error = if self.catalog_failed {
+                    CATALOG_ERROR
+                } else {
+                    ""
+                };
+                if let Some(catalog) = catalog {
+                    self.replace_catalog(catalog);
                 }
                 self.loaded = true;
                 if matches!(pending.operation, Operation::Load(None)) {
                     self.reread_before_change = false;
                 }
+                let confirmed_configure = self.unconfirmed_configure.as_ref().and_then(|change| {
+                    page.items
+                        .iter()
+                        .find(|view| {
+                            view.reference.id == change.reference.id
+                                && view.reference.revision > change.reference.revision
+                                && view.enabled == change.enabled
+                                && view.allowed_tools == change.allowed_tools
+                        })
+                        .cloned()
+                });
+                if confirmed_configure.is_some() {
+                    self.unconfirmed_configure = None;
+                    if self.status == CONFIGURE_UNCONFIRMED {
+                        self.status.clear();
+                    }
+                }
                 self.page = page.items;
                 self.next_after = page.next_after;
                 self.server = self.server.min(self.page.len().saturating_sub(1));
-                if self.form && !dirty {
-                    let view = self
-                        .view
-                        .as_ref()
-                        .and_then(|old| {
-                            self.page
-                                .iter()
-                                .find(|v| v.reference.id == old.reference.id)
-                        })
-                        .or_else(|| self.page.first())
-                        .cloned();
-                    self.install(view, true);
+                if self.form && !dirty && self.view.is_some() {
+                    let selected = self.selected;
+                    // Restoring the form must not erase outstanding feedback.
+                    let status = std::mem::take(&mut self.status);
+                    self.restore_form();
+                    if !status.is_empty() {
+                        self.status = if self.status.is_empty() {
+                            status
+                        } else {
+                            format!("{status} {}", self.status)
+                        };
+                    }
+                    if self.form_fields().contains(&selected) {
+                        self.selected = selected;
+                    }
+                } else if let Some(view) = confirmed_configure.filter(|view| {
+                    self.form
+                        && !self.definition_dirty()
+                        && self
+                            .view
+                            .as_ref()
+                            .is_some_and(|old| old.reference.id == view.reference.id)
+                }) {
+                    self.install_changed_server(view);
                 }
             }
             Ok(Data::Server(view)) => {
@@ -454,9 +734,7 @@ impl Owner {
                 } else {
                     self.page.push(view.clone());
                 }
-                // Inputs are frozen during a request; this acknowledgement cannot erase newer edits.
-                self.install(Some(view), self.local);
-                self.status.clear();
+                self.install_changed_server(view);
             }
             Ok(Data::Removed) => {
                 if let Some(view) = &self.view {
@@ -470,14 +748,121 @@ impl Owner {
             Err(error) if !pending.operation.read() => {
                 self.status = pending.operation.failure().into();
                 if !super::refused(&error) {
+                    if let Operation::Configure(change) = pending.operation {
+                        self.unconfirmed_configure = Some(change);
+                        self.status = CONFIGURE_UNCONFIRMED.into();
+                    }
                     self.reread_before_change = true;
                     return true;
                 }
             }
-            Err(_) => {}
+            Err(_) => self.read_error = pending.operation.failure(),
         }
         false
     }
+    fn install_changed_server(&mut self, view: McpServerView) {
+        let keep_grants = self.fields[7].text() != self.baseline[7]
+            && shlex::split(self.fields[7].text()).as_ref() != Some(&view.allowed_tools);
+        let grants = keep_grants.then(|| std::mem::take(&mut self.fields[7]));
+        self.install(Some(view), self.local);
+        if let Some(grants) = grants {
+            self.fields[7] = grants;
+            self.selected = 7;
+        }
+    }
+
+    fn restore_form(&mut self) {
+        if let Some(old) = &self.view {
+            let view = self
+                .page
+                .iter()
+                .find(|v| v.reference.id == old.reference.id);
+            if let Some(view) = view.cloned() {
+                self.install(Some(view), self.local);
+            } else {
+                self.install(None, self.local);
+                self.form = false;
+                self.status = "Server isn't on this page.".into();
+            }
+        } else {
+            self.install(None, self.local);
+        }
+    }
+
+    fn save_action(&mut self) -> Option<Action> {
+        if self.view.is_none() || self.definition_dirty() {
+            let project = self.fields[5].text();
+            let Some(names) = self.draft_secret_names() else {
+                self.status = "Check the secret names.".into();
+                return None;
+            };
+            let needs_catalog = !self.rebind.is_empty()
+                || names
+                    .iter()
+                    .any(|(_, _, unchanged)| !*unchanged || self.baseline[5] != project);
+            if needs_catalog && (self.catalog_failed || !self.catalog_has_project(project)) {
+                self.status = "Press Ctrl+S again after secret names load.".into();
+                return Some(Action::Request(Operation::Load(None)));
+            }
+            if names.iter().any(|(slot, name, unchanged)| {
+                if *unchanged {
+                    self.selected_secret(name, project, slot, true).is_none()
+                } else {
+                    self.needs_reselection(slot, name)
+                }
+            }) {
+                self.selected = self.secret_field();
+                self.status = "Check secret names. F7 selects current secrets.".into();
+                return None;
+            }
+            match self.save() {
+                Ok(request) => {
+                    if self
+                        .view
+                        .as_ref()
+                        .is_none_or(|view| request.definition != view.definition)
+                    {
+                        return Some(Action::Request(Operation::Save(request)));
+                    }
+                    for (field, baseline) in self.fields[..7].iter_mut().zip(&self.baseline[..7]) {
+                        if field.text() != baseline {
+                            field.set_exact(baseline);
+                        }
+                    }
+                    self.rebind.clear();
+                }
+                Err(error) => {
+                    self.status = error;
+                    return None;
+                }
+            }
+        }
+        self.save_grants()
+    }
+
+    fn save_grants(&mut self) -> Option<Action> {
+        let view = self.view.as_ref()?;
+        let Some(allowed_tools) = shlex::split(self.fields[7].text()) else {
+            self.status = "Check the tool names.".into();
+            return None;
+        };
+        if allowed_tools == view.allowed_tools {
+            self.fields[7].set_exact(&self.baseline[7]);
+            self.status = "No changes to save.".into();
+            return None;
+        }
+        self.confirm = Some(Operation::Configure(ConfigureMcpServer {
+            expected_discovery: Some(view.discovery),
+            reference: view.reference.clone(),
+            policy_revision: view.policy_revision,
+            enabled: view.enabled,
+            allowed_tools,
+        }));
+        self.confirm_cancel = false;
+        self.status.clear();
+        None
+    }
+
     fn input(&mut self, event: &Event) -> Option<Action> {
         if let Event::Key(key) = event {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -486,11 +871,12 @@ impl Owner {
             }
             if let Some(operation) = self.confirm.take() {
                 match key.code {
-                    KeyCode::Char('y') => return Some(Action::Request(operation)),
-                    KeyCode::Enter if !self.confirm_cancel => {
-                        return Some(Action::Request(operation))
+                    KeyCode::Enter | KeyCode::Char('y') if key.modifiers.is_empty() => {
+                        if !self.confirm_cancel {
+                            return Some(Action::Request(operation));
+                        }
+                        self.status.clear();
                     }
-                    KeyCode::Enter => self.status.clear(),
                     KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
                         self.confirm_cancel = !self.confirm_cancel;
                         self.confirm = Some(operation);
@@ -546,24 +932,16 @@ impl Owner {
             ) {
                 self.status.clear();
             }
+            if key.code == KeyCode::F(7)
+                && key.modifiers.is_empty()
+                && self.selected == self.secret_field()
+            {
+                return self.reselect_secrets();
+            }
             if ctrl {
                 match key.code {
-                    KeyCode::Char('s') => match self.save() {
-                        Ok(request) => return Some(Action::Request(Operation::Save(request))),
-                        Err(error) => self.status = error,
-                    },
-                    KeyCode::Char('d') => {
-                        let view = self
-                            .view
-                            .as_ref()
-                            .and_then(|old| {
-                                self.page
-                                    .iter()
-                                    .find(|v| v.reference.id == old.reference.id)
-                            })
-                            .cloned();
-                        self.install(view, self.local);
-                    }
+                    KeyCode::Char('s') => return self.save_action(),
+                    KeyCode::Char('d') => self.restore_form(),
                     KeyCode::Char('n' | 'h') if !self.dirty() => {
                         self.install(None, key.code == KeyCode::Char('n'))
                     }
@@ -586,31 +964,29 @@ impl Owner {
                     }
                     KeyCode::Char('e' | 'g' | 'l' | 'r') => {
                         if self.definition_dirty()
-                            || (self.dirty() && matches!(key.code, KeyCode::Char('l' | 'r')))
+                            || (self.dirty() && key.code == KeyCode::Char('r'))
                         {
                             self.status = "Save or discard edits first.".into();
                             return None;
                         }
                         let view = self.view.as_ref()?;
+                        if key.code == KeyCode::Char('e')
+                            && !view.enabled
+                            && self.fields[7].text() != self.baseline[7]
+                        {
+                            self.selected = 7;
+                            self.status = "Save allowed tools with Ctrl+G before enabling.".into();
+                            return None;
+                        }
                         let operation = match key.code {
-                            KeyCode::Char('e' | 'g') => {
-                                let granted_tools = match shlex::split(self.fields[7].text()) {
-                                    Some(tools) => tools,
-                                    None => {
-                                        self.status = "Check the tool names.".into();
-                                        return None;
-                                    }
-                                };
-                                Operation::Configure(ConfigureMcpServer {
-                                    reference: view.reference.clone(),
-                                    enabled: if key.code == KeyCode::Char('e') {
-                                        !view.enabled
-                                    } else {
-                                        view.enabled
-                                    },
-                                    granted_tools,
-                                })
-                            }
+                            KeyCode::Char('g') => return self.save_grants(),
+                            KeyCode::Char('e') => Operation::Configure(ConfigureMcpServer {
+                                reference: view.reference.clone(),
+                                policy_revision: view.policy_revision,
+                                enabled: !view.enabled,
+                                allowed_tools: view.allowed_tools.clone(),
+                                expected_discovery: Some(view.discovery),
+                            }),
                             KeyCode::Char('l') => Operation::Discover(DiscoverMcpTools {
                                 reference: view.reference.clone(),
                                 operation_id: format!(

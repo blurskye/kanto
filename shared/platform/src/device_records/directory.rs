@@ -8,12 +8,16 @@ use std::{
         fs::MetadataExt,
     },
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 #[derive(Clone)]
 pub(super) struct Directory {
     pub(super) file: Arc<File>,
+    protection_needs_sync: Arc<AtomicBool>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Identity {
@@ -30,6 +34,13 @@ impl Identity {
     }
 }
 impl Directory {
+    fn new(file: File) -> Self {
+        Self {
+            file: Arc::new(file),
+            protection_needs_sync: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub(super) fn filesystem_root() -> Result<Self, RecordError> {
         // Android may allow traversal of / while denying directory reads.
         // Like every shared ancestor, it needs a held inode, never listing or sync.
@@ -39,17 +50,13 @@ impl Directory {
         }
         .map_err(RecordError::os)?
         .into();
-        let directory = Self {
-            file: Arc::new(file),
-        };
+        let directory = Self::new(file);
         directory.check_ancestor()?;
         Ok(directory)
     }
     pub(super) fn open_child(&self, name: &OsStr) -> Result<Option<Self>, RecordError> {
         match openat(&*self.file, name, directory_flags(), Mode::empty()) {
-            Ok(fd) => Ok(Some(Self {
-                file: Arc::new(fd.into()),
-            })),
+            Ok(fd) => Ok(Some(Self::new(fd.into()))),
             Err(rustix::io::Errno::NOENT) => Ok(None),
             Err(error) => Err(RecordError::os(error)),
         }
@@ -59,14 +66,10 @@ impl Directory {
     /// Only folders that are never synced or written through use that handle.
     pub(super) fn open_ancestor(&self, name: &OsStr) -> Result<Option<Self>, RecordError> {
         match openat(&*self.file, name, directory_flags(), Mode::empty()) {
-            Ok(fd) => Ok(Some(Self {
-                file: Arc::new(fd.into()),
-            })),
+            Ok(fd) => Ok(Some(Self::new(fd.into()))),
             Err(rustix::io::Errno::ACCESS) => {
                 match openat(&*self.file, name, path_flags(), Mode::empty()) {
-                    Ok(fd) => Ok(Some(Self {
-                        file: Arc::new(fd.into()),
-                    })),
+                    Ok(fd) => Ok(Some(Self::new(fd.into()))),
                     Err(rustix::io::Errno::NOENT) => Ok(None),
                     Err(error) => Err(RecordError::os(error)),
                 }
@@ -75,7 +78,7 @@ impl Directory {
             Err(error) => Err(RecordError::os(error)),
         }
     }
-    pub(super) fn create_child(&self, name: &OsStr) -> Result<Self, RecordError> {
+    pub(super) fn create_child(&self, name: &OsStr) -> Result<(Self, bool), RecordError> {
         self.check_ancestor()?;
         // A search-only ancestor is a path handle, and Linux rejects fsync on one.
         // A folder created through it could never be confirmed durable.
@@ -85,15 +88,16 @@ impl Directory {
         {
             return Err(RecordError::os(rustix::io::Errno::ACCESS));
         }
-        match mkdirat(&*self.file, name, Mode::from_raw_mode(0o700)) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        let created = match mkdirat(&*self.file, name, Mode::from_raw_mode(0o700)) {
+            Ok(()) => true,
+            Err(rustix::io::Errno::EXIST) => false,
             Err(error) => return Err(RecordError::os(error)),
-        }
+        };
         let directory = self.open_child(name)?.ok_or(RecordError::Changed)?;
         directory.check_private()?;
         // The caller retains this inode before protection/sync. A failed sync
         // never removes a directory or causes a replacement path to be adopted.
-        Ok(directory)
+        Ok((directory, created))
     }
     pub(super) fn check_ancestor(&self) -> Result<(), RecordError> {
         let metadata = self.file.metadata().map_err(RecordError::io)?;
@@ -129,10 +133,15 @@ impl Directory {
             // Recovery for owned legacy 0755/0750 app dirs, NOT shared/unowned
             // ancestors or writable dirs. This cannot undo historical exposure.
             fchmod(&*self.file, Mode::from_raw_mode(0o700)).map_err(RecordError::os)?;
+            self.protection_needs_sync.store(true, Ordering::Relaxed);
         }
-        // Even if a prior chmod succeeded but its sync failed, never mistake the
-        // observed new mode for confirmation of durable protection.
-        self.sync()?;
+        // A prior chmod may have succeeded even if syncing its mode did not.
+        if self.protection_needs_sync.load(Ordering::Relaxed) {
+            self.sync()?;
+            self.protection_needs_sync.store(false, Ordering::Relaxed);
+        } else {
+            return Ok(());
+        }
         let metadata = self.file.metadata().map_err(RecordError::io)?;
         check_owner(metadata.uid(), false)?;
         if metadata.mode() & 0o7777 != 0o700 {
@@ -144,6 +153,26 @@ impl Directory {
         self.file.sync_all().map_err(RecordError::io)
     }
     pub(super) fn open_record(&self, name: &OsStr) -> Result<Option<File>, RecordError> {
+        let file = self.open_record_descriptor(name)?;
+        if let Some(file) = &file {
+            check_file(file)?;
+        }
+        Ok(file)
+    }
+
+    pub(super) fn protect_record(&self, name: &OsStr) -> Result<(), RecordError> {
+        if let Some(file) = self.open_record_descriptor(name)? {
+            let metadata = file.metadata().map_err(RecordError::io)?;
+            check_owned_file(&metadata)?;
+            if metadata.mode() & 0o7777 != 0o600 {
+                fchmod(&file, Mode::from_raw_mode(0o600)).map_err(RecordError::os)?;
+                file.sync_all().map_err(RecordError::io)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn open_record_descriptor(&self, name: &OsStr) -> Result<Option<File>, RecordError> {
         // Open before checking metadata: no symlink_metadata -> raw open race.
         // NONBLOCK ensures FIFOs cannot block a read before regular-file refusal.
         let file: File = match openat(
@@ -156,21 +185,24 @@ impl Directory {
             Err(rustix::io::Errno::NOENT) => return Ok(None),
             Err(error) => return Err(RecordError::os(error)),
         };
-        check_file(&file)?;
         Ok(Some(file))
     }
 }
 pub(super) fn check_file(file: &File) -> Result<(), RecordError> {
     let metadata = file.metadata().map_err(RecordError::io)?;
+    check_owned_file(&metadata)?;
+    if metadata.mode() & 0o7777 != 0o600 {
+        return Err(RecordError::FileProtectionRequired);
+    }
+    Ok(())
+}
+fn check_owned_file(metadata: &std::fs::Metadata) -> Result<(), RecordError> {
     check_owner(metadata.uid(), false)?;
     if !metadata.is_file() {
         return Err(RecordError::NonRegular);
     }
     if metadata.nlink() != 1 {
         return Err(RecordError::MultipleLinks);
-    }
-    if metadata.mode() & 0o7777 != 0o600 {
-        return Err(RecordError::FileProtectionRequired);
     }
     Ok(())
 }

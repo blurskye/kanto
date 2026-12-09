@@ -4,7 +4,7 @@
 pub(crate) struct BotDraft {
     pub(crate) name: String,
     pub(crate) icon: String,
-    /// Draws the generated face; New look rolls a fresh one.
+    /// Stored with the bot so an edit keeps it; nothing draws it.
     pub(crate) avatar_seed: String,
     pub(crate) instructions: String,
     pub(crate) agent_id: String,
@@ -15,19 +15,22 @@ pub(crate) struct BotDraft {
     /// Where the bot runs. The phone page has no engine picker, so its edits keep the saved one.
     pub(crate) engine: kanto_contracts::bots::EngineConfig,
     pub(crate) ask_first: Vec<kanto_contracts::bots::BotScope>,
+    pub(crate) tag: Option<String>,
+    pub(crate) browser: bool,
     /// Which projects the bot may use. Only the wide page edits them.
     pub(crate) projects: kanto_contracts::bots::BotProjects,
     /// Captured when this editor opens, never taken from a refreshed roster.
     pub(crate) revision: Option<i64>,
     /// Saved secret names the bot may use; never values. Only the wide page edits them.
-    pub(crate) secrets: Vec<String>,
+    pub(crate) secrets: Vec<kanto_contracts::bots::SecretGrant>,
+    pub(crate) memory: Option<kanto_contracts::memory::MemoryLayers>,
 }
 
 impl Default for BotDraft {
     fn default() -> Self {
         Self {
             name: String::new(),
-            icon: "agent".into(),
+            icon: String::new(),
             avatar_seed: String::new(),
             instructions: String::new(),
             agent_id: String::new(),
@@ -36,10 +39,13 @@ impl Default for BotDraft {
             model: String::new(),
             thinking_variant: String::new(),
             engine: Default::default(),
-            ask_first: vec![kanto_contracts::bots::BotScope::Commands],
+            ask_first: Vec::new(),
+            tag: None,
+            browser: false,
             projects: Default::default(),
             revision: None,
             secrets: Vec::new(),
+            memory: None,
         }
     }
 }
@@ -58,9 +64,12 @@ impl BotDraft {
             thinking_variant: bot.thinking_variant.clone(),
             engine: bot.engine.clone(),
             ask_first: bot.ask_first.clone(),
+            tag: bot.tag.clone(),
+            browser: bot.browser,
             projects: bot.projects.clone(),
             revision: Some(bot.revision),
             secrets: bot.secrets.clone(),
+            memory: Some(bot.memory),
         }
     }
     pub(crate) fn set_command_ask(&mut self, ask: bool) {
@@ -83,6 +92,7 @@ impl BotDraft {
     }
     pub(crate) fn request(&self) -> kanto_contracts::bots::NewBot {
         kanto_contracts::bots::NewBot {
+            id: None,
             name: self.name.clone(),
             icon: self.icon.clone(),
             avatar_seed: self.avatar_seed.clone(),
@@ -95,6 +105,9 @@ impl BotDraft {
             engine: self.engine.clone(),
             ask_first: self.ask_first.clone(),
             secrets: self.secrets.clone(),
+            memory: self.memory,
+            tag: self.tag.clone(),
+            browser: self.browser,
             projects: self.projects.clone(),
         }
     }
@@ -106,11 +119,17 @@ pub(crate) struct BotStore {
     pub(crate) items: Vec<kanto_contracts::bots::Bot>,
     pub(crate) loading: bool,
     pub(crate) loaded: bool,
+    /// A new bot is being added.
     pub(crate) saving: bool,
+    /// An open bot is saving as you go; edits keep coming meanwhile.
+    pub(crate) autosaving: bool,
+    /// Something changed while that save was out: save again when it lands.
+    pub(crate) resave: bool,
     pub(crate) reloading: bool,
     pub(crate) deleting: Vec<String>,
     pub(crate) read_failed: bool,
-    pub(crate) save_error: Option<String>,
+    /// The sidebar revision (`Live::sidebar`) the list was last read at.
+    pub(crate) read_revision: u64,
     pub(crate) save_conflict: bool,
     pub(crate) draft: BotDraft,
     /// A new editing intent disposes old native photo-picker callbacks.
@@ -120,6 +139,8 @@ pub(crate) struct BotStore {
     /// The wide layout's Settings page holds the draft (`settings/bots/<id>`).
     /// The phone's page uses the CreateBot modal instead.
     pub(crate) page_open: bool,
+    /// The latest sidebar lookup, separate from the draft's bot binding.
+    pub(crate) open_thread_task: Option<dioxus::core::Task>,
     /// The bot a not-yet-created chat will belong to.
     pub(crate) pending_chat_bot: Option<String>,
 }

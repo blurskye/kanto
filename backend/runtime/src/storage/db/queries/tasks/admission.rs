@@ -20,7 +20,7 @@ pub struct NewTaskExecution<'a> {
     pub tool_limit: i64,
     pub worker_limit: i64,
     pub deadline: i64,
-    pub chat_id: i64,
+    pub chat_id: Option<i64>,
 }
 
 pub async fn principal_enabled(tx: &mut Transaction<'_>, user: &str) -> anyhow::Result<bool> {
@@ -153,17 +153,18 @@ pub async fn insert_user_message(
     chat: i64,
     prompt: &str,
     attachments_json: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i64> {
     with_transaction!(tx, |conn| {
-        sqlx::query(
+        let id = sqlx::query(
             "insert into messages(chat_id,role,content,attachments_json) values($1,'user',$2,$3)",
         )
         .bind(chat)
         .bind(prompt)
         .bind(attachments_json)
         .execute(&mut **conn)
-        .await?;
-        Ok(())
+        .await?
+        .last_insert_rowid();
+        Ok(id)
     })
 }
 

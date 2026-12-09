@@ -51,15 +51,23 @@ impl TuiApp {
             return Ok(handled);
         };
         let (id, failure) = match &action {
-            QuestionAction::Answer(answer) => {
-                (&answer.question_id, "Couldn't send the answer. Try again.")
+            QuestionAction::Answer(answer) => (&answer.question_id, "Couldn't send the answer."),
+            QuestionAction::Dismiss(dismiss) => {
+                (&dismiss.question_id, "Couldn't dismiss the question.")
             }
-            QuestionAction::Dismiss(dismiss) => (
-                &dismiss.question_id,
-                "Couldn't dismiss the question. Try again.",
-            ),
         };
         let id = id.clone();
+        let (_, question) = self
+            .selected()
+            .transcript
+            .transcript
+            .pending_question()
+            .expect("question action has a pending question");
+        let (chat_id, run_id, call_id) = (
+            question.chat_id,
+            question.run_id.clone(),
+            question.tool_call_id.clone(),
+        );
         let Some(runtime) = self.state.runtime.clone() else {
             self.selected_mut()
                 .transcript
@@ -85,6 +93,16 @@ impl TuiApp {
                         .await
                 }
             };
+            let result = result.and_then(|question| {
+                if question.chat_id == chat_id
+                    && question.run_id == run_id
+                    && question.tool_call_id == call_id
+                {
+                    Ok(question)
+                } else {
+                    Err(ClientError::InvalidResponse)
+                }
+            });
             let _ = sender.send(Completion::QuestionAnswer(owner, id, failure, result));
         });
         Ok(true)

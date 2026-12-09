@@ -7,15 +7,12 @@ use crate::features::{
     draft::{Activity, Edit},
     notifications::Notifications,
     run_view::{self, Source},
-    session::{fixtures, verify_paired_owner, VerifiedPairedOwner},
+    session::VerifiedPairedOwner,
+    settings_services::paired_tests::Transport,
 };
-use kanto_client::{
-    connection::ClientError,
-    in_process::{InProcessBody, InProcessConnection},
-};
+use kanto_client::connection::ClientError;
 use kanto_contracts::{
     extension_settings::{ExtensionKind, ExtensionPage, ExtensionRef, ExtensionView},
-    identity::AuthStatus,
     mcp_settings::{DiscoveryState, McpDefinition, McpPage, McpRef, McpServerView, McpTransport},
     network_settings::{NetworkConfiguration, NetworkSettingsView, ProxyEndpoint},
 };
@@ -56,9 +53,9 @@ fn editor(props: SettingsPanelProps) -> Element {
         p.activity = Some(activity);
         p.mounts += 1;
     });
-    rsx! { p { "Mounted paired Settings draft · active {props.active}" } pre { "{draft}" } }
+    rsx! { p { "Mounted paired Settings draft, active {props.active}" } pre { "{draft}" } }
 }
-fn root((owner, probe): (VerifiedPairedOwner, Rc<RefCell<Probe>>)) -> Element {
+fn root((owner, probe, metadata): (VerifiedPairedOwner, Rc<RefCell<Probe>>, bool)) -> Element {
     crate::primitives::focus::provide();
     let relay = authority_retirement::provide();
     let epoch = relay.capture();
@@ -75,7 +72,10 @@ fn root((owner, probe): (VerifiedPairedOwner, Rc<RefCell<Probe>>)) -> Element {
         state.ui.bootstrap_loading = false;
         state.projects.selected_id = Some("project-a".into());
         state.machine_name = "Selected fixture machine".into();
-        state.preferences.custom_instructions = EXACT.into();
+        state.preferences.prompts.set_personal_text(
+            kanto_contracts::configuration::SISYPHUS_AGENT_ID,
+            EXACT.into(),
+        );
         crate::features::chat_sessions::state::synchronize(&mut state);
         state
     });
@@ -115,201 +115,160 @@ fn root((owner, probe): (VerifiedPairedOwner, Rc<RefCell<Probe>>)) -> Element {
         p.device = Some(device);
     });
     rsx! {
-        ScopeLabel { app, scope: SettingsScope::Machine, platform: AppPlatform::Desktop }
         RetainedPanel { tab: SettingsTab::Providers, app, compact: false, active: true, visible: true, on_navigate: |_| {} }
-        panels::BuiltinPanel { tab: SettingsTab::ExtensionsMcp, props: SettingsPanelProps { app, compact: false, active: true, on_navigate: EventHandler::new(|_| {}) } }
+        if metadata {
+            RetainedPanel { tab: SettingsTab::ExtensionsMcp, app, compact: true, active: true, visible: true, on_navigate: |_| {} }
+        }
         notifications::NotificationsPanel {}
     }
 }
-struct Transport {
-    status: Rc<RefCell<AuthStatus>>,
-    calls: Rc<RefCell<Vec<String>>>,
-    failure: Rc<Cell<bool>>,
-    gate: Rc<RefCell<Option<(String, futures_channel::oneshot::Receiver<()>)>>>,
-}
-impl Transport {
-    fn new() -> Self {
-        Self {
-            status: Rc::new(RefCell::new(fixtures::paired_status(
-                &"a".repeat(32),
-                "alice",
-            ))),
-            calls: Default::default(),
-            failure: Default::default(),
-            gate: Default::default(),
-        }
-    }
-    fn endpoint(&self) -> InProcessConnection {
-        let status = self.status.clone();
-        let calls = self.calls.clone();
-        let failure = self.failure.clone();
-        let gate = self.gate.clone();
-        InProcessConnection::from_dispatch(move |path, body, streaming| {
-            if path == "/api/events" {
-                use dioxus::fullstack::{encode_stream_frame, JsonEncoding};
-                use kanto_contracts::events::{AppEvent, ChangeDomain};
-                assert!(streaming);
-                let bytes = [
-                    ChangeDomain::All,
-                    ChangeDomain::Notifications,
-                    ChangeDomain::Notifications,
-                ]
-                .into_iter()
-                .flat_map(|domain| {
-                    encode_stream_frame::<_, JsonEncoding>(&AppEvent::DataChanged { domain })
-                        .unwrap()
-                        .to_vec()
-                })
-                .collect();
-                return Box::pin(async move { Ok(InProcessBody::from_bytes(bytes)) });
-            }
-            assert!(!streaming);
-            assert!(body.get("principal").is_none() && body.get("grants").is_none());
-            calls.borrow_mut().push(path.into());
-            let response = match path {
-                "/api/auth/status" => Ok(serde_json::to_vec(&*status.borrow()).unwrap()),
-                "/api/settings/network/load" if failure.get() => Err(ClientError::Offline),
-                "/api/settings/network/load" => Ok(serde_json::to_vec(&NetworkSettingsView {
-                    revision: 3,
-                    configuration: NetworkConfiguration {
-                        proxies: vec![ProxyEndpoint {
-                            id: "original-proxy".into(),
-                            label: "Cosmetic proxy label".into(),
-                            url: "https://proxy.example.test".into(),
-                            username: None,
-                            password: None,
-                            bypass_hosts: vec![],
-                        }],
-                        ..Default::default()
-                    },
-                    applicability: vec![],
-                })
-                .unwrap()),
-                "/api/provider/accounts/list" => {
-                    let accounts = if body["provider_id"] == "claude" {
-                        ["one", "two"]
-                            .into_iter()
-                            .map(
-                                |id| kanto_contracts::providers::accounts::ProviderAccountView {
-                                    region: String::new(),
-                                    connection_message: None,
-                                    method: String::new(),
-                                    revision: Some(1),
-                                    operation_id: None,
-                                    claim_required: false,
-                                    id: id.into(),
-                                    provider_id: "claude".into(),
-                                    label: id.into(),
-                                    enabled: true,
-                                    credential_present: true,
-                                    signed_in_as: None,
-                                    plan: None,
-                                },
-                            )
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
-                    Ok(serde_json::to_vec(&accounts).unwrap())
-                }
-                "/api/hooks/list" => Ok(serde_json::to_vec(&Vec::<
-                    kanto_contracts::hooks::HookDefinition,
-                >::new())
-                .unwrap()),
-                "/api/settings/mcp/list" => Ok(serde_json::to_vec(&McpPage {
-                    items: vec![McpServerView {
-                        reference: McpRef {
-                            id: "saved-mcp".into(),
-                            revision: 7,
-                        },
-                        definition: McpDefinition {
-                            id: "saved-mcp".into(),
-                            label: "Cosmetic MCP label".into(),
-                            transport: McpTransport::StreamableHttp {
-                                endpoint: "https://mcp.example.test".into(),
-                                bearer: None,
-                            },
-                        },
-                        enabled: false,
-                        granted_tools: vec![],
-                        tools: vec![],
-                        discovery: DiscoveryState::Never,
-                    }],
-                    next_after: None,
-                })
-                .unwrap()),
-                "/api/settings/extensions/list" => Ok(serde_json::to_vec(&ExtensionPage {
-                    items: vec![ExtensionView {
-                        reference: ExtensionRef {
-                            id: "saved-extension".into(),
-                            revision: 2,
-                        },
-                        name: "Cosmetic extension label".into(),
-                        version: "1".into(),
-                        kind: ExtensionKind::Wasm,
-                        enabled: false,
-                        granted_tools: vec![],
-                        instructions_granted: false,
-                        available_tools: vec!["read".into()],
-                        digest: "fixture-digest".into(),
-                        versions: vec![2],
-                    }],
-                    next_after: None,
-                })
-                .unwrap()),
-                "/api/settings/notifications/page" => Ok(serde_json::to_vec(
-                    &kanto_contracts::device_notifications::NotificationPage {
-                        runtime_id: "a".repeat(32),
-                        baseline: body["request"]["after"].as_u64().unwrap_or(19),
-                        next: body["request"]["after"].as_u64().unwrap_or(19),
-                        more: false,
-                        events: vec![],
-                    },
-                )
-                .unwrap()),
-                "/api/machines/connection" => Ok(serde_json::to_vec(
-                    &kanto_contracts::machines::MachineConnectionInfo {
-                        endpoint_id: "private-endpoint-label".into(),
-                        address: "private-address".into(),
-                        protocol_version: 8,
-                    },
-                )
-                .unwrap()),
-                _ => {
-                    panic!("Settings fixture unexpectedly called another store/feed/effect: {path}")
-                }
-            };
-            let wait = if gate
-                .borrow()
-                .as_ref()
-                .is_some_and(|(target, _)| target == path)
-            {
-                gate.borrow_mut().take().map(|(_, wait)| wait)
-            } else {
-                None
-            };
-            Box::pin(async move {
-                if let Some(wait) = wait {
-                    wait.await.map_err(|_| ClientError::Offline)?;
-                }
-                response.map(InProcessBody::from_bytes)
-            })
-        })
-    }
-    async fn owner(&self) -> VerifiedPairedOwner {
-        verify_paired_owner(fixtures::session(self.endpoint(), &"a".repeat(32), "alice"))
-            .await
+fn transport(failure: Rc<Cell<bool>>) -> Transport {
+    use dioxus::fullstack::{encode_stream_frame, JsonEncoding};
+    use kanto_contracts::events::{AppEvent, ChangeDomain};
+
+    let events = [
+        ChangeDomain::All,
+        ChangeDomain::Notifications,
+        ChangeDomain::Notifications,
+    ]
+    .into_iter()
+    .flat_map(|domain| {
+        encode_stream_frame::<_, JsonEncoding>(&AppEvent::DataChanged { domain })
             .unwrap()
-    }
-    fn delay(&self, path: &str) -> futures_channel::oneshot::Sender<()> {
-        let (send, wait) = futures_channel::oneshot::channel();
-        *self.gate.borrow_mut() = Some((path.into(), wait));
-        send
-    }
+            .to_vec()
+    })
+    .collect();
+    Transport::new(move |path, body| match path {
+        "/api/settings/network/load" if failure.get() => Err(ClientError::Offline),
+        "/api/settings/network/load" => Ok(serde_json::to_vec(&NetworkSettingsView {
+            revision: 3,
+            configuration: NetworkConfiguration {
+                proxies: vec![ProxyEndpoint {
+                    id: "original-proxy".into(),
+                    label: "Cosmetic proxy label".into(),
+                    url: "https://proxy.example.test".into(),
+                    username: None,
+                    password: None,
+                    bypass_hosts: vec![],
+                }],
+                ..Default::default()
+            },
+            applicability: vec![],
+        })
+        .unwrap()),
+        "/api/provider/accounts/list" => {
+            let accounts = if body["provider_id"] == "claude" {
+                ["one", "two"]
+                    .into_iter()
+                    .map(
+                        |id| kanto_contracts::providers::accounts::ProviderAccountView {
+                            region: String::new(),
+                            connection_message: None,
+                            method: String::new(),
+                            revision: Some(1),
+                            operation_id: None,
+                            claim_required: false,
+                            id: id.into(),
+                            provider_id: "claude".into(),
+                            label: id.into(),
+                            enabled: true,
+                            credential_present: true,
+                            signed_in_as: None,
+                            plan: None,
+                        },
+                    )
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            Ok(serde_json::to_vec(&accounts).unwrap())
+        }
+        "/api/hooks/list" => {
+            Ok(serde_json::to_vec(&Vec::<kanto_contracts::hooks::HookDefinition>::new()).unwrap())
+        }
+        // MCP reads the tool policy for its per-tool Off, On or Always allow.
+        "/api/settings/permissions/load" => Ok(serde_json::to_vec(
+            &kanto_contracts::tools::policy::ToolPolicyView {
+                tools: vec![],
+                revision: 1,
+                policy: kanto_contracts::tools::policy::ToolPolicy::default(),
+            },
+        )
+        .unwrap()),
+        "/api/settings/secrets/list" => {
+            Ok(serde_json::to_vec(&kanto_contracts::secrets::SecretList {
+                items: vec![],
+                next_after: None,
+            })
+            .unwrap())
+        }
+        "/api/settings/mcp/list" => Ok(serde_json::to_vec(&McpPage {
+            items: vec![McpServerView {
+                reference: McpRef {
+                    id: "saved-mcp".into(),
+                    revision: 7,
+                },
+                definition: McpDefinition {
+                    id: "saved-mcp".into(),
+                    label: "Cosmetic MCP label".into(),
+                    transport: McpTransport::StreamableHttp {
+                        endpoint: "https://mcp.example.test".into(),
+                        bearer: None,
+                    },
+                },
+                enabled: false,
+                policy_revision: 0,
+                allowed_tools: vec![],
+                tools: vec![],
+                discovery: DiscoveryState::Never,
+            }],
+            next_after: None,
+        })
+        .unwrap()),
+        "/api/settings/extensions/list" => Ok(serde_json::to_vec(&ExtensionPage {
+            items: vec![ExtensionView {
+                reference: ExtensionRef {
+                    id: "saved-extension".into(),
+                    revision: 2,
+                },
+                name: "Cosmetic extension label".into(),
+                version: "1".into(),
+                kind: ExtensionKind::Wasm,
+                enabled: false,
+                policy_revision: 0,
+                allowed_tools: vec![],
+                instructions_granted: false,
+                available_tools: vec!["read".into()],
+                digest: "fixture-digest".into(),
+                versions: vec![2],
+            }],
+            next_after: None,
+        })
+        .unwrap()),
+        "/api/settings/notifications/page" => Ok(serde_json::to_vec(
+            &kanto_contracts::device_notifications::NotificationPage {
+                open_requests: vec![],
+                runtime_id: "a".repeat(32),
+                baseline: body["request"]["after"].as_u64().unwrap_or(19),
+                next: body["request"]["after"].as_u64().unwrap_or(19),
+                more: false,
+                events: vec![],
+            },
+        )
+        .unwrap()),
+        _ => {
+            panic!("Settings fixture unexpectedly called another store/feed/effect: {path}")
+        }
+    })
+    .with_events(events)
 }
 fn mount(owner: VerifiedPairedOwner) -> (VirtualDom, Rc<RefCell<Probe>>) {
+    mount_settings(owner, false)
+}
+
+fn mount_settings(owner: VerifiedPairedOwner, metadata: bool) -> (VirtualDom, Rc<RefCell<Probe>>) {
     let probe = Rc::new(RefCell::new(Probe::default()));
-    let mut dom = VirtualDom::new_with_props(root, (owner, probe.clone()));
+    let mut dom = VirtualDom::new_with_props(root, (owner, probe.clone(), metadata));
     dom.rebuild_in_place();
     (dom, probe)
 }
@@ -323,7 +282,8 @@ fn assert_retained(probe: &Rc<RefCell<Probe>>) {
             .unwrap()
             .peek()
             .preferences
-            .custom_instructions
+            .prompts
+            .personal_text(kanto_contracts::configuration::SISYPHUS_AGENT_ID)
             .as_bytes(),
         EXACT.as_bytes()
     );
@@ -332,19 +292,25 @@ fn assert_retained(probe: &Rc<RefCell<Probe>>) {
 #[tokio::test]
 async fn genuine_cookie_less_metadata_and_exact_panel_owner_reject_session_auth_runtime_and_project_aba(
 ) {
-    let transport = Transport::new();
+    let transport = transport(Rc::new(Cell::new(false)));
     let original = transport.owner().await;
-    let (mut dom, probe) = mount(original.clone());
+    let (mut dom, probe) = mount_settings(original.clone(), true);
     let mut app = probe.borrow().app.unwrap();
     let source = probe.borrow().source.clone().unwrap();
     assert_eq!(source.revalidate().await, Ok(()));
     assert!(app.peek().auth.binding.is_none());
+    for _ in 0..16 {
+        dom.render_immediate_to_vec();
+    }
     let html = dioxus::ssr::render(&dom);
     assert!(!html.contains("Not authenticated"));
-    assert!(
-        html.contains("No extensions are installed on this machine"),
-        "genuine paired metadata is loaded, not cookie-dependent: {html}"
-    );
+    for (route, label) in [
+        ("/api/settings/extensions/list", "Cosmetic extension label"),
+        ("/api/settings/mcp/list", "Cosmetic MCP label"),
+    ] {
+        assert!(transport.calls.borrow().iter().any(|call| call == route));
+        assert!(html.contains(label), "missing paired row {label}: {html}");
+    }
     let machine = probe.borrow().machine.clone().unwrap();
     let project = probe.borrow().project.clone().unwrap();
     let device = probe.borrow().device_page.clone().unwrap();
@@ -394,19 +360,29 @@ async fn genuine_cookie_less_metadata_and_exact_panel_owner_reject_session_auth_
 
 #[tokio::test]
 async fn labels_configuration_and_ambiguous_cookie_plus_pair_never_supply_an_authenticated_owner() {
-    let transport = Transport::new();
-    let (mut dom, probe) = mount(transport.owner().await);
+    let transport = transport(Rc::new(Cell::new(false)));
+    let (mut dom, probe) = mount_settings(transport.owner().await, true);
     let mut app = probe.borrow().app.unwrap();
     app.write().auth.clear_owner_identity();
     app.with_mut(|s| {
         s.auth.username = Some("Administrator label only".into());
         s.auth.principal_id = Some("alice".into());
     });
-    dom.render_immediate_to_vec();
+    for _ in 0..4 {
+        dom.render_immediate_to_vec();
+    }
     let html = dioxus::ssr::render(&dom);
-    assert!(
-        html.contains("Not authenticated") && html.contains("Installed extensions have not loaded")
-    );
+    assert!(app.peek().configuration.is_some());
+    assert!(app.peek().auth.owner_identity().is_none());
+    assert!(html.contains("Extensions"), "{html}");
+    assert!(html.contains("a machine or project you left"), "{html}");
+    assert!(!html.contains("Cosmetic MCP label"));
+    assert!(!html.contains("Cosmetic extension label"));
+    assert!(!transport
+        .calls
+        .borrow()
+        .iter()
+        .any(|path| path == "/api/settings/extensions/list"));
     let restored = transport.owner().await;
     app.write().auth.set_paired_owner(restored);
     app.write().auth.binding = Some(kanto_contracts::identity::SessionBinding {
@@ -419,18 +395,17 @@ async fn labels_configuration_and_ambiguous_cookie_plus_pair_never_supply_an_aut
 }
 
 #[tokio::test]
-async fn current_typed_consumer_catalogs_and_safe_diagnostics_use_original_pair_without_mutating_grants_or_drafts(
-) {
-    let transport = Transport::new();
+async fn current_typed_consumer_catalogs_use_original_pair_without_mutating_grants_or_drafts() {
+    let failure = Rc::new(Cell::new(false));
+    let transport = transport(failure.clone());
     let (_dom, probe) = mount(transport.owner().await);
-    let source = probe.borrow().source.clone().unwrap();
     let before = probe.borrow().app.unwrap().peek().clone();
     let generation = Edit::default();
     let flight = Rc::new(RefCell::new(generation.clone()));
     let captured = _dom.in_scope(ScopeId::APP, || {
         consumer_catalogs::CatalogCapture::capture(probe.borrow().app.unwrap())
     });
-    transport.failure.set(true);
+    failure.set(true);
     let release = transport.delay("/api/settings/network/load");
     let mut refresh = Box::pin(consumer_catalogs::refresh(&captured, || {
         *flight.borrow() == generation
@@ -439,11 +414,12 @@ async fn current_typed_consumer_catalogs_and_safe_diagnostics_use_original_pair_
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_pending());
-    transport.failure.set(false);
+    failure.set(false);
     release.send(()).unwrap();
     let catalog = refresh.await.unwrap();
-    assert_eq!(catalog.secrets.len(), 2);
-    assert_eq!(catalog.secrets[0].consumer.id, "saved-mcp");
+    assert_eq!(catalog.secrets.len(), 3);
+    assert!(catalog.secrets[0].choice == kanto_frontend_shared::presentation::secrets::shell_use());
+    assert_eq!(catalog.secrets[1].choice.consumer.id, "saved-mcp");
     use kanto_contracts::network_settings::NetworkScope;
     assert_eq!(
         catalog
@@ -462,28 +438,9 @@ async fn current_typed_consumer_catalogs_and_safe_diagnostics_use_original_pair_
         catalog.tools,
         vec![(
             "extension:saved-extension:read".into(),
-            "Cosmetic extension label · read".into()
+            "Cosmetic extension label, read".into()
         )]
     );
-    let report = diagnostics::observe(source, "typed owner fixture, not native validation")
-        .await
-        .unwrap()
-        .export();
-    assert!(
-        report.contains("Authenticated: yes")
-            && report.contains("Session match: yes")
-            && report.contains("Machine protocol version: 8")
-    );
-    for forbidden in [
-        "alice",
-        "private-endpoint-label",
-        "private-address",
-        EXACT,
-        "paired_owner",
-        "session_id",
-    ] {
-        assert!(!report.contains(forbidden));
-    }
     assert!(*probe.borrow().app.unwrap().peek() == before);
     assert_retained(&probe);
     assert!(transport.calls.borrow().iter().all(|p| matches!(
@@ -494,13 +451,13 @@ async fn current_typed_consumer_catalogs_and_safe_diagnostics_use_original_pair_
             | "/api/settings/extensions/list"
             | "/api/hooks/list"
             | "/api/provider/accounts/list"
-            | "/api/machines/connection"
     )));
 }
 
 #[tokio::test]
 async fn consumer_failures_and_inflight_aba_keep_drafts_and_cannot_restore_original_authority() {
-    let transport = Transport::new();
+    let failure = Rc::new(Cell::new(false));
+    let transport = transport(failure.clone());
     let (dom, probe) = mount(transport.owner().await);
     let source = probe.borrow().source.clone().unwrap();
     let generation = Edit::default();
@@ -511,7 +468,7 @@ async fn consumer_failures_and_inflight_aba_keep_drafts_and_cannot_restore_origi
     let mut app = probe.borrow().app.unwrap();
     app.write().settings.error = Some("unconfirmed outcome fixture; no automatic replay".into());
     let before = app.peek().clone();
-    transport.failure.set(true);
+    failure.set(true);
     assert!(matches!(
         consumer_catalogs::load(&captured, || *flight.borrow() == generation).await,
         Err(consumer_catalogs::CatalogFailure::Unavailable)
@@ -519,7 +476,7 @@ async fn consumer_failures_and_inflight_aba_keep_drafts_and_cannot_restore_origi
     assert!(source.current());
     assert!(*app.peek() == before);
     assert_retained(&probe);
-    transport.failure.set(false);
+    failure.set(false);
     let release = transport.delay("/api/settings/network/load");
     let mut request = Box::pin(consumer_catalogs::load(&captured, || {
         *flight.borrow() == generation
@@ -548,11 +505,9 @@ async fn consumer_failures_and_inflight_aba_keep_drafts_and_cannot_restore_origi
 }
 
 #[tokio::test]
-async fn post_request_fresh_auth_failure_discards_catalog_and_diagnostic_identity_mismatch_never_probes_machine(
-) {
-    let transport = Transport::new();
+async fn post_request_fresh_auth_failure_discards_catalog() {
+    let transport = transport(Rc::new(Cell::new(false)));
     let (_dom, probe) = mount(transport.owner().await);
-    let source = probe.borrow().source.clone().unwrap();
     let generation = Edit::default();
     let flight = Rc::new(RefCell::new(generation.clone()));
     let captured = _dom.in_scope(ScopeId::APP, || {
@@ -575,21 +530,12 @@ async fn post_request_fresh_auth_failure_discards_catalog_and_diagnostic_identit
         probe.borrow().authority.unwrap().current(),
         "metadata failure does not replace or renew root authority"
     );
-    transport.status.borrow_mut().authenticated = true;
-    transport.status.borrow_mut().principal_id = Some("bob".into());
-    assert!(diagnostics::observe(source, "fixture").await.is_err());
-    assert!(!transport
-        .calls
-        .borrow()
-        .iter()
-        .any(|p| p == "/api/machines/connection"));
-    assert_retained(&probe);
 }
 
 #[tokio::test]
 async fn verified_baseline_recovers_only_the_same_feed_and_never_a_retired_application_root_or_native_permit(
 ) {
-    let transport = Transport::new();
+    let transport = transport(Rc::new(Cell::new(false)));
     let (dom, probe) = mount(transport.owner().await);
     let source = probe.borrow().source.clone().unwrap();
     let owner = probe.borrow().notifications.clone().unwrap();
@@ -655,7 +601,7 @@ async fn verified_baseline_recovers_only_the_same_feed_and_never_a_retired_appli
 async fn late_baseline_validation_after_root_retirement_or_device_revision_change_does_not_rearm_feed(
 ) {
     for retire_root in [false, true] {
-        let transport = Transport::new();
+        let transport = transport(Rc::new(Cell::new(false)));
         let (dom, probe) = mount(transport.owner().await);
         let source = probe.borrow().source.clone().unwrap();
         let owner = probe.borrow().notifications.clone().unwrap();
@@ -700,7 +646,7 @@ async fn late_baseline_validation_after_root_retirement_or_device_revision_chang
 async fn project_edit_aba_and_load_ticket_replacement_fence_catalog_even_before_an_effect_can_update_memos(
 ) {
     for project_change in [true, false] {
-        let transport = Transport::new();
+        let transport = transport(Rc::new(Cell::new(false)));
         let (dom, probe) = mount(transport.owner().await);
         let source = probe.borrow().source.clone().unwrap();
         let mut app = probe.borrow().app.unwrap();
@@ -748,7 +694,7 @@ async fn project_edit_aba_and_load_ticket_replacement_fence_catalog_even_before_
 #[tokio::test]
 async fn failed_fresh_baseline_auth_preserves_retirement_and_unknown_feedback_without_rearming_current_root(
 ) {
-    let transport = Transport::new();
+    let transport = transport(Rc::new(Cell::new(false)));
     let (dom, probe) = mount(transport.owner().await);
     let source = probe.borrow().source.clone().unwrap();
     let owner = probe.borrow().notifications.clone().unwrap();
@@ -782,32 +728,9 @@ async fn failed_fresh_baseline_auth_preserves_retirement_and_unknown_feedback_wi
 }
 
 #[tokio::test]
-async fn late_machine_diagnostics_cannot_capture_todays_runtime_epoch_to_publish_an_old_response() {
-    let transport = Transport::new();
-    let (dom, probe) = mount(transport.owner().await);
-    let source = probe.borrow().source.clone().unwrap();
-    let release = transport.delay("/api/machines/connection");
-    let mut request = Box::pin(diagnostics::observe(source.clone(), "fixture"));
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(request.as_mut().poll(&mut cx).is_pending());
-    let mut app = probe.borrow().app.unwrap();
-    dom.in_scope(ScopeId::APP, || {
-        app.write().runtime.set_model_override("direct", "B".into());
-        app.write().runtime.set_model_override("direct", "A".into());
-    });
-    release.send(()).unwrap();
-    assert!(matches!(
-        request.as_mut().poll(&mut cx),
-        Poll::Ready(Err(ClientError::StaleContext))
-    ));
-    assert!(!source.runtime_current());
-    assert_retained(&probe);
-}
-
-#[tokio::test]
 async fn settings_baseline_requests_keep_the_existing_single_committed_reader_through_navigation_and_root_retirement(
 ) {
-    let transport = Transport::new();
+    let transport = transport(Rc::new(Cell::new(false)));
     let (mut dom, probe) = mount(transport.owner().await);
     for _ in 0..4 {
         dom.render_immediate_to_vec();

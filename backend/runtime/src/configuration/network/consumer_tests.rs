@@ -19,7 +19,7 @@ struct Fixture {
     root: std::path::PathBuf,
     store: crate::storage::installed::DurableStore,
     custody: CredentialCustody,
-    principal: Principal,
+    caller: crate::identity::caller::AuthenticatedCaller,
     resources: crate::resources::RuntimeResources,
 }
 impl Fixture {
@@ -44,10 +44,9 @@ impl Fixture {
         let caller = crate::identity::caller::test_support::caller(&resources, "owner")
             .await
             .unwrap();
-        let principal = caller.principal().clone();
         NetworkSettings::new(store.database.clone(), custody.clone())
             .save(
-                &principal,
+                &caller,
                 SaveNetworkSettingsRequest {
                     expected_revision: 0,
                     configuration: NetworkConfiguration {
@@ -56,7 +55,6 @@ impl Fixture {
                         overrides: vec![],
                     },
                 },
-                1,
             )
             .await
             .unwrap();
@@ -64,7 +62,7 @@ impl Fixture {
             root,
             store,
             custody,
-            principal,
+            caller,
             resources,
         }
     }
@@ -149,27 +147,39 @@ async fn listener(status: u16, extra: String) -> (String, tokio::task::JoinHandl
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
-        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .unwrap()
             .unwrap();
-        let mut bytes = Vec::new();
-        loop {
-            let mut part = [0; 4096];
-            let count = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut part))
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(count > 0 && bytes.len() + count <= 65536);
-            bytes.extend_from_slice(&part[..count]);
-            if bytes.windows(4).any(|v| v == b"\r\n\r\n") {
-                break;
-            }
-        }
-        socket.write_all(format!("HTTP/1.1 {status} Fixture\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-        String::from_utf8(bytes).unwrap()
+        answer(socket, status, &extra).await
     });
     (url, task)
+}
+
+async fn answer(mut socket: tokio::net::TcpStream, status: u16, extra: &str) -> String {
+    let mut bytes = Vec::new();
+    loop {
+        let mut part = [0; 4096];
+        let count = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut part))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(count > 0 && bytes.len() + count <= 65536);
+        bytes.extend_from_slice(&part[..count]);
+        if bytes.windows(4).any(|v| v == b"\r\n\r\n") {
+            break;
+        }
+    }
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 {status} Fixture\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    String::from_utf8(bytes).unwrap()
 }
 fn ua(wire: &str) -> &str {
     wire.lines()
@@ -186,6 +196,9 @@ async fn actual_account_provider_default_identity_and_edits_stay_isolated_and_fr
     let f = Fixture::new().await;
     f.account("a").await;
     f.account("b").await;
+    let caller = crate::identity::caller::test_support::caller(&f.resources, "owner")
+        .await
+        .unwrap();
     let mut document = user_agent::UserAgentSettings::default();
     document.default = Some("Kanto-default-fixture".into());
     document
@@ -198,20 +211,17 @@ async fn actual_account_provider_default_identity_and_edits_stay_isolated_and_fr
             value: "account-a-fixture".into(),
         },
     );
-    user_agent::save(&f.store.database, &f.principal, 0, document.clone(), 2)
+    user_agent::save(&f.caller, 0, document.clone(), 2)
         .await
         .unwrap();
     let a = f.capture("a").await;
     let b = f.capture("b").await;
     document.accounts.get_mut("a").unwrap().value = "edited-a-fixture".into();
-    user_agent::save(&f.store.database, &f.principal, 1, document.clone(), 3)
+    document.providers.remove("custom");
+    user_agent::save(&f.caller, 1, document.clone(), 3)
         .await
         .unwrap();
-    assert!(
-        user_agent::save(&f.store.database, &f.principal, 1, document, 4)
-            .await
-            .is_err()
-    );
+    assert!(user_agent::save(&f.caller, 1, document, 4).await.is_err());
     let (endpoint, wire) = listener(200, String::new()).await;
     a.get(endpoint)
         .header("User-Agent", "adapter-native-identity")
@@ -225,6 +235,9 @@ async fn actual_account_provider_default_identity_and_edits_stay_isolated_and_fr
     let wire = wire.await.unwrap();
     assert_eq!(ua(&wire), "provider-fixture");
     assert!(!wire.contains("account-a-fixture"));
+    let (endpoint, wire) = listener(200, String::new()).await;
+    f.capture("b").await.get(endpoint).send().await.unwrap();
+    assert_eq!(ua(&wire.await.unwrap()), "Kanto-default-fixture");
     let fresh = f.capture("a").await;
     let (endpoint, wire) = listener(200, String::new()).await;
     fresh.get(endpoint).send().await.unwrap();
@@ -472,19 +485,36 @@ async fn actual_guarded_http_never_follows_redirect_or_retries_an_error_status()
             .await
             .is_err()
     );
-    let (endpoint, received) = listener(503, String::new()).await;
-    assert_eq!(
-        f.capture("a")
-            .await
-            .get(endpoint)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        503
-    );
-    assert!(received.await.unwrap().starts_with("GET / HTTP/1.1"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (done, mut stop) = tokio::sync::oneshot::channel();
+    let received = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                accepted = listener.accept() => {
+                    let (socket, _) = accepted.unwrap();
+                    let status = if requests.is_empty() { 503 } else { 200 };
+                    requests.push(answer(socket, status, "").await);
+                }
+                _ = &mut stop => return requests,
+            }
+        }
+    });
+    let response = f
+        .capture("a")
+        .await
+        .get(endpoint)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .unwrap();
+    done.send(()).unwrap();
+    let requests = received.await.unwrap();
+    assert_eq!(response.status().as_u16(), 503);
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET / HTTP/1.1"));
 }
 
 #[tokio::test]
@@ -534,10 +564,10 @@ async fn account_pause_resume_aba_and_credential_revoke_deny_old_transport_befor
     crate::providers::accounts::service::delete_account(
         &f.store.database,
         &f.custody,
-        "owner",
+        &caller,
         "custom",
         "a",
-        &std::env::temp_dir(),
+        &f.resources.data_dir,
     )
     .await
     .unwrap();

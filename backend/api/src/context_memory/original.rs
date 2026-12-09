@@ -1,7 +1,7 @@
 //! Typed ingress; actual auth middleware supplies caller and installed identity.
 use dioxus::prelude::*;
 use kanto_contracts::memory::operations::*;
-#[cfg(all(test, feature = "server", feature = "native-client", unix))]
+#[cfg(all(test, feature = "server", unix))]
 mod tests;
 
 #[post("/api/settings/context/memory/operations/submit", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>, caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>, state: dioxus::server::axum::Extension<crate::auth::http::HttpState>)]
@@ -10,14 +10,8 @@ pub async fn submit_memory_operation(
 ) -> Result<MemoryOperationStatus, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let resources = crate::resources::current().map_err(|_| failure())?;
-        verify(
-            &resources,
-            &principal,
-            &caller,
-            &state,
-            &submitted.reference,
-        )?;
+        let resources = crate::resources::current().map_err(failure)?;
+        verify(&resources, &principal, &caller, &state)?;
         kanto_runtime::memory::service::original::submit(
             &resources,
             &caller,
@@ -25,7 +19,7 @@ pub async fn submit_memory_operation(
             submitted,
         )
         .await
-        .map_err(|_| failure())
+        .map_err(failure)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -39,8 +33,8 @@ pub async fn memory_operation_status(
 ) -> Result<MemoryOperationStatus, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let resources = crate::resources::current().map_err(|_| failure())?;
-        verify(&resources, &principal, &caller, &state, &reference)?;
+        let resources = crate::resources::current().map_err(failure)?;
+        verify(&resources, &principal, &caller, &state)?;
         kanto_runtime::memory::service::original::status(
             &resources,
             &caller,
@@ -48,7 +42,7 @@ pub async fn memory_operation_status(
             reference,
         )
         .await
-        .map_err(|_| failure())
+        .map_err(failure)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -62,24 +56,44 @@ fn verify(
     principal: &kanto_runtime::identity::Principal,
     caller: &kanto_runtime::identity::caller::AuthenticatedCaller,
     state: &crate::auth::http::HttpState,
-    reference: &MemoryOperationReference,
 ) -> Result<(), ServerFnError> {
     if caller.principal() != principal
         || !caller.runtime_matches(resources)
         || state.data_dir != resources.data_dir
-        || state.runtime_id != reference.runtime_id
-        || !reference.valid()
     {
         return Err(error(403, "This request is for a different machine."));
     }
     Ok(())
 }
 #[cfg(feature = "server")]
-fn failure() -> ServerFnError {
-    error(
-        409,
-        "Couldn't confirm the memory change. Reload to check before trying again.",
-    )
+fn failure(failure: anyhow::Error) -> ServerFnError {
+    use kanto_runtime::{
+        identity::caller::CallerRevoked,
+        memory::service::original::{InvalidReference, ReferenceConflict},
+    };
+
+    if let Some(reference) = failure.downcast_ref::<InvalidReference>() {
+        let code = match reference {
+            InvalidReference::Shape => 400,
+            InvalidReference::Machine => 403,
+        };
+        error(code, &reference.to_string())
+    } else if failure.is::<ReferenceConflict>() {
+        error(
+            409,
+            "This memory change conflicts with an earlier one. Reload and try again.",
+        )
+    } else if failure.is::<CallerRevoked>() {
+        error(
+            403,
+            "This sign-in or paired device is no longer authorized.",
+        )
+    } else {
+        error(
+            503,
+            "Couldn't confirm the memory change. Reload to check before trying again.",
+        )
+    }
 }
 #[cfg(feature = "server")]
 fn error(code: u16, message: &str) -> ServerFnError {

@@ -8,7 +8,7 @@ use crate::providers::inference::attempt::{AttemptCancelled, AttemptControl};
 use crate::providers::inference::provider_error_retryable;
 use crate::providers::inference::{
     headers_from_pairs, meaningful_stream_event, network, response_json_or_text, session,
-    ProviderHttpError, PROVIDER_STREAM_IDLE_TIMEOUT, PROVIDER_TTFT_TIMEOUT,
+    ProviderHttpError, ProviderTimeout, PROVIDER_STREAM_IDLE_TIMEOUT, PROVIDER_TTFT_TIMEOUT,
 };
 use crate::storage::db::Database;
 use futures_util::StreamExt as _;
@@ -90,14 +90,11 @@ pub async fn send_chat_controlled(
     let model = selected_model(database, &request, principal, None).await?;
     crate::providers::session::require_http(adapter, &model)?;
     providers::require_model_operation(&model, providers::ProviderOperation::Conversation)?;
-    providers::model_settings::validate_selection(
-        &request.provider_id,
-        adapter.connection_method(),
-        &model,
-        &request.model_settings,
-        request.thinking_variant,
-    )?;
     crate::providers::validate_compaction_scope(&model, &request)?;
+    let mut request = request;
+    crate::credentials::scrub::Scrubber::load(database)
+        .await?
+        .outbound(&mut request)?;
     anyhow::ensure!(
         !(request.provider_id == "openai"
             && crate::providers::operations::realtime::supported(&request.model_id)),
@@ -130,26 +127,14 @@ pub async fn send_chat_controlled(
         guard = operation.lock() => guard,
     };
     control.ensure_active()?;
-    let credential = api_key_for_request(database, credentials, &request).await?;
-    let client =
-        providers::data::AdapterClient::from_captured(network.clone(), database.clone(), adapter)
-            .with_dispatch_guard(dispatch_guard.clone())
-            .with_token_received(crate::credentials::service::rotation_callback(
-                database,
-                credentials,
-                request.account_id.as_deref(),
-            ));
-    let authenticated = adapter
-        .authenticate(&client, &model, prepared, &credential)
-        .await?;
-    persist_rotated_credential(
+    let (mut authenticated, _pins) = HttpAuthentication {
         database,
         credentials,
-        &request,
-        authenticated.updated_credential.as_deref(),
-    )
+        request: &request,
+        adapter,
+    }
+    .prepare(&network, dispatch_guard.clone(), &model, prepared)
     .await?;
-    let mut authenticated = authenticated;
     authenticated
         .headers
         .extend(adapter.request_headers(&request));
@@ -158,7 +143,12 @@ pub async fn send_chat_controlled(
     // Prepared endpoint/body/headers now own this exact account credential.
     drop(_refresh);
     drop(_operation);
-    let response = send_generation(&network, &authenticated, adapter, dispatch_guard, control, None, |headers| {
+    let scrub = crate::credentials::scrub::Scrubber::load(database).await?;
+    anyhow::ensure!(
+        !scrub.contains_json(&authenticated.body),
+        "Provider request contains a saved secret."
+    );
+    let response = send_generation(&network, &authenticated, adapter, dispatch_guard, control, &scrub, None, |headers| {
         let request = &request;
         async move {
         if let Some(account) = request.account_id.as_deref() {
@@ -176,7 +166,18 @@ pub async fn send_chat_controlled(
         result = response_json_or_text(response) => result?,
     };
 
-    adapter.parse_response(&model, &raw, &request.tools)
+    let mut response = adapter.parse_response(&model, &raw, &request.tools)?;
+    let scrub = crate::credentials::scrub::Scrubber::load(database).await?;
+    response.text = scrub.redact_output(&response.text);
+    response.reasoning = scrub.redact_output(&response.reasoning);
+    for call in &mut response.tool_calls {
+        anyhow::ensure!(
+            !scrub.contains(&call.id) && !scrub.contains(&call.name),
+            "Provider tool call identity contains a saved secret."
+        );
+        scrub.redact_named_json(&mut call.arguments)?;
+    }
+    Ok(response)
 }
 
 /// Direct streaming ingress retains its genuine accepted operation's control,
@@ -194,7 +195,7 @@ pub async fn stream_chat_inner(
     tx: tokio::sync::mpsc::Sender<ChatStreamEvent>,
     dispatch_guard: std::sync::Arc<dyn crate::configuration::network::HttpDispatchGuard>,
 ) -> anyhow::Result<()> {
-    stream_chat_attempt(
+    scrubbed_stream(
         database,
         credentials,
         provider_sessions,
@@ -206,6 +207,7 @@ pub async fn stream_chat_inner(
         tx,
         dispatch_guard,
         None,
+        false,
     )
     .await
 }
@@ -226,6 +228,102 @@ pub(crate) async fn stream_chat_attempt(
     effect_guard: std::sync::Arc<dyn crate::configuration::network::HttpDispatchGuard>,
     retry_recording: Option<RetryRecording<'_>>,
 ) -> anyhow::Result<()> {
+    scrubbed_stream(
+        database,
+        credentials,
+        provider_sessions,
+        operation,
+        request,
+        principal,
+        revision,
+        control,
+        tx,
+        effect_guard,
+        retry_recording,
+        true,
+    )
+    .await
+}
+
+pub(super) const PRIVATE_STREAM_CAPACITY: usize = 8;
+
+async fn scrubbed_stream(
+    database: &Database,
+    credentials: &CredentialCustody,
+    provider_sessions: &session::Pool,
+    operation: &tokio::sync::Mutex<()>,
+    request: ChatRequest,
+    principal: &str,
+    revision: Option<i64>,
+    control: &std::sync::Arc<AttemptControl>,
+    tx: tokio::sync::mpsc::Sender<ChatStreamEvent>,
+    effect_guard: std::sync::Arc<dyn crate::configuration::network::HttpDispatchGuard>,
+    retry_recording: Option<RetryRecording<'_>>,
+    native: bool,
+) -> anyhow::Result<()> {
+    let initial = crate::credentials::scrub::Scrubber::load(database).await?;
+    let mut pins = Vec::new();
+    let (private_tx, mut private_rx) = tokio::sync::mpsc::channel(PRIVATE_STREAM_CAPACITY);
+    // The transport holds provider dispatch and receipt state; the output
+    // gate must be polled alongside it without embedding that state in join!.
+    let transport = Box::pin(stream_transport(
+        database,
+        credentials,
+        provider_sessions,
+        operation,
+        request,
+        principal,
+        revision,
+        control,
+        private_tx,
+        effect_guard,
+        retry_recording,
+        &mut pins,
+    ));
+    let forward = async {
+        if let Some(event) = private_rx.recv().await {
+            // Authentication may have committed a rotation before the first frame.
+            let result = async {
+                let mut gate = crate::credentials::output::OutputGate::new(
+                    initial.combined(&crate::credentials::scrub::Scrubber::load(database).await?),
+                );
+                gate.forward(event, &tx, native).await?;
+                while let Some(event) = private_rx.recv().await {
+                    gate.forward(event, &tx, native).await?;
+                }
+                gate.flush(&tx).await;
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if result.is_err() {
+                private_rx.close();
+                control.cancel();
+            }
+            result
+        } else {
+            Ok(())
+        }
+    };
+    let (transport, public) = tokio::join!(transport, forward);
+    public?;
+    drop(pins);
+    transport
+}
+
+async fn stream_transport(
+    database: &Database,
+    credentials: &CredentialCustody,
+    provider_sessions: &session::Pool,
+    operation: &tokio::sync::Mutex<()>,
+    request: ChatRequest,
+    principal: &str,
+    revision: Option<i64>,
+    control: &std::sync::Arc<AttemptControl>,
+    tx: tokio::sync::mpsc::Sender<ChatStreamEvent>,
+    effect_guard: std::sync::Arc<dyn crate::configuration::network::HttpDispatchGuard>,
+    retry_recording: Option<RetryRecording<'_>>,
+    pins: &mut Vec<std::sync::Arc<str>>,
+) -> anyhow::Result<()> {
     let adapter = providers::adapters::account_adapter(
         database,
         &request.provider_id,
@@ -241,14 +339,11 @@ pub(crate) async fn stream_chat_attempt(
     let model = selected_model(database, &request, principal, revision).await?;
     crate::providers::session::require_http(adapter, &model)?;
     providers::require_model_operation(&model, providers::ProviderOperation::Conversation)?;
-    providers::model_settings::validate_selection(
-        &request.provider_id,
-        adapter.connection_method(),
-        &model,
-        &request.model_settings,
-        request.thinking_variant,
-    )?;
     crate::providers::validate_compaction_scope(&model, &request)?;
+    let mut request = request;
+    crate::credentials::scrub::Scrubber::load(database)
+        .await?
+        .outbound(&mut request)?;
     if request.provider_id == "openai"
         && crate::providers::operations::realtime::supported(&request.model_id)
     {
@@ -310,34 +405,19 @@ pub(crate) async fn stream_chat_attempt(
         guard = operation.lock() => guard,
     };
     control.ensure_active()?;
-    let credential = api_key_for_request(database, credentials, &request).await?;
     let dispatch_guard: std::sync::Arc<dyn crate::configuration::network::HttpDispatchGuard> =
         std::sync::Arc::new(network::AttemptDispatch {
             control: control.clone(),
             effect: effect_guard,
         });
-    let client =
-        providers::data::AdapterClient::from_captured(network.clone(), database.clone(), adapter)
-            .with_dispatch_guard(dispatch_guard.clone())
-            .with_token_received(crate::credentials::service::rotation_callback(
-                database,
-                credentials,
-                request.account_id.as_deref(),
-            ));
-    // A refresh that is already running must finish and persist before the
-    // attempt stops, so a returned rotated credential is never silently lost.
-    control.ensure_active()?;
-    let authenticated = adapter
-        .authenticate(&client, &model, prepared, &credential)
-        .await?;
-    persist_rotated_credential(
+    let (mut authenticated, auth_pins) = HttpAuthentication {
         database,
         credentials,
-        &request,
-        authenticated.updated_credential.as_deref(),
-    )
+        request: &request,
+        adapter,
+    }
+    .prepare(&network, dispatch_guard.clone(), &model, prepared)
     .await?;
-    let mut authenticated = authenticated;
     authenticated
         .headers
         .extend(adapter.request_headers(&request));
@@ -346,10 +426,16 @@ pub(crate) async fn stream_chat_attempt(
     // Prepared endpoint/body/headers now own this exact account credential.
     drop(_refresh);
     drop(_operation);
+    pins.extend(auth_pins);
     // Preparation/probing is not generation. The SAME AttemptDispatch arbitrates
     // cancellation at the actual frame/body boundary, after every network wait.
     control.ensure_active()?;
     network::dispatch(&network).await?;
+    let scrub = crate::credentials::scrub::Scrubber::load(database).await?;
+    anyhow::ensure!(
+        !scrub.contains_json(&authenticated.body),
+        "Provider request contains a saved secret."
+    );
     // A proxy or other egress that a socket cannot honour falls back to the captured
     // HTTP path through the same egress, and no socket is opened.
     if adapter.session_websocket(&model) && network.websocket_support().is_ok() {
@@ -367,6 +453,7 @@ pub(crate) async fn stream_chat_attempt(
                 &model,
                 &request.tools,
                 &tx,
+                &scrub,
                 &network,
                 dispatch_guard.clone(),
                 control,
@@ -389,7 +476,7 @@ pub(crate) async fn stream_chat_attempt(
     }
     tracing::debug!(target: "kanto::provider_session", transport = "http", "Provider stream dispatch");
     let error_headers = authenticated.headers.clone();
-    let response = send_generation(&network, &authenticated, adapter, dispatch_guard, control, retry_recording, |headers| {
+    let response = send_generation(&network, &authenticated, adapter, dispatch_guard, control, &scrub, retry_recording, |headers| {
         let request = &request;
         async move {
         if let Some(account) = request.account_id.as_deref() {
@@ -405,9 +492,9 @@ pub(crate) async fn stream_chat_attempt(
     let mut chunks = response.bytes_stream();
     let mut pending_utf8 = Vec::new();
     let mut produced_model_output = false;
-    let mut last_transport_activity = tokio::time::Instant::now();
+    let mut idle_deadline = tokio::time::Instant::now() + PROVIDER_STREAM_IDLE_TIMEOUT;
     let mut framing = super::framing::StreamFraming::default();
-    loop {
+    let body_result = loop {
         let next = loop {
             if tx.is_closed() || control.is_cancelled() {
                 // The harness dropped this subscription, or the attempt was
@@ -418,20 +505,25 @@ pub(crate) async fn stream_chat_attempt(
             tokio::select! {
                 biased;
                 _ = control.cancelled() => return Err(AttemptCancelled.into()),
-                next = chunks.next() => break next,
-                _ = tokio::time::sleep(Duration::from_millis(75)) => {
-                    if last_transport_activity.elapsed() >= PROVIDER_STREAM_IDLE_TIMEOUT {
-                        anyhow::bail!("provider response body timed out")
-                    }
+                _ = tokio::time::sleep_until(idle_deadline) => {
+                    let timeout = if produced_model_output {
+                        ProviderTimeout::OutputIdle
+                    } else {
+                        ProviderTimeout::TransportIdle
+                    };
+                    break Err(anyhow::Error::from(timeout));
                 }
+                next = chunks.next() => break next.transpose().map_err(anyhow::Error::from),
+                _ = tokio::time::sleep(Duration::from_millis(75)) => {}
             }
         };
-        let Some(chunk) = next else {
-            break;
+        let chunk = match next {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
         };
-        let chunk = chunk?;
-        if !chunk.is_empty() {
-            last_transport_activity = tokio::time::Instant::now();
+        if !produced_model_output && !chunk.is_empty() {
+            idle_deadline = tokio::time::Instant::now() + PROVIDER_STREAM_IDLE_TIMEOUT;
         }
         pending_utf8.extend_from_slice(&chunk);
         let decoded = std::str::from_utf8(&pending_utf8);
@@ -442,12 +534,17 @@ pub(crate) async fn stream_chat_attempt(
         if valid_len > 0 {
             let text = std::str::from_utf8(&pending_utf8[..valid_len])?.to_owned();
             pending_utf8.drain(..valid_len);
-            let events = parser.push(&text)?;
+            let events = match parser.push(&text) {
+                Ok(events) => events,
+                Err(error) => break Err(error),
+            };
             let mut failure = parser.failure();
             for event in events {
-                let event = super::public_stream_event(event, &error_headers);
+                let event =
+                    super::public_stream_event(scrub.provider_error_event(event), &error_headers);
                 if meaningful_stream_event(&event) {
                     produced_model_output = true;
+                    idle_deadline = tokio::time::Instant::now() + PROVIDER_STREAM_IDLE_TIMEOUT;
                 }
                 if let Some(error) = &mut failure {
                     if let ChatStreamEvent::Error { message, .. } = &event {
@@ -468,19 +565,34 @@ pub(crate) async fn stream_chat_attempt(
                     return Ok(());
                 }
             }
-            if let Some(failure) = failure {
+            if let Some(mut failure) = failure {
+                failure.retryable = false;
                 return Err(failure.into());
             }
         }
         if let Some(error) = invalid_utf8 {
-            return Err(anyhow::anyhow!(error));
+            break Err(anyhow::anyhow!(error));
         }
         if parser.is_complete() {
-            break;
+            break Ok(());
         }
-    }
-    if !pending_utf8.is_empty() {
-        anyhow::bail!("provider stream ended with an incomplete UTF-8 sequence")
+    };
+    let body_result = body_result.and_then(|()| {
+        anyhow::ensure!(
+            pending_utf8.is_empty(),
+            "provider stream ended with an incomplete UTF-8 sequence"
+        );
+        Ok(())
+    });
+    if let Err(error) = body_result {
+        for event in parser.interrupted() {
+            let event =
+                super::public_stream_event(scrub.provider_error_event(event), &error_headers);
+            if tx.send(event).await.is_err() {
+                return Ok(());
+            }
+        }
+        return Err(error);
     }
     let final_events = parser.finish()?;
     if !produced_model_output && !final_events.iter().any(meaningful_stream_event) {
@@ -488,7 +600,7 @@ pub(crate) async fn stream_chat_attempt(
     }
     let mut failure = parser.failure();
     for event in final_events {
-        let event = super::public_stream_event(event, &error_headers);
+        let event = super::public_stream_event(scrub.provider_error_event(event), &error_headers);
         if let Some(error) = &mut failure {
             if let ChatStreamEvent::Error { message, .. } = &event {
                 error.message = message.clone();
@@ -508,7 +620,8 @@ pub(crate) async fn stream_chat_attempt(
             return Ok(());
         }
     }
-    if let Some(failure) = failure {
+    if let Some(mut failure) = failure {
+        failure.retryable = false;
         return Err(failure.into());
     }
     // Close only an actually received upstream terminal, AFTER final tool and
@@ -536,6 +649,7 @@ async fn send_generation<F, Fut>(
     adapter: &dyn providers::ProviderAdapter,
     dispatch_guard: std::sync::Arc<dyn crate::configuration::network::HttpDispatchGuard>,
     control: &AttemptControl,
+    scrub: &crate::credentials::scrub::Scrubber,
     retry_recording: Option<RetryRecording<'_>>,
     mut observe: F,
 ) -> anyhow::Result<reqwest::Response>
@@ -563,7 +677,7 @@ where
             _ = control.cancelled() => return Err(AttemptCancelled.into()),
             response = tokio::time::timeout(PROVIDER_TTFT_TIMEOUT, request.send()) => response,
         }
-        .map_err(|_| anyhow::anyhow!("provider did not start a response within 5 minutes"))??;
+        .map_err(|_| ProviderTimeout::Headers)??;
         observe(response.headers().clone()).await;
         if response.status().is_success() {
             return Ok(response);
@@ -577,16 +691,17 @@ where
         }.ok().and_then(Result::ok).unwrap_or(serde_json::Value::Null);
         // Rejection headers remain evidence even when its diagnostic body is
         // broken or stalls. Missing detail does not turn rejection into success.
-        let mut error = provider_http_error(adapter, status, &raw, &authenticated.headers)
-            .downcast::<ProviderHttpError>()
-            .expect("typed provider HTTP failure");
+        let mut error =
+            provider_http_error_scrubbed(adapter, status, &raw, &authenticated.headers, scrub)
+                .downcast::<ProviderHttpError>()
+                .expect("typed provider HTTP failure");
         error.retry_after = super::errors::retry_after(
             &response_headers,
             &raw,
             std::time::SystemTime::now(),
             error.reason,
         );
-        if attempt == MAX_RETRIES || !error.retryable || !super::errors::retry_status(status) {
+        if attempt == MAX_RETRIES || !error.retryable {
             return Err(error.into());
         }
         let backoff = Duration::from_millis(500 * (1 << attempt));
@@ -627,11 +742,22 @@ where
     unreachable!("three sends always return a response or failure")
 }
 
+#[cfg(test)]
 fn provider_http_error(
     adapter: &dyn providers::ProviderAdapter,
     status: u16,
     raw: &serde_json::Value,
     headers: &[providers::HeaderPair],
+) -> anyhow::Error {
+    provider_http_error_scrubbed(adapter, status, raw, headers, &Default::default())
+}
+
+fn provider_http_error_scrubbed(
+    adapter: &dyn providers::ProviderAdapter,
+    status: u16,
+    raw: &serde_json::Value,
+    headers: &[providers::HeaderPair],
+    scrub: &crate::credentials::scrub::Scrubber,
 ) -> anyhow::Error {
     tracing::warn!(
         provider_id = adapter.spec().id,
@@ -647,21 +773,16 @@ fn provider_http_error(
     } else {
         adapter.public_error(status)
     };
-    let message = match super::provider_error_detail_for_request(raw, headers) {
+    let message = match super::provider_error_detail_scrubbed(raw, headers, scrub) {
         Some(detail) if !matches!(status, 401 | 407) => format!("{public} Provider said: {detail}"),
         _ => public,
     };
     ProviderHttpError {
         message,
         context_too_long: context_rejected(status, raw),
-        retryable: match reason {
-            super::ProviderFailureReason::QuotaExceeded
-            | super::ProviderFailureReason::Authentication => false,
-            super::ProviderFailureReason::RateLimit | super::ProviderFailureReason::Overloaded => {
-                true
-            }
-            super::ProviderFailureReason::Other => adapter.retryable_status(status),
-        },
+        // A throttle rejects this request. A server or gateway failure
+        // does not establish whether a generation was already processed.
+        retryable: status == 429 && reason == super::ProviderFailureReason::RateLimit,
         reason,
         status: Some(status),
         retry_after: super::errors::retry_after(
@@ -760,6 +881,11 @@ fn context_rejected(status: u16, raw: &serde_json::Value) -> bool {
 
 pub fn allows_thinking(model: &providers::Model, thinking: providers::ThinkingVariant) -> bool {
     thinking == providers::ThinkingVariant::Default
+        || (thinking == providers::ThinkingVariant::None
+            && model
+                .thinking_variants
+                .iter()
+                .all(|v| *v == providers::ThinkingVariant::Default))
         || model.capabilities.reasoning.value().is_some_and(|r| {
             r.supported && r.wire_format.value().is_some() && r.variants.contains(&thinking)
         })
@@ -775,6 +901,17 @@ pub fn allows_speed(model: &providers::Model, speed: providers::SpeedVariant) ->
         }),
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct ModelUnavailable;
+
+impl std::fmt::Display for ModelUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Selected model is unavailable for this account.")
+    }
+}
+
+impl std::error::Error for ModelUnavailable {}
 
 pub async fn selected_model(
     database: &Database,
@@ -805,7 +942,7 @@ pub async fn selected_model(
         .models
         .into_iter()
         .find(|m| m.id == request.model_id && m.is_selectable())
-        .ok_or_else(|| anyhow::anyhow!("Selected model is unavailable for this account."))?;
+        .ok_or(ModelUnavailable)?;
     anyhow::ensure!(
         request
             .thinking_variant
@@ -821,10 +958,78 @@ pub async fn selected_model(
     Ok(model)
 }
 
+pub(super) struct HttpAuthentication<'a> {
+    pub database: &'a Database,
+    pub credentials: &'a CredentialCustody,
+    pub request: &'a ChatRequest,
+    pub adapter: &'static dyn providers::ProviderAdapter,
+}
+
+impl HttpAuthentication<'_> {
+    /// The caller holds the account and operation locks until rotation commits.
+    pub(super) async fn prepare(
+        &self,
+        network: &crate::configuration::network::CapturedHttpClient,
+        guard: std::sync::Arc<dyn crate::configuration::network::HttpDispatchGuard>,
+        model: &providers::Model,
+        prepared: providers::adapter::PreparedRequest,
+    ) -> anyhow::Result<(
+        providers::adapter::AuthenticatedRequest,
+        Vec<std::sync::Arc<str>>,
+    )> {
+        let credential =
+            load_account_credential(self.database, self.credentials, self.request, self.adapter)
+                .await?;
+        let mut pins = self.database.pinned_secrets.pin_provider(&credential);
+        let client = providers::data::AdapterClient::from_captured(
+            network.clone(),
+            self.database.clone(),
+            self.adapter,
+        )
+        .with_dispatch_guard(guard)
+        .with_token_received(crate::credentials::service::rotation_callback(
+            self.database,
+            self.credentials,
+            self.request.account_id.as_deref(),
+        ));
+        // A refresh in flight must persist a returned rotation before stopping.
+        let authenticated = self
+            .adapter
+            .authenticate(&client, model, prepared, &credential)
+            .await?;
+        persist_rotated_credential(
+            self.database,
+            self.credentials,
+            self.request,
+            authenticated.updated_credential.as_deref(),
+        )
+        .await?;
+        if let Some(rotated) = &authenticated.updated_credential {
+            pins.extend(self.database.pinned_secrets.pin_provider(rotated));
+        }
+        Ok((authenticated, pins))
+    }
+}
+
 pub async fn api_key_for_request(
     database: &Database,
     credential_store: &CredentialStore,
     request: &ChatRequest,
+) -> anyhow::Result<String> {
+    let adapter = providers::adapters::account_adapter(
+        database,
+        &request.provider_id,
+        request.account_id.as_deref(),
+    )
+    .await?;
+    load_account_credential(database, credential_store, request, adapter).await
+}
+
+async fn load_account_credential(
+    database: &Database,
+    credential_store: &CredentialStore,
+    request: &ChatRequest,
+    adapter: &dyn providers::ProviderAdapter,
 ) -> anyhow::Result<String> {
     let account_id = request
         .account_id
@@ -833,12 +1038,6 @@ pub async fn api_key_for_request(
         .ok_or_else(|| {
             anyhow::anyhow!("{} authentication is not configured.", request.provider_id)
         })?;
-    let adapter = providers::adapters::account_adapter(
-        database,
-        &request.provider_id,
-        request.account_id.as_deref(),
-    )
-    .await?;
     let account =
         crate::storage::db::queries::providers::account(database, &request.provider_id, account_id)
             .await?
@@ -847,8 +1046,6 @@ pub async fn api_key_for_request(
             })
             .ok_or_else(|| anyhow::anyhow!("Provider account is not ready."))?;
     if adapter.requires_credential() {
-        // The stored row may hold a `bootstrap://` reference; resolving it is
-        // what turns the protected blob into the provider credential.
         crate::credentials::service::credential(database, credential_store, &account.id)
             .await?
             .ok_or_else(|| {
@@ -859,7 +1056,7 @@ pub async fn api_key_for_request(
     }
 }
 
-pub async fn persist_rotated_credential(
+async fn persist_rotated_credential(
     database: &Database,
     credential_store: &CredentialStore,
     request: &ChatRequest,
@@ -871,9 +1068,7 @@ pub async fn persist_rotated_credential(
     let account_id = request.account_id.as_deref().ok_or_else(|| {
         anyhow::anyhow!("cannot persist rotated OAuth credential without an account")
     })?;
-    // Rotation follows the same installed split as connection: the secret goes
-    // into the credential store and the row keeps the reference. Nothing
-    // else about the account is written.
+    // The rotated credential becomes durable when the account row commits.
     crate::credentials::service::rotate_credential(
         database,
         credential_store,
@@ -1061,12 +1256,22 @@ mod tests {
     #[test]
     fn provider_http_retryability_is_typed_before_public_error_redaction() {
         let adapter = crate::providers::adapters::find_adapter("opencode-go", "").unwrap();
-        assert!(provider_error_retryable(&provider_http_error(
-            adapter,
-            503,
-            &serde_json::Value::Null,
-            &[],
-        )));
+        for status in [500, 502, 503, 504, 529] {
+            let error = provider_http_error(
+                adapter,
+                status,
+                &json!({"error":{"code":"overloaded_error"}}),
+                &[],
+            );
+            assert!(
+                !provider_error_retryable(&error),
+                "HTTP {status} does not prove rejection"
+            );
+            assert_eq!(
+                error.downcast_ref::<ProviderHttpError>().unwrap().reason,
+                super::super::ProviderFailureReason::Overloaded,
+            );
+        }
         assert!(!provider_error_retryable(&provider_http_error(
             adapter,
             401,
@@ -1143,6 +1348,43 @@ mod tests {
     }
 
     #[test]
+    fn oversized_stream_usage_counters_are_unknown() {
+        use crate::providers::usage_reporting::observe_token_count;
+        let usage = super::super::public_stream_event(
+            ChatStreamEvent::Usage {
+                input_tokens: Some(u64::MAX),
+                output_tokens: Some(17),
+                cache_read_tokens: Some(u64::MAX),
+                cache_write_tokens: None,
+            },
+            &[],
+        );
+        let ChatStreamEvent::Usage {
+            input_tokens,
+            cache_write_tokens,
+            ..
+        } = &usage
+        else {
+            panic!("expected usage");
+        };
+        let mut input = Some(14);
+        let mut cache_write = Some(2);
+        observe_token_count(&mut input, *input_tokens);
+        observe_token_count(&mut cache_write, *cache_write_tokens);
+        assert_eq!(input, None);
+        assert_eq!(cache_write, Some(2));
+        assert_eq!(
+            super::super::bounded_stream_usage(usage),
+            ChatStreamEvent::Usage {
+                input_tokens: None,
+                output_tokens: Some(17),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            }
+        );
+    }
+
+    #[test]
     fn streamed_errors_redact_actual_credentials_before_delivery() {
         let secret = "opaque-fixture-password";
         let headers = vec![providers::HeaderPair {
@@ -1164,7 +1406,7 @@ mod tests {
             let ChatStreamEvent::Error { message, retryable } = event else {
                 panic!()
             };
-            assert!(retryable);
+            assert!(!retryable);
             assert!(!message.contains(secret));
             assert!(!message.contains("<html>"));
             assert!(message.chars().count() <= 301);

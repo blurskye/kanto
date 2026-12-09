@@ -5,14 +5,15 @@ use crate::{
         named::{query_failure, Failure, NamedSecrets},
         CredentialCustody,
     },
-    identity::Principal,
-    storage::db::{queries::credentials::named as queries, Database, Transaction},
+    identity::{caller::AuthenticatedCaller, Principal},
+    storage::db::{is_driver_fault, queries::credentials::named as queries, Database, Transaction},
 };
 use kanto_contracts::{network_settings::*, secrets::*};
 use std::{collections::BTreeSet, time::Duration};
 
 pub mod http;
 pub mod user_agent;
+pub(crate) use http::RequestOutcomeUnknown;
 pub use http::{CapturedRequest, HttpDispatchEffect, HttpDispatchGuard};
 
 #[derive(Clone)]
@@ -161,37 +162,16 @@ impl CapturedHttpClient {
         }
         // A captured route is never rewritten to today's choice. New dispatch
         // must still belong to its original saved policy, including A→B→A.
-        let (revision, _) = queries::load_network(&mut tx)
+        let revision = queries::network_revision(&mut tx)
             .await
             .map_err(query_failure)?;
         if revision != self.plan.revision {
             return Err(Failure::Conflict);
         }
         if let EffectiveEgress::Proxy(endpoint) = &self.plan.egress {
-            if let Some(reference) = &endpoint.password {
-                // The captured client already owns the protected password. Recheck
-                // current metadata, NOT plaintext/custody: adapter credential
-                // rotation may hold the same operation mutex at this boundary.
-                // Re-decrypting here would deadlock and silently rotate a session.
-                let record = queries::record(&mut tx, &self.principal, &reference.id, now)
-                    .await
-                    .map_err(query_failure)?
-                    .ok_or(Failure::Forbidden)?;
-                if record.view.reference != *reference {
-                    return Err(Failure::Conflict);
-                }
-                let consumer = SecretConsumer {
-                    kind: SecretConsumerKind::ProxyPassword,
-                    id: endpoint.id.clone(),
-                    slot: "password".into(),
-                };
-                if record.view.state != SecretState::Configured
-                    || record.view.definition.project_id.is_some()
-                    || !record.view.definition.consumers.contains(&consumer)
-                {
-                    return Err(Failure::Forbidden);
-                }
-            }
+            // The capture already owns the password. Recheck metadata without
+            // taking the credential rotation mutex or changing the capture.
+            validate_proxy_password(&mut tx, &self.principal, endpoint, now).await?;
         }
         drop(tx);
         if let Some(provider) = &self.target.provider_id {
@@ -245,6 +225,14 @@ impl CapturedHttpClient {
         Ok(&self.client)
     }
 }
+fn caller_failure(error: anyhow::Error) -> Failure {
+    if error.chain().any(is_driver_fault) {
+        Failure::Unavailable
+    } else {
+        Failure::Forbidden
+    }
+}
+
 impl NetworkSettings {
     pub fn new(database: Database, custody: CredentialCustody) -> Self {
         Self { database, custody }
@@ -265,23 +253,31 @@ impl NetworkSettings {
     }
     pub async fn save(
         &self,
-        principal: &Principal,
+        caller: &AuthenticatedCaller,
         request: SaveNetworkSettingsRequest,
-        now: i64,
     ) -> Result<NetworkSettingsView, Failure> {
-        if request.expected_revision < 0 || request.expected_revision == i64::MAX || now < 0 {
+        if request.expected_revision < 0 || request.expected_revision == i64::MAX {
             return Err(Failure::Invalid);
         }
         validate(&request.configuration)?;
+        let principal = caller.principal();
+        caller
+            .require_resources(&self.database, principal.user_id(), &self.custody)
+            .map_err(|_| Failure::Forbidden)?;
         let _guard = self.custody.operations().lock().await;
         let mut tx = self
             .database
             .write_transaction()
             .await
             .map_err(query_failure)?;
-        queries::authorize(&mut tx, principal.user_id(), None, true)
+        caller
+            .verify_in_transaction(&mut tx)
             .await
-            .map_err(query_failure)?;
+            .map_err(caller_failure)?;
+        let now = crate::storage::unix_timestamp()
+            .ok()
+            .and_then(|now| i64::try_from(now).ok())
+            .ok_or(Failure::Unavailable)?;
         validate_secret_bindings(&mut tx, principal.user_id(), &request.configuration, now).await?;
         let revision = queries::save_network(
             &mut tx,
@@ -433,11 +429,7 @@ impl NetworkSettings {
                     }
                 });
                 if let Some(reference) = &endpoint.password {
-                    let consumer = SecretConsumer {
-                        kind: SecretConsumerKind::ProxyPassword,
-                        id: endpoint.id.clone(),
-                        slot: "password".into(),
-                    };
+                    let consumer = proxy_password_consumer(endpoint);
                     // Machine-scoped proxy credentials only. No every-secret inheritance.
                     let secret = NamedSecrets::new(self.database.clone(), self.custody.clone())
                         .resolve_for_consumer(principal, None, reference, &consumer, now)
@@ -535,10 +527,10 @@ pub fn effective_egress(
     Ok(EgressPlan { revision, egress })
 }
 fn safe_proxy_url(value: &str) -> Result<reqwest::Url, Failure> {
-    if value.len() > 2048 || value.chars().any(char::is_control) {
+    if !safe_proxy_url_text(value) {
         return Err(Failure::Invalid);
     }
-    let url = reqwest::Url::parse(value).map_err(|_| Failure::Invalid)?;
+    let url = url::Url::parse(value).map_err(|_| Failure::Invalid)?;
     // Reject even empty userinfo syntax, encoded credentials and paths. SOCKS
     // needs reqwest's unenabled feature and is NOT advertised supported.
     if !matches!(url.scheme(), "http" | "https")
@@ -548,11 +540,6 @@ fn safe_proxy_url(value: &str) -> Result<reqwest::Url, Failure> {
         || url.query().is_some()
         || url.fragment().is_some()
         || url.path() != "/"
-        || value.split_once("://").is_some_and(|(_, rest)| {
-            rest.split('/')
-                .next()
-                .is_some_and(|authority| authority.contains('@'))
-        })
     {
         return Err(Failure::Invalid);
     }
@@ -564,7 +551,7 @@ pub fn validate(configuration: &NetworkConfiguration) -> Result<(), Failure> {
     }
     let mut ids = BTreeSet::new();
     for proxy in &configuration.proxies {
-        if !valid_id(&proxy.id)
+        if !valid_network_id(&proxy.id)
             || !ids.insert(&proxy.id)
             || proxy.label.trim().is_empty()
             || proxy.label.len() > 256
@@ -614,13 +601,13 @@ pub fn validate(configuration: &NetworkConfiguration) -> Result<(), Failure> {
     validate_binding(&configuration.default_egress)?;
     let mut scopes = Vec::new();
     for row in &configuration.overrides {
-        let id = match &row.scope {
+        let valid = match &row.scope {
             NetworkScope::Provider(id)
             | NetworkScope::Account(id)
-            | NetworkScope::Connector(id)
-            | NetworkScope::Mcp(id) => id,
+            | NetworkScope::Connector(id) => valid_network_id(id),
+            NetworkScope::Mcp(id) => crate::integrations::mcp::settings::valid_server_id(id),
         };
-        if !valid_id(id) || scopes.contains(&row.scope) {
+        if !valid || scopes.contains(&row.scope) {
             return Err(Failure::Invalid);
         }
         scopes.push(row.scope.clone());
@@ -628,12 +615,40 @@ pub fn validate(configuration: &NetworkConfiguration) -> Result<(), Failure> {
     }
     Ok(())
 }
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_network_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+fn proxy_password_consumer(endpoint: &ProxyEndpoint) -> SecretConsumer {
+    SecretConsumer {
+        kind: SecretConsumerKind::ProxyPassword,
+        id: endpoint.id.clone(),
+        slot: "password".into(),
+    }
+}
+async fn validate_proxy_password(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    endpoint: &ProxyEndpoint,
+    now: i64,
+) -> Result<(), Failure> {
+    let Some(reference) = &endpoint.password else {
+        return Ok(());
+    };
+    let record = queries::record(tx, principal, &reference.id, now)
+        .await
+        .map_err(query_failure)?
+        .ok_or(Failure::Forbidden)?;
+    if record.view.reference != *reference {
+        return Err(Failure::Conflict);
+    }
+    if !record.view.can_supply_proxy_password(&endpoint.id) {
+        return Err(Failure::Forbidden);
+    }
+    Ok(())
 }
 async fn validate_secret_bindings(
     tx: &mut Transaction<'_>,
@@ -642,26 +657,7 @@ async fn validate_secret_bindings(
     now: i64,
 ) -> Result<(), Failure> {
     for endpoint in &configuration.proxies {
-        if let Some(reference) = &endpoint.password {
-            let record = queries::record(tx, principal, &reference.id, now)
-                .await
-                .map_err(query_failure)?
-                .ok_or(Failure::Forbidden)?;
-            let consumer = SecretConsumer {
-                kind: SecretConsumerKind::ProxyPassword,
-                id: endpoint.id.clone(),
-                slot: "password".into(),
-            };
-            if record.view.reference != *reference {
-                return Err(Failure::Conflict);
-            }
-            if record.view.state != SecretState::Configured
-                || record.view.definition.project_id.is_some()
-                || !record.view.definition.consumers.contains(&consumer)
-            {
-                return Err(Failure::Forbidden);
-            }
-        }
+        validate_proxy_password(tx, principal, endpoint, now).await?;
     }
     Ok(())
 }
@@ -729,6 +725,20 @@ mod tests {
             effective_egress(4, &config, &target).unwrap().egress,
             EffectiveEgress::Direct
         );
+        let mcp_scope = NetworkScope::Mcp("a".repeat(160));
+        config.overrides.push(NetworkOverride {
+            scope: mcp_scope.clone(),
+            binding: EgressBinding::Proxy("proxy".into()),
+        });
+        validate(&config).unwrap();
+        let mcp_target = NetworkTarget {
+            consumer: Some(mcp_scope),
+            ..target.clone()
+        };
+        assert!(matches!(
+            effective_egress(4, &config, &mcp_target).unwrap().egress,
+            EffectiveEgress::Proxy(_)
+        ));
         config.overrides[1].binding = EgressBinding::Proxy("missing".into());
         assert_eq!(effective_egress(4, &config, &target), Err(Failure::Invalid));
     }
@@ -745,8 +755,16 @@ mod tests {
         )
         .await
         .unwrap();
-        let principal = Principal::verified("owner".into(), "admin".into());
-        let custody = CredentialCustody::open(&root, Default::default()).unwrap();
+        let store = crate::storage::installed::DurableStore::from_test_database(
+            db.clone(),
+            root.to_path_buf(),
+        );
+        let resources = crate::resources::RuntimeResources::from_store(store, &root).unwrap();
+        let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+            .await
+            .unwrap();
+        let principal = caller.principal().clone();
+        let custody = resources.credentials.clone();
         let secrets = NamedSecrets::new(db.clone(), custody.clone());
         let secret = secrets
             .save(
@@ -755,12 +773,13 @@ mod tests {
                     id: "proxy-secret".into(),
                     expected_revision: None,
                     definition: SecretDefinition {
+                        owner: kanto_contracts::secrets::SecretOwner::You,
+                        metadata: None,
                         name: "Proxy".into(),
-                        project_id: None,
                         expires_at: None,
                         consumers: vec![SecretConsumer {
                             kind: SecretConsumerKind::ProxyPassword,
-                            id: "proxy".into(),
+                            id: "proxy.work".into(),
                             slot: "password".into(),
                         }],
                     },
@@ -773,17 +792,18 @@ mod tests {
         let owner = NetworkSettings::new(db.clone(), custody);
         assert_eq!(owner.load(&principal).await.unwrap().revision, 0);
         let mut config = configuration();
-        config.default_egress = EgressBinding::Proxy("proxy".into());
+        config.proxies[0].id = "proxy.work".into();
+        config.overrides[0].binding = EgressBinding::Proxy("proxy.work".into());
+        config.default_egress = EgressBinding::Proxy("proxy.work".into());
         config.proxies[0].username = Some("user".into());
         config.proxies[0].password = Some(secret.reference.clone());
         let saved = owner
             .save(
-                &principal,
+                &caller,
                 SaveNetworkSettingsRequest {
                     expected_revision: 0,
                     configuration: config.clone(),
                 },
-                2,
             )
             .await
             .unwrap();
@@ -798,12 +818,11 @@ mod tests {
         assert_eq!(
             owner
                 .save(
-                    &principal,
+                    &caller,
                     SaveNetworkSettingsRequest {
                         expected_revision: 0,
-                        configuration: NetworkConfiguration::default()
+                        configuration: NetworkConfiguration::default(),
                     },
-                    3
                 )
                 .await,
             Err(Failure::Conflict)
@@ -821,12 +840,11 @@ mod tests {
         direct.default_egress = EgressBinding::Direct;
         owner
             .save(
-                &principal,
+                &caller,
                 SaveNetworkSettingsRequest {
                     expected_revision: 1,
                     configuration: direct,
                 },
-                4,
             )
             .await
             .unwrap();

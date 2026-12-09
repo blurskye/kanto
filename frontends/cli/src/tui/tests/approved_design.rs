@@ -94,6 +94,7 @@ fn workbench_daemon(lost_action_replies: bool) -> Loopback {
             assert_eq!(body["chat_id"], 7);
             typed(WorkerTree {
                 root_run_id: Some("synthetic-root".into()),
+                root_chat_id: Some(7),
                 workers: vec![
                     worker(
                         "synthetic-root",
@@ -141,12 +142,27 @@ fn workbench_daemon(lost_action_replies: bool) -> Loopback {
                 root_run_id: "synthetic-root".into(),
                 depth: 1,
                 attempt: 1,
-                last_sequence: 0,
+                last_sequence: 1,
+                settled_through: None,
                 elapsed_ms: None,
                 latest_continuation_run_id: None,
                 usage_limit: None,
                 bot_id: None,
             })
+        }
+        kanto_contracts::daemon::observation::RUN_EVENTS => {
+            assert_eq!(body["run_id"], "synthetic-reviewer");
+            let frames = match body["after_sequence"].as_i64().unwrap() {
+                0 => stream_frame(
+                    1,
+                    AgentEvent::AssistantDelta {
+                        text: "Checking edge cases.".into(),
+                    },
+                ),
+                1 => Vec::new(),
+                cursor => panic!("unexpected reviewer cursor: {cursor}"),
+            };
+            (200, frames, true)
         }
         "/api/projects/terminal/start" => {
             let request: StartTerminal = serde_json::from_value(body["request"].clone()).unwrap();
@@ -628,7 +644,7 @@ pub(super) fn dump_workbench_scenes(dir: &std::path::Path) {
     key(&mut editor, KeyCode::F(7), KeyModifiers::NONE);
     paste(&mut editor, "missing.rs");
     key(&mut editor, KeyCode::Enter, KeyModifiers::NONE);
-    await_text(&mut editor, "Couldn't open the file. Try again.");
+    await_text(&mut editor, "Couldn't open the file.");
     dump_scene(dir, "file-open-refused", &mut editor);
     key(&mut editor, KeyCode::Char('i'), KeyModifiers::NONE);
     paste(&mut editor, "// Review greeting\n");
@@ -662,7 +678,7 @@ pub(super) fn dump_workbench_scenes(dir: &std::path::Path) {
     crate::tui::test_support::dump_scene(dir, "workbench-stop-worker", &mut workers);
     key(&mut workers, KeyCode::Char('y'), KeyModifiers::NONE);
     dump_scene(dir, "workbench-worker-stopping", &mut workers);
-    await_text(&mut workers, "Couldn't stop the worker. Try again.");
+    await_text(&mut workers, "Couldn't stop the worker.");
     dump_scene(dir, "worker-stop-refused", &mut workers);
     key(&mut workers, KeyCode::Char('s'), KeyModifiers::NONE);
     key(&mut workers, KeyCode::Char('y'), KeyModifiers::NONE);
@@ -673,7 +689,7 @@ pub(super) fn dump_workbench_scenes(dir: &std::path::Path) {
     key(&mut workers, KeyCode::Down, KeyModifiers::NONE);
     workers.state.runtime = None;
     key(&mut workers, KeyCode::Enter, KeyModifiers::NONE);
-    await_text(&mut workers, "Couldn't open the worker. Try again.");
+    await_text(&mut workers, "Couldn't open the worker.");
     dump_scene(dir, "worker-open-refused", &mut workers);
 }
 
@@ -816,14 +832,9 @@ fn inspect_reviewer(app: &mut TuiApp) {
     }
     key(app, KeyCode::Enter, KeyModifiers::NONE);
     pump(app, |app| {
-        app.selected()
-            .workbench
-            .subagents
-            .as_ref()
-            .unwrap()
-            .detail_run
-            .as_deref()
-            == Some("synthetic-reviewer")
+        let pane = app.selected().workbench.subagents.as_ref().unwrap();
+        pane.detail_run.as_deref() == Some("synthetic-reviewer")
+            && pane.nodes["synthetic-reviewer"].cursor == 1
     });
 }
 #[test]
@@ -944,6 +955,9 @@ fn check_composer_subagent_sequences(capture: Option<&std::path::Path>) {
                 .unwrap()
                 .nodes
                 .remove("synthetic-verify");
+            assert!(!screen(&mut app, 80, 24).contains("Main chat"));
+            key(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+            assert!(screen(&mut app, 80, 24).contains("Main chat"));
         }
         key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.selected().chat_id(), 8);
@@ -967,6 +981,9 @@ fn check_composer_subagent_sequences(capture: Option<&std::path::Path>) {
             (KeyCode::Up, 7),
         ] {
             key(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+            if matches!(code, KeyCode::Char('1'..='9')) {
+                screen(&mut app, 80, 24);
+            }
             key(&mut app, code, KeyModifiers::NONE);
             assert_eq!(app.selected().chat_id(), expected);
             assert_eq!(app.selected().transcript.focus, FocusTarget::Composer);

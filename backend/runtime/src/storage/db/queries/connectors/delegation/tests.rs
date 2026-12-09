@@ -7,6 +7,14 @@ use crate::{
 };
 use kanto_contracts::{connectors::*, tasks::TaskLimits};
 
+pub(crate) async fn inbound_state_and_payload(db: &Database, event: &str) -> (String, String) {
+    sqlx::query_as("select state,payload from connector_inbound where id=$1")
+        .bind(event)
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+}
+
 pub(crate) async fn fixture() -> Database {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     for sql in [
@@ -14,7 +22,7 @@ pub(crate) async fn fixture() -> Database {
         "create table users(id text primary key,role text,enabled integer)",
         "create table auth_sessions(token_hash text primary key,user_id text,expires_at integer,created_at integer)",
         "create table iroh_devices(id text primary key,endpoint_id text,user_id text,auth_secret_hash text,enabled integer,revoked_at integer)",
-        "create table bots(id text primary key,principal_id text,agent_id text,instructions text,provider text,model text,thinking_variant text,engine text,ask_first text,model_selection text,projects_json text not null default '{\"some\":[]}')",
+        "create table bots(id text primary key,principal_id text,agent_id text,instructions text,provider text,model text,thinking_variant text,engine text,ask_first text,model_selection text,project_grants text not null default '{}',browser integer not null default 0,secrets text not null default '[]')",
         "create table workspaces(id text primary key,principal_id text,path text,device text,inode text)",
         "create table projects(id integer primary key)",
         "create table project_owners(project_id integer primary key,principal_id text)",
@@ -25,30 +33,38 @@ pub(crate) async fn fixture() -> Database {
         "create table tool_policy_settings(principal_id text primary key,revision integer,policy text)",
         "create table chats(id integer primary key autoincrement,title text,project_id integer,updated_at text)",
         "create table chat_bots(chat_id integer,bot_id text,position integer)",
-        "create table messages(id integer primary key autoincrement,chat_id integer,role text,content text,tool_name text,tool_title text,tool_target text,tool_success integer,provider_payload_json text,tool_presentation_json text,attachments_json text,bot_id text,steered integer not null default 0)",
-        "create table memory_settings(id integer primary key,revision integer,mode text,agent_model text,context_budget_tokens integer,embedding_descriptor text,provider_embedding text)",
+        "create table messages(id integer primary key autoincrement,chat_id integer,role text,content text,tool_name text,tool_title text,tool_target text,tool_success integer,provider_payload_json text,tool_presentation_json text,attachments_json text,bot_id text,steered integer not null default 0,run_id text)",
+        "create table memory_settings(id integer primary key,revision integer,file_enabled integer,agent_enabled integer,agent_model text,embedding_descriptor text,provider_embedding text)",
         "create table task_executions(task_id integer primary key,principal_id text,run_id text)",
         "create table chat_goals(chat_id integer primary key,value text,revision integer)",
         "create table chat_runtime_selections(chat_id integer primary key,agent_id text,provider_id text,model_id text,thinking_variant text,updated_at text,access_scope text)",
         "create table preservation(id integer primary key,body blob)",
         "insert into users values('owner','admin',1),('other','admin',1)",
         "insert into auth_sessions values('session_hash','owner',9223372036854775800,1)",
-        "insert into bots values('bot','owner','agent','frozen instructions','fixture','model','','','[\"commands\"]',null,'{\"some\":[]}')",
+        "insert into bots(id,principal_id,agent_id,instructions,provider,model,thinking_variant,engine,ask_first,model_selection) values('bot','owner','agent','frozen instructions','fixture','model','','','[\"commands\"]',null)",
         "insert into workspaces values('project','owner','/disposable/not-opened','1','2')",
         "insert into projects values(1)",
         "insert into project_owners values(1,'owner')",
         "insert into project_directories values('owner',1,'project')",
         "insert into provider_accounts(id,provider_id,enabled) values('account','fixture',1),('other_account','fixture',1)",
         "insert into provider_account_scopes values('account','owner',1),('other_account','other',1)",
-        "insert into provider_credentials values('account','fixture-protected-not-a-real-credential'),('other_account','fixture')",
     ] { sqlx::query(sql).execute(db.pool()).await.unwrap(); }
+    // Admission scrubs across every saved credential, even in this query fixture.
+    for (id, value) in [
+        ("account", "fixture-protected-not-a-real-credential"),
+        ("other_account", "fixture"),
+    ] {
+        let sealed = db.vault().unwrap().seal("provider", id, value).unwrap();
+        sqlx::query("insert into provider_credentials values($1,$2)")
+            .bind(id)
+            .bind(sealed)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
     // This is still a query-only connector fixture, NOT authenticated ingress.
     // Its run rows use the actual ordered schema instead of a stale hand-built
     // subset that lacks lineage/error facts required by the original queries.
-    migrations::runs::migrate_agent_runs(&db).await.unwrap();
-    crate::storage::db::migrations::runs::migrate_agent_runs(&db)
-        .await
-        .unwrap();
     migrations::runs::migrate_agent_runs(&db).await.unwrap();
     sqlx::query("insert into preservation values(1,$1)")
         .bind("日本語\r\n👩‍💻\n\n".as_bytes())
@@ -60,7 +76,6 @@ pub(crate) async fn fixture() -> Database {
     migrations::installed_tool_settings::migrate(&db)
         .await
         .unwrap();
-    migrations::connectors::migrate(&db).await.unwrap();
     migrations::connectors::migrate(&db).await.unwrap();
     let mut tx = db.write_transaction().await.unwrap();
     let draft = ConnectorDraft {
@@ -167,6 +182,10 @@ pub(crate) async fn grant(db: &Database) -> (String, i64) {
     .unwrap()
 }
 pub(crate) async fn event(db: &Database, platform_event: &str) -> String {
+    event_from(db, platform_event, "42").await
+}
+
+async fn event_from(db: &Database, platform_event: &str, sender: &str) -> String {
     let capture = BindingCapture {
         principal_id: "owner".into(),
         bot_id: "bot".into(),
@@ -177,7 +196,7 @@ pub(crate) async fn event(db: &Database, platform_event: &str) -> String {
         destination: destination(),
         work_run_id: None,
     };
-    // The thread is keyed by sender too; this event's sender is "42".
+    // The thread is keyed by sender too.
     let key = event_digest(
         &serde_json::to_vec(&(
             &capture.connection_id,
@@ -185,7 +204,7 @@ pub(crate) async fn event(db: &Database, platform_event: &str) -> String {
             capture.binding_revision,
             &capture.bot_id,
             &capture.destination,
-            "42",
+            sender,
         ))
         .unwrap(),
     );
@@ -193,7 +212,7 @@ pub(crate) async fn event(db: &Database, platform_event: &str) -> String {
         "inbound_{}",
         event_digest(&serde_json::to_vec(&(&capture.connection_id, platform_event)).unwrap())
     );
-    let payload = serde_json::json!({"message":{"event_id":platform_event,"sender_id":"42","destination":destination(),"text":"保持\r\n👩‍💻\n","mentioned":true},"capture":capture}).to_string();
+    let payload = serde_json::json!({"message":{"event_id":platform_event,"sender_id":sender,"destination":destination(),"text":"保持\r\n👩‍💻\n","mentioned":true},"capture":capture}).to_string();
     let mut tx = db.write_transaction().await.unwrap();
     assert!(super::super::receive(
         &mut tx,
@@ -203,7 +222,7 @@ pub(crate) async fn event(db: &Database, platform_event: &str) -> String {
         1,
         platform_event,
         &key,
-        "42",
+        sender,
         &payload,
         true,
         1
@@ -386,7 +405,7 @@ async fn role_session_resource_and_saved_grant_aba_never_restores_captured_autho
         ("update users set enabled=0 where id='owner'","update users set enabled=1 where id='owner'"),
         ("delete from auth_sessions where token_hash='session_hash'","insert into auth_sessions values('session_hash','owner',9223372036854775800,1)"),
         ("update bots set principal_id='other' where id='bot'","update bots set principal_id='owner' where id='bot'"),
-        ("delete from bots where id='bot'","insert into bots values('bot','owner','agent','frozen instructions','fixture','model','','','[\"commands\"]',null,'{\"some\":[]}')"),
+        ("delete from bots where id='bot'","insert into bots(id,principal_id,agent_id,instructions,provider,model,thinking_variant,engine,ask_first,model_selection) values('bot','owner','agent','frozen instructions','fixture','model','','','[\"commands\"]',null)"),
         ("delete from workspaces where id='project'","insert into workspaces values('project','owner','/disposable/not-opened','1','2')"),
         ("update provider_accounts set enabled=0 where id='account'","update provider_accounts set enabled=1 where id='account'"),
         ("update provider_account_scopes set valid=0 where account_id='account'","update provider_account_scopes set valid=1 where account_id='account'"),
@@ -398,7 +417,7 @@ async fn role_session_resource_and_saved_grant_aba_never_restores_captured_autho
     }
 }
 #[tokio::test]
-async fn sender_allowlist_and_original_binding_revoke_fail_closed_even_after_rebind_aba() {
+async fn original_binding_revocation_survives_rebind_aba() {
     let db = fixture().await;
     grant(&db).await;
     let event = event(&db, "e1").await;
@@ -444,34 +463,27 @@ async fn sender_allowlist_and_original_binding_revoke_fail_closed_even_after_reb
             .is_err()
     );
     tx.rollback().await.unwrap();
-    let mut tx = db.write_transaction().await.unwrap();
-    let mut draft = super::super::get(&mut tx, "owner", "connection")
-        .await
-        .unwrap()
-        .unwrap()
-        .definition
-        .draft;
-    draft.access.sender_ids.clear();
-    super::super::save(
-        &mut tx,
-        "owner",
-        "connection",
-        Some(1),
-        &draft,
-        &super::super::CredentialRefs {
-            bot: "no-live-credential".into(),
-            app: None,
-        },
-        4,
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_refuses_unlisted_sender_with_a_current_binding() {
+    let db = fixture().await;
+    grant(&db).await;
+    let allowed = event(&db, "allowed").await;
+    let denied = event_from(&db, "denied", "43").await;
     let mut tx = db.transaction().await.unwrap();
     assert!(
-        crate::policy::connector_delegation::capture(&mut tx, &event)
+        crate::policy::connector_delegation::capture(&mut tx, &allowed)
             .await
-            .is_err()
+            .is_ok()
+    );
+    let error = crate::policy::connector_delegation::capture(&mut tx, &denied)
+        .await
+        .err()
+        .expect("the current connector must refuse an unlisted sender");
+    assert_eq!(
+        error.to_string(),
+        "Connector sender/destination grant was revoked."
     );
     tx.rollback().await.unwrap();
 }
@@ -530,6 +542,12 @@ async fn grant_metadata_is_bounded_and_never_returns_session_hash_credentials_or
     assert!(!page.items[0].requires_reconfirmation);
     assert!(!page.has_more);
     let json = serde_json::to_string(&page).unwrap();
+    let ciphertext: String = sqlx::query_scalar(
+        "select protected_blob from provider_credentials where account_id='account'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
     for protected in [
         "session_hash",
         "granting_session",
@@ -537,6 +555,7 @@ async fn grant_metadata_is_bounded_and_never_returns_session_hash_credentials_or
         "credential_refs",
         "protected_blob",
         "fixture-protected-not-a-real-credential",
+        ciphertext.as_str(),
     ] {
         assert!(!json.contains(protected), "{protected}");
     }

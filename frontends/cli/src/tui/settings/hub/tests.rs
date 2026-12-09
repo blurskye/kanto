@@ -12,9 +12,9 @@ use kanto_contracts::{
         AppPreferences, Codemode, Configuration, SearchMode, SearchModel, SearchSettings,
     },
     conversations::sessions::DefaultRuntimeSelection,
-    providers::{accounts::ProviderAccountView, ThinkingVariant},
+    providers::{accounts::ProviderAccountView, operations::ProviderOperation, ThinkingVariant},
     runs::access::AccessScope,
-    tools::policy::{ToolPolicy, ToolPolicyView},
+    tools::policy::{ToolApproval, ToolPolicy, ToolPolicyView},
 };
 use ratatui::{backend::TestBackend, layout::Rect, Terminal};
 
@@ -29,14 +29,21 @@ fn agents_roster_add_saves_on_the_opened_revision_and_renders_facts() {
         ("Planner", false, true, "missing"),
         ("Helper", false, false, "pinned"),
     ] {
-        saved.agents.push(
-            serde_json::from_value(serde_json::json!({
-                "id":name, "name":name, "is_main_agent":main, "is_subagent":sub,
-                "description":"", "icon":"", "provider":"openai", "model":model,
-                "default_thinking_variant":"", "prompt":""
-            }))
-            .unwrap(),
-        );
+        let mut profile: StoredAgent = serde_json::from_value(serde_json::json!({
+            "id":name, "name":name, "is_main_agent":main, "is_subagent":sub,
+            "description":"", "icon":"", "provider":"openai", "model":model,
+            "default_thinking_variant":"", "prompt":""
+        }))
+        .unwrap();
+        if matches!(model, "ready" | "missing") {
+            profile.model_selection = Some(ModelSelection::Direct {
+                provider_id: "openai".into(),
+                account_id: "work".into(),
+                model_id: model.into(),
+                protocol: ModelProtocol::OpenAiResponses,
+            });
+        }
+        saved.agents.push(profile);
     }
     complete(
         &mut app,
@@ -48,16 +55,19 @@ fn agents_roster_add_saves_on_the_opened_revision_and_renders_facts() {
         &mut app,
         Kind::LoadAgentModels,
         RequestKind::View,
-        Ok(Data::AgentModels(vec![AgentModelChoice {
-            selection: ModelSelection::Direct {
-                provider_id: "openai".into(),
-                account_id: "work".into(),
-                model_id: "ready".into(),
-                protocol: ModelProtocol::OpenAiResponses,
-            },
-            label: "Friendly model".into(),
-            efforts: Vec::new(),
-        }])),
+        Ok(Data::AgentModels(
+            vec![AgentModelChoice {
+                selection: ModelSelection::Direct {
+                    provider_id: "openai".into(),
+                    account_id: "work".into(),
+                    model_id: "ready".into(),
+                    protocol: ModelProtocol::OpenAiResponses,
+                },
+                label: "Friendly model".into(),
+                efforts: Vec::new(),
+            }],
+            false,
+        )),
     );
     key(&mut app, KeyCode::Right);
     for (width, height) in [(80, 24), (120, 32), (160, 48)] {
@@ -65,7 +75,7 @@ fn agents_roster_add_saves_on_the_opened_revision_and_renders_facts() {
             app.state.no_color = no_color;
             let shown = screen(&mut app, width, height);
             for label in [
-                "R Reviewer",
+                "Reviewer",
                 "Chats",
                 "Subagent",
                 "Friendly model",
@@ -84,12 +94,8 @@ fn agents_roster_add_saves_on_the_opened_revision_and_renders_facts() {
     open_agent_field(&mut app, AgentField::Name);
     type_text(&mut app, "Researcher");
     key(&mut app, KeyCode::Enter);
-    open_agent_field(&mut app, AgentField::Icon);
-    key(&mut app, KeyCode::Home);
-    key(&mut app, KeyCode::Enter);
     open_agent_field(&mut app, AgentField::Main);
     let profile = hub(&app).agent_draft.as_ref().unwrap().profile.clone();
-    assert_eq!(profile.icon, "R");
     assert!(profile.is_main_agent && profile.is_subagent);
     open_agent_field(&mut app, AgentField::Save);
     saved.agents.push(profile);
@@ -121,9 +127,10 @@ fn agent_model_choices_round_trip_the_retained_profile_and_fit_terminal_sizes() 
                 assert_eq!(*body, serde_json::json!({}));
                 serde_json::to_value(&*saved.lock().unwrap()).unwrap()
             }
-            "/api/app/configuration/save" => {
-                let request: Configuration =
-                    serde_json::from_value(body["configuration"].clone()).unwrap();
+            kanto_contracts::configuration::operations::SUBMIT => {
+                let submitted: SubmitConfigurationOperation =
+                    serde_json::from_value(body["submitted"].clone()).unwrap();
+                let request = submitted.configuration.clone();
                 let mut saved = saved.lock().unwrap();
                 let mut expected = original.clone();
                 expected.revision = saved.revision;
@@ -145,7 +152,6 @@ fn agent_model_choices_round_trip_the_retained_profile_and_fit_terminal_sizes() 
                     .map(str::to_owned)
                     .collect(),
                 );
-                expected.agents[0].icon = "R".into();
                 expected.agents[0].name = "Review".into();
                 expected.agents[0].description = "Check changes".into();
                 expected.agents[0].is_main_agent = false;
@@ -171,7 +177,7 @@ fn agent_model_choices_round_trip_the_retained_profile_and_fit_terminal_sizes() 
                 assert_eq!(request, expected);
                 *saved = request;
                 saved.revision += 1;
-                serde_json::to_value(&*saved).unwrap()
+                serde_json::to_value(accepted_config(&submitted, saved.clone())).unwrap()
             }
             "/api/settings/permissions/load" => {
                 assert_eq!(*body, serde_json::json!({}));
@@ -213,6 +219,7 @@ fn agent_model_choices_round_trip_the_retained_profile_and_fit_terminal_sizes() 
                     revision: 1,
                     usage: None,
                     models: vec![CatalogModelView {
+                        family: None,
                         id: "exact-model".into(),
                         label: "Model".into(),
                         protocol: ModelProtocol::OpenAiResponses,
@@ -302,9 +309,6 @@ fn agent_model_choices_round_trip_the_retained_profile_and_fit_terminal_sizes() 
         assert_eq!(hub(&app).agent_models.len(), 2);
         pump(&mut app, |app| !hub(app).tools_loading());
         if !pooled {
-            open_agent_field(&mut app, AgentField::Icon);
-            key(&mut app, KeyCode::Home);
-            key(&mut app, KeyCode::Enter);
             for (field, text) in [
                 (
                     AgentField::Instructions,
@@ -477,7 +481,9 @@ fn agent_model_choices_round_trip_the_retained_profile_and_fit_terminal_sizes() 
         pump(&mut app, |app| !hub(app).config_writing());
         assert!(hub(&app).agent_draft.is_none());
         assert_eq!(app.selected().editor.text(), "keep chat draft");
-        pump(&mut app, |app| !app.editor_preferences.blocks_retirement());
+        pump(&mut app, |app| {
+            app.editor_preferences.acknowledged(&app.state.connection)
+        });
         key(&mut app, KeyCode::Tab);
     }
     assert_eq!(hub(&app).config().unwrap().revision, 4);
@@ -487,7 +493,7 @@ fn agent_model_choices_round_trip_the_retained_profile_and_fit_terminal_sizes() 
             .lock()
             .unwrap()
             .iter()
-            .filter(|(p, _)| p.ends_with("/save"))
+            .filter(|(path, _)| path == kanto_contracts::configuration::operations::SUBMIT)
             .count(),
         2
     );
@@ -516,10 +522,6 @@ fn cancelled_and_stale_agent_input_keeps_disabled_model_intent_and_chat_drafts()
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Enter);
     let old = hub(&app).agent_draft.as_ref().unwrap().key.clone();
-    open_agent_field(&mut app, AgentField::Icon);
-    key(&mut app, KeyCode::Down);
-    key(&mut app, KeyCode::Esc);
-    assert_eq!(hub(&app).agent_draft.as_ref().unwrap().profile, profile);
     open_agent_field(&mut app, AgentField::Instructions);
     type_text(&mut app, "cancelled");
     key(&mut app, KeyCode::Esc);
@@ -545,7 +547,7 @@ fn cancelled_and_stale_agent_input_keeps_disabled_model_intent_and_chat_drafts()
     key(&mut app, KeyCode::Esc);
     assert!(hub(&app).agent_draft.as_ref().unwrap().profile.is_subagent);
     key(&mut app, KeyCode::Enter);
-    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('y'));
     let mut disabled = profile.clone();
     disabled.is_subagent = false;
     assert_eq!(hub(&app).agent_draft.as_ref().unwrap().profile, disabled);
@@ -583,17 +585,15 @@ fn cancelled_and_stale_agent_input_keeps_disabled_model_intent_and_chat_drafts()
         owner: request_owner,
         kind: Kind::LoadAgentModels,
         key: Some(old),
-        result: Ok(Data::AgentModels(Vec::new())),
+        result: Ok(Data::AgentModels(Vec::new(), false)),
     }))
     .unwrap();
     assert_eq!(hub(&app).agent_models_loading.as_ref(), Some(&current));
-    key(&mut app, KeyCode::Down);
-    key(&mut app, KeyCode::Down);
-    key(&mut app, KeyCode::Enter);
-    key(&mut app, KeyCode::Enter);
-    key(&mut app, KeyCode::End);
-    key(&mut app, KeyCode::Up);
-    key(&mut app, KeyCode::Enter);
+    open_agent_field(&mut app, AgentField::Subagent);
+    assert!(matches!(hub(&app).modal(), Some(Modal::Confirm { .. })));
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(hub(&app).agent_draft.as_ref().unwrap().profile, disabled);
+    open_agent_field(&mut app, AgentField::Save);
     assert_eq!(sent_config(&app).agents, [disabled]);
     acknowledge_write(&mut app);
     assert!(hub(&app).agent_draft.is_none());
@@ -683,6 +683,30 @@ fn agent_tool_presets_and_reminder_switch_keep_changes_in_the_draft() {
 }
 
 #[test]
+fn a_new_agent_saves_the_canonical_default_effort() {
+    let mut app = app();
+    app.open_settings_hub(Section::Agents).unwrap();
+    load_config(&mut app, 2);
+    app.hub_activate(Id::AddAgent, false).unwrap();
+    let state = &mut app.selected_mut().transcript.settings.hub;
+    let draft = state.agent_draft.as_mut().expect("new agent draft");
+    draft.profile.name = "Reviewer".into();
+    let key = draft.key.clone();
+    app.hub_activate(Id::AgentField(key, AgentField::Save), false)
+        .unwrap();
+    let sent = sent_config(&app);
+    let agent = sent
+        .agents
+        .iter()
+        .find(|agent| agent.name == "Reviewer")
+        .expect("new agent in saved settings");
+    assert_eq!(
+        agent.default_thinking_variant,
+        ThinkingVariant::Default.label()
+    );
+}
+
+#[test]
 fn agent_duplicate_requires_save_and_delete_requires_confirmation() {
     let mut app = app();
     let mut saved = config(2);
@@ -717,7 +741,7 @@ fn agent_duplicate_requires_save_and_delete_requires_confirmation() {
     key(&mut app, KeyCode::Esc);
     assert!(!hub(&app).config_writing());
     open_agent_field(&mut app, AgentField::Delete);
-    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('y'));
     saved.revision += 1;
     saved.agents.remove(0);
     assert_eq!(sent_config(&app), saved);
@@ -741,7 +765,6 @@ fn app() -> TuiApp {
         runtime: None,
         no_color: false,
         access: None,
-        extension_count: 0,
         codemode: kanto_contracts::configuration::Codemode::Only,
     })
 }
@@ -766,7 +789,7 @@ pub(in crate::tui) fn dump_settings_scenes(dir: &std::path::Path) {
     let mut app = self::app();
     open(&mut app, "/settings");
     let mut saved = config(2);
-    saved.preferences.display_name = "Desync".into();
+    saved.preferences.display_name = "Robin".into();
     saved.machine_name = Some("Studio".into());
     saved.agents.push(
         serde_json::from_value(serde_json::json!({
@@ -776,11 +799,13 @@ pub(in crate::tui) fn dump_settings_scenes(dir: &std::path::Path) {
         }))
         .unwrap(),
     );
-    saved.preferences.codemode = if saved.preferences.codemode == Codemode::On {
-        Codemode::Off
-    } else {
-        Codemode::On
-    };
+    saved.preferences.model_rules.all.codemode = Some(
+        if saved.preferences.model_rules.all.codemode() == Codemode::On {
+            Codemode::Off
+        } else {
+            Codemode::On
+        },
+    );
     complete(
         &mut app,
         Kind::LoadConfig,
@@ -832,20 +857,17 @@ pub(in crate::tui) fn dump_settings_scenes(dir: &std::path::Path) {
         &mut app,
         Kind::LoadPools,
         RequestKind::View,
-        Ok(Data::Pools(PoolPage {
-            pools: vec![PoolView {
-                id: "team".into(),
-                revision: 1,
-                retired: false,
-                default_provider: None,
-                configuration: PoolDraft {
-                    label: "Team".into(),
-                    slug: "team".into(),
-                    ..Default::default()
-                },
-            }],
-            next_after: None,
-        })),
+        Ok(Data::Pools(vec![PoolView {
+            id: "team".into(),
+            revision: 1,
+            retired: false,
+            default_provider: None,
+            configuration: PoolDraft {
+                label: "Team".into(),
+                slug: "team".into(),
+                ..Default::default()
+            },
+        }])),
     );
     app.selected_mut()
         .transcript
@@ -925,6 +947,26 @@ pub(in crate::tui) fn dump_settings_scenes(dir: &std::path::Path) {
     claim_account_action(Some(dir));
 }
 
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("kanto-{label}-{}", new_operation_id()));
+        std::fs::create_dir(&path).expect("create hub fixture directory");
+        Self(path)
+    }
+
+    fn file(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn key(app: &mut TuiApp, code: KeyCode) -> bool {
     app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
         .unwrap()
@@ -953,6 +995,12 @@ fn complete(app: &mut TuiApp, kind: Kind, request: RequestKind, result: Result<D
             hub(app).attempt.as_ref().map(|a| a.id.clone())
         }
         Kind::LoadAgentModels => hub(app).agent_models_loading.clone(),
+        Kind::LoadPools => hub(app).pools_loading.clone(),
+        Kind::LoadCatalog => hub(app).catalog_loading.clone(),
+        Kind::SaveConfig | Kind::CheckConfig => hub(app)
+            .config_request
+            .as_ref()
+            .map(|request| request.reference.nonce.clone()),
         Kind::LoadPool => hub(app).pool_read.as_ref().map(|(key, _)| key.clone()),
         Kind::LoadPoolRoutes | Kind::SavePool | Kind::RetirePool => {
             hub(app).pool_editor.as_ref().map(|e| e.key.clone())
@@ -978,16 +1026,30 @@ fn load_config(app: &mut TuiApp, revision: i64) {
     );
 }
 
+fn accepted_config(
+    sent: &SubmitConfigurationOperation,
+    configuration: Configuration,
+) -> ConfigurationOperationStatus {
+    ConfigurationOperationStatus::Accepted(
+        kanto_contracts::configuration::operations::ConfigurationOperationReceipt {
+            reference: sent.reference.clone(),
+            expected_revision: sent.configuration.revision,
+            configuration,
+        },
+    )
+}
+
 /// The saved copy of the last write the window sent, with its revision advanced.
 fn acknowledge_write(app: &mut TuiApp) {
-    let sent = hub(app).config_request.clone().expect("a write was sent");
-    let mut saved = sent;
+    let sent = hub(app).config_request.as_ref().expect("a write was sent");
+    let mut saved = sent.configuration.clone();
     saved.revision += 1;
+    let status = accepted_config(sent, saved);
     complete(
         app,
         Kind::SaveConfig,
         RequestKind::Mutation,
-        Ok(Data::Config(saved)),
+        Ok(Data::ConfigStatus(status)),
     );
 }
 
@@ -996,7 +1058,12 @@ fn open(app: &mut TuiApp, command: &str) {
 }
 
 fn sent_config(app: &TuiApp) -> Configuration {
-    hub(app).config_request.clone().expect("a write was sent")
+    hub(app)
+        .config_request
+        .as_ref()
+        .expect("a write was sent")
+        .configuration
+        .clone()
 }
 
 fn screen(app: &mut TuiApp, width: u16, height: u16) -> String {
@@ -1058,6 +1125,7 @@ fn device_reply(app: &mut TuiApp, kind: Kind) -> DevicePreferences {
 
 #[test]
 fn transcript_choices_save_and_update_retained_chats() {
+    let dir = TempDir::new("chat-prefs");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1068,18 +1136,12 @@ fn transcript_choices_save_and_update_retained_chats() {
     app.sessions
         .open_chat(&session, 42, || {
             (
-                crate::tui::ChatView::new(&session, false),
+                crate::tui::ChatView::new(&session, false, &Default::default()),
                 crate::tui::WorkbenchOwner::default(),
             )
         })
         .unwrap();
-    let path = std::env::temp_dir()
-        .join(format!(
-            "kanto-chat-prefs-{}-{}",
-            std::process::id(),
-            new_operation_id()
-        ))
-        .join("terminal-preferences.json");
+    let path = dir.file("terminal-preferences.json");
     app.selected_mut().transcript.settings.hub.device_path = Some(path.clone());
     app.state.runtime = Some(runtime.handle().clone());
     app.open_settings_hub(Section::Chat).unwrap();
@@ -1095,7 +1157,8 @@ fn transcript_choices_save_and_update_retained_chats() {
         match row {
             TranscriptRow::Tools => expected.chat.tool_calls = ToolCallView::Compressed,
             TranscriptRow::Thinking => expected.chat.thinking = ThinkingView::Compressed,
-            TranscriptRow::Codemode => expected.chat.codemode_calls = CodemodeCallView::Script,
+            // The default is Script; Right wraps to Tools.
+            TranscriptRow::Codemode => expected.chat.codemode_calls = CodemodeCallView::Tools,
         }
         key(&mut app, KeyCode::Right);
         assert_eq!(hub(&app).device_request.as_ref(), Some(&expected));
@@ -1117,7 +1180,6 @@ fn transcript_choices_save_and_update_retained_chats() {
     );
     assert_eq!(hub(&app).device.as_ref(), Some(&expected));
     assert_eq!(app.state.codemode, Codemode::Only);
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -1143,7 +1205,7 @@ fn cancelled_transcript_choice_and_stale_read_preserve_the_draft() {
         .fresh_draft(
             &session,
             (
-                crate::tui::ChatView::new(&session, false),
+                crate::tui::ChatView::new(&session, false, &Default::default()),
                 crate::tui::WorkbenchOwner::default(),
             ),
         )
@@ -1299,9 +1361,10 @@ fn editor_program_choices_save_through_the_client_and_render() {
         let mut saved = saved.lock().unwrap();
         match path {
             "/api/app/configuration/load" => assert_eq!(*body, serde_json::json!({})),
-            "/api/app/configuration/save" => {
-                let request: Configuration =
-                    serde_json::from_value(body["configuration"].clone()).unwrap();
+            kanto_contracts::configuration::operations::SUBMIT => {
+                let submitted: SubmitConfigurationOperation =
+                    serde_json::from_value(body["submitted"].clone()).unwrap();
+                let request = submitted.configuration.clone();
                 let mut expected = saved.clone();
                 match saved.revision {
                     2 => {
@@ -1320,13 +1383,13 @@ fn editor_program_choices_save_through_the_client_and_render() {
                     5 => {
                         expected.preferences.editor.external_editor = Some(EditorCommand {
                             executable: "nvim".into(),
-                            arguments: vec!["--clean".into()],
+                            arguments: vec!["--clean".into(), "two words".into(), "".into()],
                         })
                     }
                     6 => {
                         expected.preferences.editor.shell = Some(EditorCommand {
                             executable: "/bin/zsh".into(),
-                            arguments: vec!["-l".into()],
+                            arguments: vec!["-l".into(), "".into(), "two words".into()],
                         })
                     }
                     _ => panic!("unexpected save"),
@@ -1334,6 +1397,8 @@ fn editor_program_choices_save_through_the_client_and_render() {
                 assert_eq!(request, expected);
                 *saved = request;
                 saved.revision += 1;
+                let body = serde_json::to_vec(&accepted_config(&submitted, saved.clone())).unwrap();
+                return (200, body);
             }
             _ => panic!("unexpected request: {path}"),
         }
@@ -1379,16 +1444,26 @@ fn editor_program_choices_save_through_the_client_and_render() {
             }
             println!("PROGRAM FRAME {width}x{height} SHELL={shell}\n{shown}");
         }
-        for text in if shell {
-            ["/bin/zsh", "-l"]
+        let (program, arguments) = if shell {
+            ("/bin/zsh", r#"["-l","","two words"]"#)
         } else {
-            ["nvim", "--clean"]
-        } {
-            key(&mut app, KeyCode::Enter);
-            type_text(&mut app, text);
-            key(&mut app, KeyCode::Enter);
-            key(&mut app, KeyCode::Down);
-        }
+            ("nvim", r#"["--clean","two words",""]"#)
+        };
+        key(&mut app, KeyCode::Enter);
+        type_text(&mut app, program);
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )))
+        .unwrap();
+        app.handle_event(Event::Paste(arguments.into())).unwrap();
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Enter); // Reopen and submit the unchanged argument list.
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
         assert!(hub(&app).blockers().pending_effect);
         pump(&mut app, |app| !hub(app).config_writing());
@@ -1451,10 +1526,13 @@ fn cancelled_or_stale_program_input_keeps_the_draft_and_chat() {
     key(&mut app, KeyCode::Enter);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
-    type_text(&mut app, "--discard");
+    type_text(&mut app, r#"["--discard"]"#);
     key(&mut app, KeyCode::Esc);
-    app.hub_submit(Id::ProgramField(ProgramField::Arguments), "--late".into())
-        .unwrap();
+    app.hub_submit(
+        Id::ProgramField(ProgramField::Arguments),
+        r#"["--late"]"#.into(),
+    )
+    .unwrap();
     let draft = &hub(&app).program_draft.as_ref().unwrap().command;
     assert_eq!(draft.executable, "nvim");
     assert!(draft.arguments.is_empty());
@@ -1492,11 +1570,12 @@ fn mismatched_program_reply_keeps_edits_and_hides_raw_errors() {
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
+    let status = accepted_config(hub(&app).config_request.as_ref().unwrap(), config(3));
     complete(
         &mut app,
         Kind::SaveConfig,
         RequestKind::Mutation,
-        Ok(Data::Config(config(3))),
+        Ok(Data::ConfigStatus(status)),
     );
     assert_eq!(
         hub(&app).program_draft.as_ref().unwrap().command.executable,
@@ -1504,7 +1583,7 @@ fn mismatched_program_reply_keeps_edits_and_hides_raw_errors() {
     );
     assert_eq!(
         hub(&app).error_of(&Id::ProgramField(ProgramField::Save)),
-        Some("Not sure that saved. Reopen to check.".into())
+        Some("Save not confirmed. Press F5 to check.".into())
     );
     assert!(hub(&app)
         .config()
@@ -1557,12 +1636,12 @@ fn conflicting_save_reloads_and_shows_one_plain_recovery_line() {
     load_config(&mut app, 5);
     assert_eq!(
         hub(&app).error_of(&Id::Editor(EditorFlag::Vim)).as_deref(),
-        Some("Couldn't save. Try again.")
+        Some("Couldn't save.")
     );
     assert!(hub(&app).status().is_empty());
     for (width, height) in [(80, 24), (120, 40)] {
         let shown = screen(&mut app, width, height);
-        assert_eq!(shown.matches("Couldn't save. Try again.").count(), 1);
+        assert_eq!(shown.matches("Couldn't save.").count(), 1);
         println!("REJECTED FRAME {width}x{height}\n{shown}");
     }
 }
@@ -1576,7 +1655,10 @@ fn a_second_change_while_saving_is_refused_on_its_row() {
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Right);
-    assert_eq!(sent_config(&app).preferences.codemode, Codemode::Off);
+    assert_eq!(
+        sent_config(&app).preferences.model_rules.all.codemode(),
+        Codemode::Off
+    );
     key(&mut app, KeyCode::Right);
     let error = hub(&app).error_of(&Id::Codemode).unwrap();
     assert!(error.contains("Still saving"), "{error}");
@@ -1603,10 +1685,19 @@ fn choice_row_opens_a_picker_then_saves_the_pick() {
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
     assert!(hub(&app).modal().is_none());
-    assert_eq!(sent_config(&app).preferences.codemode, Codemode::Only);
+    assert_eq!(
+        sent_config(&app).preferences.model_rules.all.codemode(),
+        Codemode::Only
+    );
     acknowledge_write(&mut app);
     assert_eq!(
-        hub(&app).config().unwrap().preferences.codemode,
+        hub(&app)
+            .config()
+            .unwrap()
+            .preferences
+            .model_rules
+            .all
+            .codemode(),
         Codemode::Only
     );
 }
@@ -1636,7 +1727,10 @@ fn left_and_right_cycle_a_static_choice() {
         key(&mut app, KeyCode::Down);
     }
     key(&mut app, KeyCode::Left);
-    assert_eq!(sent_config(&app).preferences.codemode, Codemode::On);
+    assert_eq!(
+        sent_config(&app).preferences.model_rules.all.codemode(),
+        Codemode::On
+    );
 }
 
 #[test]
@@ -1685,12 +1779,18 @@ fn default_model_uses_its_name_without_a_catalog_match() {
             &mut app,
             Kind::LoadCatalog,
             RequestKind::View,
-            Ok(Data::Catalog(vec![ModelChoice {
-                provider: "openai".into(),
-                provider_label: "OpenAI".into(),
-                model: model.into(),
-                label: "GPT X".into(),
-            }])),
+            Ok(Data::Catalog(
+                vec![ModelChoice {
+                    provider: "openai".into(),
+                    provider_label: "OpenAI".into(),
+                    account: "work".into(),
+                    account_label: "Work".into(),
+                    protocol: ModelProtocol::OpenAiResponses,
+                    model: model.into(),
+                    label: "GPT X".into(),
+                }],
+                false,
+            )),
         );
         assert_eq!(value(&app), expected);
     }
@@ -1708,12 +1808,18 @@ fn model_row_loads_models_then_saves_the_chosen_default() {
         &mut app,
         Kind::LoadCatalog,
         RequestKind::View,
-        Ok(Data::Catalog(vec![ModelChoice {
-            provider: "openai".into(),
-            provider_label: "OpenAI".into(),
-            model: "gpt-y".into(),
-            label: "GPT Y".into(),
-        }])),
+        Ok(Data::Catalog(
+            vec![ModelChoice {
+                provider: "openai".into(),
+                provider_label: "OpenAI".into(),
+                account: "work".into(),
+                account_label: "Work".into(),
+                protocol: ModelProtocol::OpenAiResponses,
+                model: "gpt-y".into(),
+                label: "GPT Y".into(),
+            }],
+            false,
+        )),
     );
     assert!(matches!(
         hub(&app).modal(),
@@ -1722,11 +1828,20 @@ fn model_row_loads_models_then_saves_the_chosen_default() {
     key(&mut app, KeyCode::Enter);
     let default = sent_config(&app).default_runtime.unwrap();
     assert_eq!(default.model_id, "gpt-y");
+    assert_eq!(
+        default.model_selection,
+        Some(ModelSelection::Direct {
+            provider_id: "openai".into(),
+            account_id: "work".into(),
+            model_id: "gpt-y".into(),
+            protocol: ModelProtocol::OpenAiResponses,
+        })
+    );
     assert_eq!(default.agent_id, "coding", "the agent is kept");
 }
 
 #[test]
-fn text_row_keeps_the_modal_open_on_bad_input_and_saves_good_input() {
+fn combine_model_requires_both_fields_and_saves_the_exact_pair() {
     let mut app = app();
     app.open_settings_hub(Section::Search).unwrap();
     load_config(&mut app, 4);
@@ -1735,40 +1850,41 @@ fn text_row_keeps_the_modal_open_on_bad_input_and_saves_good_input() {
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
-    assert!(matches!(hub(&app).modal(), Some(Modal::Text { .. })));
-    let long = "x".repeat(200);
-    app.handle_event(Event::Paste(long)).unwrap();
-    key(&mut app, KeyCode::Enter);
-    assert!(
-        hub(&app).modal().is_some(),
-        "bad input keeps the modal open"
-    );
-    assert!(screen(&mut app, 80, 24).contains("Keep it to"));
-    key(&mut app, KeyCode::Esc);
-    assert!(hub(&app).modal().is_none());
-    assert!(
-        hub(&app).config_request.is_none(),
-        "a refused entry writes nothing"
-    );
-
-    key(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        hub(&app).modal(),
+        Some(Modal::SearchCombine { .. })
+    ));
+    key(&mut app, KeyCode::Tab);
     type_text(&mut app, "gpt-4");
     key(&mut app, KeyCode::Enter);
     assert!(
-        screen(&mut app, 80, 24).contains("provider/model"),
+        matches!(hub(&app).modal(), Some(Modal::SearchCombine { error: Some(error), .. })
+            if error.contains("Enter both IDs")),
         "a model without a provider is refused"
     );
     assert!(hub(&app).config_request.is_none());
     key(&mut app, KeyCode::Esc);
+    assert!(hub(&app).modal().is_none());
+    assert!(hub(&app).config_request.is_none());
 
     key(&mut app, KeyCode::Enter);
-    type_text(&mut app, "openai/gpt-4");
+    let provider_id = format!("team/{}", "x".repeat(507));
+    app.handle_event(Event::Paste(provider_id.clone())).unwrap();
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(hub(&app).modal(), Some(Modal::SearchCombine { error: Some(error), .. })
+            if error.contains("Enter both IDs")),
+        "a provider without a model is refused"
+    );
+    assert!(hub(&app).config_request.is_none());
+    key(&mut app, KeyCode::Tab);
+    type_text(&mut app, "gpt-4");
     key(&mut app, KeyCode::Enter);
     assert!(hub(&app).modal().is_none());
     assert_eq!(
         sent_config(&app).preferences.search.combine_model,
         Some(SearchModel {
-            provider_id: "openai".into(),
+            provider_id,
             model_id: "gpt-4".into(),
         })
     );
@@ -1802,8 +1918,56 @@ fn list_row_adds_reorders_and_removes() {
     type_text(&mut app, "alpha");
     key(&mut app, KeyCode::Enter);
     assert_eq!(sent_config(&app).preferences.search.providers, ["alpha"]);
-    // One write at a time: each list edit is acknowledged before the next starts.
-    acknowledge_write(&mut app);
+    match hub(&app).modal() {
+        Some(Modal::List { items, adding, .. }) => {
+            assert!(items.is_empty(), "only acknowledged items are shown");
+            assert_eq!(adding.as_ref().unwrap().text(), "alpha");
+        }
+        _ => panic!("the list stays open during the write"),
+    }
+    key(&mut app, KeyCode::Enter);
+    let mut saved = sent_config(&app);
+    assert_eq!(saved.preferences.search.providers, ["alpha"]);
+    saved.revision += 1;
+    complete(
+        &mut app,
+        Kind::SaveConfig,
+        RequestKind::Mutation,
+        Err(ClientError::Offline),
+    );
+    // A plain read cannot prove custody of the original operation.
+    let status = accepted_config(hub(&app).config_request.as_ref().unwrap(), saved.clone());
+    complete(
+        &mut app,
+        Kind::LoadConfig,
+        RequestKind::View,
+        Ok(Data::Config(saved.clone())),
+    );
+    assert!(hub(&app).blockers().pending_effect);
+    complete(
+        &mut app,
+        Kind::CheckConfig,
+        RequestKind::Mutation,
+        Ok(Data::ConfigStatus(status)),
+    );
+    assert!(matches!(
+        hub(&app).modal(),
+        Some(Modal::List { items, adding: None, error: None, .. }) if items == &[ListItem::Text("alpha".into())]
+    ));
+    assert!(
+        hub(&app).config_loading(),
+        "a confirmed lost write is followed by a fresh read"
+    );
+    complete(
+        &mut app,
+        Kind::LoadConfig,
+        RequestKind::View,
+        Ok(Data::Config(saved)),
+    );
+    assert!(matches!(
+        hub(&app).modal(),
+        Some(Modal::List { items, adding: None, error: None, .. }) if items == &[ListItem::Text("alpha".into())]
+    ));
     key(&mut app, KeyCode::Char('a'));
     type_text(&mut app, "beta");
     key(&mut app, KeyCode::Enter);
@@ -1824,12 +1988,13 @@ fn list_row_adds_reorders_and_removes() {
     acknowledge_write(&mut app);
     key(&mut app, KeyCode::Char('x'));
     assert_eq!(sent_config(&app).preferences.search.providers, ["alpha"]);
+    key(&mut app, KeyCode::Esc);
+    assert!(hub(&app).modal().is_none());
     acknowledge_write(&mut app);
     assert_eq!(
         hub(&app).config().unwrap().preferences.search.providers,
         ["alpha"]
     );
-    key(&mut app, KeyCode::Esc);
     assert!(hub(&app).modal().is_none());
 }
 
@@ -2046,16 +2211,18 @@ fn an_unofficial_method_needs_one_confirm_before_it_is_saved() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(hub(&app).writing_row, None);
     assert!(!hub(&app).blockers().pending_effect);
-    let message = hub(&app).error_of(&row).expect("a warning is shown");
-    assert!(
-        message.ends_with("Choose it again to confirm."),
-        "{message}"
-    );
-    // Choosing the same method again confirms it.
+    assert!(matches!(
+        hub(&app).modal(),
+        Some(Modal::Confirm { id: Id::ConfirmConnection { method, .. }, .. }) if method == "direct"
+    ));
+    key(&mut app, KeyCode::Esc);
+    assert!(!hub(&app).blockers().pending_effect);
     key(&mut app, KeyCode::Enter);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
+    assert!(!hub(&app).blockers().pending_effect);
+    key(&mut app, KeyCode::Char('y'));
     assert_eq!(hub(&app).writing_row, Some(row));
     assert!(hub(&app).blockers().pending_effect);
 }
@@ -2063,7 +2230,7 @@ fn an_unofficial_method_needs_one_confirm_before_it_is_saved() {
 #[test]
 fn method_update_saves_only_a_different_method_and_keeps_the_account() {
     let view = claude_account("acc-1", "claude_code");
-    let update = mount::method_update(&view, "agent_sdk")
+    let update = mount::connection_update(&view, "agent_sdk", "")
         .unwrap()
         .expect("a different method is saved");
     assert_eq!(update.method, "agent_sdk");
@@ -2073,14 +2240,17 @@ fn method_update_saves_only_a_different_method_and_keeps_the_account() {
         ("acc-1", "Work")
     );
     assert!(update.enabled);
-    assert_eq!(mount::method_update(&view, "claude_code").unwrap(), None);
+    assert_eq!(
+        mount::connection_update(&view, "claude_code", &view.region).unwrap(),
+        None
+    );
     let unclaimed = ProviderAccountView {
         region: String::new(),
         revision: None,
         ..view
     };
     assert_eq!(
-        mount::method_update(&unclaimed, "direct").unwrap_err(),
+        mount::connection_update(&unclaimed, "direct", "").unwrap_err(),
         "Claim account"
     );
 }
@@ -2123,7 +2293,7 @@ fn refresh_keeps_saved_settings_and_retries_quietly() {
 }
 
 #[test]
-fn partial_account_refresh_keeps_known_groups_and_recovers_quietly() {
+fn partial_account_refresh_keeps_known_groups_and_marks_failed_refreshes() {
     let mut app = app();
     app.state.no_color = true;
     open(&mut app, "/account");
@@ -2166,14 +2336,13 @@ fn partial_account_refresh_keeps_known_groups_and_recovers_quietly() {
         &[known]
     );
     assert!(state.status().is_empty());
+    assert!(state
+        .rows(AccessScope::default())
+        .iter()
+        .any(|row| row.label == "OpenAI" && row.value == "Couldn't refresh accounts"));
     for (width, height) in [(80, 24), (120, 40)] {
         let shown = screen(&mut app, width, height);
-        assert!(
-            shown.contains("Work")
-                && !shown.contains("No accounts yet")
-                && !shown.contains("Couldn't")
-        );
-        println!("QUIET FRAME {width}x{height}\n{shown}");
+        assert!(shown.contains("Work") && !shown.contains("No accounts yet"));
     }
     let state = &mut app.selected_mut().transcript.settings.hub;
     state.accept(Outcome {
@@ -2204,15 +2373,26 @@ fn uncertain_save_waits_for_confirmation_without_repeating_the_write() {
     let mut state = Owner::default();
     state.show(Section::ModelDefaults);
     state.config = Some(config(4));
-    state.begin(&Operation::SaveConfig(config(4)), Some(Id::Codemode), 0);
+    let configuration = config(4);
+    let reference =
+        configuration_reference("a".repeat(32), "b".repeat(64), &configuration).unwrap();
+    let submitted = SubmitConfigurationOperation {
+        reference: reference.clone(),
+        configuration,
+    };
+    state.begin(
+        &Operation::SaveConfig(submitted.clone()),
+        Some(Id::Codemode),
+        0,
+    );
     assert!(matches!(
         state.accept(Outcome {
             owner: ticket.clone(),
             kind: Kind::SaveConfig,
-            key: None,
+            key: Some(reference.nonce.clone()),
             result: Err(ClientError::InvalidResponse)
         }),
-        Some(Operation::LoadConfig)
+        Some(Operation::CheckConfig(actual)) if actual == reference
     ));
     assert!(
         state.config_request.is_some()
@@ -2221,14 +2401,14 @@ fn uncertain_save_waits_for_confirmation_without_repeating_the_write() {
     );
     assert_eq!(
         state.error_for(&Id::Codemode).as_deref(),
-        Some("Not sure that saved. Reopen to check.")
+        Some("Save not confirmed. Press F5 to check.")
     );
     app.selected_mut().transcript.settings.hub = state;
     for (width, height) in [(80, 24), (120, 40)] {
         let shown = screen(&mut app, width, height);
         assert_eq!(
             shown
-                .matches("Not sure that saved. Reopen to check.")
+                .matches("Save not confirmed. Press F5 to check.")
                 .count(),
             1
         );
@@ -2250,10 +2430,29 @@ fn uncertain_save_waits_for_confirmation_without_repeating_the_write() {
     });
     assert!(state.config_request.is_some() && state.can_write().is_err());
     state.accept(Outcome {
-        owner: ticket,
+        owner: ticket.clone(),
         kind: Kind::LoadConfig,
         key: None,
         result: Ok(Data::Config(config(5))),
+    });
+    assert!(state.config_request.as_ref() == Some(&submitted) && state.can_write().is_err());
+    state.accept(Outcome {
+        owner: ticket.clone(),
+        kind: Kind::CheckConfig,
+        key: Some(reference.nonce.clone()),
+        result: Ok(Data::ConfigStatus(
+            ConfigurationOperationStatus::NotObserved {
+                reference: reference.clone(),
+            },
+        )),
+    });
+    assert!(state.config_retry_available);
+    assert!(state.config_request.as_ref() == Some(&submitted));
+    state.accept(Outcome {
+        owner: ticket,
+        kind: Kind::CheckConfig,
+        key: Some(reference.nonce.clone()),
+        result: Ok(Data::ConfigStatus(accepted_config(&submitted, config(5)))),
     });
     assert!(state.config_request.is_none() && state.can_write().is_ok() && state.errors.is_empty());
 }
@@ -2281,21 +2480,26 @@ fn search_rows_show_the_saved_settings_and_wait_until_they_load() {
     );
     assert!(hub(&app).config_ready().is_err());
     let mut loaded = config(4);
+    let combine = SearchModel {
+        provider_id: format!("team/{}", "x".repeat(500)),
+        model_id: "vendor/model".into(),
+    };
     loaded.preferences.search = SearchSettings {
         mode: SearchMode::Combined,
         providers: vec!["zen".into(), "alpha".into()],
-        combine_model: Some(SearchModel {
-            provider_id: "openai".into(),
-            model_id: "gpt-x".into(),
-        }),
-        model_overrides: [("claude-*".to_owned(), "claude".to_owned())].into(),
+        combine_model: Some(combine.clone()),
+        model_overrides: [("custom=model".to_owned(), "claude".to_owned())].into(),
     };
-    complete(
-        &mut app,
-        Kind::LoadConfig,
-        RequestKind::View,
-        Ok(Data::Config(loaded)),
-    );
+    let mut dispatched = app
+        .receiver
+        .try_iter()
+        .find_map(|completion| match completion {
+            Completion::Hub(outcome) if outcome.kind == Kind::LoadConfig => Some(outcome),
+            _ => None,
+        })
+        .expect("opening Search dispatches a configuration read");
+    dispatched.result = Ok(Data::Config(loaded));
+    app.apply_completion(Completion::Hub(dispatched)).unwrap();
     let rows = shown(&app);
     let value = |label: &str| {
         rows.iter()
@@ -2305,9 +2509,34 @@ fn search_rows_show_the_saved_settings_and_wait_until_they_load() {
     };
     assert_eq!(value("Mode"), "Combined");
     assert_eq!(value("Providers"), "zen › alpha");
-    assert_eq!(value("Combine model"), "openai/gpt-x");
+    assert_eq!(
+        value("Combine model"),
+        format!("{}/{}", combine.provider_id, combine.model_id)
+    );
     assert_eq!(value("Overrides"), "1");
     assert!(!rows.iter().any(|(_, value)| value.contains("Not saved")));
+
+    app.hub_activate(Id::Search(SearchRow::Combine), false)
+        .unwrap();
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        sent_config(&app).preferences.search.combine_model,
+        Some(combine)
+    );
+    acknowledge_write(&mut app);
+
+    app.hub_activate(Id::Search(SearchRow::Overrides), false)
+        .unwrap();
+    key(&mut app, KeyCode::Char('a'));
+    type_text(&mut app, r#"["another=model", "alpha"]"#);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        sent_config(&app).preferences.search.model_overrides,
+        std::collections::BTreeMap::from([
+            ("another=model".to_owned(), "alpha".to_owned()),
+            ("custom=model".to_owned(), "claude".to_owned()),
+        ])
+    );
 }
 
 #[test]
@@ -2382,9 +2611,8 @@ fn tool_rows_toggle_with_space_and_pick_approval_with_enter() {
                 internet: true,
                 rules: vec![kanto_contracts::tools::policy::ToolRule {
                     tool: "file_read".into(),
-                    enabled: false,
-                    granted: true,
-                    rule: kanto_contracts::tools::policy::RuleChoice::Allow,
+                    approval: ToolApproval::Off,
+                    previous_approval: None,
                     projects: None,
                     paths: None,
                     programs: None,
@@ -2393,7 +2621,7 @@ fn tool_rows_toggle_with_space_and_pick_approval_with_enter() {
             },
         })),
     );
-    assert!(!hub(&app).tools().unwrap().policy.rules[0].enabled);
+    assert!(!hub(&app).tools().unwrap().policy.rules[0].approval.is_on());
 
     key(&mut app, KeyCode::Enter);
     assert!(matches!(
@@ -2527,7 +2755,7 @@ fn tool_groups_order_supported_members_and_save_only_the_selected_group() {
         let mut expected = view.policy.clone();
         for rule in &mut expected.rules {
             if members.contains(&rule.tool.as_str()) {
-                rule.enabled = false;
+                rule.set_on(false);
             }
         }
         let request = SaveToolPolicy {
@@ -2546,11 +2774,12 @@ fn tool_groups_order_supported_members_and_save_only_the_selected_group() {
             Ok(Data::Tools(view.clone())),
         );
         key(&mut app, KeyCode::Enter);
-        key(&mut app, KeyCode::Down); // Block, through the same choice dispatch.
+        key(&mut app, KeyCode::Home);
+        key(&mut app, KeyCode::Down); // Always allow, through the same choice dispatch.
         key(&mut app, KeyCode::Enter);
         for rule in &mut view.policy.rules {
             if members.contains(&rule.tool.as_str()) {
-                rule.rule = kanto_contracts::tools::policy::RuleChoice::Block;
+                rule.approval = ToolApproval::AlwaysAllow;
             }
         }
         assert_eq!(
@@ -2660,6 +2889,113 @@ fn a_lost_account_write_blocks_account_changes_until_the_list_is_read_again() {
 }
 
 #[test]
+fn unconfirmed_account_writes_check_the_original_receipt_without_replaying() {
+    use crate::tui::settings::root_tests::{pump, Loopback};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let credential_checked = AtomicBool::new(false);
+    let daemon = Loopback::new(move |path, body| {
+        let value = match path {
+            "/api/provider/accounts/list" => serde_json::json!([]),
+            "/api/provider/accounts/operation" => {
+                let id = body["id"].as_str().unwrap();
+                let (kind, status) = match id {
+                    "credential-edit:add" => (
+                        AccountOperationKind::CredentialReplacement,
+                        if credential_checked.swap(true, Ordering::Relaxed) {
+                            "connected"
+                        } else {
+                            "authorizing"
+                        },
+                    ),
+                    "account-metadata:rename" => {
+                        (AccountOperationKind::MetadataUpdate, "connected")
+                    }
+                    "observation-refresh:refresh" => return (404, b"{}".to_vec()),
+                    _ => panic!("wrong receipt ID: {id}"),
+                };
+                serde_json::to_value(AccountOperationView {
+                    kind,
+                    id: id.into(),
+                    provider_id: "custom".into(),
+                    account_id: Some("acc-1".into()),
+                    status: status.into(),
+                    error: None,
+                })
+                .unwrap()
+            }
+            _ => panic!("unexpected request {path}"),
+        };
+        (200, serde_json::to_vec(&value).unwrap())
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let operations = [
+        Operation::Connect(ConnectProviderAccountRequest {
+            method: String::new(),
+            region: String::new(),
+            operation_id: "add".into(),
+            expected_revision: None,
+            id: String::new(),
+            provider_id: "custom".into(),
+            label: "Work".into(),
+            credential: "fixture-only".into(),
+        }),
+        Operation::Update(UpdateProviderAccountRequest {
+            method: String::new(),
+            region: String::new(),
+            operation_id: "rename".into(),
+            expected_revision: 3,
+            id: "acc-1".into(),
+            provider_id: "custom".into(),
+            label: "Work".into(),
+            enabled: true,
+        }),
+        Operation::RefreshUsage(RefreshProviderAccountRequest {
+            operation_id: "refresh".into(),
+            expected_revision: 3,
+            provider_id: "custom".into(),
+            account_id: "acc-1".into(),
+        }),
+    ];
+
+    for operation in operations {
+        let mut app = daemon.app(&runtime);
+        app.open_settings_hub(Section::Shortcuts).unwrap();
+        let kind = operation.kind();
+        let new_account = matches!(&operation, Operation::Connect(_));
+        let owner = owner(&mut app, RequestKind::Mutation);
+        app.selected_mut().transcript.settings.hub.begin(
+            &operation,
+            None,
+            owner.selection_generation,
+        );
+        let lost_reply = Job { owner, operation }.offline();
+        app.apply_completion(Completion::Hub(lost_reply)).unwrap();
+        assert!(hub(&app).blockers().pending_effect);
+
+        key(&mut app, KeyCode::F(5));
+        assert!(hub(&app).account_checking);
+        pump(&mut app, |app| !hub(app).account_checking);
+        if new_account {
+            assert!(!hub(&app).can_abandon_account_write());
+            assert!(hub(&app).blockers().pending_effect);
+            key(&mut app, KeyCode::F(5));
+            assert!(hub(&app).account_checking);
+            pump(&mut app, |app| !hub(app).account_checking);
+        }
+        if kind == Kind::RefreshUsage {
+            assert!(hub(&app).can_abandon_account_write());
+            assert!(hub(&app).blockers().pending_effect);
+            app.hub_activate(Id::AbandonAccountWrite, false).unwrap();
+            assert_eq!(hub(&app).status(), "Account change not confirmed.");
+        }
+        assert!(hub(&app).can_write_account().is_ok());
+        assert!(!hub(&app).blockers().pending_effect);
+        pump(&mut app, |app| !hub(app).accounts_loading());
+    }
+}
+
+#[test]
 fn a_click_behind_an_open_modal_changes_nothing() {
     let mut app = app();
     app.open_settings_hub(Section::ModelDefaults).unwrap();
@@ -2737,6 +3073,41 @@ fn sign_in_status_retries_keep_the_attempt_and_recover_quietly() {
 }
 
 #[test]
+fn redirect_reply_releases_matching_write_even_if_attempt_is_gone() {
+    let mut app = app();
+    let ticket = owner(&mut app, RequestKind::Mutation);
+    let mut state = Owner::default();
+    let view = browser_attempt("connected");
+    state.start_attempt(
+        view.provider_id.clone(),
+        view.id.clone(),
+        OAuthFlow::Browser,
+    );
+    state.begin(
+        &Operation::OAuthRedirect(view.id.clone(), "redirect".into()),
+        Some(Id::Attempt(AttemptRow::Paste)),
+        0,
+    );
+    assert!(state
+        .accept(Outcome {
+            owner: ticket.clone(),
+            kind: Kind::OAuthStatus,
+            key: Some(view.id.clone()),
+            result: Ok(Data::Attempt(view.clone())),
+        })
+        .is_none());
+    assert!(state.attempt.is_some() && state.accounts_writing());
+    state.attempt = None;
+    state.accept(Outcome {
+        owner: ticket,
+        kind: Kind::OAuthRedirect,
+        key: Some(view.id),
+        result: Ok(Data::Redirected),
+    });
+    assert!(!state.accounts_writing() && !state.blockers().pending_effect);
+}
+
+#[test]
 fn final_sign_in_failures_stay_short_and_at_the_sign_in_action() {
     final_sign_in_failures(None);
 }
@@ -2766,8 +3137,8 @@ fn final_sign_in_failures(dir: Option<&std::path::Path>) {
         id: "work".into(),
     };
     for (kind, message) in [
-        (Kind::StartOAuth, "Couldn't sign in. Try again."),
-        (Kind::OAuthRedirect, "Couldn't sign in. Try again."),
+        (Kind::StartOAuth, "Couldn't sign in."),
+        (Kind::OAuthRedirect, "Couldn't sign in."),
         (Kind::OAuthStatus, "Sign in again."),
     ] {
         let state = &mut app.selected_mut().transcript.settings.hub;
@@ -2776,12 +3147,13 @@ fn final_sign_in_failures(dir: Option<&std::path::Path>) {
             view.id.clone(),
             OAuthFlow::Browser,
         );
-        let start = Operation::StartOAuth(
-            view.provider_id.clone(),
-            "".into(),
-            view.id.clone(),
-            OAuthFlow::Browser,
-        );
+        let start = Operation::StartOAuth(OAuthStartIntent {
+            provider_id: view.provider_id.clone(),
+            method: String::new(),
+            attempt_id: view.id.clone(),
+            flow: OAuthFlow::Browser,
+            target: None,
+        });
         let start_row = if kind == Kind::OAuthStatus {
             account_row.clone()
         } else {
@@ -2876,7 +3248,10 @@ fn claim_account_action(dir: Option<&std::path::Path>) {
     key(&mut app, KeyCode::Enter);
     assert_eq!(hub(&app).writing_row, Some(row));
     assert_eq!(
-        hub(&app).writing_provider.as_deref(),
+        hub(&app)
+            .account_change
+            .as_ref()
+            .map(|change| change.provider.as_str()),
         Some(provider.as_str())
     );
     assert!(hub(&app).accounts_writing());
@@ -2894,10 +3269,18 @@ fn the_full_sign_in_link_opens_in_a_panel_so_all_of_it_can_be_read() {
         RequestKind::View,
         Ok(Data::Accounts(vec![(provider.clone(), Ok(Vec::new()))])),
     );
-    app.selected_mut().transcript.settings.hub.start_attempt(
-        provider.clone(),
-        "attempt-1".into(),
-        OAuthFlow::Browser,
+    let hub = &mut app.selected_mut().transcript.settings.hub;
+    hub.start_attempt(provider.clone(), "attempt-1".into(), OAuthFlow::Browser);
+    hub.begin(
+        &Operation::StartOAuth(OAuthStartIntent {
+            provider_id: provider.clone(),
+            method: String::new(),
+            attempt_id: "attempt-1".into(),
+            flow: OAuthFlow::Browser,
+            target: None,
+        }),
+        Some(Id::AddAccount),
+        0,
     );
     complete(
         &mut app,
@@ -2916,7 +3299,7 @@ fn the_full_sign_in_link_opens_in_a_panel_so_all_of_it_can_be_read() {
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
-    match hub(&app).modal() {
+    match app.selected().transcript.settings.hub.modal() {
         Some(Modal::Info { lines, .. }) => assert!(lines.iter().any(|line| line == uri)),
         _ => panic!("the link opens in a panel"),
     }
@@ -3058,7 +3441,7 @@ fn custom_form_tabs_between_three_fields_and_masks_the_key() {
 }
 
 #[test]
-fn custom_connect_updates_the_label_and_drops_the_key_before_renaming() {
+fn custom_connect_drops_the_key_and_reloads_without_renaming() {
     let mut hub = Owner::default();
     hub.open_custom(
         Id::Credential {
@@ -3074,17 +3457,14 @@ fn custom_connect_updates_the_label_and_drops_the_key_before_renaming() {
             owner,
             kind: Kind::AccountWrite,
             key: None,
-            result: Ok(Data::Connected(account("custom", "new", "Custom Provider"))),
+            result: Ok(Data::Done("custom".into())),
         })
         .unwrap();
-    match operation {
-        Operation::Update(request) => assert_eq!(request.label, "OpenDesign"),
-        _ => panic!("name update expected"),
-    }
     assert!(matches!(
-        hub.modal(),
-        Some(Modal::Text { secret: false, .. })
+        operation,
+        Operation::LoadAccounts(providers) if providers == vec!["custom".to_owned()]
     ));
+    assert!(hub.modal().is_none());
     assert_eq!(custom_name("  "), "Custom");
 }
 
@@ -3124,6 +3504,7 @@ fn rename_sends_the_new_label_without_changing_the_connection() {
         sign_in: SignIn::Key,
         requires_credential: true,
         accounts: Ok(vec![account("custom", "acc-1", "Work")]),
+        load_failed: false,
     }]);
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Down);
@@ -3187,11 +3568,11 @@ fn account_errors_wrap_inside_the_box_and_can_scroll_to_the_end() {
         }),
     );
     assert!(
-        matches!(hub(&app).modal(), Some(Modal::Custom { error: Some(error), .. }) if error == "Couldn't save. Try again.")
+        matches!(hub(&app).modal(), Some(Modal::Custom { error: Some(error), .. }) if error == "Couldn't save.")
     );
     for (width, height) in [(80, 24), (120, 40)] {
         let shown = screen(&mut app, width, height);
-        assert_eq!(shown.matches("Couldn't save. Try again.").count(), 1);
+        assert_eq!(shown.matches("Couldn't save.").count(), 1);
         assert!(!shown.contains("provider explanation") && !shown.contains("END"));
         println!("SAFE FRAME {width}x{height}\n{shown}");
     }
@@ -3240,7 +3621,7 @@ fn mcp_heading_has_no_machine_identifier() {
     let mut app = app();
     open(&mut app, "/mcp");
     let mut named = config(4);
-    named.machine_name = Some("master64".into());
+    named.machine_name = Some("studio-pc".into());
     complete(
         &mut app,
         Kind::LoadConfig,
@@ -3274,19 +3655,25 @@ fn rejected_key_reason_stays_in_the_account_form() {
     );
     let shown = screen(&mut app, 120, 40);
     assert!(
-        shown.contains("Couldn't save. Try again.") && !shown.contains("api key revoked"),
+        shown.contains("Couldn't save.") && !shown.contains("api key revoked"),
         "{shown}"
     );
     assert!(matches!(hub(&app).modal(), Some(Modal::Custom { .. })));
 }
 
 #[test]
-fn account_add_waits_for_backend_timeout_and_shows_its_reason() {
+fn account_add_keeps_typed_backend_refusal_but_shows_safe_wording() {
     use crate::tui::settings::root_tests::Loopback;
+    const REASON: &str = "The provider didn't answer in 30 s";
     let daemon = Loopback::new(|path, _| {
         assert_eq!(path, "/api/provider/accounts/connect");
-        std::thread::sleep(std::time::Duration::from_secs(31));
-        (422, serde_json::to_vec(&serde_json::json!({"data":{"ServerError":{"message":"The provider didn't answer in 30 s","code":422}}})).unwrap())
+        (
+            422,
+            serde_json::to_vec(&serde_json::json!({
+                "data": {"ServerError": {"message": REASON, "code": 422}}
+            }))
+            .unwrap(),
+        )
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -3312,7 +3699,7 @@ fn account_add_waits_for_backend_timeout_and_shows_its_reason() {
             operation: Operation::Connect(ConnectProviderAccountRequest {
                 region: String::new(),
                 method: String::new(),
-                operation_id: "slow-add".into(),
+                operation_id: "refused-add".into(),
                 expected_revision: None,
                 id: String::new(),
                 provider_id: "custom".into(),
@@ -3322,10 +3709,14 @@ fn account_add_waits_for_backend_timeout_and_shows_its_reason() {
         }
         .execute(),
     );
+    assert!(matches!(
+        &outcome.result,
+        Err(ClientError::Refused { status: 422, message }) if message == REASON
+    ));
     app.apply_completion(Completion::Hub(outcome)).unwrap();
     let shown = screen(&mut app, 120, 40);
     assert!(
-        shown.contains("Couldn't save. Try again.") && !shown.contains("30 s"),
+        shown.contains("Couldn't save.") && !shown.contains(REASON),
         "{shown}"
     );
     assert_eq!(daemon.requests.lock().unwrap().len(), 1);
@@ -3559,12 +3950,11 @@ fn cancelled_account_info_rejects_late_usage_and_preserves_input() {
 #[test]
 fn tool_rule_form_saves_targets_through_the_client_and_renders_in_both_sizes() {
     use crate::tui::settings::root_tests::{pump, Loopback};
-    use kanto_contracts::tools::policy::{RuleChoice, ToolRule};
+    use kanto_contracts::tools::policy::{ToolApproval, ToolRule};
     let expected = ToolRule {
         tool: "command_run".into(),
-        enabled: true,
-        granted: true,
-        rule: RuleChoice::Allow,
+        approval: ToolApproval::Default,
+        previous_approval: None,
         projects: Some(vec!["project".into()]),
         paths: Some(vec!["src".into()]),
         programs: Some(vec!["/usr/bin/git".into()]),
@@ -3639,7 +4029,7 @@ fn tool_rule_form_saves_targets_through_the_client_and_renders_in_both_sizes() {
             let shown = screen(&mut app, width, height);
             for text in [
                 "Rule",
-                "Allow",
+                "Default",
                 "Applies to",
                 "project",
                 "Folders",
@@ -3649,7 +4039,6 @@ fn tool_rule_form_saves_targets_through_the_client_and_renders_in_both_sizes() {
                 "Websites",
                 "github.com",
                 "Save",
-                "Cancel",
             ] {
                 assert!(shown.contains(text), "{text}: {shown}");
             }
@@ -3680,6 +4069,11 @@ fn tool_rule_form_saves_targets_through_the_client_and_renders_in_both_sizes() {
                     .any(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED)));
             }
         }
+        // The added read-only status row pushes Cancel just below Save on
+        // compact screens. Both actions must still be reachable.
+        key(&mut app, KeyCode::End);
+        assert!(screen(&mut app, width, height).contains("Cancel"));
+        key(&mut app, KeyCode::Up);
     }
     key(&mut app, KeyCode::Enter);
     assert!(hub(&app).tools_writing());
@@ -3725,7 +4119,7 @@ fn cancelled_rule_input_and_stale_reply_keep_the_rule_and_chat_drafts() {
         .fresh_draft(
             &session,
             (
-                crate::tui::ChatView::new(&session, false),
+                crate::tui::ChatView::new(&session, false, &Default::default()),
                 crate::tui::WorkbenchOwner::default(),
             ),
         )
@@ -3758,7 +4152,7 @@ fn cancelled_rule_input_and_stale_reply_keep_the_rule_and_chat_drafts() {
 
 #[test]
 fn saved_rule_edits_keep_empty_and_unrestricted_targets_and_can_be_removed() {
-    use kanto_contracts::tools::policy::RuleChoice;
+    use kanto_contracts::tools::policy::ToolApproval;
     let mut app = app();
     app.open_settings_hub(Section::Tools).unwrap();
     let mut view = ToolPolicyView {
@@ -3780,13 +4174,13 @@ fn saved_rule_edits_keep_empty_and_unrestricted_targets_and_can_be_removed() {
     key(&mut app, KeyCode::Down); // Saved rule after permissions and heading.
     key(&mut app, KeyCode::Enter);
     key(&mut app, KeyCode::Enter);
-    key(&mut app, KeyCode::Down); // Allow -> Block.
+    key(&mut app, KeyCode::End); // Default -> Off.
     key(&mut app, KeyCode::Enter);
     for _ in 0..5 {
         key(&mut app, KeyCode::Down);
     }
     key(&mut app, KeyCode::Enter); // Save edits.
-    rule.rule = RuleChoice::Block;
+    rule.approval = ToolApproval::Off;
     let request = hub(&app).tools_request.clone().unwrap();
     assert_eq!(
         request,
@@ -3852,9 +4246,10 @@ fn language_choices_read_and_save_through_client_and_fit_terminal_sizes() {
         let mut saved = saved.lock().unwrap();
         match path {
             "/api/app/configuration/load" => assert_eq!(*body, serde_json::json!({})),
-            "/api/app/configuration/save" => {
-                let request: Configuration =
-                    serde_json::from_value(body["configuration"].clone()).unwrap();
+            kanto_contracts::configuration::operations::SUBMIT => {
+                let submitted: SubmitConfigurationOperation =
+                    serde_json::from_value(body["submitted"].clone()).unwrap();
+                let request = submitted.configuration.clone();
                 let mut wanted = config(2);
                 wanted
                     .preferences
@@ -3864,6 +4259,8 @@ fn language_choices_read_and_save_through_client_and_fit_terminal_sizes() {
                 assert_eq!(request, wanted);
                 *saved = request;
                 saved.revision += 1;
+                let body = serde_json::to_vec(&accepted_config(&submitted, saved.clone())).unwrap();
+                return (200, body);
             }
             _ => panic!("unexpected request: {path}"),
         }
@@ -3966,7 +4363,9 @@ fn language_choices_read_and_save_through_client_and_fit_terminal_sizes() {
         [expected]
     );
     assert_eq!(hub(&app).config().unwrap().revision, 3);
-    pump(&mut app, |app| !app.editor_preferences.blocks_retirement());
+    pump(&mut app, |app| {
+        app.editor_preferences.acknowledged(&app.state.connection)
+    });
     assert_eq!(app.editor_preferences.observed, hub(&app).config().cloned());
     assert_eq!(app.selected().editor.text(), "keep chat draft");
     assert_eq!(
@@ -3975,7 +4374,7 @@ fn language_choices_read_and_save_through_client_and_fit_terminal_sizes() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(path, _)| path.ends_with("/save"))
+            .filter(|(path, _)| path == kanto_contracts::configuration::operations::SUBMIT)
             .count(),
         1
     );
@@ -4006,7 +4405,7 @@ fn cancelled_language_input_and_stale_settings_preserve_drafts() {
         .fresh_draft(
             &session,
             (
-                crate::tui::ChatView::new(&session, false),
+                crate::tui::ChatView::new(&session, false, &Default::default()),
                 crate::tui::WorkbenchOwner::default(),
             ),
         )
@@ -4134,11 +4533,11 @@ fn network_services_use_supported_targets_and_save_only_the_chosen_route() {
                         {"reference":{"id":"local","revision":1},
                          "definition":{"id":"local","label":"Local","transport":{
                              "kind":"stdio","executable":"tool","arguments":[],"project_id":"project","environment":[]}},
-                         "enabled":true,"granted_tools":[],"tools":[],"discovery":"never"},
+                         "enabled":true,"policy_revision":0,"allowed_tools":[],"tools":[],"discovery":"never"},
                         {"reference":{"id":"remote","revision":1},
                          "definition":{"id":"remote","label":"Research","transport":{
                              "kind":"streamable_http","endpoint":"https://private.example/mcp","bearer":null}},
-                         "enabled":true,"granted_tools":[],"tools":[],"discovery":"never"}
+                         "enabled":true,"policy_revision":0,"allowed_tools":[],"tools":[],"discovery":"never"}
                     ],"next_after":null
                 })).unwrap();
                 return (200, serde_json::to_vec(&page).unwrap());
@@ -4590,7 +4989,7 @@ fn cancelled_proxy_address_and_stale_reply_preserve_drafts_without_echoing_crede
         .fresh_draft(
             &session,
             (
-                crate::tui::ChatView::new(&session, false),
+                crate::tui::ChatView::new(&session, false, &Default::default()),
                 crate::tui::WorkbenchOwner::default(),
             ),
         )
@@ -4671,8 +5070,9 @@ fn proxy_authentication_uses_only_an_eligible_secret_reference() {
                 let eligible = SecretView {
                     reference: wanted.clone(),
                     definition: SecretDefinition {
+                        metadata: None,
                         name: "Work password".into(),
-                        project_id: None,
+                        owner: SecretOwner::You,
                         consumers: vec![SecretConsumer {
                             kind: SecretConsumerKind::ProxyPassword,
                             id: "work".into(),
@@ -4680,7 +5080,6 @@ fn proxy_authentication_uses_only_an_eligible_secret_reference() {
                         }],
                         expires_at: None,
                     },
-                    source: SecretSource::Stored,
                     state: SecretState::Configured,
                     updated_at: 1,
                 };
@@ -5070,6 +5469,7 @@ fn diagnostics_preview_reads_once_without_exporting_and_rejects_late_reads() {
 #[test]
 fn diagnostics_export_writes_only_the_returned_redacted_view_to_an_explicit_new_file() {
     use crate::tui::settings::root_tests::{pump, Loopback};
+    let dir = TempDir::new("diagnostics");
     let daemon = Loopback::new(|path, _| {
         assert_eq!(path, "/api/data-maintenance/diagnostics");
         (
@@ -5088,13 +5488,7 @@ fn diagnostics_export_writes_only_the_returned_redacted_view_to_an_explicit_new_
         .build()
         .unwrap();
     let mut app = daemon.app(&runtime);
-    let dir = std::env::temp_dir().join(format!(
-        "kanto-diagnostics-{}-{}",
-        std::process::id(),
-        new_operation_id()
-    ));
-    std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("report.json");
+    let path = dir.file("report.json");
     app.open_settings_hub(Section::Diagnostics).unwrap();
     pump(&mut app, |app| hub(app).diagnostics_request.is_none());
     assert!(!path.exists());
@@ -5125,7 +5519,6 @@ fn diagnostics_export_writes_only_the_returned_redacted_view_to_an_explicit_new_
     ));
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(daemon.requests.lock().unwrap().len(), 1);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -5142,7 +5535,6 @@ fn pool_editor_opens_saved_routes_and_saves_only_edited_fields() {
             slug: "team".into(),
             description: "Keep this".into(),
             strategy: RoutingStrategy::Weighted,
-            queue_deadline_seconds: 37,
             ..Default::default()
         },
     };
@@ -5150,10 +5542,7 @@ fn pool_editor_opens_saved_routes_and_saves_only_edited_fields() {
         &mut app,
         Kind::LoadPools,
         RequestKind::View,
-        Ok(Data::Pools(PoolPage {
-            pools: vec![saved.clone()],
-            next_after: None,
-        })),
+        Ok(Data::Pools(vec![saved.clone()])),
     );
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Down);
@@ -5194,7 +5583,6 @@ fn pool_editor_opens_saved_routes_and_saves_only_edited_fields() {
         (PoolRouting::Strategy, "In order"),
         (PoolRouting::Alternates, "One account"),
         (PoolRouting::Concurrency, "256"),
-        (PoolRouting::QueueWait, "3600"),
         (PoolRouting::Reset, "When the pool's quota runs out"),
     ] {
         let index = hub(&app)
@@ -5230,7 +5618,6 @@ fn pool_editor_opens_saved_routes_and_saves_only_edited_fields() {
     expected.draft.strategy = RoutingStrategy::Ordered;
     expected.draft.max_alternates = 1;
     expected.draft.limits.concurrent_operations = 256;
-    expected.draft.queue_deadline_seconds = 3600;
     expected.draft.reset_policy =
         kanto_contracts::providers::usage::reporting::ResetPolicy::OnPoolExhaustion;
     key(&mut app, KeyCode::End);
@@ -5243,7 +5630,6 @@ fn pool_editor_opens_saved_routes_and_saves_only_edited_fields() {
     );
     assert_eq!(request.draft.description, saved.configuration.description);
     assert_eq!(request.draft.strategy, RoutingStrategy::Ordered);
-    assert_eq!(request.draft.queue_deadline_seconds, 3600);
     assert!(hub(&app).blockers().pending_effect);
     key(&mut app, KeyCode::Esc);
     assert_eq!(hub(&app).pool_save.as_ref(), Some(&request));
@@ -5300,8 +5686,6 @@ fn pool_cancelled_and_stale_input_and_conflicts_keep_the_draft() {
     for (field, bad) in [
         (PoolRouting::Concurrency, "0"),
         (PoolRouting::Concurrency, "257"),
-        (PoolRouting::QueueWait, "3601"),
-        (PoolRouting::QueueWait, "-1"),
     ] {
         let id = Id::PoolRouting(current.clone(), field);
         let index = hub(&app)
@@ -5502,19 +5886,17 @@ fn pool_routing_rows_render_at_terminal_sizes_with_no_color() {
                 "Pick accounts by",
                 "Try other accounts",
                 "Requests at once",
-                "Max queue wait",
                 "Use a saved reset",
             ] {
                 assert!(shown.contains(label), "{shown}");
             }
-            for value in [
-                "Most quota left",
-                "Two accounts",
-                "60 seconds",
-                "Manual only",
-            ] {
+            for value in ["Most quota left", "Two accounts", "Manual only"] {
                 assert!(shown.contains(value), "{shown}");
             }
+            assert!(
+                !shown.contains("Max queue wait") && !shown.contains("60 seconds"),
+                "{shown}"
+            );
             if no_color {
                 assert!(buffer
                     .content
@@ -5545,10 +5927,7 @@ fn pool_delete_uses_the_loaded_revision_and_waits_for_its_reply() {
         &mut app,
         Kind::LoadPools,
         RequestKind::View,
-        Ok(Data::Pools(PoolPage {
-            pools: vec![saved.clone()],
-            next_after: None,
-        })),
+        Ok(Data::Pools(vec![saved.clone()])),
     );
     key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Down);
@@ -5570,7 +5949,7 @@ fn pool_delete_uses_the_loaded_revision_and_waits_for_its_reply() {
             ..
         })
     ));
-    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('y'));
     assert_eq!(
         hub(&app).pool_retire,
         Some(PoolRevision {
@@ -5617,7 +5996,8 @@ fn people_open_add_edit_revoke_use_captured_connection_and_render_terminal_frame
         let mut saved = saved.lock().unwrap();
         let value = match path {
             "/api/connectors/list" => serde_json::to_value(vec![view.clone()]).unwrap(),
-            "/api/bots/list" | "/api/workspaces/list" => serde_json::json!([]),
+            "/api/bots/list" => serde_json::json!({"bots":[],"next":null}),
+            "/api/workspaces/list" => serde_json::json!([]),
             "/api/connectors/grants/list" => {
                 let request: SenderGrantRequest =
                     serde_json::from_value(body["request"].clone()).unwrap();
@@ -5649,6 +6029,7 @@ fn people_open_add_edit_revoke_use_captured_connection_and_render_terminal_frame
                 revision: 1,
                 usage: None,
                 models: vec![CatalogModelView {
+                    family: None,
                     id: "exact-model".into(),
                     label: "Model".into(),
                     protocol: ModelProtocol::OpenAiResponses,
@@ -5724,7 +6105,10 @@ fn people_open_add_edit_revoke_use_captured_connection_and_render_terminal_frame
     app.selected_mut().transcript.settings.hub.focus_rows();
     key(&mut app, KeyCode::Enter);
     pump(&mut app, |app| {
-        hub(app).people.as_ref().is_some_and(|p| p.grants.is_some())
+        hub(app)
+            .people
+            .as_ref()
+            .is_some_and(|p| p.grants.is_some() && p.options_loaded)
     });
     for no_color in [false, true] {
         app.state.no_color = no_color;
@@ -5792,7 +6176,7 @@ fn people_open_add_edit_revoke_use_captured_connection_and_render_terminal_frame
     }
     app.hub_activate(Id::PersonField(key_id, PersonField::Save), false)
         .unwrap();
-    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('y'));
     pump(&mut app, |app| {
         hub(app)
             .people
@@ -5830,7 +6214,7 @@ fn people_open_add_edit_revoke_use_captured_connection_and_render_terminal_frame
     .unwrap();
     app.hub_activate(Id::PersonField(key_id, PersonField::Save), false)
         .unwrap();
-    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('y'));
     pump(&mut app, |app| {
         hub(app)
             .people
@@ -5849,7 +6233,7 @@ fn people_open_add_edit_revoke_use_captured_connection_and_render_terminal_frame
         .clone();
     app.hub_activate(Id::PersonField(key_id, PersonField::Revoke), false)
         .unwrap();
-    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('y'));
     pump(&mut app, |app| {
         hub(app)
             .people
@@ -5889,7 +6273,7 @@ fn people_cancel_stale_input_and_mismatched_reply_keep_the_draft() {
         owner: ticket,
         kind: Kind::LoadPeople,
         key: Some(key_id),
-        result: Ok(Data::People(view, page, Vec::new(), Vec::new(), false)),
+        result: Ok(Data::People(view, page, false)),
     }))
     .unwrap();
     app.hub_activate(Id::AddPerson, false).unwrap();
@@ -5953,7 +6337,7 @@ fn people_cancel_stale_input_and_mismatched_reply_keep_the_draft() {
         .restrictions
         .limits
         .model_attempts = 9;
-    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('y'));
     assert!(hub(&app).people_write.is_none());
     app.hub_submit(
         Id::PersonField("old-draft".into(), PersonField::Sender),
@@ -5989,7 +6373,8 @@ fn connector_inspection_checks_sends_once_and_pages_real_activity() {
     let daemon = Loopback::new(move |path, body| {
         let value = match path {
             "/api/connectors/list" => serde_json::to_value(vec![view.clone()]).unwrap(),
-            "/api/bots/list" | "/api/workspaces/list" | "/api/provider/accounts/list" => {
+            "/api/bots/list" => serde_json::json!({"bots":[],"next":null}),
+            "/api/workspaces/list" | "/api/provider/accounts/list" => {
                 serde_json::json!([])
             }
             "/api/connectors/grants/list" => {
@@ -6170,7 +6555,7 @@ fn connector_inspection_checks_sends_once_and_pages_real_activity() {
         .unwrap()
         .iter()
         .any(|(p, _)| p == "/api/connectors/test"));
-    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('y'));
     assert!(hub(&app).blockers().pending_effect);
     pump(&mut app, |app| {
         hub(app).connector_write.is_none() && !hub(app).people.as_ref().unwrap().inspection.reading
@@ -6284,6 +6669,13 @@ fn connector_inspection_checks_sends_once_and_pages_real_activity() {
     key(&mut app, KeyCode::Up);
     key(&mut app, KeyCode::Enter);
     assert!(screen(&mut app, 80, 24).contains("Sent. Check the chat."));
+    let inspection = &hub(&app).people.as_ref().unwrap().inspection;
+    assert!(inspection.submitted.is_none(), "the delivery is settled");
+    app.hub_activate(field(ConnectionField::NewTest), false)
+        .unwrap();
+    let inspection = &hub(&app).people.as_ref().unwrap().inspection;
+    assert!(!inspection.test_locked());
+    assert!(inspection.text.is_empty() && inspection.destination.is_none());
     assert_eq!(app.selected().editor.text(), "Keep chat draft");
 }
 
@@ -6343,6 +6735,7 @@ fn connector_inspection_cancel_and_stale_input_keep_the_message() {
 #[test]
 fn extension_file_preview_install_versions_restore_and_uninstall_use_typed_calls() {
     use crate::tui::settings::root_tests::{pump, Loopback};
+    let dir = TempDir::new("extension");
     let saved = std::sync::Mutex::new(None::<ExtensionView>);
     let server = Loopback::new(move |path, body| {
         let mut saved = saved.lock().unwrap();
@@ -6381,7 +6774,8 @@ fn extension_file_preview_install_versions_restore_and_uninstall_use_typed_calls
                     kind: ExtensionKind::Instructions,
                     enabled: false,
                     instructions_granted: false,
-                    granted_tools: vec![],
+                    policy_revision: 0,
+                    allowed_tools: vec![],
                     available_tools: vec![],
                     digest: if revision == 1 {
                         "6d73ed6c42f624bb4a70d097e7642fe4e0b3c683782c514ee61e6d0902ab66d7"
@@ -6389,7 +6783,7 @@ fn extension_file_preview_install_versions_restore_and_uninstall_use_typed_calls
                         "23c0ac52925df0339ec99ddbe42f87fc33ca92575c5a32ea1aa163fcc8fdead7"
                     }
                     .into(),
-                    versions: (1..=revision).collect(),
+                    versions: (1..=revision).rev().collect(),
                 };
                 *saved = Some(view.clone());
                 serde_json::to_value(view).unwrap()
@@ -6397,11 +6791,12 @@ fn extension_file_preview_install_versions_restore_and_uninstall_use_typed_calls
             "/api/settings/extensions/versions" => {
                 let reference: ExtensionRef =
                     serde_json::from_value(body["reference"].clone()).unwrap();
-                assert_eq!(reference, saved.as_ref().unwrap().reference);
+                let view = saved.as_ref().unwrap();
+                assert_eq!(reference, view.reference);
                 assert!(body["before"].is_null());
                 serde_json::to_value(ExtensionVersionPage {
                     reference,
-                    revisions: vec![2, 1],
+                    revisions: view.versions.clone(),
                     next_before: None,
                 })
                 .unwrap()
@@ -6419,7 +6814,27 @@ fn extension_file_preview_install_versions_restore_and_uninstall_use_typed_calls
                 let view = saved.as_mut().unwrap();
                 view.reference.revision += 1;
                 view.version = "1".into();
-                view.versions.push(3);
+                view.versions.insert(0, view.reference.revision);
+                serde_json::to_value(view).unwrap()
+            }
+            "/api/settings/extensions/configure" => {
+                let request: ConfigureExtension =
+                    serde_json::from_value(body["request"].clone()).unwrap();
+                let view = saved.as_mut().unwrap();
+                assert_eq!(request.reference, view.reference);
+                let (enabled, instructions_granted) = match view.reference.revision {
+                    3 => (false, true),
+                    4 => (true, true),
+                    revision => panic!("unexpected configure revision {revision}"),
+                };
+                assert_eq!(
+                    (request.enabled, request.instructions_granted),
+                    (enabled, instructions_granted)
+                );
+                assert!(request.allowed_tools.is_empty());
+                view.reference.revision += 1;
+                view.enabled = enabled;
+                view.instructions_granted = instructions_granted;
                 serde_json::to_value(view).unwrap()
             }
             "/api/settings/extensions/uninstall" => {
@@ -6443,7 +6858,7 @@ fn extension_file_preview_install_versions_restore_and_uninstall_use_typed_calls
         assert!(shown.contains("No extensions") && shown.contains("Add"));
         println!("EXTENSION LIST {width}x{height}\n{shown}");
     }
-    let path = std::env::temp_dir().join(format!("kanto-extension-{}.json", new_operation_id()));
+    let path = dir.file("rules.json");
     for version in [1, 2] {
         std::fs::write(
             &path,
@@ -6540,7 +6955,7 @@ fn extension_file_preview_install_versions_restore_and_uninstall_use_typed_calls
         assert!(
             !installed.enabled
                 && !installed.instructions_granted
-                && installed.granted_tools.is_empty()
+                && installed.allowed_tools.is_empty()
         );
     }
     app.hub_activate(Id::ExtensionVersions, false).unwrap();
@@ -6573,12 +6988,31 @@ fn extension_file_preview_install_versions_restore_and_uninstall_use_typed_calls
             .is_some_and(|v| v.reference.revision == 3)
     });
     assert_eq!(hub(&app).extensions.selected.as_ref().unwrap().version, "1");
+    for (id, revision, enabled) in [
+        (Id::ExtensionInstructions, 4, false),
+        (Id::ExtensionEnabled, 5, true),
+    ] {
+        app.hub_activate(id, false).unwrap();
+        pump(&mut app, |app| hub(app).extensions.write.is_none());
+        let installed = hub(&app).extensions.selected.as_ref().unwrap();
+        assert_eq!(installed.reference.revision, revision);
+        assert_eq!(installed.enabled, enabled);
+        assert!(installed.instructions_granted);
+    }
+    app.hub_activate(Id::ExtensionVersions, false).unwrap();
+    pump(&mut app, |app| hub(app).extensions.versions.is_some());
+    let rows = hub(&app).rows(AccessScope::FullAccess);
+    assert!(rows
+        .iter()
+        .any(|row| row.label == "Install 3" && row.value == "Current"));
+    assert!(!rows.iter().any(|row| row.id == Id::ExtensionRestore(3)));
+    assert!(rows.iter().any(|row| row.id == Id::ExtensionRestore(2)));
+
     app.hub_activate(Id::ExtensionUninstall, false).unwrap();
     key(&mut app, KeyCode::Char('y'));
     pump(&mut app, |app| hub(app).extensions.selected.is_none());
     assert!(hub(&app).extensions.page.as_ref().unwrap().items.is_empty());
     assert_eq!(app.selected().editor.text(), "Keep my chat draft");
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -6632,7 +7066,7 @@ fn hooks_preview_and_explicit_import_use_typed_calls_and_keep_imports_off() {
     let server = Loopback::new(move |path, body| {
         let value = match path {
             "/api/hooks/list" => {
-                assert_eq!(*body, serde_json::json!({}));
+                assert_eq!(*body, serde_json::json!({"after":null}));
                 serde_json::json!([])
             }
             "/api/hooks/identity" => {
@@ -6650,15 +7084,15 @@ fn hooks_preview_and_explicit_import_use_typed_calls_and_keep_imports_off() {
                     request,
                     HookImportRequest {
                         definitions: vec![HookSaveRequest {
-                            id: format!("hook-{}", attempt * 2),
-                            mutation_id: format!("hook-{}", attempt * 2 + 1),
+                            id: "hook-0".into(),
+                            mutation_id: "hook-1".into(),
                             expected_revision: 0,
                             draft: expected.clone(),
                         }]
                     }
                 );
                 if attempt == 0 {
-                    return (409, b"{}".to_vec());
+                    return (200, b"{}".to_vec());
                 }
                 serde_json::to_value(vec![HookDefinition {
                     id: request.definitions[0].id.clone(),
@@ -6726,12 +7160,17 @@ fn hooks_preview_and_explicit_import_use_typed_calls_and_keep_imports_off() {
     pump(&mut app, |app| hub(app).hooks.write.is_none());
     assert_eq!(hub(&app).hooks.source, input);
     assert!(hub(&app).hooks.preview.is_some());
+    app.hub_activate(Id::HooksCancel, false).unwrap();
+    app.hub_activate(Id::HooksImport, false).unwrap();
+    app.hub_activate(Id::HooksJson, false).unwrap();
+    assert!(hub(&app).modal().is_none());
+    assert_eq!(hub(&app).hooks.source, input);
     app.hub_activate(Id::HooksCommit, false).unwrap();
     pump(&mut app, |app| !hub(app).hooks.importing);
     assert_eq!(
         hub(&app).hooks.page.as_ref().unwrap(),
         &vec![HookDefinition {
-            id: "hook-2".into(),
+            id: "hook-0".into(),
             revision: 1,
             enabled: false,
             draft,
@@ -6742,11 +7181,11 @@ fn hooks_preview_and_explicit_import_use_typed_calls_and_keep_imports_off() {
 }
 
 #[test]
-fn hooks_cancel_and_stale_submit_preserve_json_and_chat_drafts() {
+fn hooks_cancel_discards_json_but_preserves_chat_draft() {
     use crate::tui::settings::root_tests::{pump, Loopback};
     let server = Loopback::new(|path, body| {
         assert_eq!(path, "/api/hooks/list");
-        assert_eq!(*body, serde_json::json!({}));
+        assert_eq!(*body, serde_json::json!({"after":null}));
         (200, b"[]".to_vec())
     });
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -6760,17 +7199,19 @@ fn hooks_cancel_and_stale_submit_preserve_json_and_chat_drafts() {
     app.hub_submit(Id::HooksJson, "stale text".into()).unwrap();
     assert!(hub(&app).modal().is_some());
     key(&mut app, KeyCode::Esc);
-    app.hub_activate(Id::HooksCancel, false).unwrap();
-    app.hub_activate(Id::HooksImport, false).unwrap();
-    assert!(
-        matches!(hub(&app).modal(), Some(Modal::Text { editor, .. }) if editor.text() == "unfinished JSON")
-    );
-    key(&mut app, KeyCode::Enter);
-    app.hub_activate(Id::HooksPreview, false).unwrap();
-    app.hub_activate(Id::HooksCommit, false).unwrap();
-    assert!(hub(&app).hooks.preview.is_none());
     assert_eq!(hub(&app).hooks.source, "unfinished JSON");
     assert!(hub(&app).blockers().dirty);
+    app.hub_activate(Id::HooksPreview, false).unwrap();
+    assert!(hub(&app).error_of(&Id::HooksPreview).is_some());
+    app.hub_activate(Id::HooksCancel, false).unwrap();
+    assert!(hub(&app).hooks.preview.is_none());
+    assert!(hub(&app).hooks.source.is_empty());
+    assert!(hub(&app).error_of(&Id::HooksPreview).is_none());
+    assert!(!hub(&app).blockers().dirty);
+    app.hub_activate(Id::HooksImport, false).unwrap();
+    assert!(
+        matches!(hub(&app).modal(), Some(Modal::Text { editor, .. }) if editor.text().is_empty())
+    );
     assert_eq!(app.selected().editor.text(), "Keep this draft");
     assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
@@ -6788,6 +7229,7 @@ fn machines_open_rename_and_confirm_revoke_use_selected_connection_and_render_ro
         endpoint_id: "private".into(),
         enabled: true,
         last_seen_at: 1,
+        paired_at: 1,
     }]);
     let server = Loopback::new(move |path, body| {
         let value = match path {
@@ -6795,16 +7237,17 @@ fn machines_open_rename_and_confirm_revoke_use_selected_connection_and_render_ro
                 assert_eq!(*body, serde_json::json!({}));
                 serde_json::to_value(&*saved.lock().unwrap()).unwrap()
             }
-            "/api/app/configuration/save" => {
-                let request: Configuration =
-                    serde_json::from_value(body["configuration"].clone()).unwrap();
+            kanto_contracts::configuration::operations::SUBMIT => {
+                let submitted: SubmitConfigurationOperation =
+                    serde_json::from_value(body["submitted"].clone()).unwrap();
+                let request = submitted.configuration.clone();
                 let mut expected = original.clone();
                 expected.machine_name = Some("Study".into());
                 assert_eq!(request, expected);
                 let mut next = request;
                 next.revision += 1;
                 *saved.lock().unwrap() = next.clone();
-                serde_json::to_value(next).unwrap()
+                serde_json::to_value(accepted_config(&submitted, next)).unwrap()
             }
             "/api/machines/devices" => {
                 assert_eq!(*body, serde_json::json!({}));
@@ -6901,7 +7344,7 @@ fn machines_open_rename_and_confirm_revoke_use_selected_connection_and_render_ro
 }
 
 #[test]
-fn machines_stale_and_cancelled_name_input_preserves_name_and_chat_drafts() {
+fn machines_cancelled_name_input_discards_name_but_preserves_chat_draft() {
     use crate::tui::settings::root_tests::{pump, Loopback};
     let server = Loopback::new(|path, body| {
         assert_eq!(*body, serde_json::json!({}));
@@ -6927,15 +7370,23 @@ fn machines_stale_and_cancelled_name_input_preserves_name_and_chat_drafts() {
     assert!(
         matches!(hub(&app).modal(), Some(Modal::Text { editor, .. }) if editor.text() == "Unfinished name")
     );
+    assert!(hub(&app).blockers().dirty);
     key(&mut app, KeyCode::Esc);
+    assert!(!hub(&app).blockers().dirty);
     app.hub_submit(Id::MachineName, "Unfinished name".into())
         .unwrap();
     app.hub_activate(Id::MachineName, false).unwrap();
     assert!(
-        matches!(hub(&app).modal(), Some(Modal::Text { editor, .. }) if editor.text() == "Unfinished name")
+        matches!(hub(&app).modal(), Some(Modal::Text { editor, .. }) if editor.text().is_empty())
     );
-    assert!(hub(&app).blockers().dirty);
     assert_eq!(app.selected().editor.text(), "Unsent chat");
+    type_text(&mut app, "Restored name");
+    app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )))
+    .unwrap();
+    assert!(!hub(&app).blockers().dirty);
     assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
@@ -6947,7 +7398,6 @@ fn machines_failed_name_save_keeps_input_until_matching_reply() {
         no_color: false,
         access: None,
         codemode: Codemode::Only,
-        extension_count: 0,
     });
     app.open_settings_hub(Section::Machines).unwrap();
     load_config(&mut app, 2);
@@ -6964,7 +7414,7 @@ fn machines_failed_name_save_keeps_input_until_matching_reply() {
         Err(ClientError::Conflict),
     );
     assert!(
-        matches!(hub(&app).modal(), Some(Modal::Text { editor, error: Some(error), .. }) if editor.text() == "Study" && error == "Couldn't save. Try again.")
+        matches!(hub(&app).modal(), Some(Modal::Text { editor, error: Some(error), .. }) if editor.text() == "Study" && error == "Couldn't save.")
     );
     load_config(&mut app, 3);
     key(&mut app, KeyCode::Enter);

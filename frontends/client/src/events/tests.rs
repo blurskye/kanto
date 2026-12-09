@@ -80,12 +80,18 @@ fn heartbeats_are_kept_from_the_app_and_events_arrive_in_order() {
     let (_, mut events) = connected(vec![Ok(vec![
         Ok(Some(count(2))),
         Ok(Some(AppEvent::Heartbeat)),
-        Ok(Some(AppEvent::RunSettled { run_id: "r".into() })),
+        Ok(Some(AppEvent::RunSettled {
+            run_id: "r".into(),
+            schedule_outcome: None,
+        })),
     ])]);
     assert_eq!(ready(events.next()), Some(Update::Event(count(2))));
     assert_eq!(
         ready(events.next()),
-        Some(Update::Event(AppEvent::RunSettled { run_id: "r".into() }))
+        Some(Update::Event(AppEvent::RunSettled {
+            run_id: "r".into(),
+            schedule_outcome: None
+        }))
     );
 }
 
@@ -177,13 +183,17 @@ fn a_refusal_ends_the_subscription_and_a_busy_machine_does_not() {
     assert_eq!(*rig.opened.lock().unwrap(), 1);
 
     let (_, mut events) = connected(vec![
+        Err(ClientError::Rejected(408)),
+        Err(ClientError::Rejected(429)),
         Err(ClientError::Rejected(503)),
         Ok(vec![Ok(Some(count(1)))]),
     ]);
-    assert!(matches!(
-        ready(events.next()),
-        Some(Update::Reconnecting { .. })
-    ));
+    for status in [408, 429, 503] {
+        assert!(matches!(
+            ready(events.next()),
+            Some(Update::Reconnecting { error: ClientError::Rejected(code), .. }) if code == status
+        ));
+    }
     assert_eq!(ready(events.next()), Some(Update::Event(count(1))));
 }
 

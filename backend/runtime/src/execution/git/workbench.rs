@@ -24,6 +24,7 @@ use history::parse_commit;
 
 mod operations;
 
+mod checkout;
 mod commands;
 mod files;
 mod mutation;
@@ -31,7 +32,9 @@ mod preview;
 mod queries;
 mod validation;
 
-pub use context::NotARepository;
+pub use super::repository::NotARepository;
+use super::repository::Repository;
+pub use history::HistoryError;
 pub use mutation::apply;
 pub use preview::preview;
 pub use queries::query;
@@ -45,26 +48,33 @@ use preview::preview_binding;
 use preview::require_preview;
 #[cfg(test)]
 use queries::parse_index;
-use queries::parse_refs;
 #[cfg(test)]
 use queries::parse_worktrees;
-use validation::{branch_ref, valid_oid, valid_path, valid_ref, validate_config, worktree_path};
+use validation::{branch_ref, valid_oid, valid_path, valid_ref, worktree_path};
+
+/// A recorded bot worktree must still point reciprocally to the authorized project's safe Git metadata.
+pub(crate) async fn verify_bot_review_worktree(
+    projects: &Projects,
+    principal: &Principal,
+    project: (&std::path::Path, &Directory),
+    copy: (&std::path::Path, &Directory),
+) -> Result<()> {
+    let root = project.1.listing_directory(".")?;
+    let checkout = copy.1.listing_directory(".")?;
+    let repository = Repository::open(projects, principal, project.0, &root).await?;
+    let linked = Repository::open(projects, principal, copy.0, &checkout).await?;
+    ensure!(
+        linked.layout
+            == kanto_contracts::projects::git::context::GitRepositoryLayout::LinkedWorktree
+            && super::repository::same_file(&linked.common.file, &repository.common.file)?,
+        "The recorded copy no longer belongs to the project repository.",
+    );
+    Ok(())
+}
 
 const FILE_LIMIT: usize = 128 * 1024;
 const TREE_LIMIT: usize = 256;
 const EVIDENCE_LIMIT: usize = 192 * 1024;
-const UNSUPPORTED: &[&str] = &[
-    "checkout",
-    "worktree create/remove",
-    "stash save/apply/pop/drop",
-    "merge/rebase/cherry-pick/revert/reset",
-    "conflict resolve/continue/abort",
-    "fetch/pull/push",
-    "remote management",
-    "hooks/signing/clean filters",
-    "linked worktrees",
-    "attribute-aware checkout",
-];
 
 struct Workbench<'a, A> {
     resources: &'a RuntimeResources,
@@ -73,7 +83,7 @@ struct Workbench<'a, A> {
     directory: Directory,
     lease: File,
     root: PathBuf,
-    repository: std::sync::Arc<context::Repository>,
+    repository: std::sync::Arc<Repository>,
     git_version: String,
     // Every command within an admitted standalone preview/effect keeps its old
     // config/layout policy; new read eligibility cannot relax a writer mid-flight.

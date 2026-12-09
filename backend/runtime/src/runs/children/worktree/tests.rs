@@ -58,27 +58,44 @@ impl Repo {
             &format!("/bin/sh {}", quote(&path)),
         ]);
     }
-    fn child_pid(&self) -> Option<rustix::process::Pid> {
-        std::fs::read_to_string(self.0.join("filter-child.pid"))
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok())
-            .and_then(rustix::process::Pid::from_raw)
+    fn child_identity(&self) -> Option<(rustix::process::Pid, u64)> {
+        let stat = std::fs::read_to_string(self.0.join("filter-child.stat")).ok()?;
+        let pid = stat.split_once(' ')?.0.parse().ok()?;
+        Some((rustix::process::Pid::from_raw(pid)?, process_stat(&stat)?.1))
     }
+
     fn child_running(&self) -> bool {
-        self.child_pid().is_some_and(|pid| {
-            std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_pid()))
-                .is_ok_and(|stat| !stat.split(") ").nth(1).unwrap().starts_with('Z'))
-        })
+        self.child_identity().is_some_and(same_live_process)
     }
 }
+
+fn process_stat(stat: &str) -> Option<(&str, u64)> {
+    // The command name is parenthesized and can itself contain spaces or ')'.
+    let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+    let state = fields.next()?;
+    let start = fields.nth(18)?.parse().ok()?;
+    Some((state, start))
+}
+
+fn same_live_process((pid, start): (rustix::process::Pid, u64)) -> bool {
+    std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_pid()))
+        .ok()
+        .and_then(|stat| process_stat(&stat).map(|(state, tick)| (state != "Z", tick)))
+        == Some((true, start))
+}
+
 impl Drop for Repo {
     fn drop(&mut self) {
-        // The regression must not leak its deliberately escaped session if it fails.
-        if self.child_running() {
-            let _ = rustix::process::kill_process_group(
-                self.child_pid().unwrap(),
-                rustix::process::Signal::KILL,
-            );
+        use rustix::process::{pidfd_open, pidfd_send_signal, PidfdFlags, Signal};
+
+        // Open the process handle first, then verify the recorded start time.
+        // Never signal a numeric PID or a process group that may have been reused.
+        if let Some(identity) = self.child_identity() {
+            if let Ok(child) = pidfd_open(identity.0, PidfdFlags::empty()) {
+                if same_live_process(identity) {
+                    let _ = pidfd_send_signal(&child, Signal::KILL);
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -92,6 +109,23 @@ async fn resources(repo: &Repo) -> RuntimeResources {
         .unwrap();
     store.migrate().await.unwrap();
     RuntimeResources::from_store(store, &repo.0.join("runtime")).unwrap()
+}
+
+#[test]
+fn only_full_access_can_run_worktree_helpers() {
+    let mut request = AdmittedRunRequest::from_intent(
+        crate::runs::admission::original_authority::tests::intent(),
+    );
+    for scope in [
+        AccessScope::ReadOnly,
+        AccessScope::WorkspaceWrite,
+        AccessScope::AutoReview,
+    ] {
+        request.access_scope = Some(scope);
+        assert!(require_full_access(&request).is_err());
+    }
+    request.access_scope = Some(AccessScope::FullAccess);
+    assert!(require_full_access(&request).is_ok());
 }
 
 #[test]
@@ -139,9 +173,10 @@ async fn worktree_git_preserves_legitimate_checkout_filters() {
     let directory = Directory::at(&repo.0).unwrap();
     let target = repo.0.join("filtered checkout");
     let authority: LiveAuthority = Arc::new(|| Box::pin(async { Ok(()) }));
+    let lease = directory.mutation_lease().unwrap();
     git(
         &context,
-        &directory,
+        &lease,
         ".",
         &[
             "worktree",
@@ -164,6 +199,7 @@ async fn worktree_git_preserves_legitimate_checkout_filters() {
         "checkout bytes\n"
     );
     assert_eq!(resources.handles.lifecycle.outstanding(), 0);
+    drop(lease);
     directory.mutation_lease().unwrap();
     resources.shutdown_owned_work(Duration::from_secs(3)).await;
 }
@@ -178,8 +214,8 @@ enum Stop {
 async fn hanging_filter(stop: Stop) {
     let repo = Repo::new();
     let child_script = format!(
-        "printf '%s\\n' \"$$\" > {}; while :; do sleep 1; done",
-        quote(&repo.0.join("filter-child.pid")),
+        "IFS= read -r identity < \"/proc/$$/stat\"; printf '%s\\n' \"$identity\" > {}; while :; do sleep 1; done",
+        quote(&repo.0.join("filter-child.stat")),
     );
     repo.filter(&format!(
         "{} /bin/sh -c '{}' &\nwait\n",
@@ -212,38 +248,59 @@ async fn hanging_filter(stop: Stop) {
         target.to_str().unwrap(),
         "HEAD",
     ];
-    let operation = git(&context, &directory, ".", &args, &authority);
-    tokio::pin!(operation);
-    let started = async {
-        while repo.child_pid().is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    {
+        let lease = directory.mutation_lease().unwrap();
+        let operation = git(&context, &lease, ".", &args, &authority);
+        tokio::pin!(operation);
+        let started = async {
+            while repo.child_identity().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut operation => panic!("filter did not start: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(15), started) => result.unwrap(),
         }
-    };
-    tokio::select! {
-        result = &mut operation => panic!("filter did not start: {result:?}"),
-        result = tokio::time::timeout(Duration::from_secs(15), started) => result.unwrap(),
-    }
-    assert!(repo.child_running());
-    match stop {
-        Stop::Authority => {
-            revoked.store(true, Ordering::SeqCst);
+        assert!(repo.child_running());
+        match stop {
+            Stop::Authority => {
+                revoked.store(true, Ordering::SeqCst);
+            }
+            Stop::Runtime => resources.handles.lifecycle.request_stop(),
+            Stop::Timeout => {}
         }
-        Stop::Runtime => resources.handles.lifecycle.request_stop(),
-        Stop::Timeout => {}
+        // Even after the latest allowed startup, a stop must settle before Git's
+        // independent command timeout, not merely return the right error afterward.
+        let wait = match stop {
+            Stop::Timeout => Duration::from_secs(GIT_TIMEOUT_SECONDS + 15),
+            Stop::Authority | Stop::Runtime => Duration::from_secs(12),
+        };
+        let error = tokio::time::timeout(wait, &mut operation)
+            .await
+            .expect("Git and filter cleanup must settle")
+            .unwrap_err();
+        let detail = format!("{error:#}");
+        match stop {
+            Stop::Authority => {
+                assert!(
+                    detail.contains("worktree fixture authority revoked"),
+                    "{detail}"
+                );
+                assert!(!detail.contains("timed_out"), "{detail}");
+            }
+            Stop::Runtime => {
+                assert!(detail.contains("\"status\":\"cancelled\""), "{detail}");
+                assert!(!detail.contains("timed_out"), "{detail}");
+            }
+            Stop::Timeout => assert!(detail.contains("timed_out"), "{detail}"),
+        }
+        assert!(
+            !repo.child_running(),
+            "checkout filter survived Git settlement: {error:#}"
+        );
     }
-    let error = tokio::time::timeout(Duration::from_secs(45), &mut operation)
-        .await
-        .expect("Git and filter cleanup must settle")
-        .unwrap_err();
-    if matches!(stop, Stop::Timeout) {
-        assert!(error.to_string().contains("timed_out"), "{error:#}");
-    }
-    assert!(
-        !repo.child_running(),
-        "checkout filter survived Git settlement: {error:#}"
-    );
-    assert_eq!(resources.handles.lifecycle.outstanding(), 0);
     directory.mutation_lease().unwrap();
+    assert_eq!(resources.handles.lifecycle.outstanding(), 0);
     resources.shutdown_owned_work(Duration::from_secs(3)).await;
 }
 

@@ -5,7 +5,7 @@ use crate::{
     resources::RuntimeResources,
     storage::db::{queries::runs::observation as queries, Transaction},
 };
-use kanto_contracts::runs::{RunLifecycleState, SequencedAgentEvent};
+use kanto_contracts::runs::{ActiveAgentRun, RunLifecycleState, SequencedAgentEvent};
 
 pub struct Observation {
     pub status: RunLifecycleState,
@@ -56,7 +56,9 @@ pub async fn retain(
 ) -> anyhow::Result<RetainedReader> {
     let mut tx = resources.store.database.transaction().await?;
     authorized_state(resources, caller, run, &mut tx).await?;
-    caller.verify_in_transaction(&mut tx).await?;
+    drop(tx);
+    let mut current = resources.store.database.transaction().await?;
+    authorized_state(resources, caller, run, &mut current).await?;
     Ok(RetainedReader {
         resources: resources.clone(),
         caller: caller.clone(),
@@ -75,9 +77,6 @@ impl RetainedReader {
             .await?;
         let status = scoped_state(&self.resources, &self.caller, &self.run, &mut tx).await?;
         let event = decoded_event(&mut tx, &self.run, after).await?;
-        self.caller
-            .verify_retained_observation_in_transaction(&mut tx)
-            .await?;
         // Do not mistake an older SQLite read snapshot for today's authority
         // after the row await. Preserve event/status from their SAME snapshot,
         // then independently recheck original custody and ownership before
@@ -117,23 +116,26 @@ pub async fn snapshot(
     resources: &RuntimeResources,
     caller: &AuthenticatedCaller,
     run: &str,
-) -> anyhow::Result<kanto_contracts::runs::ActiveAgentRun> {
+) -> anyhow::Result<ActiveAgentRun> {
     let mut tx = resources.store.database.transaction().await?;
     let status = authorized_state(resources, caller, run, &mut tx).await?;
+    let snapshot = snapshot_in(&mut tx, run, status).await?;
+    drop(tx);
+    let mut current = resources.store.database.transaction().await?;
+    authorized_state(resources, caller, run, &mut current).await?;
+    Ok(snapshot)
+}
+
+pub(super) async fn snapshot_in(
+    tx: &mut Transaction<'_>,
+    run: &str,
+    status: RunLifecycleState,
+) -> anyhow::Result<ActiveAgentRun> {
     let (chat_id, snapshot_sequence, transcript_message_id, replay_after, mode) =
-        queries::snapshot_in(&mut tx, run)
+        queries::snapshot_in(tx, run)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Run snapshot is unavailable."))?;
-    anyhow::ensure!(
-        chat_id > 0
-            && snapshot_sequence >= 0
-            && transcript_message_id >= 0
-            && replay_after >= 0
-            && replay_after <= snapshot_sequence,
-        "Invalid run snapshot."
-    );
-    caller.verify_in_transaction(&mut tx).await?;
-    Ok(kanto_contracts::runs::ActiveAgentRun {
+    let snapshot = kanto_contracts::runs::ActiveAgentRun {
         run_id: run.into(),
         chat_id,
         status,
@@ -141,9 +143,11 @@ pub async fn snapshot(
         snapshot_sequence,
         transcript_message_id,
         replay_after,
-        pending_questions: crate::storage::db::queries::runs::questions::pending_in(&mut tx, run)
+        pending_questions: crate::storage::db::queries::runs::questions::pending_in(tx, run)
             .await?,
-    })
+    };
+    anyhow::ensure!(snapshot.has_valid_bounds(), "Invalid run snapshot.");
+    Ok(snapshot)
 }
 
 #[cfg(test)]

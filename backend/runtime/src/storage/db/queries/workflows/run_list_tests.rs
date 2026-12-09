@@ -1,7 +1,7 @@
 //! Workflow run listing over real SQLite: scoped keyset pages, reopen persistence
 //! and ownership changes that hide runs on the next read.
 use crate::{
-    storage::db::{queries::workflows as queries, Database},
+    storage::db::{queries::workflows as queries, test_support::TestDirectory, Database},
     workflows::{list_runs, Capture, Failure},
 };
 use kanto_contracts::runs::RunLifecycleState;
@@ -9,12 +9,6 @@ use kanto_contracts::workflows::*;
 
 /// Unix seconds for `2026-10-20 00:00:00 UTC`; fixture run `n` is `n` seconds later.
 const BASE_EPOCH: i64 = 1_792_454_400;
-
-fn temp_root() -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!("kanto-workflow-runs-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
-    root
-}
 
 async fn connect(path: &std::path::Path) -> Database {
     Database::connect(&format!("sqlite://{}", path.display()))
@@ -88,7 +82,7 @@ fn ids(page: &WorkflowRunPage) -> Vec<&str> {
 
 #[tokio::test]
 async fn pages_show_only_the_callers_captured_runs_newest_first() {
-    let root = temp_root();
+    let root = TestDirectory::new();
     let db = connect(&root.join("runs.sqlite3")).await;
     crate::storage::db::migrations::canonical::migrate(&db)
         .await
@@ -176,12 +170,11 @@ async fn pages_show_only_the_callers_captured_runs_newest_first() {
             Err(Failure::Invalid(_))
         ));
     }
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn run_list_survives_reopen_and_hides_runs_after_ownership_changes() {
-    let root = temp_root();
+    let root = TestDirectory::new();
     let path = root.join("runs.sqlite3");
     let db = connect(&path).await;
     crate::storage::db::migrations::canonical::migrate(&db)
@@ -237,5 +230,4 @@ async fn run_list_survives_reopen_and_hides_runs_after_ownership_changes() {
         list_runs(&db, &owner, None).await,
         Err(Failure::Forbidden)
     ));
-    let _ = std::fs::remove_dir_all(root);
 }

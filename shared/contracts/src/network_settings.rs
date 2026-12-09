@@ -2,6 +2,20 @@
 use crate::secrets::SecretRef;
 use serde::{Deserialize, Serialize};
 
+/// Shared text restrictions before parsing or displaying a proxy origin.
+pub fn safe_proxy_url_text(value: &str) -> bool {
+    value.len() <= 2048
+        && !value.chars().any(char::is_control)
+        && !value.contains(['@', '?', '#'])
+        && value
+            .trim_matches(' ')
+            .split_once(':')
+            .is_some_and(|(scheme, rest)| {
+                (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                    && !rest.is_empty()
+            })
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "proxy_id", rename_all = "snake_case")]
 pub enum EgressBinding {

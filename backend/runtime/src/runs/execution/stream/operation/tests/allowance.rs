@@ -1,5 +1,8 @@
 use super::*;
-use crate::storage::db::queries::providers::pools::tests::{model, seed_account};
+use crate::storage::db::queries::providers::{
+    self as provider_queries,
+    pools::tests::{model, seed_account},
+};
 use kanto_contracts::providers::{catalog::ModelProtocol, pools::*};
 
 struct Peers {
@@ -71,18 +74,30 @@ async fn setup_pool(f: &original_fixture::Fixture) -> (AgentChatIntent, Peers) {
         let mut model = model("allowance-model", protocol);
         model.endpoint = endpoint.clone();
         seed_account(database, "owner", provider, account, model).await;
-        // Only the Codex sign-in refreshes its allowance from chatgpt.com.
+        let mut saved = provider_queries::account_by_id(database, account)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut credential = serde_json::json!({
+            "access_token": "fixture-only",
+            "refresh_token": "fixture-only",
+            "expires_at": i64::MAX,
+        });
         if provider == "openai" {
-            sqlx::query("update provider_accounts set method='codex_signin' where id=$1")
-                .bind(account)
-                .execute(database.sqlite_pool().unwrap())
-                .await
-                .unwrap();
+            // Only the Codex sign-in refreshes its allowance from chatgpt.com.
+            saved.method = "codex_signin".into();
+            credential["kind"] = "openai_codex_oauth".into();
         }
-        crate::credentials::service::rotate_credential(
-            database, &f.resources.credentials, account,
-            &serde_json::json!({"kind":"openai_codex_oauth","access_token":"fixture-only","refresh_token":"fixture-only","expires_at":i64::MAX}).to_string(),
-        ).await.unwrap();
+        // The pool seed has a placeholder, not a decryptable prior credential.
+        crate::credentials::service::upsert_account(
+            database,
+            &f.resources.credentials,
+            &saved,
+            Some(&credential.to_string()),
+            0,
+        )
+        .await
+        .unwrap();
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_url = format!("http://{}", listener.local_addr().unwrap());
@@ -126,7 +141,7 @@ async fn setup_pool(f: &original_fixture::Fixture) -> (AgentChatIntent, Peers) {
     let revision = network.load(f.caller.principal()).await.unwrap().revision;
     network
         .save(
-            f.caller.principal(),
+            &f.caller,
             SaveNetworkSettingsRequest {
                 expected_revision: revision,
                 configuration: NetworkConfiguration {
@@ -142,13 +157,11 @@ async fn setup_pool(f: &original_fixture::Fixture) -> (AgentChatIntent, Peers) {
                     overrides: vec![],
                 },
             },
-            crate::providers::usage_reporting::now(),
         )
         .await
         .unwrap();
     let pool = pools::save(
-        database,
-        "owner",
+        &f.caller,
         SavePool {
             pool_id: None,
             expected_revision: 0,

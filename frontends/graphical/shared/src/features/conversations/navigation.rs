@@ -38,33 +38,25 @@ pub(crate) fn select(app: Signal<AppState>, chat: SidebarChat, action: EventHand
     }
 }
 
-#[component]
-pub(crate) fn ChatHeading(app: Signal<AppState>, #[props(default)] phone: bool) -> Element {
-    let state = app.read();
+/// The open chat's title: the listed one, else the title of the chat just
+/// opened while the list catches up.
+pub(crate) fn title(state: &AppState) -> Option<String> {
     let hint = try_consume_context::<Navigation>()
         .and_then(|n| n.0.read().clone())
-        .filter(|h| h.current(&state));
-    let bot = phone
-        .then(|| {
-            state
-                .bots
-                .pending_chat_bot
-                .as_deref()
-                .and_then(|id| state.bots.items.iter().find(|bot| bot.id == id))
-        })
-        .flatten();
-    let title = state
+        .filter(|h| h.current(state));
+    state
         .projects
         .chats
         .iter()
         .find(|c| c.id == state.chat.selected_chat)
         .map(|c| c.title.clone())
         .or_else(|| hint.map(|h| h.title))
-        .unwrap_or_else(|| bot.map_or_else(|| "New chat".into(), |bot| bot.name.clone()));
-    rsx! { Div { id: "chat-heading", class: "chat-heading", "data-bot": bot.is_some().then_some("true"), role: "heading", aria_level: "1",
-        if let Some(bot) = bot {
-            crate::components::shared::avatar::BotAvatar { id: bot.id.clone(), size: 22 }
-        } else if !phone { span { class: "chat-heading-avatar", crate::features::avatars::Avatar { value: "agent" } } }
+}
+
+#[component]
+pub(crate) fn ChatHeading(app: Signal<AppState>) -> Element {
+    let title = title(&app.read()).unwrap_or_else(|| "New chat".into());
+    rsx! { Div { id: "chat-heading", class: "chat-heading", role: "heading", aria_level: "1",
         span { class: "chat-heading-title", "{title}" }
     } }
 }

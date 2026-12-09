@@ -95,7 +95,8 @@ pub(super) async fn execute(
         updated_credential: rotated
             .then(|| serde_json::to_string(&credential))
             .transpose()?,
-    })
+    }
+    .redact_credential(&credential.access_token))
 }
 
 async fn post(
@@ -106,7 +107,7 @@ async fn post(
     body: Value,
     accept: &str,
 ) -> anyhow::Result<reqwest::Response> {
-    let response = client
+    let request = client
         .post(endpoint)
         .header(
             "authorization",
@@ -117,9 +118,8 @@ async fn post(
         .header("x-msh-tool-call-id", tool_call_id)
         .header("x-msh-device-id", &credential.device_id)
         .header("user-agent", "KantoBot/0.1")
-        .json(&body)
-        .send()
-        .await?;
+        .json(&body);
+    let response = client.send_tool(request).await?;
     if !response.status().is_success() {
         anyhow::bail!("Kimi tool service returned HTTP {}", response.status())
     }
@@ -164,7 +164,8 @@ fn format_search(raw: &Value) -> anyhow::Result<String> {
 
 async fn bounded_text(response: reqwest::Response) -> anyhow::Result<String> {
     let bytes =
-        crate::providers::discovery::read_bounded_bytes(response, MAX_RESPONSE_BYTES).await?;
+        crate::providers::inference::network::read_bounded_bytes(response, MAX_RESPONSE_BYTES, None)
+            .await?;
     Ok(String::from_utf8(bytes)?)
 }
 

@@ -1,9 +1,7 @@
 //! One authenticated, bounded native compaction request. Never retry delivery.
 use crate::credentials::CredentialCustody;
 use crate::providers;
-use crate::providers::inference::client::{
-    api_key_for_request, persist_rotated_credential, selected_model,
-};
+use crate::providers::inference::client::{selected_model, HttpAuthentication};
 use crate::providers::inference::{
     headers_from_pairs, network, response_json_or_text, PROVIDER_TTFT_TIMEOUT,
 };
@@ -18,6 +16,8 @@ pub struct Prepared {
     pub authenticated: crate::providers::adapter::AuthenticatedRequest,
     pub request: ChatRequest,
     pub model: kanto_contracts::providers::metadata::Model,
+    database: Database,
+    pins: Vec<std::sync::Arc<str>>,
     pub started: Instant,
     /// Mandatory current accepted effect scope, including adapter fixtures.
     pub dispatch_guard: std::sync::Arc<dyn crate::configuration::network::HttpDispatchGuard>,
@@ -42,6 +42,10 @@ pub async fn prepare(
     .await?;
     let model = selected_model(database, &request, principal, Some(revision)).await?;
     providers::validate_compaction_scope(&model, &request)?;
+    let mut request = request;
+    crate::credentials::scrub::Scrubber::load(database)
+        .await?
+        .outbound(&mut request)?;
     let Some(prepared) = adapter.prepare_compaction(&model, &request)? else {
         return Ok(None);
     };
@@ -86,30 +90,17 @@ pub async fn prepare(
     dispatch_guard
         .authorize_effect(crate::configuration::network::HttpDispatchEffect::Current)
         .await?;
-    let credential = api_key_for_request(database, credentials, &request).await?;
-    let client = crate::providers::data::AdapterClient::from_captured(
-        network.clone(),
-        database.clone(),
+    let (mut authenticated, pins) = HttpAuthentication {
+        database,
+        credentials,
+        request: &request,
         adapter,
-    )
-    .with_dispatch_guard(std::sync::Arc::new(AuxiliaryDispatch(
-        dispatch_guard.clone(),
-    )))
-    .with_token_received(crate::credentials::service::rotation_callback(
-        database,
-        credentials,
-        request.account_id.as_deref(),
-    ));
-    // Adapter requests bound the network exchange. Do not time out the
-    // token-received callback while it is saving an already rotated token.
-    let mut authenticated = adapter
-        .authenticate(&client, &model, prepared, &credential)
-        .await?;
-    persist_rotated_credential(
-        database,
-        credentials,
-        &request,
-        authenticated.updated_credential.as_deref(),
+    }
+    .prepare(
+        &network,
+        std::sync::Arc::new(AuxiliaryDispatch(dispatch_guard.clone())),
+        &model,
+        prepared,
     )
     .await?;
     network.apply_user_agent_to(&mut authenticated.headers);
@@ -119,6 +110,8 @@ pub async fn prepare(
         adapter,
         network,
         authenticated,
+        database: database.clone(),
+        pins,
         request,
         model,
         started,
@@ -153,16 +146,47 @@ impl crate::configuration::network::HttpDispatchGuard for AuxiliaryDispatch {
 }
 
 impl Prepared {
-    pub async fn send(self) -> anyhow::Result<(Vec<providers::ChatMessage>, RequestMetrics)> {
-        let Self {
+    /// Build the bare-login refusal fixture without creating an accepted generation effect.
+    #[cfg(feature = "test-support")]
+    pub fn for_authority_test(
+        database: &Database,
+        adapter: &'static dyn crate::providers::adapter::ProviderAdapter,
+        network: crate::configuration::network::CapturedHttpClient,
+        authenticated: crate::providers::adapter::AuthenticatedRequest,
+        request: ChatRequest,
+        model: kanto_contracts::providers::metadata::Model,
+        caller: crate::identity::caller::AuthenticatedCaller,
+    ) -> Self {
+        Self {
             adapter,
             network,
             authenticated,
             request,
             model,
+            database: database.clone(),
+            pins: Vec::new(),
+            started: Instant::now(),
+            dispatch_guard: std::sync::Arc::new(caller),
+        }
+    }
+
+    pub async fn send(self) -> anyhow::Result<(Vec<providers::ChatMessage>, RequestMetrics)> {
+        let Self {
+            adapter,
+            network,
+            authenticated,
+            database,
+            pins: _pins,
+            request,
+            model,
             started,
             dispatch_guard,
         } = self;
+        let scrub = crate::credentials::scrub::Scrubber::load(&database).await?;
+        anyhow::ensure!(
+            !scrub.contains_json(&authenticated.body),
+            "Provider request contains a saved secret."
+        );
         let raw = tokio::time::timeout(PROVIDER_TTFT_TIMEOUT, async {
             let response = network
                 .post(authenticated.endpoint)
@@ -183,7 +207,19 @@ impl Prepared {
         })
         .await
         .map_err(|_| anyhow::anyhow!("Compacting the chat timed out. History is unchanged."))??;
-        let compacted = adapter.parse_compaction(&model, &request, &raw)?;
+        let mut compacted = adapter.parse_compaction(&model, &request, &raw)?;
+        crate::credentials::scrub::Scrubber::load(&database)
+            .await?
+            .messages(&mut compacted.continuation)?;
+        compacted.continuation.retain(|message| {
+            !message.content.is_empty()
+                || !message.content_parts.is_empty()
+                || message.native.is_some()
+        });
+        anyhow::ensure!(
+            !compacted.continuation.is_empty(),
+            "The provider returned an opaque compaction. History is unchanged."
+        );
         let metrics = RequestMetrics {
             provider: request.provider_id,
             model: request.model_id.clone(),

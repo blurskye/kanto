@@ -1,10 +1,12 @@
 //! Device-local Leader binding and the shared two-key resolver.
 use super::*;
-use kanto_client::shortcut_bindings::{Chord, Resolution, ShortcutSequence};
+use kanto_frontend_shared::commands::shortcut_bindings::{Chord, Resolution, ShortcutSequence};
 use std::path::{Path, PathBuf};
 
-pub(super) use kanto_client::shortcut_bindings::Bindings;
+pub(super) use kanto_frontend_shared::commands::shortcut_bindings::Bindings;
 pub(super) type SaveResult = Result<Bindings, ()>;
+
+const MAX_SHORTCUT_CONFIG_BYTES: u32 = 64 * 1024;
 
 pub(super) const MENU: &str =
     ": Commands · n New chat · s Sidebar · m Model · , Settings · ? Shortcuts";
@@ -25,7 +27,10 @@ impl Default for State {
             .map(|dir| dir.join("terminal-shortcuts.json"));
         let bindings = path
             .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|path| {
+                kanto_platform::private_file::read_bounded_text(path, MAX_SHORTCUT_CONFIG_BYTES)
+                    .ok()
+            })
             .and_then(|raw| Bindings::parse(&raw, tui_shortcut_platform()).ok())
             .unwrap_or_default();
         Self {

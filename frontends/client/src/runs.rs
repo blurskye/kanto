@@ -21,6 +21,8 @@ use crate::service::{ServiceConnection, Transport};
     feature = "in-process-client"
 ))]
 use kanto_contracts::runs::{ActiveAgentRun, AgentChatIntent, StartedAgentRun};
+/// Tool presentation carried by the run and transcript APIs.
+pub use kanto_contracts::tools::ToolPresentation;
 #[cfg(any(
     feature = "native-client",
     feature = "browser-client",
@@ -35,15 +37,26 @@ use serde_json::json;
     feature = "in-process-client"
 ))]
 mod questions;
-#[cfg(any(
-    feature = "native-client",
-    feature = "browser-client",
-    feature = "iroh-client",
-    feature = "in-process-client"
-))]
-mod submissions;
+pub mod submissions;
 
 impl<T: crate::service::Transport> crate::service::ServiceConnection<T> {
+    /// Exact snapshot of chats with visible active runs, scoped to this connection.
+    pub async fn active_run_chats(&self) -> Result<std::collections::HashSet<i64>, ClientError> {
+        use kanto_contracts::runs::history::MAX_ACTIVE_CHATS;
+        let ids: Vec<i64> = self
+            .json("/api/runs/active-chats", serde_json::json!({}))
+            .await?;
+        if ids.len() > MAX_ACTIVE_CHATS {
+            return Err(ClientError::ResponseTooLarge);
+        }
+        let count = ids.len();
+        let chats: std::collections::HashSet<_> = ids.into_iter().collect();
+        if chats.len() != count || chats.iter().any(|id| *id <= 0) {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(chats)
+    }
+
     pub async fn set_resume_at_reset(
         &self,
         run_id: &str,
@@ -100,20 +113,53 @@ impl<T: crate::service::Transport> RunHistoryConnection for crate::service::Serv
         &self,
         request: kanto_contracts::runs::history::RunListRequest,
     ) -> Result<kanto_contracts::runs::history::RunPage, ClientError> {
+        self.run_page("/api/runs/list", request).await
+    }
+}
+
+impl<T: crate::service::Transport> crate::service::ServiceConnection<T> {
+    pub async fn list_active_root_runs(
+        &self,
+        request: kanto_contracts::runs::history::RunListRequest,
+    ) -> Result<kanto_contracts::runs::history::RunPage, ClientError> {
+        let page = self.run_page("/api/runs/active-roots", request).await?;
+        if page
+            .runs
+            .iter()
+            .any(|run| run.parent_run_id.is_some() || !run.status.is_active())
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(page)
+    }
+
+    async fn run_page(
+        &self,
+        route: &str,
+        request: kanto_contracts::runs::history::RunListRequest,
+    ) -> Result<kanto_contracts::runs::history::RunPage, ClientError> {
         if request.invalid().is_some() {
             return Err(ClientError::InvalidRequest);
         }
         let page: kanto_contracts::runs::history::RunPage = self
-            .json("/api/runs/list", serde_json::json!({"request": request}))
+            .json(route, serde_json::json!({"request": request}))
             .await?;
-        if page
-            .runs
-            .iter()
-            .any(|run| run.run_id.is_empty() || run.created_at >= request.to)
-            || page.next_before.is_some_and(|before| {
-                before <= 0 || request.before.is_some_and(|asked| before >= asked)
-            })
-        {
+        if page.runs.iter().any(|run| {
+            run.run_id.is_empty()
+                || (request.active_only && !run.status.is_active())
+                || !(0..=253_402_300_799).contains(&run.created_at)
+                || run.created_at >= request.to
+                || request
+                    .before
+                    .is_some_and(|before| run.created_at >= before)
+                || run.settled_at.is_some_and(|at| {
+                    at < request.from || at < run.created_at || at > 253_402_300_799
+                })
+        }) || page.runs.windows(2).any(|pair| {
+            (pair[0].created_at, &pair[0].run_id) <= (pair[1].created_at, &pair[1].run_id)
+        }) || page.next_before.is_some_and(|before| {
+            before <= 0 || page.runs.last().is_none_or(|run| run.created_at != before)
+        }) {
             return Err(ClientError::InvalidResponse);
         }
         Ok(page)
@@ -238,7 +284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn questions_answer_on_captured_transport_and_reject_mismatched_reply() {
+    async fn questions_accept_redacted_answers_on_captured_transport_and_reject_mismatched_reply() {
         use kanto_contracts::runs::questions::{AnswerQuestion, PendingQuestion};
         let answer = AnswerQuestion {
             question_id: "q".into(),
@@ -246,32 +292,44 @@ mod tests {
         };
         let response = json!({"id":"q", "run_id":"run", "chat_id":7, "tool_call_id":"call", "created_at":1,
             "answered_at":2, "status":"answered", "questions":[], "answers":answer.answers});
-        let client = ServiceConnection(Fixture {
-            response: response.clone(),
-            requests: RefCell::new(vec![]),
-        });
-        let actual = client.answer_question(answer.clone()).await.unwrap();
-        assert_eq!(
-            actual,
-            serde_json::from_value::<PendingQuestion>(response.clone()).unwrap()
-        );
-        assert_eq!(
-            client.0.requests.borrow()[0],
-            (
-                "/api/agent/run/question/answer".to_owned(),
-                serde_json::to_value(&answer).unwrap()
-            )
-        );
-        let mut response = response;
-        response["id"] = json!("wrong-question");
-        let client = ServiceConnection(Fixture {
-            response,
-            requests: RefCell::new(vec![]),
-        });
-        assert!(matches!(
-            client.answer_question(answer).await,
-            Err(ClientError::InvalidResponse)
-        ));
+        let mut withheld = response.clone();
+        withheld["answers"] = json!([["Saved-secret check failed, so this answer was withheld."]]);
+        for reply in [response.clone(), withheld] {
+            let client = ServiceConnection(Fixture {
+                response: reply.clone(),
+                requests: RefCell::new(vec![]),
+            });
+            let actual = client.answer_question(answer.clone()).await.unwrap();
+            assert_eq!(
+                actual,
+                serde_json::from_value::<PendingQuestion>(reply).unwrap()
+            );
+            assert_eq!(
+                client.0.requests.borrow()[0],
+                (
+                    "/api/agent/run/question/answer".to_owned(),
+                    serde_json::to_value(&answer).unwrap()
+                )
+            );
+        }
+        for (field, value) in [
+            ("id", json!("wrong-question")),
+            ("status", json!("pending")),
+            ("answers", json!(null)),
+            ("answers", json!([["Green 雪"], ["extra question"]])),
+            ("answers", json!([["Green 雪", "extra selection"]])),
+        ] {
+            let mut reply = response.clone();
+            reply[field] = value;
+            let client = ServiceConnection(Fixture {
+                response: reply,
+                requests: RefCell::new(vec![]),
+            });
+            assert!(matches!(
+                client.answer_question(answer.clone()).await,
+                Err(ClientError::InvalidResponse)
+            ));
+        }
     }
 
     #[tokio::test]
@@ -317,6 +375,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_chat_snapshot_is_exact_and_bounded() {
+        use kanto_contracts::runs::history::MAX_ACTIVE_CHATS;
+
+        let fixture = |response| {
+            ServiceConnection(Fixture {
+                response,
+                requests: RefCell::new(vec![]),
+            })
+        };
+        let valid = fixture(json!([5, 7]));
+        assert_eq!(
+            valid.active_run_chats().await.unwrap(),
+            [5, 7].into_iter().collect::<std::collections::HashSet<_>>()
+        );
+        let repeated = fixture(json!([5, 5]));
+        assert_eq!(
+            repeated.active_run_chats().await,
+            Err(ClientError::InvalidResponse)
+        );
+        let oversized = fixture(json!((1..=MAX_ACTIVE_CHATS + 1).collect::<Vec<_>>()));
+        assert_eq!(
+            oversized.active_run_chats().await,
+            Err(ClientError::ResponseTooLarge)
+        );
+    }
+
+    #[tokio::test]
     async fn run_history_sends_the_window_and_rejects_bad_requests_and_pages() {
         use kanto_contracts::runs::history::RunListRequest;
         let window = RunListRequest {
@@ -324,15 +409,16 @@ mod tests {
             to: 200,
             before: None,
             limit: 50,
+            active_only: false,
         };
-        let run = |created_at: i64| {
+        let run = |created_at: i64, settled_at: Option<i64>| {
             json!({"run_id":"run","chat_id":1,"parent_run_id":null,"kind":"chat","title":"t",
                 "agent_id":null,"model":null,"project_id":null,"bot_id":null,
-                "origin":{"type":"session"},"created_at":created_at,"settled_at":null,
+                "origin":{"type":"session"},"created_at":created_at,"settled_at":settled_at,
                 "status":"running","worker_count":0,"step":null,"report":null})
         };
         let client = ServiceConnection(Fixture {
-            response: json!({"runs":[run(150)],"next_before":150}),
+            response: json!({"runs":[run(150, None)],"next_before":150}),
             requests: RefCell::new(vec![]),
         });
         let page = client.list_runs(window.clone()).await.unwrap();
@@ -356,8 +442,16 @@ mod tests {
         );
         assert_eq!(client.0.requests.borrow().len(), 1);
         for response in [
-            json!({"runs":[run(250)],"next_before":null}),
+            json!({"runs":[run(250, None)],"next_before":null}),
+            json!({"runs":[run(i64::MIN, None)],"next_before":null}),
+            json!({"runs":[run(150, Some(i64::MAX))],"next_before":null}),
+            json!({"runs":[run(150, Some(149))],"next_before":null}),
             json!({"runs":[],"next_before":150}),
+            json!({"runs":[run(140, None)],"next_before":130}),
+            json!({"runs":[run(130, None),run(140, None)],"next_before":null}),
+            json!({"runs":[],"next_before":149}),
+            json!({"runs":[run(148, None)],"next_before":149}),
+            json!({"runs":[run(150, None)],"next_before":150}),
         ] {
             let client = ServiceConnection(Fixture {
                 response,
@@ -466,6 +560,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_kept_message_is_sent_in_its_own_chat_and_removed_by_id() {
+        use kanto_contracts::runs::submissions::*;
+        let reference = ComposerSubmissionReference {
+            runtime_id: "a".repeat(32),
+            nonce: "unsent-retry-0001".into(),
+        };
+        let message = UnsentMessage {
+            chat_id: 7,
+            message_id: 9,
+        };
+        let admission = |chat_id: i64, draft: ComposerDraftDisposition| ComposerAdmission {
+            receipt: ComposerSubmissionReceipt {
+                reference: reference.clone(),
+                run: StartedAgentRun {
+                    run_id: "run".into(),
+                    chat_id,
+                    title: "title".into(),
+                },
+                user_message_id: 12,
+                accepted_at: 10,
+                draft,
+            },
+            startup: ComposerStartup::BoundaryReturned,
+        };
+        let sent = admission(7, ComposerDraftDisposition::NotSubmitted);
+        let client = ServiceConnection(Fixture {
+            response: serde_json::to_value(&sent).unwrap(),
+            requests: RefCell::new(vec![]),
+        });
+        assert_eq!(
+            client
+                .send_unsent_message(reference.clone(), message)
+                .await
+                .unwrap(),
+            sent
+        );
+        assert_eq!(
+            client.0.requests.borrow().as_slice(),
+            &[(
+                kanto_contracts::daemon::admission::SEND_UNSENT.to_owned(),
+                json!({"sent": {"reference": &reference, "message": {"chat_id": 7, "message_id": 9}}})
+            )]
+        );
+        for wrong in [
+            admission(8, ComposerDraftDisposition::NotSubmitted),
+            admission(
+                7,
+                ComposerDraftDisposition::Consumed {
+                    chat_id: 7,
+                    submitted_revision: 1,
+                    resulting_revision: 2,
+                },
+            ),
+        ] {
+            let client = ServiceConnection(Fixture {
+                response: serde_json::to_value(&wrong).unwrap(),
+                requests: RefCell::new(vec![]),
+            });
+            assert_eq!(
+                client.send_unsent_message(reference.clone(), message).await,
+                Err(ClientError::InvalidResponse)
+            );
+        }
+        let client = ServiceConnection(Fixture {
+            response: serde_json::Value::Null,
+            requests: RefCell::new(vec![]),
+        });
+        for bad in [
+            UnsentMessage {
+                chat_id: 0,
+                message_id: 9,
+            },
+            UnsentMessage {
+                chat_id: 7,
+                message_id: 0,
+            },
+        ] {
+            assert_eq!(
+                client.send_unsent_message(reference.clone(), bad).await,
+                Err(ClientError::InvalidRequest)
+            );
+            assert_eq!(
+                client.discard_unsent_message(bad).await,
+                Err(ClientError::InvalidRequest)
+            );
+        }
+        assert!(
+            client.0.requests.borrow().is_empty(),
+            "invalid ids never dispatch"
+        );
+        assert_eq!(client.discard_unsent_message(message).await, Ok(()));
+        assert_eq!(
+            client.0.requests.borrow().as_slice(),
+            &[(
+                kanto_contracts::daemon::admission::DISCARD_UNSENT.to_owned(),
+                json!({"message": {"chat_id": 7, "message_id": 9}})
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn wrong_chat_and_invalid_snapshots_are_rejected() {
         for response in [
             json!({"run_id":"run","chat_id":8,"title":"wrong"}),
@@ -510,6 +705,19 @@ impl<T: Transport> RunSubmissionConnection for ServiceConnection<T> {
     ) -> Result<kanto_contracts::runs::submissions::ComposerSubmissionStatus, ClientError> {
         submissions::status(self, reference).await
     }
+    async fn send_unsent_message(
+        &self,
+        reference: kanto_contracts::runs::submissions::ComposerSubmissionReference,
+        message: kanto_contracts::runs::submissions::UnsentMessage,
+    ) -> Result<kanto_contracts::runs::submissions::ComposerAdmission, ClientError> {
+        submissions::send_unsent(self, reference, message).await
+    }
+    async fn discard_unsent_message(
+        &self,
+        message: kanto_contracts::runs::submissions::UnsentMessage,
+    ) -> Result<(), ClientError> {
+        submissions::discard_unsent(self, message).await
+    }
     async fn start_run(&self, request: AgentChatIntent) -> Result<StartedAgentRun, ClientError> {
         if request.chat_id < 0
             || (request.prompt.trim().is_empty() && request.attachment_ids.is_empty())
@@ -542,14 +750,10 @@ impl<T: Transport> RunSubmissionConnection for ServiceConnection<T> {
         let run: Option<ActiveAgentRun> = self
             .json("/api/agent/run/active", json!({"chat_id": chat_id}))
             .await?;
-        if run.as_ref().is_some_and(|r| {
-            r.chat_id != chat_id
-                || r.run_id.is_empty()
-                || r.snapshot_sequence < 0
-                || r.replay_after < 0
-                || r.replay_after > r.snapshot_sequence
-                || r.transcript_message_id < 0
-        }) {
+        if run
+            .as_ref()
+            .is_some_and(|r| r.chat_id != chat_id || !r.has_valid_bounds())
+        {
             return Err(ClientError::InvalidResponse);
         }
         Ok(run)
@@ -557,6 +761,22 @@ impl<T: Transport> RunSubmissionConnection for ServiceConnection<T> {
 }
 
 impl<T: crate::service::Transport> crate::service::ServiceConnection<T> {
+    /// Observe a submission and reject a receipt for a different target or draft.
+    pub async fn original_composer_status_for(
+        &self,
+        submitted: &kanto_contracts::runs::submissions::SubmitComposerRun,
+    ) -> Result<kanto_contracts::runs::submissions::ComposerSubmissionStatus, ClientError> {
+        use kanto_contracts::runs::submissions::ComposerSubmissionStatus;
+
+        let status = submissions::status(self, submitted.reference.clone()).await?;
+        if let ComposerSubmissionStatus::Accepted(receipt) = &status {
+            if !submissions::receipt_matches(submitted, receipt) {
+                return Err(ClientError::InvalidResponse);
+            }
+        }
+        Ok(status)
+    }
+
     /// Dispatch once. Retain the request before dispatch so an unknown reply
     /// can be observed using the same identity, never by submitting again.
     pub async fn retry_run(
@@ -572,6 +792,19 @@ impl<T: crate::service::Transport> crate::service::ServiceConnection<T> {
                 _ => Err(error),
             },
             Err(error) => Err(error),
+        }
+    }
+
+    /// On another explicit Try again, observe the original request first. If
+    /// it was not seen, submit the identical key, never a new one.
+    pub async fn retry_unconfirmed(
+        &self,
+        request: &kanto_contracts::runs::submissions::RetryRequest,
+    ) -> Result<kanto_contracts::runs::submissions::RetryOutcome, ClientError> {
+        use kanto_contracts::runs::submissions::RetryOutcome;
+        match self.retry_status(request).await? {
+            RetryOutcome::NotObserved => self.retry_run(request).await,
+            outcome => Ok(outcome),
         }
     }
 

@@ -5,11 +5,11 @@
 #![cfg(unix)]
 
 use super::*;
+use crate::conversations::StoredMessage;
 use crate::projects::{effect, Directory, Projects};
 use crate::runs::events::{self, recovery_probe::RecoveryScanProbe};
 use crate::storage::db::queries::{conversations, runs::submissions::tests as budget};
 use kanto_contracts::{
-    conversations::sessions::StoredMessage,
     hooks::HookActivityRequest,
     providers::wire::{ChatMessage, ChatRole, ToolCall},
     tools::ToolPresentation,
@@ -110,6 +110,7 @@ fn spawn_scoped_writer(
                 &database,
                 chat_id,
                 &run,
+                crate::runs::lifecycle::TerminalStatus::Interrupted,
                 INTERRUPTION,
             ))
             .await;
@@ -354,6 +355,7 @@ async fn live_owner_excludes_recovery_and_known_success_or_failure_wins_conditio
                 &f.resources.store.database,
                 request.chat_id(),
                 &run,
+                crate::runs::lifecycle::TerminalStatus::Interrupted,
                 INTERRUPTION,
             ))
             .await
@@ -502,7 +504,6 @@ async fn retired_actual_owner_allows_one_unknown_from_two_stale_recovery_writers
             &run,
             &request,
             recovery_owner.clone(),
-            PluginEngine::ProviderSession,
             "native-original",
         ))
         .await
@@ -564,6 +565,7 @@ async fn retired_actual_owner_allows_one_unknown_from_two_stale_recovery_writers
             &f.resources.store.database,
             request.chat_id(),
             &run,
+            crate::runs::lifecycle::TerminalStatus::Interrupted,
             INTERRUPTION,
         ))
         .await

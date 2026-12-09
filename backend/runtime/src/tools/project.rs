@@ -1,4 +1,5 @@
 //! Native project tool execution: authorized filesystem edits and commands.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::projects::lease::file_operation;
 use crate::resources::RuntimeHandles;
 use crate::runs::context::AdmittedRunRequest;
@@ -6,13 +7,13 @@ use crate::storage::db::Database;
 use crate::tools::dispatch::authorize;
 use crate::tools::presentation::{failed, failed_with_error};
 use kanto_contracts::providers::wire::ToolCall;
-use kanto_contracts::tools::project::{EditFiles, ProjectToolDetails, RunCommand};
+use kanto_contracts::tools::project::{EditFiles, ProjectToolDetails};
 use kanto_contracts::tools::ProjectToolResult;
 use serde_json::Value;
 use std::path::Path;
 #[cfg(unix)]
 pub(crate) mod code_tools;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod format;
 #[cfg(unix)]
 mod gates;
@@ -70,7 +71,8 @@ async fn execute_current(
         Err(error) => return failed(error.to_string()),
     };
     if let Err(error) =
-        crate::tools::dispatch::authorize_project(database, principal, request).await
+        crate::tools::dispatch::authorize_project(database, Some(data_dir), principal, request)
+            .await
     {
         return failed(error.to_string());
     }
@@ -91,13 +93,8 @@ async fn execute_current(
             ))
             .await
             {
-                Ok((done, files)) => {
+                Ok((mut done, files)) => {
                     let paths = files.iter().map(|(path, _)| path.clone()).collect();
-                    let done = Box::pin(format::after_edit(
-                        database, handles, request, chat_id, run_id, files, done,
-                    ))
-                    .await;
-                    let mut done = done;
                     if call.name == "file_write" && done.ok {
                         if let Ok(write) =
                             serde_json::from_value::<WriteFile>(call.arguments.clone())
@@ -109,24 +106,31 @@ async fn execute_current(
                             );
                         }
                     }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let done = Box::pin(format::after_edit(
+                        database, data_dir, handles, credentials, request, chat_id, run_id, files,
+                        done,
+                    ))
+                    .await;
                     // Automatic diagnostics may start a language server, which is only allowed on
                     // this computer. Any other engine gets the edit result without diagnostics.
-                    let diagnosed = match crate::execution::engine::for_request(request, data_dir) {
-                        Ok(engine) if engine.unsandboxed_helpers_allowed() => {
-                            Box::pin(code_tools::with_diagnostics(
-                                database, handles, request, chat_id, run_id, call, paths, done,
-                            ))
-                            .await
-                        }
-                        _ => done,
-                    };
+                    let diagnosed =
+                        match crate::execution::engine::for_request(request, data_dir, None) {
+                            Ok(engine) if engine.unsandboxed_helpers_allowed() => {
+                                Box::pin(code_tools::with_diagnostics(
+                                    database, handles, request, chat_id, run_id, call, paths, done,
+                                ))
+                                .await
+                            }
+                            _ => done,
+                        };
                     Ok(diagnosed)
                 }
                 Err(error) => Err(error),
             }
         }
         #[cfg(unix)]
-        "lsp" => match crate::execution::engine::for_request(request, data_dir) {
+        "lsp" => match crate::execution::engine::for_request(request, data_dir, None) {
             // Code tools have their own access check. The chat shell engine
             // doesn't change how a local chat reaches its language server.
             Ok(engine) if request.bot_id().is_none() || engine.unsandboxed_helpers_allowed() => {
@@ -144,7 +148,14 @@ async fn execute_current(
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         "command_run" => {
             Box::pin(run_command(
-                database, data_dir, handles, credentials, request, chat_id, run_id, call,
+                database,
+                data_dir,
+                handles,
+                credentials,
+                request,
+                chat_id,
+                run_id,
+                call,
             ))
             .await
         }
@@ -153,11 +164,13 @@ async fn execute_current(
         )),
     };
     #[cfg(unix)]
-    if let Err(error) = &result {
-        Box::pin(gates::after_failure(
-            database, handles, request, run_id, call, error,
-        ))
-        .await;
+    if crate::tools::invocation::is_project_effect(call) {
+        if let Err(error) = &result {
+            Box::pin(gates::after_failure(
+                database, handles, request, run_id, call, error,
+            ))
+            .await;
+        }
     }
     result.unwrap_or_else(|error| {
         #[cfg(target_os = "linux")]
@@ -213,7 +226,7 @@ async fn file_effect(
     call: &ToolCall,
 ) -> anyhow::Result<(ProjectToolResult, Vec<(String, String)>)> {
     // File edits go through the run's engine; a refused engine changes nothing.
-    crate::execution::engine::for_request(request, data_dir)?.file_root()?;
+    crate::execution::engine::for_request(request, data_dir, None)?.file_root()?;
     let write = if call.name == "file_write" {
         Some(serde_json::from_value::<WriteFile>(call.arguments.clone())?)
     } else {
@@ -234,7 +247,8 @@ async fn file_effect(
     .map(std::sync::Arc::new);
     let authority = crate::projects::lease::RunFileAuthority::capture(
         database, handles, request, chat_id, run_id,
-    )?;
+    )?
+    .with_home_data_dir(data_dir);
     if let Some(write) = write {
         publish(authority, gate, move |dir| {
             dir.write_file_locked(&write.path, write.content)
@@ -287,13 +301,8 @@ async fn publish(
         })
         .await?;
     if let Some(gate) = &gate {
-        let applied: Vec<_> = report
-            .applied
-            .iter()
-            .map(|file| (file.path.clone(), file.after.clone()))
-            .collect();
         gate.after(
-            &applied,
+            &report.applied,
             if report.ok() {
                 kanto_contracts::hooks::HookOriginalOutcome::Succeeded
             } else {
@@ -355,31 +364,38 @@ async fn run_command(
     call: &ToolCall,
 ) -> anyhow::Result<ProjectToolResult> {
     use anyhow::ensure;
-    let mut secret_names = shell_secret_names(&call.arguments)?;
-    let command: RunCommand = serde_json::from_value(without_secrets(&call.arguments))?;
-    crate::execution::command::validate(&command)?;
+    let secret_names = shell_secret_names(&call.arguments)?;
+    let checked = parse_run_command(&call.arguments)?;
+    let spec = checked.request();
     // The run's engine decides where the command runs. A refused engine starts nothing.
-    let engine = crate::execution::engine::for_request(request, data_dir)?;
+    let engine =
+        crate::execution::engine::for_request(request, data_dir, Some(credentials.path()))?;
     engine.health()?;
-    // Unrestricted runs may use any saved secret; every other run only its frozen list.
+    // Only personal names use the frozen allowlist. Built-in and granted
+    // namespaces are checked live, at discovery and at the point of use.
     let unrestricted = request
         .access_scope()
         .is_some_and(kanto_contracts::runs::access::AccessScope::permits_unconfined_tools);
-    if !unrestricted {
-        for name in &secret_names {
-            ensure!(
-                request.secret_names().contains(name),
-                "This chat can't use the secret {name}. Add it in the project or bot settings."
-            );
-        }
-    }
-    if request.access_scope() == Some(kanto_contracts::runs::access::AccessScope::AutoReview) {
+    let limit_secret_names = request.bot_id().is_none() && !unrestricted;
+    if request.access_scope() == Some(kanto_contracts::runs::access::AccessScope::AutoReview)
+        && crate::policy::settings::ToolPolicies::new(database.clone())
+            .approval(
+                request
+                    .execution_principal()
+                    .ok_or_else(|| anyhow::anyhow!("Missing run principal"))?,
+                request.project_directory_id(),
+                request.tool_policy_revision.unwrap_or(0),
+                "command_run",
+            )
+            .await?
+            != kanto_contracts::tools::policy::ToolApproval::AlwaysAllow
+    {
         use crate::policy::review::{needs_review, require_review, RiskKind};
         use kanto_contracts::tools::project::{ProjectToolDetails, ToolRefusal};
         let root = file_operation(|dir| dir.listing_directory(".")).await?;
-        let place = crate::execution::command::command_place(&root, &command.cwd)?;
+        let place = crate::execution::command::command_place(&root, &spec.cwd)?;
         let risk = if secret_names.is_empty() {
-            needs_review(&command.command, &place.cwd, &place.granted_roots, data_dir)
+            needs_review(&spec.command, &place.cwd, &place.granted_roots, data_dir)
         } else {
             Some(RiskKind::Credentials)
         };
@@ -390,7 +406,7 @@ async fn run_command(
                 handles,
                 request,
                 run_id,
-                &command.command,
+                &spec.command,
                 &place.cwd,
                 risk,
             )
@@ -413,7 +429,7 @@ async fn run_command(
     .await?;
     // A background command's after-command hooks can run after its run has ended.
     let gate = match gate {
-        Some((hooks, permit)) if command.background => {
+        Some((hooks, permit)) if spec.background => {
             let permit = permit.for_background_command(&hooks).await?;
             Some((hooks.for_background_command(), permit))
         }
@@ -429,8 +445,10 @@ async fn run_command(
         secret_names.is_empty() || native_adapter.is_none(),
         "Saved secrets can't be used while command hooks are active for this run. No command started."
     );
-    ensure!(!gate.as_ref().is_some_and(|(_, permit)| permit.required()) || native_adapter.is_some(),
-        "Required command gate needs the existing supervisor's final authorize-before-spawn callback. This runtime has not installed it; no original command started.");
+    ensure!(
+        !gate.as_ref().is_some_and(|(_, permit)| permit.required()) || native_adapter.is_some(),
+        "Required command gate needs the existing supervisor's final authorize-before-spawn callback. This runtime has not installed it; no original command started."
+    );
     ensure!(
         !handles.lifecycle.is_stopping(),
         "Runtime stopped; no new command started."
@@ -440,40 +458,8 @@ async fn run_command(
             == Some(kanto_contracts::runs::RunLifecycleState::Running),
         "Run stopped; no new command started."
     );
-    if !secret_names.is_empty() {
-        let policy = crate::policy::settings::ToolPolicies::new(database.clone());
-        if let Some(bot) = policy.current_bot(request).await? {
-            use kanto_contracts::bots::{BotAskAnswer, BotScope};
-            let mut granted = Vec::new();
-            let text =
-                crate::runs::bot_asks::command_text(database, credentials, request, call).await;
-            for name in secret_names {
-                let scope = BotScope::Secret(name.clone());
-                if bot.ask_first.contains(&scope) {
-                    let answer = Box::pin(crate::runs::bot_asks::ask(
-                        database,
-                        handles,
-                        request,
-                        run_id,
-                        Some(&call.id),
-                        scope,
-                        format!("use {name}"),
-                        text.clone(),
-                    ))
-                    .await?;
-                    match answer {
-                        BotAskAnswer::Allowed => {}
-                        BotAskAnswer::DeniedByYou => continue,
-                        BotAskAnswer::Stopped => anyhow::bail!("The user stopped the run."),
-                    }
-                }
-                granted.push(name);
-            }
-            secret_names = granted;
-        }
-    }
-    let cwd = command.cwd.clone();
-    let background = command.background;
+    let cwd = spec.cwd.clone();
+    let background = spec.background;
     let lease = file_operation(move |dir| {
         dir.check_directory(&cwd)?;
         if background {
@@ -494,42 +480,22 @@ async fn run_command(
             crate::credentials::named::NamedSecrets::new(database.clone(), credentials.clone());
         let principal_id = principal.to_owned();
         let project = request.project_directory_id().map(str::to_owned);
-        let allowed = (!unrestricted).then(|| request.secret_names().to_vec());
+        let allowed = limit_secret_names.then(|| request.secret_names().to_vec());
         let names = secret_names.clone();
-        let db = database.clone();
         let frozen = request.clone();
-        let run = run_id.to_owned();
         Box::pin(async move {
-            use kanto_contracts::bots::{BotAskAnswer, BotScope};
-            let policy = crate::policy::settings::ToolPolicies::new(db.clone());
-            if let Some(bot) = policy.current_bot(&frozen).await? {
-                let mut tx = db.transaction().await?;
-                for name in &names {
-                    let scope = BotScope::Secret(name.clone());
-                    if bot.ask_first.contains(&scope) {
-                        ensure!(
-                            crate::storage::db::queries::runs::bot_asks::find_in(
-                                &mut tx, &run, None, &scope
-                            )
-                            .await?
-                            .and_then(|ask| ask.answer)
-                                == Some(BotAskAnswer::Allowed),
-                            crate::runs::bot_asks::DENIED
-                        );
-                    }
-                }
-            }
             store
-                .command_environment(
+                .command_environment_for_bot(
                     &principal_id,
                     project.as_deref(),
+                    frozen.bot_id(),
                     &names,
                     allowed.as_deref(),
                 )
                 .await
         }) as SecretResolver
     });
-    crate::tools::dispatch::authorize_project(database, principal, request).await?;
+    crate::tools::dispatch::authorize_project(database, Some(data_dir), principal, request).await?;
     crate::policy::access::require_effect(
         crate::policy::access::captured(request)?,
         crate::policy::access::command_effect(request),
@@ -543,13 +509,38 @@ async fn run_command(
     if let Some((_, permit)) = &gate {
         permit.recheck().await?;
     }
+    #[cfg(target_os = "linux")]
+    let (engine, container_mounts) = if let Some(container) = engine.container() {
+        // An isolated worker has only its checkout, not the parent projects.
+        // Connector delegation likewise cannot broaden its sealed project.
+        let mounts = match (
+            request.worktree.as_ref(),
+            request.connector_delegation.as_ref(),
+        ) {
+            (None, None) => Some(
+                crate::bots::grants::container_mounts(database, data_dir, principal, request, true)
+                    .await?,
+            ),
+            _ => None,
+        };
+        let container = container.clone().with_mounts(
+            mounts.clone().unwrap_or_default(),
+            crate::execution::engine::podman::PullStep {
+                database: database.clone(),
+                run: run_id.to_owned(),
+            },
+        );
+        (
+            std::sync::Arc::new(container) as std::sync::Arc<dyn crate::execution::engine::Engine>,
+            mounts.map(|mounts| (data_dir.to_owned(), mounts)),
+        )
+    } else {
+        (engine, None)
+    };
     let effect_permit = gate.as_ref().map(|(_, permit)| permit.clone());
-    let project = crate::projects::lease::selected_id()?
-        .ok_or_else(|| anyhow::anyhow!("Command frozen project unavailable."))?;
-    let frozen = std::sync::Arc::new(
-        crate::tools::dispatch::open_run_directory(database, principal, &project, request).await?,
-    );
+    let (project, frozen) = crate::projects::lease::captured_project()?;
     let database_owned = database.clone();
+    let run_data_dir = data_dir.to_owned();
     let request_owned = request.clone();
     let run_owned = run_id.to_owned();
     let policy = crate::tools::dispatch::current_effect_authority();
@@ -562,12 +553,15 @@ async fn run_command(
     };
     let authority: crate::projects::effect::LiveAuthority = std::sync::Arc::new(move || {
         let database = database_owned.clone();
+        let run_data_dir = run_data_dir.clone();
         let request = request_owned.clone();
         let run = run_owned.clone();
         let project = project.clone();
         let frozen = frozen.clone();
         let permit = effect_permit.clone();
         let policy = policy.clone();
+        #[cfg(target_os = "linux")]
+        let container_mounts = container_mounts.clone();
         Box::pin(async move {
             let check = async {
                 if let Some(policy) = policy {
@@ -586,13 +580,28 @@ async fn run_command(
                 .await?;
                 let principal = authorize(&database, &request, chat_id).await?;
                 let current = crate::tools::dispatch::open_run_directory(
-                    &database, principal, &project, &request,
+                    &database,
+                    Some(&run_data_dir),
+                    principal,
+                    &project,
+                    &request,
                 )
                 .await?;
                 anyhow::ensure!(
                     frozen.same_directory(&current)?,
                     "Command project grant changed before spawn."
                 );
+                #[cfg(target_os = "linux")]
+                if let Some((data_dir, mounts)) = container_mounts {
+                    let current = crate::bots::grants::container_mounts(
+                        &database, &data_dir, principal, &request, false,
+                    )
+                    .await?;
+                    anyhow::ensure!(
+                        mounts == current,
+                        "The bot's container project grants changed."
+                    );
+                }
                 crate::policy::access::require_bound_for(
                     &database,
                     &request,
@@ -609,7 +618,7 @@ async fn run_command(
         let owned_handles = handles.clone();
         let run = run_id.to_owned();
         let call = call.clone();
-        let command_owned = command.clone();
+        let command_owned = checked.clone();
         let engine_owned = engine.clone();
         let id = crate::execution::command::jobs::start(
             database,
@@ -617,7 +626,7 @@ async fn run_command(
             chat_id,
             run_id,
             principal,
-            &command,
+            spec,
             move |stopped| async move {
                 let stop = async move {
                     let mut stopped = stopped;
@@ -655,7 +664,7 @@ async fn run_command(
         handles,
         native_adapter,
         lease,
-        command,
+        checked,
         authority,
         engine,
         std::future::pending(),
@@ -677,7 +686,7 @@ async fn run_monitored(
     #[cfg(target_os = "linux")] native_adapter: Option<crate::hooks::NativeCommandAdapter>,
     #[cfg(target_os = "macos")] _native_adapter: Option<()>,
     lease: std::fs::File,
-    command: RunCommand,
+    command: crate::execution::command::CheckedCommand,
     authority: crate::projects::effect::LiveAuthority,
     engine: std::sync::Arc<dyn crate::execution::engine::Engine>,
     stop: impl std::future::Future<Output = ()> + Send + 'static,
@@ -764,6 +773,15 @@ fn shell_secret_names(arguments: &Value) -> anyhow::Result<Vec<String>> {
             crate::credentials::named::normalize_secret_names(&names)
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn parse_run_command(
+    arguments: &Value,
+) -> anyhow::Result<crate::execution::command::CheckedCommand> {
+    crate::execution::command::CheckedCommand::new(serde_json::from_value(without_secrets(
+        arguments,
+    ))?)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

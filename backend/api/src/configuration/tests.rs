@@ -9,43 +9,36 @@ fn frozen_configuration(request: &crate::agent_runtime::AdmittedRunRequest) -> C
 
 #[test]
 fn configuration_in_owned_process() {
-    if std::env::var_os("KANTO_CONFIGURATION_FIXTURE").is_some() {
-        tokio::runtime::Runtime::new().unwrap().block_on(check());
-        return;
-    }
-    let directory = crate::test_directory::TestDirectory::new("kanto-configuration");
-    let root = directory.to_path_buf();
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "configuration::tests::configuration_in_owned_process",
-            "--nocapture",
-        ])
-        .env("KANTO_CONFIGURATION_FIXTURE", "1")
-        .env("KANTO_SERVER_NAME", "Fixture machine")
-        .env("HOME", &root)
-        .env("KANTO_DATA_DIR", &root)
-        .env("XDG_DATA_HOME", &root)
-        .env("XDG_CONFIG_HOME", &root)
-        .env("XDG_CACHE_HOME", &root)
-        .env_remove("KANTO_DATABASE_URL")
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "Owned configuration fixture failed:\n{}\n{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
+    crate::test_directory::run_in_child(
+        "KANTO_CONFIGURATION_FIXTURE",
+        "configuration::tests::configuration_in_owned_process",
+        &[("KANTO_SERVER_NAME", "Fixture machine")],
+        |root| {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(check(root))
+        },
     );
 }
-async fn check() {
+async fn check(root: &std::path::Path) {
     use crate::{auth::http::HttpState, host, resources::RuntimeResourceScope};
-    use kanto_client::configuration::ConfigurationConnection;
-    use kanto_client::connection::ClientError;
+    use kanto_client::configuration::{
+        operations::{reference as configuration_reference, ConfigurationOperationsConnection},
+        ConfigurationConnection, ModelRulesConnection,
+    };
+    use kanto_client::{connection::ClientError, prompts::PromptStackPreviewConnection};
+    use kanto_contracts::configuration::operations::{
+        ConfigurationOperationStatus, SubmitConfigurationOperation,
+    };
+    use kanto_contracts::prompts::StackOwner;
     use kanto_runtime::storage::installed::DurableStore;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
     let store = DurableStore::connect("sqlite::memory:").await.unwrap();
-    let installation =
-        std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("installation");
+    let installation = root.join("installation");
     let resources =
         crate::resources::RuntimeResources::from_store(store.clone(), &installation).unwrap();
     let hash = store
@@ -71,12 +64,20 @@ async fn check() {
     .unwrap();
     let provider_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider_origin = format!("http://{}", provider_listener.local_addr().unwrap());
+    let inference_calls = Arc::new(AtomicUsize::new(0));
+    let received = inference_calls.clone();
     let provider_app = dioxus::server::axum::Router::new()
         .route("/models", dioxus::server::axum::routing::get(|| async {
             dioxus::server::axum::Json(serde_json::json!({"data":[{"id":"fixture-model","limit":{"context":100000,"output":1000},
                 "modalities":{"input":["text"],"output":["text"]},"tool_call":true,"reasoning":false}]}))
         }))
-        .route("/infer", dioxus::server::axum::routing::post(|| async { panic!("configuration/queued plan fixture never dispatches inference"); #[allow(unreachable_code)] "" }));
+        .route(
+            "/chat/completions",
+            dioxus::server::axum::routing::post(move || async move {
+                received.fetch_add(1, Ordering::SeqCst);
+                dioxus::server::axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }),
+        );
     let provider = tokio::spawn(async move {
         dioxus::server::axum::serve(provider_listener, provider_app)
             .await
@@ -88,7 +89,7 @@ async fn check() {
             operation_id:"configuration-connect".into(), expected_revision:None,
             id:"fixture-account".into(), provider_id:"custom".into(), label:"Disposable configuration fixture".into(),
             credential:serde_json::json!({"api_key":"fixture-only","models_url":format!("{provider_origin}/models"),
-                "inference_url":format!("{provider_origin}/infer"),"protocol":"openai_compatible"}).to_string(),
+                "inference_url":format!("{provider_origin}/chat/completions"),"protocol":"openai_compatible"}).to_string(),
         }, &caller).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -100,30 +101,36 @@ async fn check() {
     });
     let a = kanto_client::http::HttpConnection::new(&origin, &owner.token).unwrap();
     let b = kanto_client::http::HttpConnection::new(&origin, &member.token).unwrap();
-    // Simulate the existing production snapshot format in this disposable store.
-    // Reading its default label must not rewrite instructions or advance revision.
+    // Simulate a saved document from before machine_name was required.
+    // The startup upgrade adds the label without rewriting other fields or advancing the revision.
     let (revision, payload) =
         kanto_runtime::storage::db::queries::configuration::load(&store.database)
             .await
             .unwrap();
     let mut legacy: serde_json::Value = serde_json::from_str(&payload).unwrap();
     legacy.as_object_mut().unwrap().remove("machine_name");
-    let payload = serde_json::to_string(&legacy).unwrap();
     kanto_runtime::storage::db::queries::configuration::save(
         &store.database,
         revision,
-        &payload,
+        &serde_json::to_string(&legacy).unwrap(),
         revision,
     )
     .await
     .unwrap();
+    kanto_runtime::configuration::service::migrate(&store.database)
+        .await
+        .unwrap();
     let initial = a.load_configuration().await.unwrap();
     assert_eq!(initial.machine_name.as_deref(), Some("Fixture machine"));
-    assert_eq!(
+    let (saved_revision, saved_payload) =
         kanto_runtime::storage::db::queries::configuration::load(&store.database)
             .await
-            .unwrap(),
-        (revision, payload)
+            .unwrap();
+    legacy["machine_name"] = serde_json::json!("Fixture machine");
+    assert_eq!(saved_revision, revision);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&saved_payload).unwrap(),
+        legacy
     );
     let original_preferences = initial.preferences.clone();
     let mut rename = initial.clone();
@@ -140,11 +147,9 @@ async fn check() {
         a.save_configuration(initial).await,
         Err(ClientError::Conflict)
     ));
-    // An installed older client does not know the additive field. Its unrelated
-    // configuration save must retain the canonical name rather than reset it.
-    let mut older_client = renamed.clone();
-    older_client.machine_name = None;
-    let preserved = a.save_configuration(older_client).await.unwrap();
+    let mut unrelated = renamed.clone();
+    unrelated.preferences.composer_motion = !unrelated.preferences.composer_motion;
+    let preserved = a.save_configuration(unrelated).await.unwrap();
     assert_eq!(preserved.machine_name, renamed.machine_name);
     for name in [
         "".to_owned(),
@@ -163,9 +168,11 @@ async fn check() {
     let observed = a.context_memory_settings().await.unwrap();
     use kanto_client::context_memory::original::{reference, MemoryOperationsConnection};
     use kanto_contracts::memory::operations::*;
+    let mut disabled = observed.clone();
+    disabled.settings.layers = kanto_contracts::memory::MemoryLayers::OFF;
     let intent = MemoryOperationIntent::Settings(SaveMemorySettings {
         operation_id: "configuration-original-memory-save".into(),
-        value: observed.clone(),
+        value: disabled.clone(),
     });
     let submitted = SubmitMemoryOperation {
         reference: reference(original_runtime.clone(), &intent).unwrap(),
@@ -177,14 +184,14 @@ async fn check() {
         panic!("actual memory CAS must save");
     };
     assert_eq!(saved.revision, observed.revision + 1);
-    assert_eq!(saved.settings, observed.settings);
+    assert_eq!(saved.settings, disabled.settings);
     assert_eq!(a.context_memory_settings().await.unwrap(), saved);
     let intent = MemoryOperationIntent::Settings(SaveMemorySettings {
         operation_id: "configuration-original-memory-stale".into(),
         value: observed,
     });
     let stale = SubmitMemoryOperation {
-        reference: reference(original_runtime, &intent).unwrap(),
+        reference: reference(original_runtime.clone(), &intent).unwrap(),
         intent,
     };
     let refused = a.submit_memory_operation(stale.clone()).await.unwrap();
@@ -247,10 +254,12 @@ async fn check() {
         model_overrides: [("claude-*".into(), "claude".into())].into(),
     };
     let expected_search = proposed.preferences.search.clone();
-    proposed.preferences.custom_instructions = "Frozen configuration fixture".into();
+    proposed.set_primary_agent_prompt_text("Frozen configuration fixture".into());
     proposed.preferences.subagents_enabled = false;
-    proposed.preferences.compaction = kanto_contracts::configuration::CompactionMode::Native;
-    proposed.preferences.codemode = kanto_contracts::configuration::Codemode::Only;
+    proposed.preferences.model_rules.all.compaction =
+        Some(kanto_contracts::configuration::CompactionMode::Provider);
+    proposed.preferences.model_rules.all.codemode =
+        Some(kanto_contracts::configuration::Codemode::Only);
     proposed.agents[0].prompt = "This agent's system instructions".into();
     proposed.agents[0].tail = Some(kanto_contracts::configuration::TailFile {
         path: "context/tail.md".into(),
@@ -261,12 +270,18 @@ async fn check() {
         {
             let saved = a.load_configuration().await.unwrap();
             assert_eq!(saved.preferences.search, expected_search);
-            saved.preferences.compaction
+            saved.preferences.model_rules.all.compaction()
         },
-        kanto_contracts::configuration::CompactionMode::Native
+        kanto_contracts::configuration::CompactionMode::Provider
     );
     assert_eq!(
-        a.load_configuration().await.unwrap().preferences.codemode,
+        a.load_configuration()
+            .await
+            .unwrap()
+            .preferences
+            .model_rules
+            .all
+            .codemode(),
         kanto_contracts::configuration::Codemode::Only
     );
     assert_eq!(frozen.revision, initial.revision + 1);
@@ -287,14 +302,38 @@ async fn check() {
         .create_chat("Frozen configuration fixture")
         .await
         .unwrap();
-    let request: crate::agent_runtime::AdmittedRunRequest = serde_json::from_value(serde_json::json!({"chat_id":fixture_chat,"prompt":"fixture","configuration":frozen,"execution_principal":"owner","access_scope":"full_access","instructions":"Frozen configuration fixture instructions","catalog_revision":1,"preferred_provider_id":"custom","preferred_model_id":"fixture-model","preferred_account_id":"fixture-account"})).unwrap();
+    let build_chat = store.create_chat("Frozen Build fixture").await.unwrap();
+    let context = resources
+        .run_context()
+        .with_authenticated_admission(caller.clone());
+    let build_intent = |chat_id: i64| -> kanto_contracts::runs::AgentChatIntent {
+        serde_json::from_value(serde_json::json!({
+            "chat_id": chat_id, "prompt": "Build fixture", "mode": "build",
+            "access_scope": "full_access", "preferred_provider_id": "custom",
+            "preferred_model_id": "fixture-model", "preferred_account_id": "fixture-account",
+        }))
+        .unwrap()
+    };
+    kanto_runtime::configuration::queue_saved_chat_fixture(
+        &context,
+        build_intent(build_chat),
+        "frozen-build-test",
+    )
+    .await
+    .unwrap();
+    let request =
+        kanto_runtime::runs::service::load_execution_fixture(&store.database, "frozen-build-test")
+            .await
+            .unwrap()
+            .unwrap()
+            .1;
     let default_tools = resources
         .scope(crate::agent_tools::declared_tools(&request))
         .await
         .unwrap();
     assert!(!default_tools
         .iter()
-        .any(|tool| tool.name.contains("delegate")));
+        .any(|tool| tool.name == "subagent_start"));
     assert!(default_tools.iter().any(|tool| tool.name == "grep"));
     assert!(default_tools.iter().any(|tool| tool.name == "glob"));
     // Memory remains explicitly disabled; text mentioning memory creates no grant.
@@ -322,18 +361,12 @@ async fn check() {
         .await
         .unwrap();
     assert!(!explicit_tools.iter().any(|tool| tool.name == "memory"));
-    let plan = crate::agent_runtime::rebind_admitted(&explicit, |value| {
-        value["mode"] = serde_json::json!("plan");
-        value["goal"] =
-            serde_json::json!({"chat_id":1,"revision":1,"value":"Plan this goal before execution"})
-    });
-    let context = resources
-        .run_context()
-        .with_authenticated_admission(caller.clone());
     let intent = serde_json::from_value(serde_json::json!({
-        "chat_id":fixture_chat, "prompt":plan.prompt(), "mode":"plan", "access_scope":"full_access",
-        "preferred_provider_id":"custom", "preferred_model_id":"fixture-model", "preferred_account_id":"fixture-account",
-    })).unwrap();
+        "chat_id": fixture_chat, "prompt": explicit.prompt(), "mode": "plan",
+        "access_scope": "full_access", "preferred_provider_id": "custom",
+        "preferred_model_id": "fixture-model", "preferred_account_id": "fixture-account",
+    }))
+    .unwrap();
     kanto_runtime::configuration::queue_saved_chat_fixture(&context, intent, "plan-authority-test")
         .await
         .unwrap();
@@ -366,6 +399,7 @@ async fn check() {
             "grep",
             "file_read",
             "web_fetch",
+            "web_search",
             "read_attachment",
             "propose_plan"
         ],
@@ -408,13 +442,26 @@ async fn check() {
         );
     }
     let mut newer = frozen.clone();
+    newer.set_primary_agent_prompt_text("Updated configuration fixture".into());
     newer.preferences.subagents_enabled = true;
-    newer.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
-    newer.preferences.compaction = kanto_contracts::configuration::CompactionMode::Harness;
+    newer.preferences.model_rules.all.codemode =
+        Some(kanto_contracts::configuration::Codemode::Off);
+    newer.preferences.model_rules.all.compaction =
+        Some(kanto_contracts::configuration::CompactionMode::Kanto);
     newer.agents[0].is_subagent = true;
     let newer = a.save_configuration(newer).await.unwrap();
+    let request =
+        kanto_runtime::runs::service::load_execution_fixture(&store.database, "frozen-build-test")
+            .await
+            .unwrap()
+            .unwrap()
+            .1;
     assert_eq!(
-        frozen_configuration(&request).preferences.codemode,
+        frozen_configuration(&request)
+            .preferences
+            .model_rules
+            .all
+            .codemode(),
         kanto_contracts::configuration::Codemode::Only
     );
     assert_eq!(
@@ -428,20 +475,64 @@ async fn check() {
         vec!["exec"]
     );
     assert_eq!(
-        frozen_configuration(&request).preferences.compaction,
-        kanto_contracts::configuration::CompactionMode::Native,
+        frozen_configuration(&request)
+            .preferences
+            .model_rules
+            .all
+            .compaction(),
+        kanto_contracts::configuration::CompactionMode::Provider,
         "Compaction policy stays frozen for submitted work"
     );
     assert!(
         !resources
-            .scope(crate::agent_tools::definitions(&request))
+            .scope(crate::agent_tools::declared_tools(&request))
             .await
             .unwrap()
             .iter()
-            .any(|t| t.name.contains("delegate")),
+            .any(|t| t.name == "subagent_start"),
         "new permission must not enter frozen work"
     );
     assert_eq!(frozen_configuration(&request).revision, frozen.revision);
+
+    let new_chat = store.create_chat("Updated Build fixture").await.unwrap();
+    kanto_runtime::configuration::queue_saved_chat_fixture(
+        &context,
+        build_intent(new_chat),
+        "updated-build-test",
+    )
+    .await
+    .unwrap();
+    let updated =
+        kanto_runtime::runs::service::load_execution_fixture(&store.database, "updated-build-test")
+            .await
+            .unwrap()
+            .unwrap()
+            .1;
+    assert_eq!(frozen_configuration(&updated), newer);
+    let original_snapshot = serde_json::to_value(&request).unwrap();
+    let original_instructions = original_snapshot["instructions"].as_str().unwrap();
+    let updated_snapshot = serde_json::to_value(&updated).unwrap();
+    let updated_instructions = updated_snapshot["instructions"].as_str().unwrap();
+    let original_source = frozen.primary_agent_prompt_text();
+    let updated_source = newer.primary_agent_prompt_text();
+    assert!(
+        original_instructions.contains(original_source),
+        "reloaded Build instructions must keep the original source"
+    );
+    assert!(!original_instructions.contains(updated_source));
+    assert!(
+        updated_instructions.contains(updated_source),
+        "new Build instructions must include the updated source"
+    );
+    assert!(!updated_instructions.contains(original_source));
+    let updated_tools = resources
+        .scope(crate::agent_tools::definitions(&updated))
+        .await
+        .unwrap();
+    assert!(updated_tools
+        .iter()
+        .any(|tool| tool.name == "subagent_start"));
+    assert!(!updated_tools.iter().any(|tool| tool.name == "exec"));
     sqlx::query("create trigger fail_configuration before update on machine_configuration begin select raise(abort,'owned fixture'); end").execute(pool).await.unwrap();
     let mut failed = newer.clone();
     failed.preferences.display_name = "must not partially publish".into();
@@ -480,9 +571,9 @@ async fn check() {
 
     // The UI's reviewed move uses this same authenticated CAS: one publication
     // removes the global source and installs the selected agent instructions.
-    let source = newer.preferences.custom_instructions.clone();
+    let source = newer.primary_agent_prompt_text().to_owned();
     let mut moved = newer.clone();
-    moved.preferences.custom_instructions.clear();
+    moved.set_primary_agent_prompt_text(String::new());
     moved.agents[0].prompt = format!("{}\n\n{}", source.trim(), newer.agents[0].prompt.trim());
     let migrated = a.save_configuration(moved.clone()).await.unwrap();
     moved.revision += 1;
@@ -497,29 +588,92 @@ async fn check() {
         moved,
         "a stale client cannot resurrect the global prompt"
     );
-    let assembled = kanto_runtime::runs::coordinator::system_prompt(
-        &migrated.preferences.custom_instructions,
-        Some(migrated.agents[0].prompt.clone()),
-        None,
-    );
+    let destination = &migrated.agents[0];
+    let assembled = a
+        .preview_prompt_stack(StackOwner::Agent(destination.id.clone()))
+        .await
+        .unwrap();
     assert_eq!(
-        assembled.matches(&source).count(),
+        assembled.system.matches(&source).count(),
         1,
         "the actual runtime assembly injects the moved text once"
     );
-    let other_agent = kanto_runtime::runs::coordinator::system_prompt(
-        &migrated.preferences.custom_instructions,
-        Some("Another agent".into()),
-        None,
-    );
+    let other = migrated
+        .agents
+        .iter()
+        .find(|agent| agent.id != destination.id)
+        .expect("another configured agent to check for prompt leakage");
+    let other_stack = a
+        .preview_prompt_stack(StackOwner::Agent(other.id.clone()))
+        .await
+        .unwrap();
     assert!(
-        !other_agent.contains(&source),
+        !other_stack.system.contains(&source),
         "the reviewed scope change is not copied into every agent"
     );
     assert_eq!(
         frozen_configuration(&request),
         frozen,
-        "existing accepted work keeps its frozen instructions"
+        "existing accepted work keeps its frozen configuration"
+    );
+    // Recovery on a fresh owner login reads the original write, not a replay.
+    let mut submitted = moved.clone();
+    submitted.preferences.display_name = "Recovered fixture save".into();
+    let original = configuration_reference(original_runtime, "a".repeat(64), &submitted).unwrap();
+    a.submit_configuration_operation(SubmitConfigurationOperation {
+        reference: original.clone(),
+        configuration: submitted.clone(),
+    })
+    .await
+    .unwrap();
+    let fresh = store.identity().issue_session("owner", now).await.unwrap();
+    let fresh = kanto_client::http::HttpConnection::new(&origin, &fresh.token).unwrap();
+    let recovered = fresh
+        .configuration_operation_status(original.clone())
+        .await
+        .unwrap();
+    let ConfigurationOperationStatus::Accepted(receipt) = recovered else {
+        panic!("expected the accepted configuration operation");
+    };
+    assert_eq!(receipt.expected_revision, submitted.revision);
+    submitted.revision += 1;
+    assert_eq!(receipt.configuration, submitted);
+
+    let mut wrong_machine = original.clone();
+    wrong_machine.runtime_id = "0".repeat(32);
+    assert!(matches!(
+        fresh.configuration_operation_status(wrong_machine).await,
+        Err(ClientError::Forbidden)
+    ));
+    store.identity().revoke_session(&owner.token).await.unwrap();
+    assert!(matches!(
+        a.configuration_operation_status(original).await,
+        Err(ClientError::Unauthorized)
+    ));
+    assert_eq!(fresh.load_configuration().await.unwrap(), submitted);
+    let before = fresh.load_model_rules().await.unwrap();
+    let mut draft = before.clone();
+    draft
+        .rules
+        .providers
+        .entry("custom".into())
+        .or_default()
+        .compact_at = Some(100);
+    let saved = fresh.save_model_rules(draft).await.unwrap();
+    assert_eq!(saved.revision, before.revision + 1);
+    assert_eq!(saved.rules.resolve("custom", "any").compact_at(), 100);
+    assert!(matches!(
+        fresh.save_model_rules(before).await,
+        Err(ClientError::Conflict)
+    ));
+    let mut draft = saved;
+    draft.rules.providers.get_mut("custom").unwrap().compact_at = None;
+    let reset = fresh.save_model_rules(draft).await.unwrap();
+    assert!(!reset.rules.providers.contains_key("custom"));
+    assert_eq!(fresh.load_model_rules().await.unwrap(), reset);
+    assert_eq!(
+        fresh.load_configuration().await.unwrap().agents,
+        submitted.agents
     );
     assert!(resources
         .shutdown_owned_work(std::time::Duration::from_secs(3))
@@ -529,7 +683,9 @@ async fn check() {
     let _ = server.await;
     provider.abort();
     let _ = provider.await;
-    println!(
-        "authorization, CAS, atomic failure, repeat migration and frozen delegation checked; no inference"
+    assert_eq!(
+        inference_calls.load(Ordering::SeqCst),
+        0,
+        "configuration and queued runs must not dispatch inference"
     );
 }

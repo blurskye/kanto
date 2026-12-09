@@ -33,7 +33,7 @@ impl RequestStamp {
 fn measured(value: &ByteMeasurement) -> String {
     match value.bytes {
         Some(bytes) => format!(
-            "{bytes} bytes{} · observed {} · {}",
+            "{bytes} bytes{}, observed {}, {}",
             if value.complete {
                 ""
             } else {
@@ -42,7 +42,7 @@ fn measured(value: &ByteMeasurement) -> String {
             value.observed_at,
             value.explanation
         ),
-        None => format!("Not measured · {}", value.explanation),
+        None => format!("Not measured, {}", value.explanation),
     }
 }
 fn compact_bytes(value: &ByteMeasurement) -> String {
@@ -52,19 +52,20 @@ fn compact_bytes(value: &ByteMeasurement) -> String {
     format!(
         "{}{}",
         if value.complete { "" } else { "At least " },
-        size(bytes)
+        size(u128::from(bytes))
     )
 }
 /// A byte count in the largest unit that keeps it above one.
-fn size(bytes: u64) -> String {
+fn size(bytes: u128) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} {}", if bytes == 1 { "byte" } else { "bytes" });
+    }
     let (amount, unit) = if bytes >= 1024 * 1024 * 1024 {
         (bytes as f64 / (1024.0 * 1024.0 * 1024.0), "GB")
     } else if bytes >= 1024 * 1024 {
         (bytes as f64 / (1024.0 * 1024.0), "MB")
-    } else if bytes >= 1024 {
-        (bytes as f64 / 1024.0, "KB")
     } else {
-        (bytes as f64, "bytes")
+        (bytes as f64 / 1024.0, "KB")
     };
     format!("{amount:.1} {unit}")
 }
@@ -135,8 +136,18 @@ fn refresh(mut editor: Signal<MaintenanceEditor>, owner: RequestOwner) {
         let current=owner.current() && fence();
         if editor.try_peek().is_err(){return;}
         editor.with_mut(|e|{
-            if e.read.as_ref()!=Some(&read){return;}e.read=None;
-            if !current {e.error=Some("Usage could not be loaded. Your edits and preview were kept.".into());return;}
+            if e.read.as_ref() != Some(&read) {
+                return;
+            }
+            e.read = None;
+            // A write that settled during this read already set its own feedback.
+            if e.flight.as_ref().map(|f| &f.id) != operation.as_ref() {
+                return;
+            }
+            if !current {
+                e.error = Some("Usage could not be loaded. Your edits and preview were kept.".into());
+                return;
+            }
             match response {
                 Ok(value) if value.retention.revision>0 && (1..=3650).contains(&value.retention.usage_cache_days) && revision.is_none_or(|r|value.retention.revision>=r)=>{
                     // During Unknown this is only observation. It cannot change
@@ -169,13 +180,20 @@ fn submit(mut editor: Signal<MaintenanceEditor>, owner: RequestOwner, intent: In
         intent,
     };
     editor.write().flight = Some(flight.clone());
+    let notices = crate::features::notice::current_notices();
+    // Drops this flight and says the change never started.
+    let unsent = move |mut editor: Signal<MaintenanceEditor>, flight: &Flight| {
+        if editor.with_mut(|e| e.owns(flight) && e.flight.take().is_some()) {
+            notices.show("The change could not start; your edits and preview were kept.");
+        }
+    };
     flight.owner.clone().spawn(async move {
         let fresh=flight.owner.revalidate().await;
         if editor.try_peek().is_err(){return;}
         if fresh.is_err() || !editor.try_peek().is_ok_and(|e|e.current(&flight) && e.activity.accepts(&flight.edit)) {
-            editor.with_mut(|e|if e.owns(&flight){e.flight=None;e.error=Some("The change could not start; your edits and preview were kept.".into());});return;
+            unsent(editor, &flight);return;
         }
-        let endpoint=match flight.owner.endpoint(){Ok(endpoint)=>endpoint,Err(_)=>{editor.with_mut(|e|if e.owns(&flight){e.flight=None;e.error=Some("The change could not start.".into());});return;}};
+        let endpoint=match flight.owner.endpoint(){Ok(endpoint)=>endpoint,Err(_)=>{unsent(editor, &flight);return;}};
         let response=match &flight.intent {
             Intent::Retention(r)=>endpoint.save_retention(r.clone()).await.map(Reply::Retention),
             Intent::Preview(r)=>endpoint.preview_cleanup(r.clone()).await.map(Reply::Preview),
@@ -184,24 +202,36 @@ fn submit(mut editor: Signal<MaintenanceEditor>, owner: RequestOwner, intent: In
         };
         let fresh=flight.owner.revalidate().await;
         if editor.try_peek().is_err(){return;}
-        editor.with_mut(|e|{
-            if !e.owns(&flight){return;}
-            if fresh.is_err() || !flight.owner.current() || !e.current(&flight){e.error=Some("The change may have gone through; your edits and preview were kept.".into());return;}
+        let failure: Option<&str> = editor.with_mut(|e|{
+            if !e.owns(&flight){return None;}
+            if fresh.is_err() || !flight.owner.current() || !e.current(&flight){return Some("The change may have gone through; your edits and preview were kept.");}
             match response {
                 Ok(Reply::Retention(policy)) if matches!(&flight.intent,Intent::Retention(r) if policy.revision==r.expected_revision.saturating_add(1) && policy.usage_cache_days==r.usage_cache_days)=>{
-                    if let Some(u)=&mut e.usage{u.retention=policy;}if e.activity.accepts(&flight.edit){e.dirty=false;}e.preview=None;e.flight=None;e.error=None;
+                    if let Some(u)=&mut e.usage{u.retention=policy;}if e.activity.accepts(&flight.edit){e.dirty=false;}e.preview=None;e.flight=None;None
                 },
-                Ok(Reply::Preview(preview)) if matches!(&flight.intent,Intent::Preview(r) if preview.retention_revision==r.expected_retention_revision && preview.revision>0 && !preview.id.is_empty())=>{e.preview=Some(preview);e.result=None;e.flight=None;e.error=None;},
-                Ok(Reply::Cleanup(result)) if matches!(&flight.intent,Intent::Apply(r) if result.preview_id==r.preview_id && result.outcome==MaintenanceOutcome::Applied) || matches!(&flight.intent,Intent::Cancel(r) if result.preview_id==r.preview_id && result.outcome==MaintenanceOutcome::Cancelled)=>{e.result=Some(result);e.preview=None;e.flight=None;e.error=None;},
-                Err(ClientError::Rejected(410))=>{e.preview=None;e.flight=None;e.error=Some("This cleanup preview expired. Create a fresh preview.".into());},
-                Err(ref error) if maintenance_refused(error)=>{e.flight=None;e.error=Some("The server refused the change; your edits and preview were kept.".into());},
-                _=>e.error=Some("Couldn't confirm the result.".into()),
+                Ok(Reply::Preview(preview)) if matches!(&flight.intent,Intent::Preview(r) if preview.retention_revision==r.expected_retention_revision && preview.revision>0 && !preview.id.is_empty())=>{e.preview=Some(preview);e.result=None;e.flight=None;None},
+                Ok(Reply::Cleanup(result))
+                    if result.outcome != MaintenanceOutcome::Unknown
+                        && matches!(&flight.intent, Intent::Apply(r) | Intent::Cancel(r) if result.preview_id == r.preview_id) =>
+                {
+                    e.result = Some(result);
+                    e.preview = None;
+                    e.flight = None;
+                    None
+                },
+                Err(ClientError::Rejected(410))=>{e.preview=None;e.flight=None;Some("This cleanup preview expired. Create a fresh preview.")},
+                Err(ref error) if maintenance_refused(error)=>{e.flight=None;Some("The server refused the change; your edits and preview were kept.")},
+                _=>Some("Couldn't confirm the result."),
             }
         });
+        if let Some(message) = failure {
+            notices.show(message);
+        }
     });
 }
 fn maintenance_refused(error: &ClientError) -> bool {
-    write_settled::<()>(&Err(error.clone())) || matches!(error, ClientError::Rejected(410 | 429))
+    write_settled::<()>(&Err(error.clone()))
+        || matches!(error, ClientError::Rejected(410 | 423 | 429))
 }
 
 mod desktop;
@@ -220,7 +250,6 @@ pub(crate) fn StorageMaintenancePanel(
     #[props(default = true)] memory_local: bool,
     #[props(default = true)] compact: bool,
     #[props(default)] external: bool,
-    #[props(default)] on_memory: Option<EventHandler<()>>,
 ) -> Element {
     let local = use_signal(MaintenanceEditor::default);
     let mut options_open = use_signal(|| false);
@@ -251,7 +280,7 @@ pub(crate) fn StorageMaintenancePanel(
         }
     }));
     if !compact {
-        return rsx! { desktop::DesktopStorage { editor, active, storage_path, memory_local, external, on_memory } };
+        return rsx! { desktop::DesktopStorage { editor, active, storage_path, memory_local, external } };
     }
     let value = editor.read();
     let busy = value.flight.is_some();
@@ -272,7 +301,7 @@ pub(crate) fn StorageMaintenancePanel(
                     StorageFact {label:"Saved items",value:usage.saved_count.to_string()}
                 }
             }
-            if let Some(usage)=&value.usage {p {class:"mt-2 text-[11px] text-kanto-muted","Provider usage is kept for {usage.retention.usage_cache_days} days and cleaned up automatically."}}
+            if let Some(usage)=&value.usage {p {class:"mt-2 text-[11px] text-kanto-muted","Manual cleanup can remove usage snapshots and provider response events older than {usage.retention.usage_cache_days} days."}}
             if let Some(message)=value.error.clone(){p {role:"alert",class:"mt-3 text-xs text-kanto-danger","{message}"}}
             if active && options_open() {
             crate::features::dialogs::SettingsDialog {title:"Storage options",blocked:busy || value.activity.composing,on_close:move |_|options_open.set(false),
@@ -282,17 +311,16 @@ pub(crate) fn StorageMaintenancePanel(
             if busy {p {role:"status","Another change is still running."}}
             Div {hidden:!current,inert:(!current).then_some(""),
                 if let Some(usage)=value.usage.clone(){
-                    dl {class:"mt-3 text-sm",dt {"Database"} dd {"{measured(&usage.sqlite)}"} dt {"Write-ahead log"} dd {"{measured(&usage.wal)}"} dt {"Shared memory"} dd {"{measured(&usage.shared_memory)}"} dt {"Local files"} dd {"{measured(&usage.local_files)}"} dt {"Attachments"} dd {"{usage.attachment_count} attachments · {usage.attachment_stored_bytes} bytes stored · {usage.saved_count} saved items"}}
+                    dl {class:"mt-3 text-sm",dt {"Database"} dd {"{measured(&usage.sqlite)}"} dt {"Write-ahead log"} dd {"{measured(&usage.wal)}"} dt {"Shared memory"} dd {"{measured(&usage.shared_memory)}"} dt {"Local files"} dd {"{measured(&usage.local_files)}"} dt {"Attachments"} dd {"{usage.attachment_count} attachments, {usage.attachment_stored_bytes} bytes stored, {usage.saved_count} saved items"}}
                     Div {oncompositionstart:move |_|editor.write().activity.composition(true),oncompositionend:move |_|editor.write().activity.composition(false),
-                        label {class:"kanto-setting-row kanto-setting-stack",span {"Keep usage snapshots for (days)"}
+                        label {class:"kanto-setting-row kanto-setting-stack",span {"Cleanup age for usage snapshots and provider response events (days)"}
                             Input {class:"kanto-field",r#type:"number",min:"1",max:"3650",value:value.days.clone(),disabled:!active,oninput:move |event:FormEvent|editor.with_mut(|e|{e.days=event.value();e.dirty=true;e.activity.edited();})}
                         }
                     }
-                    p {class:"text-xs text-kanto-muted","Cleanup only removes cached usage data, not chats or files."}
+                    p {class:"text-xs text-kanto-muted","Cleanup removes old usage snapshots and stored provider response events, not chats or files."}
                     div {class:"mt-3 flex flex-wrap gap-2",
                         Button {class:"kanto-button",disabled:!active || busy || reading || !value.dirty || value.activity.composing,onclick:move |_|{
-                            let Ok(days)=editor.peek().days.parse::<u16>() else{editor.write().error=Some("Enter 1–3650 days; your input was kept.".into());return;};
-                            if !(1..=3650).contains(&days){editor.write().error=Some("Enter 1–3650 days; your input was kept.".into());return;}
+                            let Some(days)=editor.peek().days.parse::<u16>().ok().filter(|d|(1..=3650).contains(d)) else{crate::features::notice::show(app,"Enter 1–3650 days; your input was kept.");return;};
                             let Some(revision)=editor.peek().usage.as_ref().map(|u|u.retention.revision)else{return;};submit(editor,retention_owner.clone(),Intent::Retention(SaveRetentionRequest {expected_revision:revision,usage_cache_days:days}));
                         },"Save retention"}
                         Button {class:"kanto-button",disabled:!active || busy || !value.dirty || value.activity.composing,onclick:move |_|editor.with_mut(|e|if e.flight.is_none() && !e.activity.composing{if let Some(u)=&e.usage{e.days=u.retention.usage_cache_days.to_string();e.dirty=false;e.activity.edited();}}),"Discard retention edit"}
@@ -302,7 +330,7 @@ pub(crate) fn StorageMaintenancePanel(
                 }
                 if let Some(preview)=value.preview.clone(){
                     div {class:"mt-4 border-t border-kanto-border pt-3",h3 {"Cleanup preview"}
-                        p {class:"text-sm","{preview.candidate_rows} old usage snapshots · {preview.candidate_bytes} bytes · expires {preview.expires_at}"}
+                        p {class:"text-sm","{preview.usage_snapshot_rows} usage snapshots, {preview.response_event_rows} provider response events, {preview.candidate_bytes} bytes, expires {preview.expires_at}"}
                         if preview.more_available {p {class:"text-xs text-kanto-muted","More items remain outside this preview."}}
                         p {class:"text-xs text-kanto-muted","The database file may not get smaller."}
                         div {class:"mt-3 flex gap-2",
@@ -311,7 +339,19 @@ pub(crate) fn StorageMaintenancePanel(
                         }
                     }
                 }
-                if let Some(result)=value.result.clone(){p {role:"status",class:"mt-3 text-xs text-kanto-muted","{result.outcome:?} · {result.deleted_rows} snapshots removed · {result.deleted_payload_bytes} bytes freed"}}
+                if let Some(result) = value.result.clone() {
+                    match result.outcome {
+                        MaintenanceOutcome::Applied => rsx! {
+                            p { role: "status", class: "mt-3 text-xs text-kanto-muted",
+                                "{result.deleted_rows} records removed, {result.deleted_payload_bytes} bytes"
+                            }
+                        },
+                        MaintenanceOutcome::Cancelled => rsx! {
+                            p { role: "status", class: "mt-3 text-xs text-kanto-muted", "Cleanup cancelled." }
+                        },
+                        MaintenanceOutcome::Unknown => rsx! {},
+                    }
+                }
             }
             if !current {p {"The machine or session changed. Your edits weren't applied."}}
             }}
@@ -335,19 +375,7 @@ fn StorageFact(
         rsx! { Div {class:"settings-tool-row flex items-center gap-3 border-b border-kanto-border",{content}} }
     }
 }
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(
-        feature = "server",
-        not(any(
-            feature = "desktop-client",
-            feature = "webview",
-            feature = "device-store"
-        ))
-    )
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 #[cfg(test)]
 mod tests {

@@ -30,7 +30,7 @@ pub(in crate::tui::transcript) fn render_body(
     }
     if let Some(script) = t.script(b) {
         card.begin();
-        card.text(&script.code, TEXT);
+        card.text(script.code.as_deref().unwrap_or_default(), TEXT);
         card.end();
         if !script.calls.is_empty() {
             card.begin();
@@ -47,7 +47,9 @@ pub(in crate::tui::transcript) fn render_body(
                         },
                         call.name,
                         call.target,
-                        call.duration.unwrap_or_default()
+                        call.duration_ms
+                            .map(tool_views::format_duration)
+                            .unwrap_or_default()
                     ),
                     if call.failed { RED } else { TEXT },
                 );
@@ -139,9 +141,18 @@ pub(in crate::tui::transcript) fn render_body(
                 ),
             }
         }
-        if files.len() > 256 {
+        let more = files.len().saturating_sub(256);
+        if more > 0 || *omitted_files > 0 {
             card.panel("More files");
-            card.text(&format!("{} more files", files.len() - 256), MUTED);
+            if more > 0 {
+                card.text(&format!("{more} more files"), MUTED);
+            }
+            if *omitted_files > 0 {
+                card.text(
+                    &format!("File previews not captured: {omitted_files}"),
+                    MUTED,
+                );
+            }
             card.end();
         }
         if tool.state != ToolState::Succeeded

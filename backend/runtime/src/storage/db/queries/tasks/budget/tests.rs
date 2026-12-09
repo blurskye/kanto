@@ -3,21 +3,8 @@ use crate::storage::db::{
     queries::runs,
     test_support::{self, Fixture},
 };
-/// Partial file/run fixtures need the real counter table shapes, not fake
-/// accepted rows. No connector support or grants are represented by this setup.
-pub(crate) async fn migrate_fixture(database: &Database) {
-    sqlx::raw_sql(include_str!(
-        "fixtures/accepted_settings_chat_effect_budgets.sql"
-    ))
-    .execute(database.pool())
-    .await
-    .unwrap();
-    sqlx::query("create table if not exists connector_work_admissions(event_id text primary key references connector_inbound(id),intent_hash text not null,run_id text not null unique references agent_runs(id) on delete restrict,chat_id integer not null references chats(id) on delete restrict,authority text not null,model_limit integer not null check(model_limit>0),tool_limit integer not null check(tool_limit>=0),model_used integer not null default 0,tool_used integer not null default 0,deadline integer not null)")
-        .execute(database.pool()).await.unwrap();
-}
 async fn chat_fixture() -> Fixture {
     let fixture = Fixture::sqlite().await;
-    migrate_fixture(&fixture.database).await;
     test_support::seed_user(&fixture.database, "owner").await;
     runs::submissions::fixture::insert_agent_run(
         &fixture.database,
@@ -91,8 +78,6 @@ async fn runtime_store_identity_requires_the_same_opaque_database_owner() {
         "same physical pool/schema is not captured runtime identity"
     );
     drop(reopened);
-    std::fs::remove_dir_all(first.root).unwrap();
-    std::fs::remove_dir_all(second.root).unwrap();
 }
 #[tokio::test]
 async fn chat_limits_are_immutable_and_rollback_has_no_accepted_budget() {
@@ -142,7 +127,6 @@ async fn chat_limits_are_immutable_and_rollback_has_no_accepted_budget() {
     .await
     .unwrap();
     assert_eq!(count, 0);
-    let _ = std::fs::remove_dir_all(fixture.root);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_chat_children_model_tools_and_hooks_share_one_counter_owner() {
@@ -194,7 +178,6 @@ async fn ordinary_chat_children_model_tools_and_hooks_share_one_counter_owner() 
     assert!(!still_eligible(&fixture.database, "chat-child", true, 1)
         .await
         .unwrap());
-    let _ = std::fs::remove_dir_all(fixture.root);
 }
 #[tokio::test]
 async fn connector_hook_and_native_reservations_debit_original_connector_counter_without_minting_principal(
@@ -209,12 +192,6 @@ async fn connector_hook_and_native_reservations_debit_original_connector_counter
         .unwrap();
     delegated::grant(&database).await;
     let event = delegated::event(&database, "budget-event").await;
-    sqlx::raw_sql(include_str!(
-        "fixtures/accepted_settings_chat_effect_budgets.sql"
-    ))
-    .execute(database.pool())
-    .await
-    .unwrap();
     let mut tx = database.write_transaction().await.unwrap();
     let (authority, _, _) = crate::policy::connector_delegation::capture(&mut tx, &event)
         .await
@@ -281,7 +258,6 @@ async fn connector_hook_and_native_reservations_debit_original_connector_counter
 #[tokio::test]
 async fn root_and_worker_hooks_share_atomic_accepted_tool_budget_under_contention() {
     let fixture = Fixture::sqlite().await;
-    migrate_fixture(&fixture.database).await;
     test_support::seed_user(&fixture.database, "owner").await;
     runs::submissions::fixture::insert_agent_run(&fixture.database, "root", 1, "{}")
         .await
@@ -317,12 +293,10 @@ async fn root_and_worker_hooks_share_atomic_accepted_tool_budget_under_contentio
     assert!(!reserve(&fixture.database, "root", 1, false, 1)
         .await
         .unwrap());
-    let _ = std::fs::remove_dir_all(&fixture.root);
 }
 #[tokio::test]
 async fn no_task_expired_deadline_cancelled_root_and_revoked_principal_never_mint_budget() {
     let fixture = Fixture::sqlite().await;
-    migrate_fixture(&fixture.database).await;
     test_support::seed_user(&fixture.database, "owner").await;
     runs::submissions::fixture::insert_agent_run(&fixture.database, "root", 1, "{}")
         .await
@@ -370,5 +344,4 @@ async fn no_task_expired_deadline_cancelled_root_and_revoked_principal_never_min
         crate::storage::db::queries::hooks::tests::used_budget(&fixture.database).await,
         0
     );
-    let _ = std::fs::remove_dir_all(&fixture.root);
 }

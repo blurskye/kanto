@@ -338,18 +338,6 @@ impl StoreLease {
     }
 }
 
-pub(in crate::storage::db) fn is_postgres_url(url: &str) -> bool {
-    matches!(
-        url.trim()
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str(),
-        "postgres" | "postgresql"
-    )
-}
-
 /// The one actionable failure for configuration that names external storage.
 /// It is raised before any connection, file creation, migration or
 /// configuration rewrite, and it never deletes or rewrites the saved choice or

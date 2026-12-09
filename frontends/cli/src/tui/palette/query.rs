@@ -8,7 +8,7 @@ use kanto_client::{
     projects::ProjectConnection,
     providers::{ProviderAccountsConnection, ProviderCatalogConnection},
 };
-use kanto_contracts::conversations::browse::ChatPageRequest;
+use kanto_contracts::conversations::browse::{ChatCursor, ChatPageRequest};
 
 pub(crate) enum PickerQuery {
     Chats(ChatPageRequest),
@@ -24,6 +24,7 @@ pub(crate) enum PickerQuery {
         after: Option<String>,
     },
     Bots,
+    SidebarBots(Option<ChatCursor>),
 }
 pub(crate) struct PickerRequest {
     pub ticket: PickerTicket,
@@ -57,6 +58,9 @@ impl PickerRequest {
                 }
             }
             PickerQuery::Bots => connection.bots().await.map(PickerData::Bots),
+            PickerQuery::SidebarBots(after) => {
+                crate::tui::sidebar::bot_catalog(&self.ticket.owner.session, after).await
+            }
             PickerQuery::Effort(pin) => {
                 // Exact account; no fallback to another account/model if removed.
                 let result = async {
@@ -67,10 +71,7 @@ impl PickerRequest {
                         .into_iter()
                         .find(|a| a.id == pin.account_id && a.provider_id == pin.provider_id)
                         .ok_or(ClientError::Conflict)?;
-                    let catalog = if !account.enabled
-                        || account.claim_required
-                        || !account.credential_present
-                    {
+                    let catalog = if !account.is_ready() {
                         Err(ClientError::Forbidden)
                     } else {
                         connection
@@ -122,10 +123,7 @@ impl PickerRequest {
                             account_ids.push(account.id.clone());
                             // Do not provoke provider discovery with a disabled,
                             // unclaimed or unconnected account. Keep it explicit.
-                            let catalog = if !account.enabled
-                                || account.claim_required
-                                || !account.credential_present
-                            {
+                            let catalog = if !account.is_ready() {
                                 Err(ClientError::Forbidden)
                             } else {
                                 connection

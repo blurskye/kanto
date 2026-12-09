@@ -24,6 +24,7 @@ pub(crate) mod original_authority;
 pub mod resume;
 pub mod retry;
 pub mod submissions;
+pub mod unsent;
 pub(crate) mod voice;
 
 /// Backend-installed ordinary-chat policy, not public execution intent. The
@@ -87,6 +88,8 @@ pub enum AdmissionScope {
     /// bot/project authority only. Its transcript and prior attachments are not
     /// copied into the new attempt.
     Independent,
+    /// Continue an existing chat using the schedule's exact selection, not mention routing.
+    ScheduledChat,
 }
 
 /// Result of common preparation. `project_record` is the authorized project row
@@ -94,12 +97,10 @@ pub enum AdmissionScope {
 pub struct PreparedChat {
     pub request: AdmittedRunRequest,
     pub project_record: Option<i64>,
+    bot_members: Option<Vec<String>>,
+    unbound_scratch: Option<String>,
 }
 
-/// Whether admission failed because of the request (no model chosen, an empty
-/// message, an unavailable agent) rather than a storage or I/O fault. Those
-/// refusals are plain messages; faults keep their own error types, so ingress can
-/// answer a refusal with a 4xx and the message instead of a 500.
 /// The chosen model, or the account or provider behind it, is gone; the person
 /// has to pick another model. Clients show this as a dialog, not a notice.
 #[derive(Debug)]
@@ -111,6 +112,18 @@ impl std::fmt::Display for ModelUnavailable {
 }
 impl std::error::Error for ModelUnavailable {}
 
+#[derive(Debug)]
+pub(crate) struct AgentUnavailable;
+
+impl std::fmt::Display for AgentUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The selected agent isn't available. Choose another.")
+    }
+}
+
+impl std::error::Error for AgentUnavailable {}
+
+/// Whether an error is a request refusal rather than a storage or I/O fault.
 pub fn is_refusal(error: &anyhow::Error) -> bool {
     !error.chain().any(|cause| {
         crate::storage::db::is_driver_fault(cause)
@@ -119,42 +132,21 @@ pub fn is_refusal(error: &anyhow::Error) -> bool {
     })
 }
 
+#[derive(Debug)]
+struct ShuttingDown;
+
+impl std::fmt::Display for ShuttingDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kanto is shutting down.")
+    }
+}
+
+impl std::error::Error for ShuttingDown {}
+
 /// Transport-independent validity check for public intent shape. Ingress maps
 /// the message to its own error code; admission still revalidates on the way in.
 pub fn validate_intent(intent: &AgentChatIntent) -> Result<(), String> {
     validate_selection_shape(intent).map_err(|error| error.to_string())
-}
-
-/// A chat worktree must be a linked Git worktree inside the chat's project.
-async fn require_chat_worktree(
-    database: &Database,
-    principal: &Principal,
-    request: &AdmittedRunRequest,
-    path: &str,
-) -> anyhow::Result<()> {
-    let id = request
-        .project_directory_id
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Pick a project before picking a worktree."))?;
-    anyhow::ensure!(
-        !path.is_empty() && path.len() <= 512 && path != ".",
-        "Pick a worktree inside the project."
-    );
-    let project = crate::projects::Projects::new(database.clone())
-        .open_frozen(principal.user_id(), id)
-        .await?;
-    let checkout = project
-        .subdirectory(path, false)
-        .map_err(|_| anyhow::anyhow!("Worktree {path} is gone. Pick another one."))?;
-    anyhow::ensure!(
-        checkout
-            .read_optional(".git")
-            .ok()
-            .flatten()
-            .is_some_and(|text| text.starts_with("gitdir:")),
-        "{path} is not a Git worktree."
-    );
-    Ok(())
 }
 
 /// Prepare a root chat/task attempt from verified caller intent.
@@ -168,6 +160,7 @@ pub(crate) async fn prepare_agent_chat(
     intent: AgentChatIntent,
     scope: AdmissionScope,
 ) -> anyhow::Result<PreparedChat> {
+    validate_intent(&intent).map_err(crate::tasks::InvalidInput)?;
     prepare_context(
         database,
         data_dir,
@@ -192,6 +185,7 @@ pub(crate) async fn prepare_follow_up(
     intent: AgentChatIntent,
     answers: &str,
 ) -> anyhow::Result<PreparedChat> {
+    validate_intent(&intent).map_err(crate::tasks::InvalidInput)?;
     prepare_context(
         context.database,
         &context.data_dir,
@@ -210,6 +204,7 @@ pub(crate) async fn prepare_follow_up(
 
 /// Script tasks share ordinary project/bot/instruction preparation without
 /// requiring an inference route for the orchestration process itself.
+/// The caller has already validated the intent shape.
 pub(crate) async fn prepare_workflow(
     context: &RunContext<'_>,
     principal: &Principal,
@@ -231,8 +226,39 @@ pub(crate) async fn prepare_workflow(
     .await
 }
 
+// Root chats, tasks and retries share this phase. Don't embed its engine,
+// project and credential preparation state machines in every admission caller.
 #[allow(clippy::too_many_arguments)]
-async fn prepare_context(
+fn prepare_context<'a>(
+    database: &'a Database,
+    data_dir: &'a Path,
+    credential_store: &'a CredentialStore,
+    credentials: &'a crate::credentials::CredentialCustody,
+    handles: &'a crate::resources::RuntimeHandles,
+    principal: &'a Principal,
+    intent: AgentChatIntent,
+    scope: AdmissionScope,
+    script: bool,
+    answers: Option<&'a str>,
+    exact_retry: bool,
+) -> futures_util::future::BoxFuture<'a, anyhow::Result<PreparedChat>> {
+    Box::pin(prepare_context_inner(
+        database,
+        data_dir,
+        credential_store,
+        credentials,
+        handles,
+        principal,
+        intent,
+        scope,
+        script,
+        answers,
+        exact_retry,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_context_inner(
     database: &Database,
     data_dir: &Path,
     credential_store: &CredentialStore,
@@ -249,15 +275,14 @@ async fn prepare_context(
         principal.is_admin(),
         "Only an administrator can start runs."
     );
-    validate_intent(&intent).map_err(anyhow::Error::msg)?;
+    if scope != AdmissionScope::Independent && intent.chat_id > 0 {
+        let mut tx = database.transaction().await?;
+        require_local_chat(&mut tx, principal, intent.chat_id).await?;
+        tx.rollback().await?;
+    }
     let codemode = intent.codemode;
     let mut request = AdmittedRunRequest::from_intent(intent);
     request.answers_run = answers.map(str::to_owned);
-    validate_pins(
-        request.preferred_provider_id.as_deref(),
-        request.preferred_model_id.as_deref(),
-        request.preferred_account_id.as_deref(),
-    )?;
     request.execution_principal = Some(principal.user_id().to_owned());
     let mut configuration = configuration_queries::load_configuration(database).await?;
     apply_run_codemode(&mut configuration, codemode);
@@ -285,6 +310,7 @@ async fn prepare_context(
                 .await?,
                 later: Vec::new(),
                 group: answers.is_some(),
+                members: None,
             }
         };
     let bot = routed.bot;
@@ -308,17 +334,14 @@ async fn prepare_context(
     // Explicit bot engines are checked at admission. A chat's access level
     // picks its command engine, and a missing bubblewrap only refuses the command.
     if let Some(bot) = &bot {
-        crate::execution::engine::check(&bot.engine, Some(&bot.id), data_dir)?;
+        crate::execution::engine::check(&bot.engine, Some(&bot.id), data_dir).await?;
         request.engine = Some(bot.engine.clone());
     }
     if !script && !exact_retry {
         apply_saved_selection(&mut request, &configuration)?;
-        apply_default_agent(&mut request, &configuration);
-    }
-    if scope == AdmissionScope::Conversation && request.chat_id > 0 {
-        let mut tx = database.transaction().await?;
-        require_local_chat(&mut tx, request.chat_id).await?;
-        tx.rollback().await?;
+        if bot.is_none() {
+            apply_default_agent(&mut request, &configuration);
+        }
     }
     // A stale/disconnected Auto frontend must not discard a backend-chosen chat project.
     if request.project_directory_id.is_none() && request.chat_id > 0 {
@@ -330,66 +353,77 @@ async fn prepare_context(
         }
         request.project_directory_id = saved.directory.map(|d| d.id);
     }
-    if let (Some(bot), Some(project_id)) = (&bot, request.project_directory_id.as_deref()) {
-        crate::bots::grants::ensure_granted(database, principal, bot, project_id).await?;
-    }
-    let mut project_path = None;
-    let project_record = if let Some(id) = request.project_directory_id.clone() {
-        crate::projects::Projects::new(database.clone())
-            .authorize(principal, &id)
-            .await?;
-        let directories = crate::projects::selection::directories(database, principal).await?;
-        project_path = directories
-            .iter()
-            .find(|d| d.id == id)
-            .map(|d| std::path::PathBuf::from(&d.path));
-        let mut record = directories
-            .iter()
-            .find(|d| d.id == id)
-            .and_then(|d| d.record_id);
-        if record.is_none() && scope == AdmissionScope::Conversation && request.chat_id <= 0 {
-            let mut tx = database.write_transaction().await?;
-            let scratch = crate::storage::db::queries::runs::children::is_scratch_directory(
-                &mut tx,
-                &id,
-                principal.user_id(),
-            )
-            .await?;
-            if !scratch {
-                if let Some(mut directory) = directories.iter().find(|d| d.id == id).cloned() {
-                    record = Some(
-                        crate::projects::selection::link(
-                            &mut tx,
-                            principal,
-                            &mut directory,
-                            None,
-                            None,
-                        )
-                        .await?
-                        .id,
-                    );
-                }
-            }
-            tx.commit().await?;
+    let project_grant = match (&bot, request.project_directory_id.as_deref()) {
+        (Some(bot), Some(id)) => {
+            Some(crate::bots::grants::ensure_granted(database, principal, bot, id).await?)
         }
-        if let Some(record) = record {
-            let records = crate::projects::selection::list(database, principal).await?;
-            anyhow::ensure!(
-                records.iter().any(|p| p.id == record),
-                "You no longer have access to this project."
+        _ => None,
+    };
+    let mut project_path = None;
+    let project_record = if let Some(id) = request.project_directory_id.as_deref() {
+        let (mut directory, scratch) = crate::storage::db::queries::projects::admission_directory(
+            database,
+            principal.user_id(),
+            id,
+            request.chat_id,
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("You no longer have access to this project."))?;
+        // Scratch is an execution folder, not a source of project instructions or secrets.
+        let mut record = if scratch {
+            None
+        } else {
+            project_path = Some(std::path::PathBuf::from(&directory.path));
+            directory.record_id
+        };
+        if !scratch
+            && record.is_none()
+            && scope == AdmissionScope::Conversation
+            && request.chat_id <= 0
+        {
+            let mut tx = database.write_transaction().await?;
+            record = Some(
+                crate::projects::selection::link(&mut tx, principal, &mut directory, None, None)
+                    .await?
+                    .id,
             );
+            tx.commit().await?;
         }
         record
     } else {
         None
     };
-    // Saved secrets: a bot's own list, otherwise a project chat's project list. Frozen here.
-    request.secret_names = match (&bot, project_record) {
-        (Some(bot), _) => bot.secrets.clone(),
-        (None, Some(project)) => {
-            crate::storage::db::queries::projects::secret_names(database, project).await?
+    let named = crate::credentials::named::NamedSecrets::new(database.clone(), credentials.clone());
+    if let Some(bot) = &bot {
+        request.bot_context = Some(
+            Box::pin(crate::bots::project_tools::capture_context(
+                database, principal, bot, &named,
+            ))
+            .await?,
+        );
+    }
+    // These names only guide command environment discovery. No name frozen
+    // here can authorize access to a secret at effect time.
+    request.secret_names = match (
+        &bot,
+        project_record,
+        request.project_directory_id.as_deref(),
+    ) {
+        (Some(bot), _, directory) => {
+            named
+                .usable_names_for(principal.user_id(), directory, Some(&bot.id), None, 0)
+                .await?
         }
-        (None, None) => Vec::new(),
+        (None, Some(project), Some(directory)) => {
+            crate::storage::db::queries::projects::secret_names(
+                database,
+                project,
+                principal.user_id(),
+                directory,
+            )
+            .await?
+        }
+        _ => Vec::new(),
     };
     // Resolve once before persistence. Later account/default changes must reject
     // this exact intent, never fail over to a different account.
@@ -432,29 +466,6 @@ async fn prepare_context(
                 });
         }
         request.catalog_revision = Some(selected.catalog_revision);
-        if let Some(pool) = &request.selected_pool {
-            // Account/chat-specific model settings do not become cross-provider
-            // defaults. Explicit alias ceiling remains a requested bound.
-            let required = pool.requirements();
-            request.model_settings.max_output_tokens =
-                (required.output_tokens > 0).then_some(required.output_tokens);
-        } else {
-            (request.model_settings_revision, request.model_settings) =
-                crate::configuration::model_settings::freeze(
-                    database,
-                    principal.user_id(),
-                    kanto_contracts::providers::model_settings::ModelSettingsTarget {
-                        provider_id: selected.provider_id.clone(),
-                        account_id: selected.accounts[0].id.clone(),
-                        model_id: selected.model_ids[0].clone(),
-                        catalog_revision: selected.catalog_revision,
-                        chat_id: (scope == AdmissionScope::Conversation && request.chat_id > 0)
-                            .then_some(request.chat_id),
-                    },
-                    request.thinking_variant,
-                )
-                .await?;
-        }
         request.preferred_provider_id = Some(selected.provider_id.clone());
         request.preferred_model_id = Some(selected.model_ids[0].clone());
         request.preferred_account_id = Some(selected.accounts[0].id.clone());
@@ -468,55 +479,120 @@ async fn prepare_context(
             .models
             .iter()
             .find(|m| m.id == selected.model_ids[0])
-            .and_then(|m| m.capabilities.input_modalities.value())
-            .is_some_and(|m| m.iter().any(|v| v == "image"));
+            .is_some_and(crate::runs::context::accepts_images);
     }
     let prompt = request.prompt.clone();
     if prompt.trim().is_empty() && request.attachment_ids.is_empty() {
         anyhow::bail!("Message cannot be empty.");
     }
-    let mut agent_prompt = None;
     if let Some(agent_id) = request.agent_id.as_deref() {
         let agent = configuration
             .agents
             .iter()
             .find(|agent| agent.id == agent_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!("The selected agent isn't available. Choose another.")
-            })?;
-        agent_prompt = Some(agent.prompt.clone());
+            .ok_or(AgentUnavailable)?;
         if !agent.is_main_agent {
             anyhow::bail!("This agent is only available for delegated work.");
         }
     }
-    let preferences = &configuration.preferences;
     if scope == AdmissionScope::Independent {
         // Caller history and its private workspace are not task context.
         request.chat_id = 0;
     }
-    // A chat or independent task with no project gets its own private folder.
-    // A bot picks its project itself.
-    if request.project_directory_id.is_none() && request.bot_id.is_none() {
-        request.project_directory_id = Some(
-            crate::projects::scratch::chat_folder(database, data_dir, principal, request.chat_id)
-                .await?,
+    let scrub = crate::credentials::scrub::Scrubber::load(database).await?;
+    let mut instructions = scrub.redact_output(&super::prompt_reminders::capture(
+        &mut request,
+        &configuration,
+        bot.as_ref(),
+    )?);
+    scrub_admitted_text(&mut request, &scrub);
+    let has_namespace = if bot.is_some() {
+        true
+    } else if let (Some(_), Some(directory)) =
+        (project_record, request.project_directory_id.as_deref())
+    {
+        let mut tx = database.transaction().await?;
+        let spaces = crate::storage::db::queries::credentials::named::spaces::project_grants(
+            &mut tx,
+            principal.user_id(),
+            Some(directory),
+        )
+        .await?;
+        tx.commit().await?;
+        !spaces.is_empty()
+    } else {
+        false
+    };
+    if let Some(line) = coordinator::secret_prompt_line(&request.secret_names, has_namespace) {
+        instructions.push_str("\n\n");
+        instructions.push_str(line);
+    }
+    let mut locations = crate::skills::Locations::current(data_dir, None);
+    #[cfg(unix)]
+    if let Some((path, id)) = project_path.zip(request.project_directory_id.as_deref()) {
+        let projects = crate::projects::Projects::new(database.clone());
+        let resolved = match (&bot, project_grant) {
+            (Some(bot), Some(false)) => {
+                anyhow::ensure!(
+                    request.worktree.is_none(),
+                    "This bot uses its own project copy and can't use the selected worktree."
+                );
+                // A first run can provision after admission. Until then it has
+                // no project instructions, never the source folder's instructions.
+                crate::bots::grants::open_recorded_copy(database, &bot.id, id).await?
+            }
+            _ => {
+                let opened = projects.open_frozen_at(principal.user_id(), id).await?;
+                anyhow::ensure!(
+                    opened.0 == path,
+                    "The project folder changed during admission."
+                );
+                if let Some(bot) = &bot {
+                    crate::execution::engine::require_bot_project_home(
+                        data_dir, &bot.id, &opened.0,
+                    )?;
+                }
+                Some(opened)
+            }
+        };
+        if let Some((path, directory)) = resolved {
+            let (path, directory) = if let Some(tree) = request.worktree.as_mut() {
+                let (relative, checkout) = crate::execution::git::linked_checkout(
+                    &projects, principal, &path, &directory, &tree.path,
+                )
+                .await?;
+                tree.path = relative;
+                tree.directory_identity = Some(checkout.file_identity()?);
+                (path.join(&tree.path), checkout)
+            } else {
+                (path, directory)
+            };
+            locations.project = Some(path.clone());
+            locations.opened_project =
+                Some(crate::skills::files::Root::from_directory(path, directory));
+        }
+    } else {
+        anyhow::ensure!(
+            request.worktree.is_none(),
+            "Pick a project before picking a worktree."
         );
     }
-    let mut instructions = coordinator::system_prompt(
-        &preferences.custom_instructions,
-        agent_prompt,
-        bot.as_ref().map(kanto_contracts::bots::Bot::prompt),
+    #[cfg(not(unix))]
+    anyhow::ensure!(
+        project_path.is_none() && request.worktree.is_none(),
+        crate::projects::FILES_UNAVAILABLE
     );
-    if let Some(line) = coordinator::secret_prompt_line(&request.secret_names) {
-        instructions.push_str("\n\n");
-        instructions.push_str(&line);
-    }
-    let locations = crate::skills::Locations::current(data_dir, project_path.clone());
     let disabled = crate::storage::db::queries::skills::disabled_skills(database).await?;
     let limit = (256 * 1024_usize).saturating_sub(instructions.len() + 2);
-    let context = tokio::task::spawn_blocking(move || {
-        let work = locations.project.clone();
-        crate::instructions::project_context(&locations, work.as_deref(), &disabled, limit)
+    let (context, files) = tokio::task::spawn_blocking(move || {
+        let context = crate::instructions::project_context_scrubbed(
+            &locations,
+            locations.project.as_deref(),
+            &disabled,
+            limit,
+            &scrub,
+        );
+        (context, crate::agent_files::load(&locations))
     })
     .await?;
     if !context.text.is_empty() {
@@ -531,20 +607,7 @@ async fn prepare_context(
     request.instructions = Some(instructions);
     request.tool_accounts =
         crate::tools::exported::capture_accounts(database, principal.user_id()).await?;
-    request.attachments = crate::attachments::service::freeze(
-        database,
-        data_dir,
-        &handles.blobs,
-        principal,
-        &request,
-    )
-    .await?;
-    if request.selected_pool.is_none() && request.attachments.iter().any(|a| a.file.is_image()) {
-        anyhow::ensure!(image_input, "This model doesn't accept images.");
-    }
     // Agent files are delegable like saved agents; they are never saved.
-    let locations = crate::skills::Locations::current(data_dir, project_path);
-    let files = tokio::task::spawn_blocking(move || crate::agent_files::load(&locations)).await?;
     let provider = request.preferred_provider_id.clone().unwrap_or_default();
     let model = request.preferred_model_id.clone().unwrap_or_default();
     for file in files {
@@ -574,14 +637,65 @@ async fn prepare_context(
             .await?;
         }
     }
-    if let Some(tree) = &request.worktree {
-        require_chat_worktree(database, principal, &request, &tree.path).await?;
+    // Allocate the private folder near the end. Only folders created here
+    // without an existing chat binding are ours to remove on refusal.
+    let mut unbound_scratch = None;
+    if request.project_directory_id.is_none() && request.bot_id.is_none() {
+        let id =
+            crate::projects::scratch::chat_folder(database, data_dir, principal, request.chat_id)
+                .await?;
+        if request.chat_id <= 0 {
+            unbound_scratch = Some(id.clone());
+        }
+        request.project_directory_id = Some(id);
     }
+    request.text_only = request.selected_pool.is_none() && !image_input;
     request.configuration = Some(Box::new(configuration));
+    let finish = async {
+        request.attachments = crate::attachments::service::freeze(
+            database,
+            data_dir,
+            &handles.blobs,
+            principal,
+            &request,
+            !exact_retry,
+        )
+        .await?;
+        anyhow::ensure!(
+            !request.text_only
+                || !request.attachments.iter().any(|attachment| {
+                    attachment.file.is_image()
+                        && request.attachment_ids.contains(&attachment.file.id)
+                }),
+            "This model doesn't accept images."
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = finish {
+        remove_unbound_scratch(database, principal, unbound_scratch.as_deref()).await;
+        return Err(error);
+    }
     Ok(PreparedChat {
         request,
         project_record,
+        bot_members: routed.members,
+        unbound_scratch,
     })
+}
+
+async fn remove_unbound_scratch(
+    database: &Database,
+    principal: &Principal,
+    directory: Option<&str>,
+) {
+    if let Some(directory) = directory {
+        if let Err(error) =
+            crate::projects::scratch::remove_unused(database, principal, directory).await
+        {
+            tracing::warn!(%error, "Could not remove an unused chat workspace");
+        }
+    }
 }
 
 /// Freezes this run's codemode choice when the frontend made one. Only the
@@ -591,7 +705,7 @@ fn apply_run_codemode(
     mode: Option<kanto_contracts::configuration::Codemode>,
 ) {
     if let Some(mode) = mode {
-        configuration.preferences.codemode = mode;
+        configuration.preferences.model_rules.all.codemode = Some(mode);
     }
 }
 
@@ -624,7 +738,6 @@ pub async fn admit_agent_chat_with_draft(
     scope: AdmissionScope,
     composer_draft: Option<kanto_contracts::conversations::drafts::ComposerDraft>,
 ) -> anyhow::Result<AdmittedChatRun> {
-    validate_intent(&intent).map_err(|message| anyhow::anyhow!(message))?;
     validate_composer_reference(&intent, composer_draft.as_ref())?;
     anyhow::ensure!(
         scope == AdmissionScope::Conversation,
@@ -632,11 +745,6 @@ pub async fn admit_agent_chat_with_draft(
     );
     let _original_admission = original_authority::begin(context, principal).await?;
     let database = context.database;
-    if intent.chat_id > 0
-        && crate::tasks::authorize_chat(database, principal, intent.chat_id).await?
-    {
-        anyhow::bail!("Use the task controls to continue a task chat.");
-    }
     let prepared = prepare_agent_chat(
         database,
         &context.data_dir,
@@ -668,21 +776,9 @@ fn validate_composer_reference(
             "Composer consumption reference is invalid."
         );
         let submitted = draft.text.as_str();
-        let (prompt, mode) = if let Some(rest) = submitted
-            .trim_start()
-            .strip_prefix("/plan")
-            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-        {
-            let body = if rest.starts_with("\r\n") {
-                &rest[2..]
-            } else {
-                rest.chars()
-                    .next()
-                    .map_or(rest, |separator| &rest[separator.len_utf8()..])
-            };
-            (body, kanto_contracts::runs::AgentRunMode::Plan)
-        } else {
-            (submitted, kanto_contracts::runs::AgentRunMode::Build)
+        let (prompt, mode) = match kanto_contracts::plan_command::parse(submitted) {
+            Some(body) => (body, kanto_contracts::runs::AgentRunMode::Plan),
+            None => (submitted, kanto_contracts::runs::AgentRunMode::Build),
         };
         anyhow::ensure!(
             prompt == intent.prompt.as_str() && mode == intent.mode,
@@ -754,7 +850,29 @@ pub(crate) async fn persist_queued_chat_fixture(
     .admitted)
 }
 
-async fn save_chat_run(
+// Keep the durable writer, including its policy freeze and rechecks, out of
+// the preparation and start frames that surround it.
+fn save_chat_run<'a>(
+    context: &'a RunContext<'_>,
+    principal: &'a Principal,
+    prepared: PreparedChat,
+    composer_draft: Option<kanto_contracts::conversations::drafts::ComposerDraft>,
+    submission: Option<&'a submissions::SubmissionCapture>,
+    fixture_run_id: Option<&'a str>,
+    retry: Option<&'a retry::Capture>,
+) -> futures_util::future::BoxFuture<'a, anyhow::Result<submissions::PersistedChatAdmission>> {
+    Box::pin(save_chat_run_inner(
+        context,
+        principal,
+        prepared,
+        composer_draft,
+        submission,
+        fixture_run_id,
+        retry,
+    ))
+}
+
+async fn save_chat_run_inner(
     context: &RunContext<'_>,
     principal: &Principal,
     prepared: PreparedChat,
@@ -767,27 +885,28 @@ async fn save_chat_run(
     // first turn of the message was accepted with, like an idle-root continuation.
     let follow_up = prepared.request.answers_run.clone();
     let _original_admission = if follow_up.is_some() {
-        context
-            .handles
-            .lifecycle
-            .try_admit()
-            .ok_or_else(|| anyhow::anyhow!("Kanto is shutting down."))?
+        context.handles.lifecycle.try_admit().ok_or(ShuttingDown)?
     } else {
         original_authority::begin(context, principal).await?
     };
     let PreparedChat {
         mut request,
         project_record,
+        bot_members,
+        ..
     } = prepared;
+    let database = context.database;
+    let mut tx = database.write_transaction().await?;
+    let scrub = crate::credentials::scrub::Scrubber::load_in(&mut tx).await?;
+    scrub_admitted_text(&mut request, &scrub);
     let prompt = request.prompt.clone();
     let title = if prompt.is_empty() && !request.attachment_ids.is_empty() {
         "Attachments".to_owned()
     } else {
         crate::storage::db::queries::conversations::chats::chat_title(&prompt)
     };
+    let title = scrub.redact_output(&title);
     let was_new = request.chat_id <= 0;
-    let database = context.database;
-    let mut tx = database.write_transaction().await?;
     // begin() already verified the sealed original. After a writer wait, report
     // the domain's current role/enable denial before its captured epoch denial;
     // both checks still precede reconciliation and every acceptance write.
@@ -821,9 +940,6 @@ async fn save_chat_run(
         }
         retry::require_current_inputs(&mut tx, principal, capture, &request).await?;
     }
-    if let Some(pool) = &request.selected_pool {
-        crate::providers::pools::recheck_admission(&mut tx, pool, principal.user_id()).await?;
-    }
     if let Some(directory_id) = request.project_directory_id.as_deref() {
         anyhow::ensure!(
             chat_admission::project_available(
@@ -840,18 +956,27 @@ async fn save_chat_run(
         chat_admission::insert_chat(&mut tx, &title, project_record).await?
     } else {
         let chat_id = request.chat_id;
-        require_local_chat(&mut tx, chat_id).await?;
-        // Locking the chat row serializes competing same-chat admissions; the
-        // active-run check and the queued insert then share the lock.
-        anyhow::ensure!(
-            chat_admission::lock_chat(&mut tx, chat_id).await?,
-            "Chat was not found."
-        );
+        lock_local_chat(&mut tx, principal, chat_id).await?;
         anyhow::ensure!(
             !chat_admission::active_root_run_exists(&mut tx, chat_id).await?,
             "This chat already has a run in progress."
         );
         if retry.is_none() {
+            // A project move clears the saved relative path. A send prepared
+            // against the old directory must not use or restore that path.
+            if request.worktree.is_some() {
+                anyhow::ensure!(
+                    chat_admission::chat_project_matches(
+                        &mut tx,
+                        chat_id,
+                        principal.user_id(),
+                        request.project_directory_id.as_deref(),
+                        project_record,
+                    )
+                    .await?,
+                    "This chat's project changed. Reopen the chat before sending again."
+                );
+            }
             crate::runs::context::require_replay_selection_in(&mut tx, &request, &context.data_dir)
                 .await?;
         }
@@ -872,7 +997,18 @@ async fn save_chat_run(
             "This chat's scratch folder changed while the run was starting. Send the message again."
         );
     }
-    if let Some(bot_id) = request.bot_id.as_deref() {
+    if let Some(members) = bot_members {
+        anyhow::ensure!(
+            crate::storage::db::queries::bots::membership_matches_in(
+                &mut tx,
+                principal.user_id(),
+                chat_id,
+                &members,
+            )
+            .await?,
+            "This chat's bots changed. Send the message again."
+        );
+    } else if let Some(bot_id) = request.bot_id.as_deref() {
         anyhow::ensure!(
             chat_admission::bind_chat_bot(&mut tx, chat_id, bot_id, principal.user_id()).await?,
             "This chat's bot isn't available."
@@ -894,6 +1030,20 @@ async fn save_chat_run(
             &attachments,
         )
         .await?;
+        // A kept signed-out message moves to the end as this run's own message, so
+        // history stays in order and the chat never holds it twice.
+        if let Some(kept) = submission.and_then(|submission| submission.kept) {
+            anyhow::ensure!(
+                kept.chat_id == chat_id
+                    && crate::storage::db::queries::conversations::unsent::remove_in(
+                        &mut tx,
+                        principal.user_id(),
+                        &kept,
+                    )
+                    .await?,
+                unsent::GONE
+            );
+        }
         if retry.is_none() {
             chat_admission::save_runtime_selection(
                 &mut tx,
@@ -945,13 +1095,7 @@ async fn save_chat_run(
     let run_id = fixture_run_id
         .map(str::to_owned)
         .unwrap_or_else(crate::runs::service::new_run_id);
-    request.memory_settings =
-        crate::storage::db::queries::settings_context_memory::capture_for_admission(
-            &mut tx,
-            principal.user_id(),
-            chat_id,
-        )
-        .await?;
+    capture_memory_in(&mut tx, principal.user_id(), &mut request).await?;
     // The queued row, actual policy budget, hook/tool/instruction capture and
     // composer consumption are ONE acceptance. Required hook freeze can now
     // see the real root ledger, never an absent row or unbounded chat branch.
@@ -1018,21 +1162,6 @@ async fn save_chat_run(
         project_directory_id: request.project_directory_id.clone(),
     };
     let limits = (context.chat_budget_policy()?)(&mut tx, &scope).await?;
-    let method = match request.preferred_account_id.as_deref() {
-        Some(id) => crate::storage::db::queries::providers::account_method_in(&mut tx, id)
-            .await?
-            .unwrap_or_default(),
-        None => String::new(),
-    };
-    let provider_session = request
-        .preferred_provider_id
-        .as_deref()
-        .and_then(|provider| crate::providers::adapters::find_adapter(provider, &method))
-        .is_some_and(|adapter| adapter.session_provider().is_some());
-    anyhow::ensure!(
-        !provider_session || limits.model_attempts == u32::MAX,
-        "The Claude Agent SDK can't enforce a model attempt limit. Use the Claude API, or remove the attempt limit."
-    );
     let now = i64::try_from(crate::storage::unix_timestamp()?)?;
     crate::storage::db::queries::tasks::accept_chat_budget(
         &mut tx,
@@ -1041,7 +1170,7 @@ async fn save_chat_run(
         &limits.accepted_at(now)?,
     )
     .await?;
-    freeze_prepared_in(&mut tx, context, principal, &run_id, &mut request).await?;
+    freeze_prepared_in(&mut tx, context, principal, &run_id, &mut request, false).await?;
     anyhow::ensure!(
         chat_admission::freeze_queued_request(
             &mut tx,
@@ -1184,16 +1313,17 @@ pub async fn admit_task(
     principal: &Principal,
     input: &SubmitTask,
 ) -> anyhow::Result<TaskHandle> {
-    crate::tasks::validate(input)?;
-    let _original_admission = original_authority::begin(context, principal).await?;
+    use anyhow::Context as _;
+
     let hash = crate::tasks::intent_hash(input)?;
+    let _original_admission = original_authority::begin(context, principal).await?;
     if let Some(existing) =
         crate::tasks::reconcile_submission(context.database, principal, &input.operation_id, &hash)
             .await?
     {
         return Ok(existing);
     }
-    let prepared = prepare_agent_chat(
+    let prepared = prepare_context(
         context.database,
         &context.data_dir,
         &context.credential_store,
@@ -1202,9 +1332,34 @@ pub async fn admit_task(
         principal,
         input.request.clone(),
         AdmissionScope::Independent,
+        false,
+        None,
+        false,
     )
-    .await?;
-    crate::tasks::admit(context, principal, input, prepared.request).await
+    .await
+    .context(crate::tasks::Refused(
+        "Couldn't prepare the task. Check its settings and try again.",
+    ))?;
+    crate::tasks::admit(context, principal, input, &hash, prepared.request).await
+}
+
+pub(crate) fn worker_profile<'a>(
+    parent: &'a AdmittedRunRequest,
+    agent_id: &str,
+) -> anyhow::Result<&'a kanto_contracts::configuration::StoredAgent> {
+    let configuration = parent
+        .configuration
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Parent has no frozen configuration."))?;
+    anyhow::ensure!(
+        configuration.preferences.subagents_enabled,
+        "This subagent is turned off for this run."
+    );
+    configuration
+        .agents
+        .iter()
+        .find(|agent| agent.id == agent_id && agent.is_subagent)
+        .ok_or_else(|| anyhow::anyhow!("This subagent is turned off for this run."))
 }
 
 /// Prepare a delegated worker attempt. The worker keeps its own role and
@@ -1217,7 +1372,7 @@ pub(crate) async fn prepare_worker(
     credentials: &crate::credentials::CredentialCustody,
     handles: &crate::resources::RuntimeHandles,
     parent: &AdmittedRunRequest,
-    agent_id: &str,
+    agent: &kanto_contracts::configuration::StoredAgent,
     task: &str,
 ) -> anyhow::Result<AdmittedRunRequest> {
     anyhow::ensure!(
@@ -1229,20 +1384,10 @@ pub(crate) async fn prepare_worker(
         .configuration
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Parent has no frozen configuration."))?;
-    anyhow::ensure!(
-        configuration.preferences.subagents_enabled,
-        "Subagents are turned off for this run."
-    );
     let principal = parent
         .execution_principal
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("Parent has no provider authority."))?;
-    let agent = configuration
-        .agents
-        .iter()
-        .find(|a| a.id == agent_id && a.is_subagent)
-        .ok_or_else(|| anyhow::anyhow!("This subagent is turned off for this run."))?
-        .clone();
     // A profile with its own model pin runs on that model. Otherwise the worker runs
     // on the model the parent chat uses.
     let pinned_model = agent.model_selection.is_some()
@@ -1322,9 +1467,9 @@ pub(crate) async fn prepare_worker(
     // Child policy cannot enable previously disabled/absent parent memory.
     // Current eligibility is still checked before recall/mutation.
     request.memory_settings = parent.memory_settings.clone();
+    request.bot_memory = parent.bot_memory;
     request.configuration = Some(configuration.clone());
     request.catalog_revision = Some(selected.catalog_revision);
-    freeze_worker_model(database, principal, &selected, thinking, &mut request).await?;
     request.tool_accounts = parent.tool_accounts.clone();
     request.worktree = parent.worktree.clone();
     request.allowed_tools = Some(
@@ -1337,10 +1482,9 @@ pub(crate) async fn prepare_worker(
         .await?
         .into_iter()
         .filter(|name| {
-            agent
-                .tools
-                .as_ref()
-                .is_none_or(|tools| tools.contains(name))
+            agent.tools.as_ref().is_none_or(|tools| {
+                crate::policy::access::permits_profile_tool(parent, tools, name)
+            })
         })
         .collect(),
     );
@@ -1352,13 +1496,9 @@ pub(crate) async fn prepare_worker(
     } else {
         format!("\n\n{}", parent.project_context.text)
     };
+    let system = super::prompt_reminders::capture(&mut request, &configuration, None)?;
     request.instructions = Some(format!(
-        "{}{project}\n\nYou are a delegated worker. Complete only your assigned scope; the shared root goal is context, not permission to expand the assignment. Report observed evidence and blockers to the lead.",
-        coordinator::system_prompt(
-            &configuration.preferences.custom_instructions,
-            Some(agent.prompt.clone()),
-            None
-        )
+        "{system}{project}\n\nYou are a delegated worker. Complete only your assigned scope; the shared root goal is context, not permission to expand the assignment. Report observed evidence and blockers to the lead."
     ));
     request.goal = parent.goal.clone();
     // The parent manifest was frozen at admission; the worker reuses exactly
@@ -1369,38 +1509,6 @@ pub(crate) async fn prepare_worker(
     Ok(request)
 }
 
-/// Freezes the exact model settings and pool requirements a worker runs with.
-async fn freeze_worker_model(
-    database: &Database,
-    principal: &str,
-    selected: &coordinator::RuntimeCandidate,
-    thinking: Option<crate::providers::ThinkingVariant>,
-    request: &mut AdmittedRunRequest,
-) -> anyhow::Result<()> {
-    (request.model_settings_revision, request.model_settings) =
-        crate::configuration::model_settings::freeze(
-            database,
-            principal,
-            kanto_contracts::providers::model_settings::ModelSettingsTarget {
-                provider_id: selected.provider_id.clone(),
-                account_id: selected.accounts[0].id.clone(),
-                model_id: selected.model_ids[0].clone(),
-                catalog_revision: selected.catalog_revision,
-                chat_id: None,
-            },
-            thinking,
-        )
-        .await?;
-    if let Some(pool) = &request.selected_pool {
-        request.model_settings = Default::default();
-        request.model_settings_revision = None;
-        let required = pool.requirements();
-        request.model_settings.max_output_tokens =
-            (required.output_tokens > 0).then_some(required.output_tokens);
-    }
-    Ok(())
-}
-
 /// The memory agent runs on a model the chat can reach. When it cannot, the fix is a
 /// choice in Settings, so the error says that.
 fn memory_model_unavailable(error: anyhow::Error) -> anyhow::Error {
@@ -1409,21 +1517,30 @@ fn memory_model_unavailable(error: anyhow::Error) -> anyhow::Error {
     )
 }
 
-/// The model a memory agent run uses: the configured agent model, or the parent
-/// chat's own model when none is configured.
-pub(crate) fn memory_worker_model(
-    settings: &kanto_contracts::memory::MemorySettings,
-    parent: &AdmittedRunRequest,
-) -> Option<kanto_contracts::providers::pools::ModelSelection> {
-    settings
-        .agent_model
-        .clone()
-        .or_else(|| parent.model_selection.clone())
+/// Prepares an isolated worker with the memory agent's own model and policy.
+pub(crate) async fn resolve_memory_agent_model(
+    context: &RunContext<'_>,
+    principal: &str,
+    selection: Option<kanto_contracts::providers::pools::ModelSelection>,
+) -> anyhow::Result<(
+    coordinator::RuntimeCandidate,
+    Option<crate::providers::pools::AcceptedSelection>,
+)> {
+    let default = selection.is_none();
+    resolve_requested_selection(
+        context,
+        principal,
+        selection,
+        default.then_some(kanto_contracts::memory::DEFAULT_MEMORY_PROVIDER_ID),
+        default.then_some(kanto_contracts::memory::DEFAULT_MEMORY_MODEL_ID),
+        None,
+        None,
+        None,
+    )
+    .await
+    .map_err(memory_model_unavailable)
 }
 
-/// The memory agent is a worker with fixed instructions and the `memory` tool
-/// only. It runs on the configured agent model or, when none is set, on the
-/// parent's own model, and it keeps the parent's captured memory policy.
 pub(crate) async fn prepare_memory_worker(
     database: &Database,
     data_dir: &Path,
@@ -1441,7 +1558,7 @@ pub(crate) async fn prepare_memory_worker(
     let captured = parent
         .memory_settings
         .as_ref()
-        .filter(|captured| captured.settings.mode.enabled())
+        .filter(|_| parent.memory_layers().agent)
         .ok_or_else(|| anyhow::anyhow!("Memory is off."))?;
     let configuration = parent
         .configuration
@@ -1458,33 +1575,9 @@ pub(crate) async fn prepare_memory_worker(
         credentials,
         handles.clone(),
     );
-    let model_selection = memory_worker_model(&captured.settings, parent);
-    let (selected, accepted_pool) = match captured.settings.agent_model.clone() {
-        Some(selection) => resolve_requested_selection(
-            &context,
-            principal,
-            Some(selection),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .map_err(memory_model_unavailable)?,
-        None => resolve_requested_selection(
-            &context,
-            principal,
-            parent.model_selection.clone(),
-            parent.preferred_provider_id.as_deref(),
-            parent.preferred_model_id.as_deref(),
-            parent.preferred_account_id.as_deref(),
-            None,
-            None,
-        )
-        .await
-        .map_err(memory_model_unavailable)?,
-    };
+    let model_selection = captured.settings.agent_model.clone();
+    let (selected, accepted_pool) =
+        resolve_memory_agent_model(&context, principal, model_selection.clone()).await?;
     let mut request = AdmittedRunRequest::from_intent(AgentChatIntent {
         codemode: None,
         project_directory_id: parent.project_directory_id.clone(),
@@ -1506,11 +1599,12 @@ pub(crate) async fn prepare_memory_worker(
     request.execution_principal = Some(principal.to_owned());
     request.selected_pool = accepted_pool;
     request.memory_settings = parent.memory_settings.clone();
+    request.bot_memory = parent.bot_memory;
     request.memory_worker = true;
-    request.memory_chat = Some(parent.chat_id);
+    request.memory_bot = parent.memory_bot_id().map(str::to_owned);
+    request.memory_chat = Some(parent.memory_chat.unwrap_or(parent.chat_id));
     request.configuration = Some(configuration.clone());
     request.catalog_revision = Some(selected.catalog_revision);
-    freeze_worker_model(database, principal, &selected, None, &mut request).await?;
     request.tool_accounts = parent.tool_accounts.clone();
     request.instructions = Some(crate::memory::MEMORY_AGENT_INSTRUCTIONS.into());
     inherit_voice_binding(parent, &mut request);
@@ -1560,9 +1654,7 @@ fn apply_bot_selection(
     scope: AdmissionScope,
 ) -> anyhow::Result<()> {
     use kanto_contracts::providers::pools::ModelSelection;
-    if request.agent_id.is_none() {
-        request.agent_id = Some(bot.agent_id.clone());
-    }
+    request.agent_id = (!bot.agent_id.is_empty()).then(|| bot.agent_id.clone());
     let unselected = request.model_selection.is_none()
         && request.preferred_provider_id.is_none()
         && request.preferred_model_id.is_none()
@@ -1587,7 +1679,7 @@ fn apply_bot_selection(
         };
         // A scheduled/independent request must keep its own exact pin too.
         anyhow::ensure!(
-            scope != AdmissionScope::Independent || unselected || matches,
+            scope == AdmissionScope::Conversation || unselected || matches,
             "Choose the bot's saved model or pool and try again."
         );
         request.model_selection = Some(selection.clone());
@@ -1617,9 +1709,9 @@ fn apply_bot_selection(
     Ok(())
 }
 
-/// Explicit composer pins win. The selected Main profile supplies its saved
-/// model only for unselected intent, then global future defaults. Recovery never
-/// calls this resolver and cannot substitute today's configuration.
+/// An ordinary chat's Main profile can supply the model if not pinned.
+/// A bot's agent supplies prompts only; an unpinned bot uses the machine default.
+/// Recovery never calls this resolver.
 fn apply_saved_selection(
     request: &mut AdmittedRunRequest,
     configuration: &kanto_contracts::configuration::Configuration,
@@ -1632,7 +1724,7 @@ fn apply_saved_selection(
                 .agents
                 .iter()
                 .find(|a| a.id == id && a.is_main_agent)
-                .ok_or_else(|| anyhow::anyhow!("The selected agent isn't available."))
+                .ok_or(AgentUnavailable)
         })
         .transpose()?;
     let unselected = request.model_selection.is_none()
@@ -1642,7 +1734,7 @@ fn apply_saved_selection(
     if !unselected {
         return Ok(());
     }
-    if let Some(agent) = agent {
+    if let Some(agent) = agent.filter(|_| request.bot_id().is_none()) {
         if let Some(selection) = &agent.model_selection {
             request.model_selection = Some(selection.clone());
         } else if !agent.model.is_empty() {
@@ -1679,16 +1771,117 @@ fn apply_saved_selection(
     Ok(())
 }
 
-async fn require_local_chat(
+/// Capture both the machine policy (including consent) and the bot’s own layers.
+pub(crate) async fn capture_memory_in(
     tx: &mut crate::storage::db::Transaction<'_>,
+    principal: &str,
+    request: &mut AdmittedRunRequest,
+) -> anyhow::Result<()> {
+    use crate::storage::db::queries::{bots, settings_context_memory};
+    request.memory_settings =
+        settings_context_memory::capture_for_admission(tx, principal, request.chat_id).await?;
+    if let Some(id) = request.bot_id() {
+        request.bot_memory = bots::by_id_in(tx, principal, id)
+            .await?
+            .map(|bot| bot.memory);
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_local_chat(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    principal: &Principal,
     chat: i64,
 ) -> anyhow::Result<()> {
+    require_local_chat(tx, principal, chat).await?;
+    anyhow::ensure!(
+        chat_admission::lock_chat(tx, chat).await?,
+        "Chat was not found."
+    );
+    Ok(())
+}
+
+async fn require_local_chat(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    principal: &Principal,
+    chat: i64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !crate::tasks::authorize_chat_in(tx, principal, chat).await?,
+        "Use the task controls to continue a task chat."
+    );
     anyhow::ensure!(
         !crate::storage::db::queries::runs::connector_admission::chat_is_connector(tx, chat)
             .await?,
         "External connector conversations require isolated delegated admission; local chat cannot strip sender authority or continue their private history."
     );
     Ok(())
+}
+
+async fn require_instruction_budget_in(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    principal: &str,
+    request: &AdmittedRunRequest,
+) -> anyhow::Result<()> {
+    if let Some(pool) = &request.selected_pool {
+        return crate::providers::pools::recheck_admission(
+            tx,
+            pool,
+            principal,
+            crate::runs::compaction::minimum_instruction_input(request),
+        )
+        .await;
+    }
+    let tokens = crate::runs::compaction::instruction_tokens(request);
+    if tokens == 0 {
+        return Ok(());
+    }
+    let (Some(provider), Some(account), Some(model_id)) = (
+        request.preferred_provider_id.as_deref(),
+        request.preferred_account_id.as_deref(),
+        request.preferred_model_id.as_deref(),
+    ) else {
+        return Ok(()); // Script orchestration can have no inference route.
+    };
+    let catalog = crate::storage::db::queries::providers::pools::account_snapshot(
+        tx, principal, account, true,
+    )
+    .await?
+    .filter(|a| a.valid && a.provider_id == provider)
+    .and_then(|a| a.observation)
+    .ok_or(ModelUnavailable)?;
+    let observation: crate::providers::accounts::observation::Observation =
+        serde_json::from_str(&catalog)?;
+    let model = observation
+        .models
+        .iter()
+        .find(|model| model.id == model_id)
+        .ok_or(ModelUnavailable)?;
+    anyhow::ensure!(
+        tokens < crate::runs::compaction::prompt_budget(model, request.pool_output_budget()),
+        "Selected instructions are too large for this model."
+    );
+    Ok(())
+}
+
+/// Remove saved values before freezing a run or publishing its prompt.
+pub(super) fn scrub_admitted_text(
+    request: &mut AdmittedRunRequest,
+    scrub: &crate::credentials::scrub::Scrubber,
+) {
+    request.prompt = scrub.redact_output(&request.prompt);
+    if let Some(instructions) = &mut request.instructions {
+        if !instructions.contains(coordinator::SECRET_RULE) {
+            instructions.push_str("\n\n");
+            instructions.push_str(coordinator::SECRET_RULE);
+        }
+        *instructions = scrub.redact_output(instructions);
+    }
+    request.project_context.text = scrub.redact_output(&request.project_context.text);
+    for file in &mut request.project_context.files {
+        *file = scrub.redact_output(file);
+    }
+    super::prompt_reminders::scrub(request, scrub);
 }
 
 /// All local task/child/continuation writers call this AFTER binding the final
@@ -1700,6 +1893,28 @@ pub(crate) async fn freeze_prepared_in(
     principal: &Principal,
     run_id: &str,
     request: &mut AdmittedRunRequest,
+    new_worktree: bool,
+) -> anyhow::Result<()> {
+    Box::pin(freeze_prepared_child_in(
+        tx,
+        context,
+        principal,
+        run_id,
+        request,
+        new_worktree,
+        None,
+    ))
+    .await
+}
+
+pub(crate) async fn freeze_prepared_child_in(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    context: &RunContext<'_>,
+    principal: &Principal,
+    run_id: &str,
+    request: &mut AdmittedRunRequest,
+    new_worktree: bool,
+    project_agent: Option<super::project_agent::ProjectAgentDelegation<'_>>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         request.connector_delegation.is_none()
@@ -1734,6 +1949,7 @@ pub(crate) async fn freeze_prepared_in(
         principal.user_id(),
         request.project_directory_id.as_deref(),
         access,
+        new_worktree || request.worktree.is_some(),
     )
     .await?;
     let refs = request
@@ -1743,6 +1959,9 @@ pub(crate) async fn freeze_prepared_in(
         .unwrap_or(&[]);
     request.instruction_bundles =
         crate::extensions::bindings::capture_instructions(tx, principal.user_id(), refs).await?;
+    let scrub = crate::credentials::scrub::Scrubber::load_in(tx).await?;
+    scrub_admitted_text(request, &scrub);
+    require_instruction_budget_in(tx, principal.user_id(), request).await?;
     let uninstalled = crate::hooks::HookInstallation::default();
     let installed = context.admission_hook_installation()?;
     let installation = installed.unwrap_or(&uninstalled);
@@ -1768,6 +1987,12 @@ pub(crate) async fn freeze_prepared_in(
     // The existing child owner already verified equal/narrower scope and holds
     // root/parent writer locks. Inherit only from an actually accepted, current
     // original parent; never from this context's fresh caller or public root ID.
+    if let Some(target) = project_agent {
+        return crate::storage::db::queries::runs::original_authority::inherit_project_message_in(
+            tx, run_id, request, target,
+        )
+        .await;
+    }
     crate::storage::db::queries::runs::original_authority::inherit_child_if_present_in(
         tx, run_id, request,
     )
@@ -1775,29 +2000,33 @@ pub(crate) async fn freeze_prepared_in(
 }
 
 fn validate_selection_shape(intent: &AgentChatIntent) -> anyhow::Result<()> {
+    validate_model_selection(
+        intent.model_selection.as_ref(),
+        intent.preferred_provider_id.as_deref(),
+        intent.preferred_model_id.as_deref(),
+        intent.preferred_account_id.as_deref(),
+    )
+}
+
+pub(crate) fn validate_model_selection(
+    selection: Option<&kanto_contracts::providers::pools::ModelSelection>,
+    provider: Option<&str>,
+    model: Option<&str>,
+    account: Option<&str>,
+) -> anyhow::Result<()> {
     use kanto_contracts::providers::pools::ModelSelection;
-    match &intent.model_selection {
+    match selection {
         Some(ModelSelection::PoolAlias {
             pool_id,
             alias_id,
             revision,
         }) => {
             anyhow::ensure!(
-                intent.preferred_provider_id.is_none()
-                    && intent.preferred_model_id.is_none()
-                    && intent.preferred_account_id.is_none(),
+                provider.is_none() && model.is_none() && account.is_none(),
                 "Choose a model or a pool, not both."
             );
             anyhow::ensure!(
-                *revision > 0
-                    && !pool_id.is_empty()
-                    && !alias_id.is_empty()
-                    && pool_id.len() <= 256
-                    && alias_id.len() <= 256
-                    && !pool_id
-                        .chars()
-                        .chain(alias_id.chars())
-                        .any(char::is_control),
+                *revision > 0 && valid_selection_id(pool_id) && valid_selection_id(alias_id),
                 "The saved pool isn't valid."
             );
             Ok(())
@@ -1808,30 +2037,34 @@ fn validate_selection_shape(intent: &AgentChatIntent) -> anyhow::Result<()> {
             model_id,
             ..
         }) => {
-            validate_pins(Some(provider_id), Some(model_id), Some(account_id))?;
             anyhow::ensure!(
-                intent
-                    .preferred_provider_id
-                    .as_ref()
-                    .is_none_or(|id| id == provider_id)
-                    && intent
-                        .preferred_account_id
-                        .as_ref()
-                        .is_none_or(|id| id == account_id)
-                    && intent
-                        .preferred_model_id
-                        .as_ref()
-                        .is_none_or(|id| id == model_id),
+                valid_selection_id(provider_id)
+                    && valid_selection_id(account_id)
+                    && valid_model_id(model_id),
+                "The saved model isn't valid."
+            );
+            anyhow::ensure!(
+                provider.is_none_or(|id| id == provider_id.as_str())
+                    && account.is_none_or(|id| id == account_id.as_str())
+                    && model.is_none_or(|id| id == model_id.as_str()),
                 "The model choices conflict."
             );
-            Ok(())
+            validate_pins(provider, model, account)
         }
-        None => validate_pins(
-            intent.preferred_provider_id.as_deref(),
-            intent.preferred_model_id.as_deref(),
-            intent.preferred_account_id.as_deref(),
-        ),
+        None => validate_pins(provider, model, account),
     }
+}
+
+pub(crate) fn valid_selection_id(id: &str) -> bool {
+    valid_id(id, 256)
+}
+
+pub(crate) fn valid_model_id(id: &str) -> bool {
+    valid_id(id, 512)
+}
+
+fn valid_id(id: &str, max_bytes: usize) -> bool {
+    !id.trim().is_empty() && id.len() <= max_bytes && !id.chars().any(char::is_control)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1858,6 +2091,26 @@ async fn resolve_requested_selection(
             None,
         ));
     };
+    if let ModelSelection::Direct {
+        provider_id,
+        account_id,
+        ..
+    } = &selection
+    {
+        let accounts = crate::providers::accounts::observation::owned_accounts(
+            context.database,
+            principal,
+            provider_id,
+        )
+        .await?;
+        if let Some(refusal) = accounts
+            .iter()
+            .find(|account| account.id == *account_id)
+            .and_then(coordinator::sign_in_required)
+        {
+            return Err(refusal.into());
+        }
+    }
     let accepted = crate::providers::pools::admit_selection(
         context.database,
         principal,
@@ -1988,4 +2241,4 @@ async fn resolve_selection(
 
 #[cfg(test)]
 #[path = "admission/tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -6,13 +6,7 @@ use kanto_contracts::providers::catalog::ModelPricing;
 #[cfg(test)]
 mod tests;
 
-/// Read the chat's durable context-usage counters for inspection surfaces.
-pub async fn load_chat_context_usage(
-    database: &Database,
-    chat_id: i64,
-) -> anyhow::Result<Option<ChatContextUsage>> {
-    repo::load_chat_context_usage(database, chat_id).await
-}
+pub use repo::load_chat_context_usage;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn persist_context_usage(
@@ -57,10 +51,51 @@ fn stored_count(tokens: u64) -> i64 {
     i64::try_from(tokens).unwrap_or(i64::MAX)
 }
 
+/// Price observed token counters without treating an unobserved counter as zero.
+pub(crate) fn catalog_cost_parts(
+    tokens: &kanto_contracts::providers::usage::reporting::Tokens,
+    pricing: &ModelPricing,
+) -> Option<kanto_contracts::providers::usage::reporting::CostParts> {
+    use kanto_contracts::providers::usage::reporting::{CostParts, Subset};
+    // An included counter must be subtracted; an additional counter is
+    // already outside input. Don't guess when its semantics are unknown.
+    let included = |count, semantics| match (count, semantics) {
+        (Some(0), _) | (_, Subset::Additional) => Some(0),
+        (count, Subset::Included) => count,
+        _ => None,
+    };
+    let input = tokens.input.and_then(|input| {
+        input
+            .checked_sub(included(
+                tokens.cached_input,
+                tokens.cached_input_semantics,
+            )?)?
+            .checked_sub(included(tokens.cache_write, tokens.cache_write_semantics)?)
+    });
+    let cost = |count: Option<u64>, rate| {
+        let value = token_cost(count?, rate)? * 1_000_000.0;
+        (value <= 1_000_000_000_000.0).then(|| value.round() as u64)
+    };
+    let savings_rate = pricing
+        .input
+        .zip(pricing.cache_read)
+        .map(|(input, read)| (input - read).max(0.0));
+    let parts = CostParts {
+        input: cost(input, pricing.input),
+        cache_read: cost(tokens.cached_input, pricing.cache_read),
+        cache_write: cost(tokens.cache_write, pricing.cache_write),
+        output: cost(tokens.output, pricing.output),
+        saved: cost(tokens.cached_input, savings_rate),
+    };
+    (parts != CostParts::default()).then_some(parts)
+}
+
 pub fn token_cost(tokens: u64, per_million: Option<f64>) -> Option<f64> {
     if tokens == 0 {
         Some(0.0)
     } else {
-        per_million.map(|rate| tokens as f64 * rate / 1_000_000.0)
+        per_million
+            .map(|rate| (tokens as f64 / 1_000_000.0) * rate)
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
     }
 }

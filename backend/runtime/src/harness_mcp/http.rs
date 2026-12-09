@@ -20,25 +20,19 @@ use std::{
 // A 512 KiB file-tool argument can expand sixfold when JSON-escaped.
 pub const MCP_BODY_LIMIT: usize = 4 * 1024 * 1024;
 pub(super) const RPC_FRAME_LIMIT: usize = 256 * 1024;
-const BUFFER_LIMIT: usize = 4 * 1024 * 1024;
+// Leave room for the JSON-RPC envelope and request ID.
+const TOOL_RESULT_LIMIT: usize = RPC_FRAME_LIMIT - 1024;
+// Leave room for the result envelope around one JSON-encoded text block.
+const TOOL_RESULT_TEXT_LIMIT: usize = TOOL_RESULT_LIMIT - 64;
 const COUNT_LIMIT: usize = 256;
 
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub mod fixture;
 mod mcp;
 pub(crate) use mcp::ToolLease;
-pub use mcp::{McpRequestProof, McpResponse, MCP_PROTOCOL_VERSION};
+pub use mcp::{McpRequest, McpRequestProof, McpResponse, MCP_PROTOCOL_VERSION};
 
-/// The one role a registration has: a Kanto-owned provider session's tool route.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PluginEngine {
-    ProviderSession,
-}
-impl PluginEngine {
-    fn id(self) -> &'static str {
-        "provider-session"
-    }
-}
+const PROVIDER_SESSION: &str = "provider-session";
 
 /// Who an engine's MCP route acts for. A live caller is the session or device
 /// that admitted the run. A run the dispatcher or scheduler starts has none, so
@@ -104,7 +98,6 @@ struct Scope {
     actor: Actor,
     run: String,
     session: String,
-    engine: PluginEngine,
     request: AdmittedRunRequest,
     owner: Arc<RunOwner>,
     closed: AtomicBool,
@@ -114,18 +107,6 @@ struct Scope {
     changed: tokio::sync::Notify,
 }
 impl Scope {
-    /// Only the SAME retained Auto project slot may narrow the original
-    /// request. The canonical original-authority hash/epoch must independently
-    /// match this one field change; no current defaults or caller rebind.
-    fn effective_request(&self) -> AdmittedRunRequest {
-        let mut request = self.request.clone();
-        if request.project_directory_id.is_none() {
-            if let Some(project) = self.tools.get().and_then(|tools| tools.selected_project()) {
-                request.project_directory_id = Some(project.to_owned());
-            }
-        }
-        request
-    }
     async fn verify_received_in(&self, tx: &mut crate::storage::db::Transaction<'_>) -> Result<()> {
         self.verify_owned_result_in(tx).await?;
         self.actor
@@ -135,7 +116,7 @@ impl Scope {
             crate::storage::db::queries::runs::original_authority::current_in(
                 tx,
                 &self.run,
-                &self.effective_request()
+                &self.request
             )
             .await?,
             "Original plugin evidence authority changed."
@@ -160,7 +141,7 @@ impl Scope {
             crate::storage::db::queries::runs::engine_observation::scope_current_in(
                 tx,
                 &self.run,
-                self.engine.id(),
+                PROVIDER_SESSION,
                 &self.session
             )
             .await?,
@@ -213,7 +194,7 @@ impl Scope {
                 crate::storage::db::queries::runs::engine_observation::scope_current_in(
                     &mut current,
                     &self.run,
-                    self.engine.id(),
+                    PROVIDER_SESSION,
                     &self.session
                 )
                 .await?,
@@ -224,7 +205,7 @@ impl Scope {
             crate::storage::db::queries::runs::original_authority::current_in(
                 &mut current,
                 &self.run,
-                &self.effective_request()
+                &self.request
             )
             .await?,
             "Original plugin run authority is missing, revoked or changed."
@@ -267,7 +248,6 @@ impl Registry {
         run: &str,
         request: &AdmittedRunRequest,
         owner: Arc<RunOwner>,
-        engine: PluginEngine,
         session: &str,
     ) -> Result<Lease> {
         self.register_actor(
@@ -276,7 +256,6 @@ impl Registry {
             run,
             request,
             owner,
-            engine,
             session,
         )
         .await
@@ -291,7 +270,6 @@ impl Registry {
         run: &str,
         request: &AdmittedRunRequest,
         owner: Arc<RunOwner>,
-        engine: PluginEngine,
         session: &str,
     ) -> Result<Lease> {
         let principal = request
@@ -304,13 +282,11 @@ impl Registry {
             run,
             request,
             owner,
-            engine,
             session,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn register_actor(
         &self,
         resources: &RuntimeResources,
@@ -318,7 +294,6 @@ impl Registry {
         run: &str,
         request: &AdmittedRunRequest,
         owner: Arc<RunOwner>,
-        engine: PluginEngine,
         session: &str,
     ) -> Result<Lease> {
         id(run)?;
@@ -356,7 +331,6 @@ impl Registry {
             actor,
             run: run.into(),
             session: session.into(),
-            engine,
             request: request.clone(),
             owner,
             closed: AtomicBool::new(false),
@@ -410,7 +384,7 @@ impl Registry {
         crate::storage::db::queries::runs::engine_observation::bind_scope_in(
             &mut tx,
             run,
-            engine.id(),
+            PROVIDER_SESSION,
             session,
         )
         .await?;

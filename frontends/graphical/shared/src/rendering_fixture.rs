@@ -4,7 +4,6 @@
 //! F13–F16 drive the long multilingual reasoning stream/settle/reload/collapse matrix.
 use crate::features::conversations::state::ChatMessage;
 use crate::features::conversations::state::MessageRole;
-use crate::models::AppPlatform;
 use crate::models::AppState;
 use dioxus::prelude::*;
 
@@ -27,6 +26,7 @@ fn message(id: usize, content: String) -> ChatMessage {
         content,
         tool: None,
         persisted: true,
+        reminder_names: Vec::new(),
     }
 }
 
@@ -147,13 +147,13 @@ fn Fixture() -> Element {
     let mut refresh_error = use_signal(|| None::<String>);
     use_context_provider(|| crate::features::bootstrap::notice::RefreshStatus {
         error: refresh_error,
+        retry: None,
     });
     // The test driver mutates the actual feature state through root contexts.
     use_hook(|| {
         dioxus::core::provide_root_context(app);
         dioxus::core::provide_root_context(appearance);
     });
-    use_context_provider(|| AppPlatform::Web);
     #[cfg(target_arch = "wasm32")]
     organize::provide();
     #[cfg(target_arch = "wasm32")]

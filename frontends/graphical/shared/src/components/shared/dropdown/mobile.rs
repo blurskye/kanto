@@ -1,6 +1,6 @@
 //! Root-layer compact pickers escape clipped settings groups and editor transforms.
 //! Only tapping Search opens the keyboard; opening a picker focuses Close instead.
-use super::{command_option_parts, DropdownOption};
+use super::{command_option_parts, trigger_label, DropdownOption};
 use crate::primitives::controls::{Button, Div, Header, Input, Section};
 use dioxus::prelude::*;
 
@@ -31,6 +31,9 @@ pub(super) fn Trigger(
     placeholder: Option<String>,
     disabled: bool,
     busy: bool,
+    row: Option<String>,
+    row_icon: Option<String>,
+    row_meta: Option<String>,
     on_change: EventHandler<String>,
 ) -> Element {
     let mut pickers = use_context::<Pickers>();
@@ -73,7 +76,7 @@ pub(super) fn Trigger(
     let selected = options
         .iter()
         .find(|option| option.value == value)
-        .map(|option| option.label.clone())
+        .map(|option| trigger_label(&option.label, &aria_label))
         .unwrap_or_else(|| {
             if value.is_empty() {
                 placeholder.unwrap_or_else(|| "Select…".to_owned())
@@ -81,6 +84,30 @@ pub(super) fn Trigger(
                 "Unavailable".to_owned()
             }
         });
+    if let Some(title) = row {
+        use crate::features::settings::kit::SkIcon;
+        let class = if disabled {
+            "sk-row valued"
+        } else {
+            "sk-row clickable valued"
+        };
+        return rsx! {
+            Div { class,
+                Button { class: "sk-row-main", r#type: "button", aria_label, aria_haspopup: "dialog", aria_expanded: expanded && !disabled,
+                    disabled, aria_busy: busy,
+                    onmounted: move |event| { if let Some(handler) = on_mounted { handler.call(event); } },
+                    onclick: move |event: MouseEvent| { event.stop_propagation(); pickers.0.set(Some(request.clone())); },
+                    if let Some(icon) = row_icon { span { class: "sk-row-icon", SkIcon { name: icon, size: 16 } } }
+                    span { class: "sk-row-text",
+                        span { class: "sk-row-title", "{title}" }
+                        if let Some(meta) = row_meta { span { class: "sk-row-meta", "{meta}" } }
+                    }
+                    span { class: "sk-row-value", title: selected.clone(), "{selected}" }
+                }
+                span { class: "sk-chevron", aria_hidden: "true", SkIcon { name: "right", size: 15 } }
+            }
+        };
+    }
     rsx! {
         Button {
             class: "mobile-picker-trigger", r#type: "button", aria_label, aria_haspopup: "dialog", aria_expanded: expanded && !disabled,
@@ -158,7 +185,8 @@ fn Picker(request: Request) -> Element {
                                         request.on_change.call(value.clone());
                                     },
                                     span { class: "min-w-0 flex-1 break-words", "{display}" }
-                                    if selected { span { class: "shrink-0 text-xs font-medium", "✓ Selected" } }
+                                    // The check alone, as the mock's phone picker; aria-selected says it.
+                                    if selected { span { class: "shrink-0", crate::components::shared::icons::LineIcon { size: 16, path { d: "M20 6 9 17l-5-5" } } } }
                                 }
                                 }
                             }

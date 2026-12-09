@@ -78,29 +78,27 @@ fn workspace_has_one_header_toggle_internal_tabs_and_no_admin_or_fake_tools() {
     settle(&mut dom);
     let html = dioxus::ssr::render(&dom);
     assert_eq!(html.matches("class=\"kanto-workspace-toggle\"").count(), 1);
-    // Desktop starts with the surface picker, not an empty browser-shaped tab.
+    // No tabs: the panel lists what a tab can show, and the + is hidden.
     assert_eq!(html.matches("role=\"tab\"").count(), 0);
-    assert!(html.contains("Open a surface"));
-    assert!(
-        !html.contains("Close New tab tab"),
-        "the lone New tab page stays"
-    );
-    for tool in desktop::CHOICES {
+    assert!(html.contains("class=\"kanto-desktop-surfaces\""));
+    assert!(html.contains(">New tab</h2>"));
+    assert!(tag(&html, "class=\"kanto-workbench-new-tab\"").contains("hidden"));
+    for tool in Tool::ALL {
         assert!(html.contains(&format!(">{}<", tool.label())));
+    }
+    for glyph in [">+<", "←", "Unrestricted"] {
+        assert!(!html.contains(glyph), "{glyph}");
     }
     assert!(!html.contains(">Workflows<"));
     assert!(!html.contains(">Media<"));
-    assert!(html.contains("Open a project"));
+    assert!(html.contains("Pick a project first"));
     assert!(!html.contains("class=\"kanto-terminal\""));
     app.write().workspace.add(&scope, Tool::Subagents);
     settle(&mut dom);
     let html = dioxus::ssr::render(&dom);
-    assert_eq!(
-        html.matches("role=\"tab\"").count(),
-        1,
-        "the tool replaced the page"
-    );
-    assert!(html.contains("No subagents yet."));
+    assert_eq!(html.matches("role=\"tab\"").count(), 1);
+    assert!(!html.contains("class=\"kanto-desktop-surfaces\""));
+    assert!(html.contains("No subagents in this chat"));
     assert!(html.contains("aria-label=\"Close Subagents tab\""));
     assert!(!html.contains("New task"));
     assert!(!html.contains("Lead ·"));
@@ -132,7 +130,7 @@ fn wide_side_panel_button_sits_in_the_corner_then_at_the_header_end() {
     let html = dioxus::ssr::render(&dom);
     assert_eq!(html.matches("class=\"kanto-workbench-corner\"").count(), 1);
     assert_eq!(html.matches("class=\"kanto-workspace-toggle\"").count(), 1);
-    assert!(html.contains("aria-label=\"Open workspace sidebar\""));
+    assert!(html.contains("aria-label=\"Show side panel\""));
     assert!(!html.contains("class=\"kanto-workbench-header-end\""));
     let mut app = probe.borrow().app.unwrap();
     let scope = Scope::capture(&app.peek()).unwrap();
@@ -142,7 +140,7 @@ fn wide_side_panel_button_sits_in_the_corner_then_at_the_header_end() {
     assert!(!html.contains("class=\"kanto-workbench-corner\""));
     assert_eq!(html.matches("class=\"kanto-workspace-toggle\"").count(), 1);
     assert!(html.contains("class=\"kanto-workbench-header-end\""));
-    assert!(html.contains("aria-label=\"Close workspace sidebar\""));
+    assert!(html.contains("aria-label=\"Hide side panel\""));
 }
 
 #[test]
@@ -153,10 +151,11 @@ fn desktop_new_tab_follows_the_rendered_tabs() {
     let mut app = probe.borrow().app.unwrap();
     let scope = Scope::capture(&app.peek()).unwrap();
     app.write().workspace.toggle(scope.clone());
-    for count in [0, 1, 5, state::MAX_TABS] {
+    // Nothing caps the panel's tabs.
+    for count in [0, 1, 5, 24] {
         app.with_mut(|state| {
             let entry = state.workspace.get_mut(&scope).unwrap();
-            while entry.tabs.iter().filter(|tab| tab.tool.is_some()).count() < count {
+            while entry.tabs.len() < count {
                 entry.add(Tool::Terminal).unwrap();
             }
         });
@@ -171,8 +170,11 @@ fn desktop_new_tab_follows_the_rendered_tabs() {
             .unwrap();
         assert_eq!(tabs.matches("role=\"tab\"").count(), count);
         assert!(!tabs.contains("kanto-workbench-new-tab"));
-        assert!(after.contains("class=\"kanto-workbench-new-tab\""));
-        assert!(after.contains(">+</button>"));
+        let button = tag(after, "class=\"kanto-workbench-new-tab\"");
+        assert_eq!(button.contains("hidden"), count == 0);
+        // Lucide plus, never a typed glyph.
+        assert!(after.contains("d=\"M12 5v14\""));
+        assert!(!after.contains(">+<"));
         assert!(!after.contains("role=\"tab\""));
     }
 }
@@ -210,7 +212,7 @@ fn desktop_browser_tab_uses_session_favicon_or_globe() {
             if entry.tab(tab).unwrap().browser.binding.is_none() {
                 entry.browser_created(tab, &reply);
             }
-            entry.sync_browser(&reply);
+            entry.sync_browser(&reply, true);
         }
         settle(&mut dom);
         let html = dioxus::ssr::render(&dom);
@@ -223,8 +225,7 @@ fn desktop_browser_tab_uses_session_favicon_or_globe() {
             .split("</button>")
             .next()
             .unwrap();
-        let supported =
-            icon.is_some_and(|icon| icon.starts_with("http") || icon.starts_with("data:image/"));
+        let supported = icon.is_some_and(|icon| icon.starts_with("data:image/"));
         assert_eq!(button.contains("<img"), supported, "{button}");
         assert_eq!(button.contains("<svg"), !supported, "{button}");
         if supported {
@@ -234,8 +235,32 @@ fn desktop_browser_tab_uses_session_favicon_or_globe() {
     }
 }
 
+// Dioxus uses one process-wide converter. Run each custom converter without
+// any other test that could replace it during dispatch.
+fn isolated_event_test(name: &str) -> bool {
+    const CHILD: &str = "KANTO_WORKSPACE_EVENT_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[test]
 fn broken_tab_favicon_falls_back_and_a_new_url_can_load() {
+    if !isolated_event_test("broken_tab_favicon_falls_back_and_a_new_url_can_load") {
+        return;
+    }
     struct FailedImage;
     impl dioxus::html::HasImageData for FailedImage {
         fn load_error(&self) -> bool {
@@ -258,7 +283,7 @@ fn broken_tab_favicon_falls_back_and_a_new_url_can_load() {
     }
     dioxus::html::with_html_event_groups!(converter);
     fn icon(probe: Rc<RefCell<Option<Signal<String>>>>) -> Element {
-        let source = use_signal(|| "https://example.com/broken.ico".to_owned());
+        let source = use_signal(|| "data:image/png;base64,AA==".to_owned());
         *probe.borrow_mut() = Some(source);
         rsx! { desktop::TabIcon { tool: Tool::Browser, icon: Some(source()) } }
     }
@@ -274,7 +299,7 @@ fn broken_tab_favicon_falls_back_and_a_new_url_can_load() {
         })
         .unwrap();
     assert!(dioxus::ssr::render(&dom).contains("<img"));
-    dioxus::html::set_event_converter(Box::new(ImageEvents));
+    let _converter = crate::install_test_event_converter(ImageEvents);
     dom.runtime().handle_event(
         "error",
         Event::new(
@@ -291,10 +316,10 @@ fn broken_tab_favicon_falls_back_and_a_new_url_can_load() {
     probe
         .borrow()
         .unwrap()
-        .set("https://example.com/new.ico".into());
+        .set("data:image/png;base64,AQ==".into());
     settle(&mut dom);
     let html = dioxus::ssr::render(&dom);
-    assert!(html.contains("src=\"https://example.com/new.ico\""));
+    assert!(html.contains("src=\"data:image/png;base64,AQ==\""));
     assert!(!html.contains("<svg"));
 }
 
@@ -326,7 +351,7 @@ fn closing_resizing_and_narrow_navigation_keep_composer_and_inspector_mounted() 
         settle(&mut dom);
         let html = dioxus::ssr::render(&dom);
         assert!(
-            html.contains("Search subagents"),
+            html.contains("aria-label=\"Subagent activity\""),
             "inspector remains mounted when closed"
         );
         assert!(html.contains(&pane_id(id)));
@@ -502,7 +527,7 @@ fn settings_suspends_real_inspection_without_disposing_its_pane() {
             panel.contains(&format!("data-reader-active=\"{shown}\"")),
             "{panel}"
         );
-        assert!(html.contains("Search subagents"));
+        assert!(html.contains("aria-label=\"Subagent activity\""));
         assert!(!edits.edits.iter().any(|e| matches!(e, dioxus::core::Mutation::NewEventListener { name, .. } if name == "input")));
     }
 }
@@ -537,9 +562,7 @@ fn selected_chat_integer_without_session_materialization_is_not_workspace_admiss
     assert!(app.peek().workspace.get(&old).unwrap().open);
 }
 
-fn integrated_fixture(
-    (platform, probe): (crate::models::AppPlatform, Rc<RefCell<Probe>>),
-) -> Element {
+fn integrated_fixture(probe: Rc<RefCell<Probe>>) -> Element {
     crate::primitives::focus::provide();
     let app = use_signal(|| {
         let mut state = AppState::default();
@@ -568,7 +591,6 @@ fn integrated_fixture(
         state
     });
     use_context_provider(|| app);
-    use_context_provider(|| platform);
     use_context_provider(|| crate::features::session::Connection {
         endpoint: Err(kanto_client::connection::ClientError::Unauthorized),
         owner: dioxus::core::current_scope_id(),
@@ -584,7 +606,6 @@ fn integrated_fixture(
     crate::features::conversations::transcript::provide(app);
     crate::platform::clipboard::provide();
     crate::features::chat_sessions::provide(app);
-    crate::features::model_settings::provide();
     let phone = use_signal(|| false);
     let active = use_signal(|| true);
     let viewport = use_memo(move || (if phone() { 390.0 } else { 1200.0 }, 844.0));
@@ -601,12 +622,10 @@ fn integrated_fixture(
     rsx! {
         Div { class: "application-chat-surface", inert: (!active()).then_some(""),
             crate::routes::RetainedShell { app, active: active(), compact: phone(), has_messages: !app.read().chat.messages.is_empty(),
-                on_send: move |_| sends.set(sends.get() + 1), on_new_chat: |_| {}, on_load_chat: |_| {}, on_open_modal: |_| {},
+                on_send: move |_| sends.set(sends.get() + 1), on_new_chat: |_| false, on_load_chat: |_| false, on_open_modal: |_| {},
                 on_close_sidebar: |_| {}, on_toggle_sidebar: |_| {} }
         }
-        OperationHost { app, suspended: !active(), phone: platform == crate::models::AppPlatform::Mobile
-            || (platform == crate::models::AppPlatform::Web && phone()) }
-        crate::features::model_settings::ModelSettingsHost { app }
+        OperationHost { app, suspended: !active(), phone: phone() }
     }
 }
 
@@ -617,95 +636,139 @@ fn compact_empty_chat_greeting_has_no_provider_or_model_instructions() {
         catalog::{CatalogModelView, ModelProtocol},
         operations::ProviderOperation,
     };
-    for platform in [
-        crate::models::AppPlatform::Web,
-        crate::models::AppPlatform::Mobile,
-    ] {
-        let probe = Rc::new(RefCell::new(Probe::default()));
-        let mut dom = VirtualDom::new_with_props(integrated_fixture, (platform, probe.clone()));
-        dom.rebuild_in_place();
-        let mut app = probe.borrow().app.unwrap();
-        probe.borrow().phone.unwrap().set(true);
-        for connected in [false, true] {
-            if connected {
-                app.with_mut(|s| {
-                    s.runtime.provider = "custom".into();
-                    s.runtime.model_override = Some("missing-model".into());
-                    s.auth.active_account_id = Some("account".into());
-                    s.auth.accounts.push(ProviderAccount {
-                        id: "account".into(),
-                        provider_id: "custom".into(),
-                        label: "Custom".into(),
-                        credential_present: true,
-                        status: ProviderAccountStatus::Ready,
-                        detail: None,
-                        method: String::new(),
-                        region: String::new(),
-                    });
-                    s.account_catalogs.insert(
-                        ("custom".into(), "account".into()),
-                        kanto_contracts::providers::catalog::AccountCatalog {
-                            provider_id: "custom".into(),
-                            account_id: "account".into(),
-                            revision: 1,
-                            models: vec![CatalogModelView {
-                                id: "available-model".into(),
-                                label: "Available model".into(),
-                                protocol: ModelProtocol::OpenAiCompatible,
-                                speed_variants: vec![],
-                                supports_forced_tool_choice: false,
-                                operations: vec![ProviderOperation::Conversation],
-                                capabilities: Default::default(),
-                                selection_notice: None,
-                                cached_at: 1,
-                            }],
-                            usage: None,
-                        },
-                    );
+    let probe = Rc::new(RefCell::new(Probe::default()));
+    let mut dom = VirtualDom::new_with_props(integrated_fixture, probe.clone());
+    dom.rebuild_in_place();
+    let mut app = probe.borrow().app.unwrap();
+    probe.borrow().phone.unwrap().set(true);
+    for connected in [false, true] {
+        if connected {
+            app.with_mut(|s| {
+                s.runtime.provider = "custom".into();
+                s.runtime.model_override = Some("missing-model".into());
+                s.auth.active_account_id = Some("account".into());
+                s.auth.accounts.push(ProviderAccount {
+                    id: "account".into(),
+                    provider_id: "custom".into(),
+                    label: "Custom".into(),
+                    credential_present: true,
+                    status: ProviderAccountStatus::Ready,
+                    detail: None,
+                    method: String::new(),
+                    region: String::new(),
                 });
-                assert!(!app
-                    .peek()
-                    .catalog_for("custom")
-                    .unwrap()
-                    .iter()
-                    .any(|m| m.id == app.peek().effective_model()));
-            }
-            settle(&mut dom);
-            let html = dioxus::ssr::render(&dom);
-            let greeting = html
-                .split("<section")
-                .find(|s| s.starts_with(" class=\"mobile-greeting "))
+                s.account_catalogs.insert(
+                    ("custom".into(), "account".into()),
+                    kanto_contracts::providers::catalog::AccountCatalog {
+                        provider_id: "custom".into(),
+                        account_id: "account".into(),
+                        revision: 1,
+                        models: vec![CatalogModelView {
+                            family: None,
+                            id: "available-model".into(),
+                            label: "Available model".into(),
+                            protocol: ModelProtocol::OpenAiCompatible,
+                            speed_variants: vec![],
+                            supports_forced_tool_choice: false,
+                            operations: vec![ProviderOperation::Conversation],
+                            capabilities: Default::default(),
+                            selection_notice: None,
+                            cached_at: 1,
+                        }],
+                        usage: None,
+                    },
+                );
+            });
+            assert!(!app
+                .peek()
+                .catalog_for("custom")
                 .unwrap()
-                .split("</section>")
-                .next()
-                .unwrap();
-            let text: String = greeting
-                .split('<')
-                .filter_map(|s| s.split_once('>').map(|(_, text)| text))
-                .collect();
-            assert_eq!(text, "How can I help with this repo?");
+                .iter()
+                .any(|m| m.id == app.peek().effective_model()));
         }
+        settle(&mut dom);
+        let html = dioxus::ssr::render(&dom);
+        let greeting = html
+            .split("<section")
+            .find(|s| s.starts_with(" class=\"mobile-greeting "))
+            .unwrap()
+            .split("</section>")
+            .next()
+            .unwrap();
+        let text: String = greeting
+            .split('<')
+            .filter_map(|s| s.split_once('>').map(|(_, text)| text))
+            .collect();
+        assert_eq!(text, "What’s on your mind?");
     }
 }
 
 #[test]
 fn real_platform_shell_retains_composer_editor_terminal_and_one_operation_host() {
-    for platform in [
-        crate::models::AppPlatform::Web,
-        crate::models::AppPlatform::Desktop,
-        crate::models::AppPlatform::Mobile,
-    ] {
-        let probe = Rc::new(RefCell::new(Probe::default()));
-        let mut dom = VirtualDom::new_with_props(integrated_fixture, (platform, probe.clone()));
-        dom.rebuild_in_place();
+    let probe = Rc::new(RefCell::new(Probe::default()));
+    let mut dom = VirtualDom::new_with_props(integrated_fixture, probe.clone());
+    dom.rebuild_in_place();
+    settle(&mut dom);
+    let mut app = probe.borrow().app.unwrap();
+    let mut compact = probe.borrow().phone.unwrap();
+    let mut active = probe.borrow().active.unwrap();
+    let scope = Scope::capture(&app.peek()).unwrap();
+    let original = probe.borrow().stores.clone().unwrap();
+    let html = dioxus::ssr::render(&dom);
+    assert_eq!(html.matches("aria-label=\"Chat tabs\"").count(), 1);
+    assert_eq!(html.matches("aria-label=\"New chat tab\"").count(), 1);
+    let original_draft_owner = crate::features::chat_sessions::active_owner(&app.peek()).unwrap();
+    let original_draft_bank = app
+        .peek()
+        .chat_sessions
+        .entries
+        .iter()
+        .map(|e| e.owner)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        html.matches("data-workspace-operation-host=\"true\"")
+            .count(),
+        1
+    );
+    assert_eq!(html.matches("class=\"kanto-terminal\"").count(), 1);
+    // The shown terminal starts by itself: no Start button and no full-access dialog.
+    assert!(!html.contains("Start</button>"), "{html}");
+    assert!(!html.contains("Start again"), "{html}");
+    assert!(!html.contains("class=\"kanto-terminal-confirm\""));
+    assert!(
+        !html.contains("Terminals are not available") && !html.contains("Task acceptance criteria")
+    );
+    assert!(html.find("Chat tabs").unwrap() < html.find("kanto-chat-workbench\"").unwrap());
+    for loading in [true, false] {
+        app.write().chat.loading_chat = loading;
+        let edits = dom.render_immediate_to_vec();
         settle(&mut dom);
-        let mut app = probe.borrow().app.unwrap();
-        let mut compact = probe.borrow().phone.unwrap();
-        let mut active = probe.borrow().active.unwrap();
-        let scope = Scope::capture(&app.peek()).unwrap();
-        let original = probe.borrow().stores.clone().unwrap();
+        assert!(!edits.edits.iter().any(|e| matches!(e, dioxus::core::Mutation::NewEventListener { name, .. } if name == "input")), "reload replaced a retained input");
+        assert!(dioxus::ssr::render(&dom).contains("<textarea"));
+    }
+    let tabs = scope.clone();
+    let tab = move |tool| {
+        let snapshot = app.peek();
+        let entry = snapshot.workspace.get(&tabs).unwrap();
+        entry.tabs.iter().find(|tab| tab.tool == tool).unwrap().id
+    };
+    for (narrow, shown, tool) in [
+        (true, false, Tool::Subagents),
+        (true, true, Tool::Terminal),
+        (false, true, Tool::Subagents),
+        (false, false, Tool::Terminal),
+        (false, true, Tool::Terminal),
+    ] {
+        compact.set(narrow);
+        active.set(shown);
+        let id = tab(tool);
+        app.write().workspace.select(&scope, id);
+        let edits = dom.render_immediate_to_vec();
+        settle(&mut dom);
+        assert!(!edits.edits.iter().any(|e| matches!(e, dioxus::core::Mutation::NewEventListener { name, .. } if name == "input")), "breakpoint/Settings/tab switch replaced a native input");
         let html = dioxus::ssr::render(&dom);
-        let desktop_tabs = platform != crate::models::AppPlatform::Mobile;
+        let desktop_tabs = !narrow;
+        // Chat tabs are desktop only; the phone shows the chat's title instead.
         assert_eq!(
             html.matches("aria-label=\"Chat tabs\"").count(),
             usize::from(desktop_tabs)
@@ -714,138 +777,61 @@ fn real_platform_shell_retains_composer_editor_terminal_and_one_operation_host()
             html.matches("aria-label=\"New chat tab\"").count(),
             usize::from(desktop_tabs)
         );
-        let original_draft_owner =
-            crate::features::chat_sessions::active_owner(&app.peek()).unwrap();
-        let original_draft_bank = app
-            .peek()
-            .chat_sessions
-            .entries
-            .iter()
-            .map(|e| e.owner)
-            .collect::<Vec<_>>();
+        if !desktop_tabs {
+            assert!(!html.contains("class=\"chat-app-tabs\""));
+        }
+        let phone_family = narrow;
+        if phone_family {
+            assert!(html.contains("class=\"mobile-composer-wrap"));
+            assert!(!html.contains("class=\"composer-stage"));
+            assert!(html.contains("mobile-top-bar"));
+            let title = html.find("id=\"chat-heading\"").unwrap();
+            let workspace = html.find("class=\"kanto-workspace-toggle\"").unwrap();
+            assert!(
+                title < workspace,
+                "approved far-right workspace toggle order"
+            );
+        } else {
+            assert!(html.contains("class=\"composer-stage"));
+            assert!(
+                !html.contains("class=\"mobile-composer-wrap"),
+                "inspect actual phone chrome, not its stylesheet selector"
+            );
+        }
+        assert_eq!(
+            crate::features::chat_sessions::active_owner(&app.peek()),
+            Some(original_draft_owner)
+        );
+        assert_eq!(
+            app.peek()
+                .chat_sessions
+                .entries
+                .iter()
+                .map(|e| e.owner)
+                .collect::<Vec<_>>(),
+            original_draft_bank
+        );
         assert_eq!(
             html.matches("data-workspace-operation-host=\"true\"")
                 .count(),
             1
         );
         assert_eq!(html.matches("class=\"kanto-terminal\"").count(), 1);
-        // One start line and one Start button; the full-access dialog waits for the first Start.
-        assert!(html.contains("Start</button>"));
-        assert!(!html.contains("class=\"kanto-terminal-confirm\""));
-        assert!(
-            !html.contains("Terminals are not available")
-                && !html.contains("Task acceptance criteria")
-        );
-        if desktop_tabs {
-            assert!(html.find("Chat tabs").unwrap() < html.find("kanto-chat-workbench\"").unwrap());
-        } else {
-            assert!(!html.contains("class=\"chat-app-tabs\""));
-            assert!(!html.contains("kanto-mobile-session-tabs"));
-            assert!(html.contains("mobile-top-bar"));
-            assert!(html.contains("class=\"mobile-composer-wrap"));
-            assert!(html.contains("id=\"mobile-navigation-trigger\""));
-            assert!(html.contains("id=\"mobile-composer-trigger\""));
-            assert!(!html.contains("class=\"composer-stage"));
-        }
-        for loading in [true, false] {
-            app.write().chat.loading_chat = loading;
-            let edits = dom.render_immediate_to_vec();
-            settle(&mut dom);
-            assert!(!edits.edits.iter().any(|e| matches!(e, dioxus::core::Mutation::NewEventListener { name, .. } if name == "input")), "reload replaced a retained input");
-            assert!(dioxus::ssr::render(&dom).contains("<textarea"));
-        }
-        let tabs = scope.clone();
-        let tab = move |tool| {
-            let snapshot = app.peek();
-            let entry = snapshot.workspace.get(&tabs).unwrap();
-            entry
-                .tabs
-                .iter()
-                .find(|tab| tab.tool == Some(tool))
-                .unwrap()
-                .id
-        };
-        for (narrow, shown, tool) in [
-            (true, false, Tool::Subagents),
-            (true, true, Tool::Terminal),
-            (false, true, Tool::Subagents),
-            (false, false, Tool::Terminal),
-            (false, true, Tool::Terminal),
-        ] {
-            compact.set(narrow);
-            active.set(shown);
-            let id = tab(tool);
-            app.write().workspace.select(&scope, id);
-            let edits = dom.render_immediate_to_vec();
-            settle(&mut dom);
-            assert!(!edits.edits.iter().any(|e| matches!(e, dioxus::core::Mutation::NewEventListener { name, .. } if name == "input")), "breakpoint/Settings/tab switch replaced a native input");
-            let html = dioxus::ssr::render(&dom);
-            let desktop_tabs = !narrow && platform != crate::models::AppPlatform::Mobile;
-            assert_eq!(
-                html.matches("aria-label=\"Chat tabs\"").count(),
-                usize::from(desktop_tabs)
-            );
-            assert_eq!(
-                html.matches("aria-label=\"New chat tab\"").count(),
-                usize::from(desktop_tabs)
-            );
-            if !desktop_tabs {
-                assert!(!html.contains("class=\"chat-app-tabs\""));
-            }
-            let phone_family = platform == crate::models::AppPlatform::Mobile
-                || (platform == crate::models::AppPlatform::Web && narrow);
-            if phone_family {
-                assert!(html.contains("class=\"mobile-composer-wrap"));
-                assert!(!html.contains("class=\"composer-stage"));
-                assert!(html.contains("mobile-top-bar"));
-                let new_chat = html.find("aria-label=\"New chat\"").unwrap();
-                let workspace = html.find("class=\"kanto-workspace-toggle\"").unwrap();
-                assert!(
-                    new_chat < workspace,
-                    "approved far-right workspace toggle order"
-                );
-            } else {
-                assert!(html.contains("class=\"composer-stage"));
-                assert!(
-                    !html.contains("class=\"mobile-composer-wrap"),
-                    "inspect actual phone chrome, not its stylesheet selector"
-                );
-            }
-            assert_eq!(
-                crate::features::chat_sessions::active_owner(&app.peek()),
-                Some(original_draft_owner)
-            );
-            assert_eq!(
-                app.peek()
-                    .chat_sessions
-                    .entries
-                    .iter()
-                    .map(|e| e.owner)
-                    .collect::<Vec<_>>(),
-                original_draft_bank
-            );
-            assert_eq!(
-                html.matches("data-workspace-operation-host=\"true\"")
-                    .count(),
-                1
-            );
-            assert_eq!(html.matches("class=\"kanto-terminal\"").count(), 1);
-            let terminal = html
-                .split("class=\"kanto-workspace-terminal-slot\"")
-                .nth(1)
-                .unwrap()
-                .split('>')
-                .next()
-                .unwrap();
-            assert!(terminal.contains(&format!(
-                "data-reader-active=\"{}\"",
-                shown && tool == Tool::Terminal
-            )));
-            assert_eq!(app.peek().chat.input, "native composer draft");
-            let retained = probe.borrow().stores.clone().unwrap();
-            assert!(original.editor == retained.editor);
-            assert!(original.terminal == retained.terminal);
-        }
+        let terminal = html
+            .split("class=\"kanto-workspace-terminal-slot\"")
+            .nth(1)
+            .unwrap()
+            .split('>')
+            .next()
+            .unwrap();
+        assert!(terminal.contains(&format!(
+            "data-reader-active=\"{}\"",
+            shown && tool == Tool::Terminal
+        )));
+        assert_eq!(app.peek().chat.input, "native composer draft");
+        let retained = probe.borrow().stores.clone().unwrap();
+        assert!(original.editor == retained.editor);
+        assert!(original.terminal == retained.terminal);
     }
 }
 
@@ -861,10 +847,7 @@ fn tag<'a>(html: &'a str, needle: &str) -> &'a str {
 #[test]
 fn every_terminal_tab_has_its_own_shell_and_a_running_one_keeps_its_tab() {
     let probe = Rc::new(RefCell::new(Probe::default()));
-    let mut dom = VirtualDom::new_with_props(
-        integrated_fixture,
-        (crate::models::AppPlatform::Desktop, probe.clone()),
-    );
+    let mut dom = VirtualDom::new_with_props(integrated_fixture, probe.clone());
     dom.rebuild_in_place();
     settle(&mut dom);
     let mut app = probe.borrow().app.unwrap();
@@ -874,7 +857,9 @@ fn every_terminal_tab_has_its_own_shell_and_a_running_one_keeps_its_tab() {
     let html = dioxus::ssr::render(&dom);
     assert_eq!(html.matches("class=\"kanto-terminal\"").count(), 2);
     assert!(html.contains(">Terminal 2<"));
-    assert!(tag(&html, "aria-label=\"Close Terminal 2 tab\"").contains("title=\"Close tab\""));
+    assert!(
+        tag(&html, "aria-label=\"Close Terminal 2 tab\"").contains("title=\"Close Terminal 2\"")
+    );
     // Each Terminal tab starts its own backend session.
     let stores = probe.borrow().stores.clone().unwrap();
     let mut terminal = stores.terminal;
@@ -882,10 +867,7 @@ fn every_terminal_tab_has_its_own_shell_and_a_running_one_keeps_its_tab() {
     let first = {
         let snapshot = app.peek();
         let entry = snapshot.workspace.get(&scope).unwrap();
-        let first = entry
-            .tabs
-            .iter()
-            .find(|tab| tab.tool == Some(Tool::Terminal));
+        let first = entry.tabs.iter().find(|tab| tab.tool == Tool::Terminal);
         first.unwrap().id
     };
     let (first_shell, shell) = (
@@ -896,7 +878,6 @@ fn every_terminal_tab_has_its_own_shell_and_a_running_one_keeps_its_tab() {
     let mut start = |shell: &TerminalScope| {
         let mut store = terminal.write();
         store.activate(shell, owner.clone());
-        store.model_mut(shell).acknowledgement = true;
         store.start(shell);
         match store.model(shell).unwrap().session.pending() {
             Some(kanto_frontend_shared::terminal::Call::Start(start)) => start.operation_id.clone(),
@@ -941,10 +922,9 @@ fn every_terminal_tab_has_its_own_shell_and_a_running_one_keeps_its_tab() {
     let mut store = terminal.write();
     store.activate(&third_shell, owner.clone());
     drop(store);
-    let pane = app.peek().workspace.get(&scope).unwrap().id;
     dom.in_scope(ScopeId::APP, || {
-        close_tab(app, &stores, &context, &scope, pane, second);
-        close_tab(app, &stores, &context, &scope, pane, third);
+        assert!(!close_visible_tab(app, &scope, &VisibleTab::Tool(second)));
+        assert!(close_visible_tab(app, &scope, &VisibleTab::Tool(third)));
     });
     let snapshot = app.peek();
     let entry = snapshot.workspace.get(&scope).unwrap();
@@ -1052,10 +1032,7 @@ mod responsive_retention {
     }
     fn mount() -> (VirtualDom, Rc<RefCell<Probe>>, Receivers) {
         let probe = Rc::new(RefCell::new(Probe::default()));
-        let mut dom = VirtualDom::new_with_props(
-            integrated_fixture,
-            (crate::models::AppPlatform::Web, probe.clone()),
-        );
+        let mut dom = VirtualDom::new_with_props(integrated_fixture, probe.clone());
         let mut receivers = Receivers::default();
         receivers.observe(dom.rebuild_to_vec());
         let mut app = probe.borrow().app.unwrap();
@@ -1072,6 +1049,7 @@ mod responsive_retention {
                     attachments: vec![],
                     tool: None,
                     persisted: true,
+                    reminder_names: Vec::new(),
                 });
         });
         drain(&mut dom, &mut receivers);
@@ -1173,79 +1151,73 @@ mod responsive_retention {
     }
 
     #[test]
-    fn empty_web_landing_is_wide_only_and_android_header_never_changes_family() {
-        for platform in [
-            crate::models::AppPlatform::Web,
-            crate::models::AppPlatform::Mobile,
-        ] {
-            let probe = Rc::new(RefCell::new(Probe::default()));
-            let mut dom = VirtualDom::new_with_props(integrated_fixture, (platform, probe.clone()));
-            let mut receivers = Receivers::default();
-            receivers.observe(dom.rebuild_to_vec());
-            let mut app = probe.borrow().app.unwrap();
-            let mut phone = probe.borrow().phone.unwrap();
-            app.with_mut(|s| {
-                s.chat.composer_stick_to_bottom = false;
-            });
+    fn empty_web_landing_is_wide_only() {
+        let probe = Rc::new(RefCell::new(Probe::default()));
+        let mut dom = VirtualDom::new_with_props(integrated_fixture, probe.clone());
+        let mut receivers = Receivers::default();
+        receivers.observe(dom.rebuild_to_vec());
+        let mut app = probe.borrow().app.unwrap();
+        let mut phone = probe.borrow().phone.unwrap();
+        app.with_mut(|s| {
+            s.chat.composer_stick_to_bottom = false;
+        });
+        drain(&mut dom, &mut receivers);
+        let owner = crate::features::chat_sessions::active_owner(&app.peek()).unwrap();
+        let editor = receivers.nodes[&format!("editor:{owner}")];
+        receivers
+            .protected
+            .extend([editor, receivers.nodes["frame"]]);
+        receivers.frozen = true;
+        for narrow in [false, true, false, true] {
+            phone.set(narrow);
             drain(&mut dom, &mut receivers);
-            let owner = crate::features::chat_sessions::active_owner(&app.peek()).unwrap();
-            let editor = receivers.nodes[&format!("editor:{owner}")];
-            receivers
-                .protected
-                .extend([editor, receivers.nodes["frame"]]);
-            receivers.frozen = true;
-            let mut android_header = None::<String>;
-            for narrow in [false, true, false, true] {
-                phone.set(narrow);
-                drain(&mut dom, &mut receivers);
-                let html = dioxus::ssr::render(&dom);
-                let phone_family = platform == crate::models::AppPlatform::Mobile || narrow;
-                // Wide setup now lives in the runtime slot, not an intro above it.
-                assert!(!html.contains("class=\"composer-intro"));
-                assert_eq!(
-                    html.matches("aria-label=\"Chat tabs\"").count(),
-                    usize::from(!phone_family)
+            let html = dioxus::ssr::render(&dom);
+            let phone_family = narrow;
+            // Wide setup lives in the runtime slot: above the composer sits only
+            // the greeting, and never on a phone.
+            if let Some(greeting) = html.split("class=\"composer-greeting").nth(1) {
+                assert!(!phone_family);
+                let greeting = greeting.split("</div>").next().unwrap();
+                assert!(!greeting.contains("<select") && !greeting.contains("runtime-"));
+            }
+            assert_eq!(
+                html.matches("aria-label=\"Chat tabs\"").count(),
+                usize::from(!phone_family)
+            );
+            assert_eq!(html.matches("data-message-editor-owner=").count(), 1);
+            assert_eq!(receivers.nodes[&format!("editor:{owner}")], editor);
+            if phone_family {
+                assert!(html.contains("mobile-composer-wrap relative shrink-0"));
+                assert!(!html.contains("class=\"composer-stage"));
+                let header = html
+                    .split("<header")
+                    .skip(1)
+                    .find(|h| {
+                        h.split('>')
+                            .next()
+                            .unwrap()
+                            .contains("class=\"mobile-top-bar")
+                    })
+                    .unwrap()
+                    .split("</header>")
+                    .next()
+                    .unwrap();
+                assert!(header.contains("mobile-top-bar relative z-50 flex"));
+                // The mock's phone header: menu, the chat's title, the tools toggle.
+                assert!(header.contains("class=\"mobile-top-center\""), "{header}");
+                assert!(!header.contains("aria-label=\"New chat\""), "{header}");
+                assert!(
+                    header.find("aria-label=\"Open navigation\"").unwrap()
+                        < header.find("id=\"chat-heading\"").unwrap()
                 );
-                assert_eq!(html.matches("data-message-editor-owner=").count(), 1);
-                assert_eq!(receivers.nodes[&format!("editor:{owner}")], editor);
-                if phone_family {
-                    assert!(html.contains("mobile-composer-wrap relative shrink-0"));
-                    assert!(!html.contains("class=\"composer-stage"));
-                    let header = html
-                        .split("<header")
-                        .skip(1)
-                        .find(|h| {
-                            h.split('>')
-                                .next()
-                                .unwrap()
-                                .contains("class=\"mobile-top-bar")
-                        })
-                        .unwrap()
-                        .split("</header>")
-                        .next()
-                        .unwrap();
-                    assert!(header.contains("mobile-top-bar relative z-50 flex"));
-                    assert!(header.contains("flex min-w-0 flex-1 items-center px-1"));
-                    assert!(
-                        header.find("aria-label=\"Open navigation\"").unwrap()
-                            < header.find("aria-label=\"New chat\"").unwrap()
-                    );
-                    assert!(
-                        header.find("aria-label=\"New chat\"").unwrap()
-                            < header.find("aria-label=\"Close tools\"").unwrap()
-                    );
-                    if platform == crate::models::AppPlatform::Mobile {
-                        if let Some(original) = &android_header {
-                            assert_eq!(header, original);
-                        } else {
-                            android_header = Some(header.to_owned());
-                        }
-                    }
-                } else {
-                    assert!(html.contains("desktop-sidebar-motion"));
-                    assert!(html.contains("Connect a provider"));
-                    assert!(html.contains("class=\"composer-checkout\""));
-                }
+                assert!(
+                    header.find("id=\"chat-heading\"").unwrap()
+                        < header.find("class=\"kanto-workspace-toggle\"").unwrap()
+                );
+            } else {
+                assert!(html.contains("desktop-sidebar-motion"));
+                assert!(html.contains("Connect a provider"));
+                assert!(html.contains("class=\"composer-checkout\""));
             }
         }
     }
@@ -1321,7 +1293,7 @@ mod responsive_retention {
     }
     dioxus::html::with_html_event_groups!(converter);
     fn event(dom: &VirtualDom, id: ElementId, name: &str, data: impl std::any::Any) {
-        dioxus::html::set_event_converter(Box::new(NativeEvents));
+        let _converter = crate::install_test_event_converter(NativeEvents);
         let event = Event::new(
             Rc::new(dioxus::html::PlatformEventData::new(Box::new(data))),
             true,
@@ -1332,6 +1304,11 @@ mod responsive_retention {
 
     #[test]
     fn original_ime_settlement_and_aba_source_guards_survive_responsive_presentation() {
+        if !super::isolated_event_test(
+            "original_ime_settlement_and_aba_source_guards_survive_responsive_presentation",
+        ) {
+            return;
+        }
         let (mut dom, probe, mut receivers) = mount();
         let mut app = probe.borrow().app.unwrap();
         let mut phone = probe.borrow().phone.unwrap();

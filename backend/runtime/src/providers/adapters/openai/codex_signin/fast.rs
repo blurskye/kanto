@@ -10,18 +10,14 @@ use serde_json::Value;
 pub(super) const NOTICE: &str = "Fast mode uses more allowance. Acceleration is not guaranteed.";
 
 fn supported(metadata: &Value) -> bool {
-    // An explicit modern catalog field takes precedence over deprecated hints.
-    if let Some(tiers) = metadata.get("service_tiers") {
-        return tiers.as_array().is_some_and(|tiers| {
+    metadata
+        .get("service_tiers")
+        .and_then(Value::as_array)
+        .is_some_and(|tiers| {
             tiers
                 .iter()
                 .any(|tier| tier.get("id").and_then(Value::as_str) == Some("priority"))
-        });
-    }
-    metadata
-        .get("additional_speed_tiers")
-        .and_then(Value::as_array)
-        .is_some_and(|tiers| tiers.iter().any(|tier| tier.as_str() == Some("fast")))
+        })
 }
 
 /// Advertise the speed dimension on the base model. No `-fast` alias is minted:
@@ -114,7 +110,7 @@ mod tests {
             &json!({"service_tiers":[], "additional_speed_tiers":["fast"]})
         ));
         assert!(!supported(&json!({"service_tiers":"priority"})));
-        assert!(supported(&json!({"additional_speed_tiers":["fast"]})));
+        assert!(!supported(&json!({"additional_speed_tiers":["fast"]})));
         assert!(!supported(&json!({"service_tiers":[{"id":"flex"}]})));
     }
 
@@ -122,7 +118,7 @@ mod tests {
     fn fast_and_standard_only_change_the_requested_service_tier() {
         let models = catalog();
         let request = ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: None,
             realtime_call: None,
             realtime_text_only: false,
@@ -164,7 +160,7 @@ mod tests {
         assert!(lower(&models[1], Some(SpeedVariant::Fast), &mut body).is_err());
         assert!(body.get("service_tier").is_none());
         let request = ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: None,
             realtime_call: None,
             realtime_text_only: false,

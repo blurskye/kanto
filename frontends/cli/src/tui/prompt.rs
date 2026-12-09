@@ -19,6 +19,7 @@ pub(super) enum AgentMove {
 }
 
 /// One composer sequence keeps the child numbering it started with.
+#[derive(PartialEq, Eq)]
 pub(super) struct AgentPick {
     pub tab: TabId,
     pub selection: u64,
@@ -60,7 +61,6 @@ pub(crate) struct PromptInput {
 pub(crate) fn handle_event(
     editor: &mut Editor,
     event: &Event,
-    busy: bool,
     width: u16,
     has_attachments: bool,
 ) -> PromptInput {
@@ -87,7 +87,7 @@ pub(crate) fn handle_event(
                 KeyCode::Char('j') if control && !alt => editor.insert("\n"),
                 KeyCode::Enter if shift || alt => editor.insert("\n"),
                 KeyCode::Enter if !control => {
-                    if !busy && (!editor.text().trim().is_empty() || has_attachments) {
+                    if !editor.text().trim().is_empty() || has_attachments {
                         result.intent = Some(UiIntent::Send);
                     }
                 }

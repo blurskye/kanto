@@ -1,6 +1,12 @@
 //! Slack Web API + Socket Mode. Bot and app credentials stay separate; envelope
 //! ACK follows durable event dedupe. No conversations.history/replies reads.
 use super::*;
+use std::collections::VecDeque;
+use std::time::Duration;
+
+const MAX_PENDING_ENVELOPES: usize = 32;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
 fn request(http: &ConnectorTransport, token: &str, method: &'static str) -> ConnectorRequest {
     http.post(format!("https://slack.com/api/{method}"))
         .bearer_auth(token)
@@ -122,14 +128,18 @@ pub(crate) async fn permit(
     anyhow::ensure!(channel["is_read_only"] != true && restriction.is_null(), "Slack destination has posting restrictions this adapter cannot safely expand; send is denied.");
     Ok(())
 }
+pub(crate) fn client_message_id(operation: DeliveryId<'_>) -> String {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, operation.as_str().as_bytes()).to_string()
+}
+
 pub(crate) async fn send(
     http: &ConnectorTransport,
     credentials: &Credentials,
     destination: &ExternalDestination,
     text: &str,
-    operation: &str,
+    operation: DeliveryId<'_>,
 ) -> SendOutcome {
-    let stable = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, operation.as_bytes()).to_string();
+    let stable = client_message_id(operation);
     let mut body = json!({"channel":destination.conversation_id,"text":text,"mrkdwn":false,"parse":"none","unfurl_links":false,"unfurl_media":false,"client_msg_id":stable});
     if let Some(thread) = &destination.thread_id {
         body["thread_ts"] = json!(thread);
@@ -177,6 +187,10 @@ pub(crate) fn parse(envelope: &Value, metadata: &Metadata) -> Option<VerifiedMes
     }
     let channel = id(event, "channel").ok()?;
     let timestamp = id(event, "ts").ok()?;
+    let thread_id = match event.get("thread_ts") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(id(event, "thread_ts").ok()?),
+    };
     let text = event["text"].as_str()?.to_owned();
     let mentioned =
         event["type"] == "app_mention" || text.contains(&format!("<@{}>", metadata.user_id));
@@ -186,7 +200,7 @@ pub(crate) fn parse(envelope: &Value, metadata: &Metadata) -> Option<VerifiedMes
         destination: ExternalDestination {
             source_id: team.into(),
             conversation_id: channel,
-            thread_id: event["thread_ts"].as_str().map(str::to_owned),
+            thread_id,
             direct,
         },
         text,
@@ -198,6 +212,7 @@ pub(crate) async fn listen(
     http: &ConnectorTransport,
     record: &db::ConnectionRecord,
     binding: i64,
+    listener: &super::super::network::CurrentConnector,
     credentials: &Credentials,
     metadata: &Metadata,
     mut stop: tokio::sync::watch::Receiver<bool>,
@@ -212,13 +227,39 @@ pub(crate) async fn listen(
         .ok_or_else(|| anyhow::anyhow!("Slack Socket Mode URL missing."))?;
     let mut socket = socket(http, url, true).await?;
     let mut verified = false;
+    let mut pending: VecDeque<(String, VerifiedMessage)> = VecDeque::new();
+    let mut reported_overflow = false;
+    let mut idle_deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
+    let mut retry = tokio::time::interval(Duration::from_secs(1));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
             _ = stop.changed() => { let _ = socket.close(None).await; return Ok(()); },
-            frame = tokio::time::timeout(std::time::Duration::from_secs(90), socket_next(http, &mut socket)) => {
-                let frame = frame.map_err(|_| anyhow::anyhow!("Slack Socket Mode was idle without heartbeat; reconnect required."))??
-                    .ok_or_else(|| anyhow::anyhow!("Slack Socket Mode disconnected."))?;
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                anyhow::bail!("Slack Socket Mode was idle without heartbeat; reconnect required.");
+            },
+            _ = retry.tick(), if !pending.is_empty() => {
+                if let Some((envelope, message)) = pending.front() {
+                    match runtime.receive(listener, Some(message.clone()), "{}").await {
+                        Ok(()) => {
+                            socket_json(http, &mut socket, json!({"envelope_id":envelope})).await?;
+                            let _ = pending.pop_front();
+                            if pending.is_empty() {
+                                reported_overflow = false;
+                            } else {
+                                retry.reset_immediately();
+                            }
+                        }
+                        Err(error) if error.is::<db::InboundQueueFull>() => retry.reset(),
+                        Err(error) => return Err(error),
+                    }
+                }
+            },
+            frame = socket_next(http, &mut socket) => {
+                let frame = frame?.ok_or_else(|| anyhow::anyhow!("Slack Socket Mode disconnected."))?;
+                idle_deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
+                http.socket_effect().await?;
                 let Some(value) = wire(frame)? else { http.socket_effect().await?; socket.flush().await.map_err(|_| anyhow::anyhow!("Slack heartbeat response failed."))?; continue; };
                 if value["type"] == "hello" {
                     anyhow::ensure!(value["connection_info"]["app_id"].as_str() == metadata.app_id.as_deref(), "Slack app credential belongs to another app; no inbound events accepted.");
@@ -238,8 +279,32 @@ pub(crate) async fn listen(
                             runtime.observe_delivery(record,binding,&destination,wire_id,external,text).await?;
                         }
                     }
-                    runtime.receive(record, binding, parse(&value, metadata), "{}").await?;
-                    socket_json(http, &mut socket, json!({"envelope_id":envelope})).await?;
+                    let message = parse(&value, metadata);
+                    if pending.is_empty() || message.is_none() {
+                        match runtime.receive(listener, message.clone(), "{}").await {
+                            Ok(()) => {
+                                socket_json(http, &mut socket, json!({"envelope_id":envelope})).await?;
+                                continue;
+                            }
+                            Err(error) if error.is::<db::InboundQueueFull>() => retry.reset(),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if let Some(message) = message {
+                        if pending.iter().any(|(id, _)| id == envelope) {
+                            continue;
+                        }
+                        if pending.len() < MAX_PENDING_ENVELOPES {
+                            pending.push_back((envelope.to_owned(), message));
+                        } else if !reported_overflow {
+                            // Keep the queued envelopes and do not acknowledge overflow.
+                            runtime.record_inbound_gap(record, binding,
+                                "Slack sent more messages than could be buffered. Unacknowledged messages may be missing.",
+                                false,
+                            ).await?;
+                            reported_overflow = true;
+                        }
+                    }
                 }
             },
         }

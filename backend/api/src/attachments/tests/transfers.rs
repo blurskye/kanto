@@ -16,6 +16,7 @@ pub(super) async fn check_transfers(
     a: &FixtureConnection,
     b: &FixtureConnection,
     project: &str,
+    second_project: &str,
     other_project: &str,
     resources: &crate::resources::RuntimeResources,
     principal: &kanto_runtime::identity::Principal,
@@ -40,6 +41,15 @@ pub(super) async fn check_transfers(
     )
     .await
     .is_err());
+    assert!(matches!(
+        rpc::<UploadProgress>(
+            a,
+            "/api/attachments/append",
+            append(second_project, 0, b"ab")
+        )
+        .await,
+        Err(ClientError::Forbidden)
+    ));
     assert!(
         rpc::<UploadProgress>(a, "/api/attachments/append", append(project, 1, b"ab"))
             .await
@@ -78,6 +88,22 @@ pub(super) async fn check_transfers(
     )
     .await
     .is_err());
+    assert!(matches!(
+        rpc::<()>(
+            a,
+            "/api/attachments/cancel",
+            json!({"project_directory_id":second_project,"id":id})
+        )
+        .await,
+        Err(ClientError::Forbidden)
+    ));
+    assert_eq!(
+        rpc::<UploadProgress>(a, "/api/attachments/append", append(project, 2, b"cd"))
+            .await
+            .unwrap()
+            .offset,
+        4
+    );
     rpc::<()>(
         a,
         "/api/attachments/cancel",
@@ -98,13 +124,18 @@ pub(super) async fn check_transfers(
             .await
             .is_err()
     );
-    let mut oversized = start.clone();
-    oversized.size = u64::MAX; // Cannot be represented by durable size metadata.
-    assert!(
-        rpc::<UploadProgress>(a, "/api/attachments/start", json!({"request":oversized}))
-            .await
-            .is_err()
-    );
+    let mut large = start.clone();
+    large.size = 4 * 1024 * 1024 * 1024;
+    let upload: UploadProgress = rpc(a, "/api/attachments/start", json!({"request":large}))
+        .await
+        .unwrap();
+    rpc::<()>(
+        a,
+        "/api/attachments/cancel",
+        json!({"project_directory_id":project,"id":upload.id}),
+    )
+    .await
+    .unwrap();
     let mut concurrent = Vec::new();
     for _ in 0..4 {
         concurrent.push(
@@ -147,7 +178,7 @@ pub(super) async fn check_transfers(
                 let end = (offset + ATTACHMENT_CHUNK_BYTES).min(bytes.len());
                 std::future::ready(Ok(bytes[offset..end].to_vec()))
             },
-            |_, _| true,
+            |_| true,
         )
         .await
         .unwrap();
@@ -163,6 +194,7 @@ pub(super) async fn check_transfers(
                     &resources.handles.blobs,
                     principal,
                     &run,
+                    true,
                 )
                 .await
                 .unwrap(),
@@ -223,17 +255,33 @@ pub(super) async fn check_transfers(
     assert_eq!(chunk["next_offset"], 16 * 1024);
     assert_eq!(chunk["eof"], false);
     assert!(overflow.is_err());
-    for (name, media, data) in [
-        ("a.pdf", "application/pdf", &b"%PDF-1.7\0\xff"[..]),
-        ("a.mp3", "audio/mpeg", &b"ID3\0\xff"[..]),
-        ("a.zip", "application/zip", &b"PK\x03\x04\xff"[..]),
+    let utf16_xml = [0xff, 0xfe]
+        .into_iter()
+        .chain("<feed/>".encode_utf16().flat_map(u16::to_le_bytes))
+        .collect::<Vec<_>>();
+    for (name, media, data, text) in [
+        ("a.pdf", "application/pdf", &b"%PDF-1.7\0\xff"[..], None),
+        ("a.mp3", "audio/mpeg", &b"ID3\0\xff"[..], None),
+        ("a.zip", "application/zip", &b"PK\x03\x04\xff"[..], None),
+        (
+            "a.atom",
+            "application/atom+xml",
+            &b"<feed/>"[..],
+            Some("<feed/>"),
+        ),
+        ("a.atom", "application/atom+xml", utf16_xml.as_slice(), None),
     ] {
+        let supplied_type = if media == "application/atom+xml" {
+            media
+        } else {
+            "application/octet-stream"
+        };
         let uploaded = a
             .upload_attachment(UploadAttachment {
                 project_directory_id: project.into(),
                 chat_id: None,
                 name: name.into(),
-                content_type: "application/octet-stream".into(),
+                content_type: supplied_type.into(),
                 data_base64: STANDARD.encode(data),
             })
             .await
@@ -249,6 +297,7 @@ pub(super) async fn check_transfers(
                         &resources.handles.blobs,
                         principal,
                         &run,
+                        true,
                     )
                     .await
                     .unwrap(),
@@ -265,6 +314,42 @@ pub(super) async fn check_transfers(
                     .unwrap(),
                     data
                 );
+                let page = kanto_runtime::attachments::service::run_text(
+                    &resources.store.database,
+                    &resources.data_dir,
+                    &resources.handles.blobs,
+                    &run,
+                    None,
+                    &uploaded.file.id,
+                    0,
+                )
+                .await;
+                if let Some(text) = text {
+                    assert_eq!(page.unwrap(), text);
+                } else {
+                    assert!(page
+                        .unwrap_err()
+                        .to_string()
+                        .contains("request encoding base64"));
+                    if media == "application/atom+xml" {
+                        let chunk = kanto_runtime::attachments::service::run_base64(
+                            &resources.store.database,
+                            &resources.data_dir,
+                            &resources.handles.blobs,
+                            &run,
+                            None,
+                            &uploaded.file.id,
+                            0,
+                        )
+                        .await
+                        .unwrap();
+                        let chunk: serde_json::Value = serde_json::from_str(&chunk).unwrap();
+                        assert_eq!(
+                            STANDARD.decode(chunk["data"].as_str().unwrap()).unwrap(),
+                            data
+                        );
+                    }
+                }
             })
             .await;
     }
@@ -292,6 +377,7 @@ pub(super) async fn check_transfers(
                     &resources.handles.blobs,
                     principal,
                     &run,
+                    true,
                 )
                 .await
                 .unwrap(),
@@ -321,7 +407,7 @@ pub(super) async fn check_transfers(
                     Vec::new()
                 }))
             },
-            |_, _| true,
+            |_| true,
         )
         .await
         .unwrap();
@@ -330,20 +416,22 @@ pub(super) async fn check_transfers(
         .upload_attachment_stream(
             UploadStart {
                 size: 0,
-                name: "empty.txt".into(),
+                name: "empty".into(),
+                content_type: "text/plain;\tcharset=utf-8".into(),
                 ..start
             },
             |_| std::future::ready(Ok(Vec::new())),
-            |_, _| true,
+            |_| true,
         )
         .await
         .unwrap();
     assert_eq!(empty.file.size, 0);
+    assert_eq!(empty.file.content_type, "text/plain");
     assert!(a
         .attachment_chunk(project.into(), empty.file.id, 0)
         .await
         .unwrap()
-        .data_base64
+        .bytes
         .is_empty());
     assert_eq!(
         std::fs::read_dir(resources.data_dir.join("attachment-staging"))

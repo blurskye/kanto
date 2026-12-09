@@ -2,9 +2,7 @@ use crate::{
     identity::Principal,
     storage::db::{queries::conversations::transcript as transcript_queries, Database},
 };
-use kanto_contracts::conversations::{sessions::StoredMessage, transcript::*};
-mod search_sources;
-mod written_content;
+use kanto_contracts::conversations::transcript::*;
 
 pub async fn page(
     db: &Database,
@@ -24,10 +22,37 @@ pub async fn page(
         i64::from(request.limit) + 1,
     )
     .await?;
-    let more = rows.len() > usize::from(request.limit);
-    rows.truncate(usize::from(request.limit));
+    // A large reminder stack still fits by itself. Page fewer rows rather than
+    // cut the captured list or exceed the standard JSON response limit.
+    let mut names_bytes = 0usize;
+    let limit = rows
+        .iter()
+        .take(usize::from(request.limit))
+        .take_while(|row| {
+            if row.2 == PROMPT_REMINDER_ROLE {
+                names_bytes += row.9.as_ref().map_or(0, String::len);
+            }
+            names_bytes <= kanto_contracts::MAX_JSON_RESPONSE_BYTES / 2
+        })
+        .count()
+        .max(1);
+    let more = rows.len() > limit;
+    rows.truncate(limit);
     let next_before = more.then(|| rows.last().expect("nonempty page").0);
     rows.reverse();
+    let mut input_senders = match (rows.first(), rows.last()) {
+        (Some(first), Some(last)) => {
+            transcript_queries::input_senders(
+                db,
+                request.chat_id,
+                first.0,
+                last.0,
+                principal.user_id(),
+            )
+            .await?
+        }
+        _ => Default::default(),
+    };
     let mut entries = rows
         .into_iter()
         .map(
@@ -47,11 +72,38 @@ pub async fn page(
                 attachments_json,
                 bot_id,
                 steered,
+                created_at,
             )|
              -> anyhow::Result<TranscriptEntry> {
+                let sender = match role.as_str() {
+                    "user" => input_senders.remove(&id),
+                    "assistant" | "thinking" | "tool" => {
+                        Some(bot_id.as_ref().map_or(MessageSender::Agent, |bot_id| {
+                            MessageSender::Bot {
+                                bot_id: bot_id.clone(),
+                            }
+                        }))
+                    }
+                    _ => None,
+                };
+                let (reminder_prompt_names, presentation) = if role == PROMPT_REMINDER_ROLE {
+                    (
+                        presentation
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str(raw).ok())
+                            .unwrap_or_default(),
+                        None,
+                    )
+                } else {
+                    (Vec::new(), presentation)
+                };
                 Ok(TranscriptEntry {
-                    message: StoredMessage {
+                    signed_out: None,
+                    message: TranscriptMessage {
+                        reminder_prompt_names,
                         steered,
+                        created_at,
+                        sender,
                         bot_id,
                         attachments: attachments_json
                             .as_deref()
@@ -67,18 +119,28 @@ pub async fn page(
                         tool_target,
                         tool_success: success.map(|s| s != 0),
                         tool_presentation_json: presentation,
-                        provider_payload_json: None,
                     },
                     content_chars: total.max(0) as u64,
                     tool_call_id,
-                    presentation_deferred: presentation_chars > INLINE_PRESENTATION_CHARS as i64,
+                    presentation_deferred: (INLINE_PRESENTATION_CHARS as i64 + 1
+                        ..=MAX_PRESENTATION_CHARS as i64)
+                        .contains(&presentation_chars),
                     usage_limit: None,
                     failed_run: None,
                 })
             },
         )
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut signed_out = crate::storage::db::queries::conversations::unsent::markers(
+        db,
+        principal.user_id(),
+        request.chat_id,
+    )
+    .await?;
     for entry in &mut entries {
+        if entry.message.role == "user" {
+            entry.signed_out = signed_out.remove(&entry.message.id);
+        }
         if entry.message.role == "error" {
             entry.usage_limit = crate::storage::db::queries::runs::resume::transcript_notice(
                 db,
@@ -98,21 +160,8 @@ pub async fn page(
             }
         }
         if let Some(raw) = entry.message.tool_presentation_json.take() {
-            let stored = raw.clone();
-            let raw = search_sources::restore(db, request.chat_id, entry.message.id, raw).await?;
-            let raw = if entry.message.tool_name.as_deref() == Some("write_file")
-                && entry.message.tool_success == Some(true)
-            {
-                written_content::restore(db, request.chat_id, entry.message.id, raw).await?
-            } else {
-                raw
-            };
-            let raw = super::super::captured_syntax::annotate(
-                &stored,
-                raw,
-                request.chat_id,
-                entry.message.id,
-            )?;
+            let raw =
+                super::super::captured_syntax::annotate(raw, request.chat_id, entry.message.id)?;
             if raw.chars().count() <= INLINE_PRESENTATION_CHARS {
                 entry.message.tool_presentation_json = Some(raw);
             } else {
@@ -120,8 +169,35 @@ pub async fn page(
             }
         }
     }
+    let seen_through = if request.before.is_none() {
+        crate::storage::db::queries::conversations::chats::message_positions(
+            db,
+            Some(principal.user_id()),
+            &[request.chat_id],
+        )
+        .await?
+        .get(&request.chat_id)
+        .and_then(|(seen, _, _)| *seen)
+    } else {
+        None
+    };
+    let started_by =
+        transcript_queries::bot_starter(db, request.chat_id, principal.user_id()).await?;
+    let chat = [request.chat_id];
+    let bot_ids = crate::storage::db::queries::bots::bot_ids_for(db, &chat)
+        .await?
+        .remove(&request.chat_id)
+        .unwrap_or_default();
+    let running_since = crate::storage::db::queries::conversations::sidebar::going(db, &chat)
+        .await?
+        .remove(&request.chat_id)
+        .and_then(|going| going.since);
     Ok(TranscriptPage {
+        started_by,
         project,
+        seen_through,
+        bot_ids,
+        running_since,
         entries,
         next_before,
     })
@@ -162,12 +238,8 @@ pub async fn presentation(
     let raw = transcript_queries::presentation_json(db, chat, message).await?;
     match raw {
         Some(raw) => {
-            let stored = raw.clone();
-            let raw = search_sources::restore(db, chat, message, raw).await?;
-            let restored = written_content::restore(db, chat, message, raw).await?;
-            let restored =
-                super::super::captured_syntax::annotate(&stored, restored, chat, message)?;
-            Ok((restored.chars().count() <= 524288).then_some(restored))
+            let raw = super::super::captured_syntax::annotate(raw, chat, message)?;
+            Ok((raw.chars().count() <= MAX_PRESENTATION_CHARS).then_some(raw))
         }
         None => Ok(None),
     }

@@ -1,87 +1,96 @@
 //! Local schedule editors. Refresh/CAS never replaces a mounted unsaved draft.
 use super::*;
 use crate::features::draft::Activity;
-use kanto_contracts::hooks::HookOriginalOutcome;
 
 #[derive(Clone)]
 pub(super) struct Draft {
     pub id: String,
     pub baseline: Option<ScheduleView>,
+    initial: ScheduleDefinition,
     pub definition: ScheduleDefinition,
     pub activity: Activity,
     pub pending: bool,
     pub notice: Option<String>,
     pub conflict: Option<Conflict>,
-    pub numbers: [String; 4],
-    pub once: String,
     pub manual: Option<RunScheduleNow>,
+    pub run_conflict: bool,
     pub unconfirmed_save: Option<SaveSchedule>,
     // Renderer-normalized value -> exact observed bytes. The native editor owns
     // Undo ordering; this projection only restores line endings on its events.
     pub prompt_variants: std::collections::BTreeMap<String, String>,
 }
+/// A new schedule's start, with the editor's fixed answers (mock ScheduleEditor):
+/// on, every day at 9:00 in this device's zone, a new chat each run, running by
+/// itself with Auto-review, an overlapping run skipped and a missed one run once
+/// when the machine is back, and 8 model calls, 16 tool calls, 2 subagents and
+/// 5 minutes per run.
+pub(super) fn blank_definition() -> ScheduleDefinition {
+    ScheduleDefinition {
+        name: String::new(),
+        prompt: String::new(),
+        project_directory_id: None,
+        bot_id: None,
+        agent_id: None,
+        selection: ScheduleSelection::Direct {
+            provider_id: String::new(),
+            account_id: String::new(),
+            model_id: String::new(),
+        },
+        access_scope: AccessScope::AutoReview,
+        timing: ScheduleTiming::Daily {
+            timezone: crate::platform::clock::local_time_zone(),
+            hour: 9,
+            minute: 0,
+            ambiguous: AmbiguousTime::Earlier,
+            gap: GapTime::Skip,
+        },
+        overlap: OverlapPolicy::SkipWhileActive,
+        missed: MissedPolicy::CatchUp,
+        target_chat_id: None,
+        approval: ScheduleApproval::RunByItself,
+        limits: TaskLimits {
+            model_attempts: 8,
+            tool_calls: 16,
+            parallel_workers: 2,
+            elapsed_seconds: 300,
+        },
+        paused: false,
+        workflow: None,
+    }
+}
+
 impl Draft {
     pub fn new(id: String, view: Option<ScheduleView>) -> Self {
-        let definition =
-            view.as_ref()
-                .map(|v| v.definition.clone())
-                .unwrap_or(ScheduleDefinition {
-                    name: String::new(),
-                    prompt: String::new(),
-                    project_directory_id: None,
-                    bot_id: None,
-                    agent_id: None,
-                    selection: ScheduleSelection::Direct {
-                        provider_id: String::new(),
-                        account_id: String::new(),
-                        model_id: String::new(),
-                    },
-                    access_scope: AccessScope::ReadOnly,
-                    timing: ScheduleTiming::Daily {
-                        timezone: "UTC".into(),
-                        hour: 9,
-                        minute: 0,
-                        ambiguous: AmbiguousTime::Earlier,
-                        gap: GapTime::Skip,
-                    },
-                    overlap: OverlapPolicy::SkipWhileActive,
-                    missed: MissedPolicy::Skip { grace_seconds: 60 },
-                    limits: TaskLimits {
-                        model_attempts: 0,
-                        tool_calls: 0,
-                        parallel_workers: 0,
-                        elapsed_seconds: 0,
-                    },
-                    paused: true,
-                    workflow: None,
-                });
-        let numbers = if view.is_some() {
-            [
-                definition.limits.model_attempts.to_string(),
-                definition.limits.tool_calls.to_string(),
-                definition.limits.parallel_workers.to_string(),
-                definition.limits.elapsed_seconds.to_string(),
-            ]
-        } else {
-            Default::default()
-        };
-        let once = match definition.timing {
-            ScheduleTiming::Once { at, .. } => at.to_string(),
-            _ => String::new(),
-        };
+        let definition = view
+            .as_ref()
+            .map_or_else(blank_definition, |v| v.definition.clone());
+        Self::from_parts(id, view, definition)
+    }
+    /// A new schedule that starts from `definition` (one made for a bot).
+    pub fn seeded(id: String, definition: ScheduleDefinition) -> Self {
+        Self::from_parts(id, None, definition)
+    }
+    /// The same schedule as it opened: its saved version, or the new one's start.
+    pub fn reopened(&self) -> Self {
+        match &self.baseline {
+            Some(_) => Self::new(self.id.clone(), self.baseline.clone()),
+            None => Self::seeded(self.id.clone(), self.initial.clone()),
+        }
+    }
+    fn from_parts(id: String, view: Option<ScheduleView>, definition: ScheduleDefinition) -> Self {
         let mut prompt_variants = std::collections::BTreeMap::new();
         prompt_variants.insert(display_text(&definition.prompt), definition.prompt.clone());
         Self {
             id,
             baseline: view,
+            initial: definition.clone(),
             definition,
             activity: Default::default(),
             pending: false,
             notice: None,
             conflict: None,
-            numbers,
-            once,
             manual: None,
+            run_conflict: false,
             unconfirmed_save: None,
             prompt_variants,
         }
@@ -89,45 +98,46 @@ impl Draft {
     pub fn revision(&self) -> i64 {
         self.baseline.as_ref().map(|v| v.revision).unwrap_or(0)
     }
+    /// The save for this draft, or what it still needs.
     pub fn request(&self) -> Result<SaveSchedule, String> {
-        let mut definition = self.definition.clone();
-        let parse = |s: &str| {
-            s.parse::<u32>()
-                .map_err(|_| "Enter each limit as a whole number.".to_owned())
-        };
-        definition.limits = TaskLimits {
-            model_attempts: parse(&self.numbers[0])?,
-            tool_calls: parse(&self.numbers[1])?,
-            parallel_workers: parse(&self.numbers[2])?
-                .try_into()
-                .map_err(|_| "Worker limit must be at most 65535.".to_owned())?,
-            elapsed_seconds: parse(&self.numbers[3])?,
-        };
-        if let ScheduleTiming::Once { timezone, .. } = &definition.timing {
-            definition.timing = ScheduleTiming::Once {
-                at: self
-                    .once
-                    .parse()
-                    .map_err(|_| "Choose a date and time.".to_owned())?,
-                timezone: timezone.clone(),
-            };
+        let definition = &self.definition;
+        let no_model = matches!(&definition.selection, ScheduleSelection::Direct { model_id, .. } if model_id.is_empty());
+        // A bot's schedule runs on the bot's own model.
+        if definition.bot_id.is_none() && no_model {
+            return Err("Choose a model.".into());
+        }
+        if matches!(definition.timing, ScheduleTiming::Once { at: 0, .. }) {
+            return Err("Choose a valid day and time.".into());
         }
         Ok(SaveSchedule {
             id: self.id.clone(),
             expected_revision: self.revision(),
-            definition,
+            definition: definition.clone(),
         })
     }
     pub fn dirty(&self) -> bool {
-        self.request().map_or(true, |r| {
+        self.definition != self.initial
+    }
+    pub fn definition_changed(&self) -> bool {
+        self.request().map_or(true, |request| {
             self.baseline
                 .as_ref()
-                .is_none_or(|v| v.definition != r.definition)
+                .is_none_or(|view| view.definition != request.definition)
         })
     }
-    /// ACK updates only the baseline/revision. Edits typed after dispatch remain.
+    /// The saved version becomes the clean snapshot; newer input stays.
     pub fn accepted(&mut self, view: ScheduleView) {
+        self.initial = view.definition.clone();
+        self.update_baseline(view);
+    }
+    pub fn paused(&mut self, view: ScheduleView) {
+        self.definition.paused = view.definition.paused;
+        self.initial.paused = view.definition.paused;
+        self.update_baseline(view);
+    }
+    pub fn update_baseline(&mut self, view: ScheduleView) {
         self.baseline = Some(view);
+        self.run_conflict = false;
         self.pending = false;
         self.unconfirmed_save = None;
         self.notice = None;
@@ -145,31 +155,6 @@ impl Draft {
         self.definition.prompt = exact;
         self.changed();
     }
-}
-/// Outcome choices for a project-work trigger, in the order they are shown.
-pub(super) const PROJECT_WORK_OUTCOMES: [(HookOriginalOutcome, &str); 4] = [
-    (HookOriginalOutcome::Succeeded, "Succeeded"),
-    (HookOriginalOutcome::Failed, "Failed"),
-    (HookOriginalOutcome::Cancelled, "Cancelled"),
-    (HookOriginalOutcome::Unknown, "Interrupted or unknown"),
-];
-/// Toggling keeps the fixed display order and never duplicates an outcome.
-pub(super) fn with_outcome(
-    current: &[HookOriginalOutcome],
-    outcome: HookOriginalOutcome,
-    selected: bool,
-) -> Vec<HookOriginalOutcome> {
-    PROJECT_WORK_OUTCOMES
-        .iter()
-        .map(|(choice, _)| *choice)
-        .filter(|choice| {
-            if *choice == outcome {
-                selected
-            } else {
-                current.contains(choice)
-            }
-        })
-        .collect()
 }
 #[derive(Clone)]
 pub(super) struct Conflict {
@@ -257,7 +242,7 @@ impl Conflict {
         self.fields.retain(|f| *f != field);
     }
 }
-/// WebView textarea exposes normalized LF. Preserve an unchanged loaded CRLF
+/// A browser textarea exposes normalized LF. Preserve an unchanged loaded CRLF
 /// buffer byte-for-byte; on a real edit retain unchanged prefix/suffix bytes and
 /// use the existing line-ending convention only for newly inserted line breaks.
 pub(super) fn display_text(text: &str) -> String {
@@ -400,6 +385,12 @@ mod tests {
             },
             operation_id: "same-unknown".into(),
         });
+        draft.definition.selection = ScheduleSelection::Direct {
+            provider_id: "openai".into(),
+            account_id: "work".into(),
+            model_id: "gpt".into(),
+        };
+        let submitted = draft.request().unwrap();
         let token = draft.activity.edit.clone();
         draft.definition.prompt = "newer α\r\n".into();
         draft.changed();
@@ -407,7 +398,7 @@ mod tests {
         let saved = ScheduleView {
             id: "id".into(),
             revision: 1,
-            definition: Draft::new("id".into(), None).definition,
+            definition: submitted.definition.clone(),
             retired: false,
             next_at: None,
             last: None,
@@ -415,34 +406,65 @@ mod tests {
         };
         draft.accepted(saved);
         assert_eq!(draft.definition.prompt, "newer α\r\n");
+        assert!(draft.dirty());
+        assert!(draft.definition_changed());
         assert!(draft.activity.composing);
         assert!(!draft.activity.accepts(&token));
         assert_eq!(draft.manual.as_ref().unwrap().operation_id, "same-unknown");
+
+        draft.definition.prompt.clear();
+        assert!(!draft.dirty());
+        assert!(!draft.definition_changed());
     }
     #[test]
-    fn project_work_outcomes_keep_display_order_without_duplicates() {
-        let chosen = with_outcome(
-            &[HookOriginalOutcome::Unknown],
-            HookOriginalOutcome::Succeeded,
-            true,
-        );
-        assert_eq!(
-            chosen,
-            vec![HookOriginalOutcome::Succeeded, HookOriginalOutcome::Unknown]
-        );
-        assert_eq!(
-            with_outcome(&chosen, HookOriginalOutcome::Succeeded, true),
-            chosen
-        );
-        assert_eq!(
-            with_outcome(&chosen, HookOriginalOutcome::Unknown, false),
-            vec![HookOriginalOutcome::Succeeded]
-        );
-    }
-    #[test]
-    fn new_editor_paused_and_no_default_budget() {
+    fn new_schedule_starts_on_with_the_fixed_answers_and_needs_a_model() {
         let draft = Draft::new("id".into(), None);
-        assert!(draft.definition.paused);
-        assert!(draft.request().is_err());
+        let d = &draft.definition;
+        assert!(!d.paused);
+        assert!(d.approval == ScheduleApproval::RunByItself);
+        assert!(d.access_scope == AccessScope::AutoReview);
+        assert!(d.overlap == OverlapPolicy::SkipWhileActive);
+        assert!(d.missed == MissedPolicy::CatchUp);
+        assert!(d.target_chat_id.is_none());
+        assert!(
+            d.limits
+                == TaskLimits {
+                    model_attempts: 8,
+                    tool_calls: 16,
+                    parallel_workers: 2,
+                    elapsed_seconds: 300,
+                }
+        );
+        assert_eq!(draft.request().err().as_deref(), Some("Choose a model."));
+        let mut once = draft.clone();
+        once.definition.selection = ScheduleSelection::Direct {
+            provider_id: "openai".into(),
+            account_id: "work".into(),
+            model_id: "gpt".into(),
+        };
+        assert!(once.request().is_ok());
+        once.definition.timing = ScheduleTiming::Once {
+            at: 0,
+            timezone: "UTC".into(),
+        };
+        assert_eq!(
+            once.request().err().as_deref(),
+            Some("Choose a valid day and time.")
+        );
+    }
+
+    #[test]
+    fn a_schedule_made_for_a_bot_starts_with_it_and_discard_keeps_it() {
+        let mut seed = blank_definition();
+        seed.bot_id = Some("ivy".into());
+        let mut draft = Draft::seeded("id".into(), seed);
+        assert!(!draft.dirty());
+        draft.definition.name = "Morning check".into();
+        draft.changed();
+        assert!(draft.dirty());
+        let reopened = draft.reopened();
+        assert_eq!(reopened.definition.bot_id.as_deref(), Some("ivy"));
+        assert!(reopened.definition.name.is_empty());
+        assert!(!reopened.dirty());
     }
 }

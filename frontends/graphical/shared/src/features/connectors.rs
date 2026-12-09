@@ -20,11 +20,9 @@ const ACTION: &str = "kanto-button";
 pub(crate) fn ConnectorsSettingsPanel(
     app: Signal<AppState>,
     #[props(default = true)] active: bool,
-    #[props(default)] compact: bool,
 ) -> Element {
     let mut panel = use_signal(PanelState::default);
     let mut editor_open = use_signal(|| false);
-    let mut setup_step = use_signal(|| 1u8);
     // Protected input memory only. Never part of PanelState/Debug/cache/AppState.
     let mut token = use_signal(String::new);
     let mut app_token = use_signal(String::new);
@@ -41,6 +39,8 @@ pub(crate) fn ConnectorsSettingsPanel(
         panel.with_mut(|state| {
             state.loaded = false;
             state.loading = false;
+            state.refresh_again = false;
+            state.confirmation = None;
             state.pending = false;
             state.items.clear();
             state.bots.clear();
@@ -84,36 +84,14 @@ pub(crate) fn ConnectorsSettingsPanel(
     drop(state);
     rsx! {
         Section { class: "space-y-4", aria_label: "Connectors", inert: (!active).then_some("true"),
-            if compact {
-                Section { class: "phone-settings-section", aria_label: "Add a connection",
-                    h2 { "Add a connection" }
-                    PhoneConnectorServices { disabled: !active || pending || composing,
-                        on_select: move |service| {
-                            editor_open.set(true);
-                            new_connection(app, panel, token, app_token, service);
-                        }
+            Section { class: "phone-settings-section", aria_label: "Add a connection",
+                h2 { "Add a connection" }
+                PhoneConnectorServices { disabled: !active || pending || composing,
+                    on_select: move |service| {
+                        editor_open.set(true);
+                        new_connection(app, panel, token, app_token, service);
                     }
                 }
-            } else {
-            h2 { class: "text-xs font-medium text-kanto-muted", "Add a connection" }
-            Div { class: "settings-connector-services grid gap-2.5 min-[761px]:grid-cols-3",
-                for (service, hint, color) in [
-                    (ConnectorService::Telegram, "Chat with your bots from Telegram", "#2aabee"),
-                    (ConnectorService::Discord, "Bring a bot into your server", "#5865f2"),
-                    (ConnectorService::Slack, "Add a bot to your workspace", "#611f69"),
-                ] {
-                    Button { key: "{service.key()}", class: "grid gap-2 rounded-xl border border-kanto-border bg-kanto-panel p-3 text-left hover:bg-kanto-hover", disabled: !active || pending || composing || dirty,
-                        onclick: move |_| {
-                            setup_step.set(1);
-                            editor_open.set(true);
-                            new_connection(app, panel, token, app_token, service);
-                        },
-                        span { class: "grid size-8 place-items-center rounded-lg text-white", style: "background:{color}", ConnectorMark { service } }
-                        strong { class: "text-[13px] font-medium", "{service.label()}" }
-                        small { class: "text-xs text-kanto-muted", "{hint}" }
-                    }
-                }
-            }
             }
             if !editor_open() && editor.is_some() {
                 Button { class: ACTION, onclick: move |_| editor_open.set(true), "Continue editing" }
@@ -124,39 +102,28 @@ pub(crate) fn ConnectorsSettingsPanel(
             if let Some(notice) = notice { p { role: "status", class: "text-sm text-kanto-secondary", "{notice}" } }
             for item in items {
                 { let select_item = item.clone(); rsx! {
-                    Button { key: "{item.definition.id}", class: if compact { "phone-connector-connection" } else { "kanto-setting-row w-full rounded-xl border border-kanto-border bg-kanto-panel px-3 text-left" }, disabled: !active || pending || composing,
+                    Button { key: "{item.definition.id}", class: "phone-connector-connection", disabled: !active || pending || composing,
                         onclick: move |_| { editor_open.set(true); select(app, panel, token, app_token, Some(select_item.clone())); },
-                        if compact {
-                            span {
-                                strong { "{item.definition.draft.label}" }
-                                small { "{item.definition.draft.service.label()}" }
-                            }
-                            if item.status != ConnectorStatus::Connected {
-                                small { "{status_label(item.status)}" }
-                            }
-                            crate::features::settings_controls::SettingsChevronIcon {}
-                        } else {
-                        span { class: "grid gap-1", span { class: "text-[13px] font-medium", "{item.definition.draft.label}" }
-                            span { class: "text-xs text-kanto-muted", "{item.definition.draft.service.label()} · {item.definition.draft.bot_id}" }
+                        span {
+                            strong { "{item.definition.draft.label}" }
+                            small { "{item.definition.draft.service.label()}" }
                         }
-                        if item.status != ConnectorStatus::Connected { span { class: "text-xs text-kanto-secondary", "{status_label(item.status)}" } }
-                        span { aria_hidden: "true", "›" }
+                        if item.status != ConnectorStatus::Connected {
+                            small { "{status_label(item.status)}" }
                         }
+                        crate::features::settings_controls::SettingsChevronIcon {}
                     }
                 } }
             }
             if editor_open() {
             if let Some(editor) = editor {
-                ConnectorEditorSurface { compact,
-                    title: if editor.id.is_some() { "Connection & access".to_owned() } else if compact { "Add connection".to_owned() } else { format!("Connect {}", editor.draft.service.label()) },
-                    subtitle: if !compact && editor.id.is_none() { format!("Step {} of 3", setup_step()) } else { String::new() },
+                PhoneConnectorEditor {
+                    title: if editor.id.is_some() { "Connection & access".to_owned() } else { "Add connection".to_owned() },
                     blocked: pending || composing, on_close: move |_| editor_open.set(false),
-                if let Some(error) = panel.read().error.clone() { p { role: "alert", "{error}" } }
                 if let Some(notice) = panel.read().notice.clone() { p { role: "status", "{notice}" } }
-                if compact || editor.id.is_some() { Button { class: ACTION, disabled: !active || loading || pending, onclick: move |_| controller::refresh(app, panel), "Refresh" } }
+                Button { class: ACTION, disabled: !active || loading || pending, onclick: move |_| controller::refresh(app, panel), "Refresh" }
                 if !panel.read().editor_current() { p { role: "status", "This draft is from another machine or session. Discard it to edit here." } }
                 Fieldset { class: "settings-connector-form space-y-3 border-0 p-0", disabled: blocked, oncompositionstart: move |_| panel.write().activity.composition(true), oncompositionend: move |_| panel.write().activity.composition(false),
-                    if compact || editor.id.is_some() {
                     legend { class: "text-base font-semibold", if editor.id.is_some() { "Connection & access" } else { "Add connection" } }
                     label { class: "flex flex-col gap-1", "Service"
                         Select { class: CONTROL, value: editor.draft.service.key(), disabled: editor.id.is_some(), onchange: move |event: FormEvent| {
@@ -168,8 +135,6 @@ pub(crate) fn ConnectorsSettingsPanel(
                             option { value: "discord", "Discord" } option { value: "telegram", "Telegram" } option { value: "slack", "Slack" }
                         }
                     }
-                    }
-                    if compact || editor.id.is_some() || setup_step() == 2 {
                     label { class: "flex flex-col gap-1", "Connection label"
                         Input { class: CONTROL, value: editor.draft.label, oninput: move |event: FormEvent| panel.write().edit(|e| e.draft.label = event.value()), oncompositionstart: move |_| panel.write().activity.composition(true), oncompositionend: move |_| panel.write().activity.composition(false) }
                     }
@@ -179,11 +144,7 @@ pub(crate) fn ConnectorsSettingsPanel(
                             for bot in bots { option { key: "{bot.id}", value: bot.id.clone(), "{bot.name}" } }
                         }
                     }
-                    if !compact && editor.id.is_none() { ResponseEditor { panel, access: editor.draft.access.clone(), label: "Reply to" } }
-                    }
-                    if compact || editor.id.is_some() || setup_step() == 1 {
-                    if !compact && editor.id.is_none() { ConnectorInstructions { service: editor.draft.service } }
-                    label { class: "flex flex-col gap-1", if editor.id.is_some() { "Replace bot token (empty keeps existing)" } else if compact { "Protected bot token" } else { "Bot token" }
+                    label { class: "flex flex-col gap-1", if editor.id.is_some() { "Replace bot token (empty keeps existing)" } else { "Protected bot token" }
                         Input { class: CONTROL, r#type: "password", autocomplete: "new-password", value: token(), oninput: move |event: FormEvent| { token.set(event.value()); panel.write().activity.edited(); }, oncompositionstart: move |_| panel.write().activity.composition(true), oncompositionend: move |_| panel.write().activity.composition(false) }
                     }
                     if editor.draft.service == ConnectorService::Slack {
@@ -191,26 +152,11 @@ pub(crate) fn ConnectorsSettingsPanel(
                             Input { class: CONTROL, r#type: "password", autocomplete: "new-password", value: app_token(), oninput: move |event: FormEvent| { app_token.set(event.value()); panel.write().activity.edited(); } }
                         }
                     }
-                    }
-                    if compact || editor.id.is_some() || setup_step() == 3 {
                     p { class: "text-xs text-kanto-secondary", "Tokens are never shown after saving. Empty sender or destination lists block everything." }
-                    AccessEditor { panel, access: editor.draft.access.clone(), senders: editor.senders, response: compact || editor.id.is_some() }
-                    }
-                    if compact || editor.id.is_some() {
+                    AccessEditor { panel, access: editor.draft.access.clone(), senders: editor.senders }
                     Div { class: "flex flex-wrap gap-2",
                         Button { class: ACTION, disabled: !dirty, onclick: move |_| { let baseline = panel.peek().baseline.clone(); if let Some(baseline) = baseline { panel.write().editor = Some(baseline); panel.write().activity.edited(); token.set(String::new()); app_token.set(String::new()); } }, "Discard changes" }
                         Button { class: ACTION, disabled: !dirty || blocked || composing, onclick: move |_| controller::save(app, panel, token, app_token), "Save connection" }
-                    }
-                    } else {
-                        Div { class: "settings-modal-actions",
-                            if setup_step() > 1 { Button { class: "kanto-button", disabled: blocked || composing, onclick: move |_| setup_step -= 1, "Back" } }
-                            span { class: "settings-modal-grow" }
-                            if setup_step() < 3 {
-                                Button { class: "kanto-button settings-primary", disabled: blocked || composing || (setup_step() == 1 && (token().trim().is_empty() || (editor.draft.service == ConnectorService::Slack && app_token().trim().is_empty()))) || (setup_step() == 2 && editor.draft.bot_id.is_empty()), onclick: move |_| setup_step += 1, "Next" }
-                            } else {
-                                Button { class: "kanto-button settings-primary", disabled: !dirty || blocked || composing, onclick: move |_| controller::save(app, panel, token, app_token), "Finish" }
-                            }
-                        }
                     }
                 }
                 if let Some(view) = view {
@@ -234,7 +180,7 @@ pub(crate) fn ConnectorsSettingsPanel(
                             for (index, dest) in view.definition.draft.access.destinations.iter().enumerate() { option { value: "{index}", "{dest.source_id} / {dest.conversation_id} / {dest.thread_id:?}" } }
                         }
                         Textarea { class: "min-h-24 w-full rounded border border-kanto-border bg-kanto-input p-3 text-sm", aria_label: "External test message text", value: test_text.clone(), oninput: move |event: FormEvent| { panel.write().test_text = event.value(); }, oncompositionstart: move |_| panel.write().activity.composition(true), oncompositionend: move |_| panel.write().activity.composition(false) }
-                        Button { class: ACTION, disabled: composing || test_text.trim().is_empty() || view.binding.connection_id.as_ref() != Some(&view.definition.id), onclick: move |_| panel.write().confirmation = Some(Confirm::Test), "Review & send test message" }
+                        Button { class: ACTION, disabled: composing || test_text.trim().is_empty() || view.binding.connection_id.as_ref() != Some(&view.definition.id), onclick: { let view = view.clone(); move |_| controller::review_test(app, panel, &view, selected_destination, &test_text) }, "Review & send test message" }
                     }
                     if test_used {
                         p { role: "status", class: "text-sm text-kanto-secondary",
@@ -263,15 +209,16 @@ pub(crate) fn ConnectorsSettingsPanel(
         }
         if active {
             crate::primitives::motion::Presented { open: confirmation.is_some(),
-            if let Some(confirmation) = confirmation {
-                crate::features::dialogs::ConfirmSettingsActionDialog {
-                    title: match &confirmation { Confirm::Resolve(_) => "Compare connector changes", Confirm::Select(_) | Confirm::New(_) => "Discard connector edits?",  Confirm::Bind(_) => "Switch the bot's external connection?", Confirm::Test => "Send an external test message?", Confirm::Lifecycle(_, LifecycleAction::Remove) => "Remove this connection and its saved tokens?", Confirm::Lifecycle(_, _) => "Change external connection lifecycle?" }.to_owned(),
-                    description: match &confirmation { Confirm::Resolve(view) => format!("Saved (version {}): {}\n\nYours: {}\n\nCheck every access change before keeping your edits.",view.definition.revision,serde_json::to_string_pretty(&view.definition.draft).unwrap_or_else(|_|"Configuration could not be represented.".into()),panel.read().editor.as_ref().and_then(|e|serde_json::to_string_pretty(&e.request_draft()).ok()).unwrap_or_else(||"Draft unavailable.".into())), Confirm::Select(_) | Confirm::New(_) => "Your connector edits and entered tokens will be discarded.".to_owned(), Confirm::Test => format!("Sends a real test message to {}.", panel.read().editor.as_ref().and_then(|e| e.draft.access.destinations.get(selected_destination)).map(|d| format!("{} / {} / {:?}", d.source_id, d.conversation_id, d.thread_id)).unwrap_or_else(|| "unavailable".into())), Confirm::Bind(view) => format!("Bot {} will use {} only. Its previous connection is removed.", view.definition.draft.bot_id, view.definition.draft.label), Confirm::Lifecycle(view, _) => format!("Applies to {} on the selected machine. Running work isn't stopped.", view.definition.draft.label) },
-                    action: match confirmation { Confirm::Resolve(_) => "Keep my edits on the new version", Confirm::Test => "Send externally", Confirm::Select(_) | Confirm::New(_) => "Discard edits", _ => "Confirm change" }.to_owned(),
-                    on_cancel: move |_| panel.write().confirmation = None,
-                    on_confirm: move |_| controller::confirm(app, panel, token, app_token),
+                if let Some(confirmation) = confirmation {
+                    crate::features::dialogs::ConfirmSettingsActionDialog {
+                        title: match &confirmation { Confirm::Resolve(_) => "Compare connector changes", Confirm::Select(_) | Confirm::New(_) => "Discard connector edits?",  Confirm::Bind(_) => "Switch the bot's external connection?", Confirm::Test(_) => "Send an external test message?", Confirm::Lifecycle(_, LifecycleAction::Remove) => "Remove this connection and its saved tokens?", Confirm::Lifecycle(_, _) => "Change external connection lifecycle?" }.to_owned(),
+                        description: match &confirmation { Confirm::Resolve(view) => compare_description(view, panel.read().editor.as_ref()), Confirm::Select(_) | Confirm::New(_) => "Your connector edits and entered tokens will be discarded.".to_owned(), Confirm::Test(request) => test_description(request), Confirm::Bind(view) => format!("Bot {} will use {} only. Its previous connection is removed.", view.definition.draft.bot_id, view.definition.draft.label), Confirm::Lifecycle(view, _) => format!("Applies to {} on the selected machine. Running work isn't stopped.", view.definition.draft.label) },
+                        multiline: matches!(&confirmation, Confirm::Test(_) | Confirm::Resolve(_)),
+                        action: match &confirmation { Confirm::Resolve(_) => "Keep my edits on the new version", Confirm::Test(_) => "Send externally", Confirm::Select(_) | Confirm::New(_) => "Discard edits", _ => "Confirm change" }.to_owned(),
+                        on_cancel: move |_| panel.write().confirmation = None,
+                        on_confirm: { let test_id = confirmation.test_id().map(str::to_owned); move |_| controller::confirm(app, panel, token, app_token, test_id.as_deref()) },
+                    }
                 }
-            }
             }
         }
     }
@@ -299,21 +246,6 @@ fn new_connection(
 }
 
 #[component]
-fn ConnectorEditorSurface(
-    compact: bool,
-    title: String,
-    subtitle: String,
-    blocked: bool,
-    on_close: EventHandler<()>,
-    children: Element,
-) -> Element {
-    if compact {
-        return rsx! { PhoneConnectorEditor { title, blocked, on_close, {children} } };
-    }
-    rsx! { crate::features::dialogs::SettingsDialog { title, subtitle, desktop: true, blocked, on_close, {children} } }
-}
-
-#[component]
 fn PhoneConnectorEditor(
     title: String,
     blocked: bool,
@@ -337,55 +269,34 @@ fn PhoneConnectorEditor(
     }
 }
 
-#[component]
-fn ConnectorInstructions(service: ConnectorService) -> Element {
-    let (steps, url, label) = match service {
-        ConnectorService::Telegram => (
-            [
-                "Open BotFather",
-                "Send /newbot and pick a name",
-                "Copy the token it gives you",
-            ],
-            "https://t.me/BotFather",
-            "Open BotFather",
-        ),
-        ConnectorService::Discord => (
-            [
-                "Create an application",
-                "Under Bot, reset and copy the token",
-                "Invite the bot to your server",
-            ],
-            "https://discord.com/developers/applications",
-            "Open Discord developers",
-        ),
-        ConnectorService::Slack => (
-            [
-                "Create an app",
-                "Turn on Socket Mode and copy the app token",
-                "Install it and copy the bot token",
-            ],
-            "https://api.slack.com/apps",
-            "Open Slack apps",
-        ),
+fn destination_scope(destination: &ExternalDestination) -> String {
+    let kind = if destination.direct {
+        "direct"
+    } else {
+        "not direct"
     };
-    rsx! {
-        ol { class: "settings-connector-steps",
-            for (index, text) in steps.into_iter().enumerate() {
-                li { span { "{index + 1}" } p { "{text}" } }
-            }
-        }
-        div { a { class: "kanto-button", href: url, target: "_blank", rel: "noopener noreferrer", "{label}" } }
-    }
+    let thread = destination.thread_id.as_deref().unwrap_or("None");
+    format!(
+        "source {}, chat {}, thread {} ({kind})",
+        destination.source_id, destination.conversation_id, thread
+    )
 }
 
-#[component]
-fn ConnectorMark(service: ConnectorService) -> Element {
-    let path = match service {
-        ConnectorService::Telegram => "m21 3-7 18-4-7-7-4L21 3ZM10 14 21 3",
-        ConnectorService::Discord => "M8 6 5 5C3 8 2 12 3 17l4 2 2-3m7-10 3-1c2 3 3 7 2 12l-4 2-2-3M7 15c3 2 7 2 10 0M8 11h.01M16 11h.01M8 6c3-1 5-1 8 0",
-        ConnectorService::Slack => "M9 3 7 21M17 3l-2 18M3 9h18M3 15h18",
-    };
-    rsx! { svg { style: crate::components::shared::icons::OUTLINE_ICON_STYLE, width: "18", height: "18", view_box: "0 0 24 24", path { d: path } } }
+fn test_description(request: &TestConnectorMessage) -> String {
+    let destination = destination_scope(&request.destination);
+    format!("Send to {destination}:\n\n{}", request.text)
+}
+
+fn compare_description(view: &ConnectorView, editor: Option<&Editor>) -> String {
+    let saved = serde_json::to_string_pretty(&view.definition.draft)
+        .unwrap_or_else(|_| "Saved settings unavailable.".into());
+    let draft = editor
+        .and_then(|editor| serde_json::to_string_pretty(&editor.request_draft()).ok())
+        .unwrap_or_else(|| "Draft unavailable.".into());
+    format!(
+        "Saved (version {}): {saved}\n\nYours: {draft}\n\nCheck every access change before keeping your edits.",
+        view.definition.revision
+    )
 }
 
 fn select(
@@ -414,7 +325,6 @@ fn AccessEditor(
     mut panel: Signal<PanelState>,
     access: ConnectorAccess,
     senders: String,
-    #[props(default = true)] response: bool,
 ) -> Element {
     rsx! {
         label { class: "flex flex-col gap-1", "Permitted sender IDs (one per line)"
@@ -433,19 +343,15 @@ fn AccessEditor(
         for (action, label) in [(ConnectorAction::ReceiveText, "Receive text"), (ConnectorAction::SendText, "Send text"), (ConnectorAction::ReplyInThread, "Reply in the allowed thread")] {
             label { class: "flex min-h-11 items-center gap-2", Input { r#type: "checkbox", checked: access.actions.contains(&action), onchange: move |event: FormEvent| panel.write().edit(|e| { e.draft.access.actions.retain(|a| a != &action); if event.checked() { e.draft.access.actions.push(action); } }) } "{label}" }
         }
-        if response { ResponseEditor { panel, access } }
+        ResponseEditor { panel, access }
         p { class: "text-xs text-kanto-secondary", "List exact sender IDs. Roles aren't supported yet." }
     }
 }
 
 #[component]
-fn ResponseEditor(
-    mut panel: Signal<PanelState>,
-    access: ConnectorAccess,
-    #[props(default = "Response policy")] label: &'static str,
-) -> Element {
+fn ResponseEditor(mut panel: Signal<PanelState>, access: ConnectorAccess) -> Element {
     rsx! {
-        label { class: "flex flex-col gap-1", "{label}"
+        label { class: "flex flex-col gap-1", "Response policy"
             Select { class: CONTROL, value: if access.response_mode == ResponseMode::MentionOrDirect { "mention" } else { "all" }, onchange: move |event: FormEvent| panel.write().edit(|e| e.draft.access.response_mode = if event.value() == "all" { ResponseMode::AllPermitted } else { ResponseMode::MentionOrDirect }),
                 option { value: "mention", "Mention / reply to bot / direct message" }
                 option { value: "all", disabled: panel.read().editor.as_ref().is_some_and(|e| e.draft.service == ConnectorService::Discord), "All allowed messages (not on Discord)" }

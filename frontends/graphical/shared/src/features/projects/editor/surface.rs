@@ -6,7 +6,7 @@ use super::{
     store::{EditorScope, EditorStore},
 };
 use crate::{
-    features::appearance::Appearance,
+    features::{appearance::Appearance, draft::Edit},
     models::AppState,
     primitives::controls::{Button, Div, Input, Textarea},
 };
@@ -82,7 +82,8 @@ impl Actions {
         let revision = b.revision();
         let selections = b.selections().to_vec();
         if selections.iter().all(|s| s.anchor == s.head) {
-            feedback.set(Some("No source text selected.".into()));
+            drop(state);
+            crate::features::notice::show(self.app, "No source text selected.");
             return;
         }
         let source = selections
@@ -92,7 +93,7 @@ impl Actions {
             .join("\n");
         drop(state);
         let Some(clipboard) = try_consume_context::<crate::platform::clipboard::Clipboard>() else {
-            feedback.set(Some("Clipboard unavailable.".into()));
+            crate::features::notice::show(self.app, "Clipboard unavailable.");
             return;
         };
         let captured = crate::features::run_view::capture(self.app);
@@ -119,7 +120,7 @@ impl Actions {
                     }
                     feedback.set(Some("Selection copied.".into()));
                 }
-                Err(error) => feedback.set(Some(error.into())),
+                Err(error) => crate::features::notice::show(actions.app, error),
             }
         });
     }
@@ -274,7 +275,8 @@ pub(super) fn EditorSurface(
     let mut input = use_signal(InputSession::default);
     let mut input_element = use_signal(|| None::<Rc<MountedData>>);
     let mut viewport = use_signal(|| None::<Rc<MountedData>>);
-    let mut measuring = use_signal(|| false);
+    let measuring = use_signal(|| false);
+    let remeasure = use_signal(|| None::<(f64, f64)>);
     let painted_top = use_signal(|| None::<usize>);
     let enabled = use_hook(|| Rc::new(Cell::new(active)));
     enabled.set(active);
@@ -283,6 +285,8 @@ pub(super) fn EditorSurface(
     let mut finding = use_signal(|| false);
     let mut feedback = use_signal(|| None::<String>);
     let mut drag = use_signal(|| None::<usize>);
+    let mut pointer_press = use_signal(|| (Edit::default(), false));
+    let mut model = use_signal(|| None::<Rc<MountedData>>);
     let pointer = use_signal(|| None::<language::Pointer>);
     let hover_serial = use_signal(|| 0_u64);
     let appearance = try_consume_context::<Appearance>();
@@ -327,8 +331,8 @@ pub(super) fn EditorSurface(
     let observed = exposed.then(|| document.observed.clone()).flatten();
     let pending = document.pending_save.is_some() || held;
     let inspecting = document.pending_inspect.is_some();
-    let error = exposed.then(|| document.error.clone()).flatten();
-    let conflict = error.as_deref() == Some(controller::SAVE_CONFLICT);
+    let conflict = exposed && document.save_conflict;
+    let dirty = exposed && buffer.dirty();
     let preedit = if exposed {
         buffer.preedit().to_owned()
     } else {
@@ -358,7 +362,7 @@ pub(super) fn EditorSurface(
             .language
             .hover
             .as_ref()
-            .filter(|h| language_shown && h.at == p.at)
+            .filter(|h| active && language_shown && h.at == p.at)
             .map(|h| (p, h.contents.clone()))
     });
     let completion_open = language_shown && document.language.completion.is_some();
@@ -372,8 +376,8 @@ pub(super) fn EditorSurface(
             &syntax_range,
             &composing,
         ),
-        move |(active, scope, _, _, _)| {
-            language::synchronize(app, store, scope, index, active);
+        move |(active, scope, revision, range, _)| {
+            language::synchronize(app, store, scope, index, active, (revision, range));
         },
     ));
     let actions = Actions {
@@ -444,6 +448,7 @@ pub(super) fn EditorSurface(
         .collect();
     rsx! {
         Div { class: "kanto-editor-model",
+            onmounted: move |event: MountedEvent| model.set(Some(event.data())),
             if finding() && exposed {
                 Div { class: "kanto-editor-find",
                     Input { class: "kanto-field", aria_label: "Find literal text", value: query(), autofocus: true, disabled: !active || composing,
@@ -466,16 +471,20 @@ pub(super) fn EditorSurface(
                     Button { r#type: "button", class: "kanto-button", onclick: move |_| finding.set(false), "Close find" }
                 }
             }
-            if let Some(error) = error { p { class: "kanto-editor-error", role: "alert", "{error}" } }
-            if conflict {
+            if conflict { p { class: "kanto-editor-error", role: "alert", {controller::SAVE_CONFLICT} } }
+            if conflict || dirty {
                 Div { class: "kanto-editor-conflict-actions",
-                    Button { r#type: "button", class: "kanto-button", disabled: !active || composing || inspecting,
-                        onclick: { let a = actions.clone(); move |_| if a.current() { controller::inspect(a.app, a.store, a.scope.clone(), a.index); } },
-                        if inspecting { "Checking…" } else { "Check disk version" }
+                    if conflict {
+                        Button { r#type: "button", class: "kanto-button", disabled: !active || composing || pending || inspecting,
+                            onclick: { let a = actions.clone(); move |_| if a.current() { controller::inspect(a.app, a.store, a.scope.clone(), a.index); } },
+                            if inspecting { "Checking…" } else { "Check disk version" }
+                        }
                     }
-                    Button { r#type: "button", class: "kanto-button", disabled: !active || composing || held || inspecting,
-                        onclick: { let a = actions.clone(); move |_| if a.current() { controller::request_discard(a.app, a.store, a.scope.clone(), a.index); } },
-                        "Discard changes…"
+                    if dirty {
+                        Button { r#type: "button", class: "kanto-button", disabled: !active || composing || pending || inspecting,
+                            onclick: { let a = actions.clone(); move |_| if a.current() { controller::request_discard(a.app, a.store, a.scope.clone(), a.index); } },
+                            "Discard changes…"
+                        }
                     }
                 }
             }
@@ -493,9 +502,11 @@ pub(super) fn EditorSurface(
             if columns_clipped {
                 Div { class: "kanto-editor-column-controls",
                     Button { r#type: "button", class: "kanto-button", aria_label: "Show earlier columns", title: "Show earlier columns", disabled: !active || composing || left == 0,
-                        onclick: { let a = actions.clone(); move |_| a.edit(|b| { b.view.left_column = b.view.left_column.saturating_sub(120); Ok(()) }) }, "←" }
+                        onclick: { let a = actions.clone(); move |_| a.edit(|b| { b.view.left_column = b.view.left_column.saturating_sub(120); Ok(()) }) },
+                        crate::components::shared::icons::LineIcon { size: 14, path { d: "m15 18-6-6 6-6" } } }
                     Button { r#type: "button", class: "kanto-button", aria_label: "Show later columns", title: "Show later columns", disabled: !active || composing,
-                        onclick: { let a = actions.clone(); move |_| a.edit(|b| { b.view.left_column = (b.view.left_column + 120).min(262144); Ok(()) }) }, "→" }
+                        onclick: { let a = actions.clone(); move |_| a.edit(|b| { b.view.left_column = (b.view.left_column + 120).min(262144); Ok(()) }) },
+                        crate::components::shared::icons::LineIcon { size: 14, path { d: "m9 18 6-6-6-6" } } }
                 }
             }
             Div { class: "kanto-editor-viewport", style: "--editor-line-height:{line_height}px;", tabindex: "-1",
@@ -512,22 +523,26 @@ pub(super) fn EditorSurface(
                         menu.set(Some((point.x, point.y)));
                     }
                 },
-                onscroll: move |_| { leave(&scroll_actions, pointer); measure(scroll_actions.clone(), viewport, measuring, painted_top, line_height, scale) },
-                onresize: move |_| measure(resize_actions.clone(), viewport, measuring, painted_top, line_height, scale),
+                onscroll: move |_| { leave(&scroll_actions, pointer); measure(scroll_actions.clone(), viewport, measuring, remeasure, painted_top, (line_height, scale)) },
+                onresize: move |_| measure(resize_actions.clone(), viewport, measuring, remeasure, painted_top, (line_height, scale)),
+                onpointerdown: move |e: PointerEvent| {
+                    if e.trigger_button() == Some(dioxus::html::input_data::MouseButton::Primary) {
+                        pointer_press.set((Edit::default(), true));
+                    }
+                },
                 // A drag that ends outside the text stops selecting here.
-                onpointerup: move |_| drag.set(None),
-                onpointerleave: move |_| { drag.set(None); leave(&leave_actions, pointer); },
+                onpointerup: move |_| end_press(pointer_press, drag),
+                onpointercancel: move |_| end_press(pointer_press, drag),
+                onpointerleave: move |_| { end_press(pointer_press, drag); leave(&leave_actions, pointer); },
                 // Blank space (past a line's text, or below the last line) puts the caret at
                 // the end of the line under the pointer. Focus goes to the input.
                 onmousedown: { let a = actions.clone(); move |e: MouseEvent| {
+                    if e.trigger_button() != Some(dioxus::html::input_data::MouseButton::Primary) { return; }
                     #[cfg(target_arch = "wasm32")]
-                    {
-                        if e.trigger_button() != Some(dioxus::html::input_data::MouseButton::Primary) { return; }
-                        menu.set(None);
-                    }
+                    menu.set(None);
                     e.prevent_default();
                     let point = e.client_coordinates();
-                    blank_press(a.clone(), viewport, point.y, e.modifiers(), drag, input_element, line_height);
+                    blank_press(a.clone(), viewport, point.y, e.modifiers(), drag, input_element, line_height, pointer_press);
                 } },
                 Div { class: "kanto-editor-scroll-space", style: "height:{total as f64 * line_height}px;",
                     Div { class: "kanto-editor-visible-lines", style: "top:{first as f64 * line_height}px;",
@@ -535,21 +550,19 @@ pub(super) fn EditorSurface(
                             // The line's box, past its text, puts the caret at the line's end.
                             Div { key: "{row.number}", class: "kanto-editor-line",
                                 onmousedown: { let a = actions.clone(); move |e: MouseEvent| {
-                                    #[cfg(target_arch = "wasm32")]
                                     if e.trigger_button() != Some(dioxus::html::input_data::MouseButton::Primary) { return; }
                                     #[cfg(target_arch = "wasm32")]
                                     menu.set(None);
                                     e.prevent_default(); e.stop_propagation();
-                                    press(&a, end, e.modifiers(), drag, input_element);
+                                    press(&a, end, e.modifiers(), Some(drag), input_element);
                                 } },
                                 span { class: "kanto-editor-gutter", aria_hidden: "true",
                                     onmousedown: { let a = actions.clone(); move |e: MouseEvent| {
-                                        #[cfg(target_arch = "wasm32")]
                                         if e.trigger_button() != Some(dioxus::html::input_data::MouseButton::Primary) { return; }
                                         #[cfg(target_arch = "wasm32")]
                                         menu.set(None);
                                         e.prevent_default(); e.stop_propagation();
-                                        press(&a, start, e.modifiers(), drag, input_element);
+                                        press(&a, start, e.modifiers(), Some(drag), input_element);
                                     } },
                                     "{row.number + 1}"
                                 }
@@ -640,9 +653,11 @@ pub(super) fn EditorSurface(
             }
             if held { p { class: "kanto-editor-feedback", role: "status", "The save result is unknown; your edits were kept." } }
             if composing && exposed { p { class: "kanto-editor-preedit", role: "status", "{preedit}" } }
-            if let Some(error) = syntax_error { p { class: "kanto-editor-error", role: "alert", "{error}" } }
+            if let Some(error) = syntax_error { p { class: "kanto-editor-feedback", role: "status", "{error}" } }
             if let Some(message) = feedback().filter(|_| exposed).or(notice) { p { class: "kanto-editor-feedback", role: "status", "{message}" } }
-            if let Some((position, contents)) = hover { language::HoverPopup { x: position.x, y: position.y, contents } }
+            if let Some((position, contents)) = hover {
+                language::HoverPopup { key: "{position.at}", x: position.x, y: position.y, model, contents }
+            }
         }
     }
 }
@@ -660,11 +675,15 @@ fn measure(
     actions: Actions,
     viewport: Signal<Option<Rc<MountedData>>>,
     mut measuring: Signal<bool>,
+    mut remeasure: Signal<Option<(f64, f64)>>,
     mut painted_top: Signal<Option<usize>>,
-    line_height: f64,
-    scale: f64,
+    metrics: (f64, f64),
 ) {
-    if !actions.current() || *measuring.peek() {
+    if !actions.current() {
+        return;
+    }
+    if *measuring.peek() {
+        remeasure.set(Some(metrics));
         return;
     }
     let Some(element) = viewport.peek().clone() else {
@@ -672,31 +691,41 @@ fn measure(
     };
     measuring.set(true);
     spawn(async move {
-        let result = async {
-            Ok::<_, dioxus::html::MountedError>((
-                element.get_scroll_offset().await?,
-                element.get_client_rect().await?,
-            ))
-        }
-        .await;
-        if let Ok(mut value) = measuring.try_write() {
-            *value = false;
-        }
-        if let Ok((offset, rect)) = result {
-            if !actions.current() {
-                return;
+        let (mut line_height, mut scale) = metrics;
+        loop {
+            let result = async {
+                Ok::<_, dioxus::html::MountedError>((
+                    element.get_client_rect().await?,
+                    element.get_scroll_offset().await?,
+                ))
             }
-            painted_top.set(Some((offset.y / line_height).floor() as usize));
-            actions.edit(|b| {
-                b.view.visible_lines = ((rect.size.height / scale / line_height).ceil() as usize)
-                    .clamp(1, projection::MAX_VISIBLE_LINES);
-                b.view.top_line =
-                    ((offset.y / line_height).floor() as usize).min(b.line_count() - 1);
-                b.view.top_fraction = (offset.y / line_height).fract().clamp(0.0, 1.0);
-                Ok(())
-            });
+            .await;
+            let next = remeasure.write().take();
+            if !actions.current() {
+                break;
+            }
+            if let Ok((rect, offset)) = result {
+                painted_top.set(Some((offset.y / line_height).floor() as usize));
+                actions.edit(|b| {
+                    b.view.visible_lines = ((rect.size.height / scale / line_height).ceil()
+                        as usize)
+                        .clamp(1, projection::MAX_VISIBLE_LINES);
+                    b.view.top_line =
+                        ((offset.y / line_height).floor() as usize).min(b.line_count() - 1);
+                    b.view.top_fraction = (offset.y / line_height).fract().clamp(0.0, 1.0);
+                    Ok(())
+                });
+            }
+            let Some(metrics) = next else { break };
+            (line_height, scale) = metrics;
         }
+        measuring.set(false);
     });
+}
+
+fn end_press(mut pointer_press: Signal<(Edit, bool)>, mut drag: Signal<Option<usize>>) {
+    pointer_press.write().1 = false;
+    drag.set(None);
 }
 
 /// A press places the caret at `head`. Shift extends from the selection's anchor,
@@ -705,7 +734,7 @@ fn press(
     actions: &Actions,
     head: usize,
     modifiers: Modifiers,
-    mut drag: Signal<Option<usize>>,
+    drag: Option<Signal<Option<usize>>>,
     input: Signal<Option<Rc<MountedData>>>,
 ) {
     language::close_popups(actions.store, &actions.scope, actions.index);
@@ -727,7 +756,9 @@ fn press(
         b.reveal_primary();
         Ok(())
     });
-    drag.set(anchor_set);
+    if let Some(mut drag) = drag {
+        drag.set(anchor_set);
+    }
     focus(actions.clone(), input);
 }
 
@@ -741,10 +772,14 @@ fn blank_press(
     drag: Signal<Option<usize>>,
     input: Signal<Option<Rc<MountedData>>>,
     line_height: f64,
+    pointer_press: Signal<(Edit, bool)>,
 ) {
     let Some(element) = viewport.peek().clone() else {
         return;
     };
+    // Touch browsers may synthesize mousedown after pointerup. The tap
+    // still places the caret; only a press that remains held can drag.
+    let (press_edit, _) = pointer_press.peek().clone();
     spawn(async move {
         let measured = async {
             Ok::<_, dioxus::html::MountedError>((
@@ -756,12 +791,13 @@ fn blank_press(
         let Ok((offset, rect)) = measured else {
             return;
         };
-        if !actions.current() {
+        let (latest, held) = pointer_press.peek().clone();
+        if latest != press_edit || !actions.current() {
             return;
         }
         let line = ((pointer_y - rect.origin.y + offset.y) / line_height).max(0.0) as usize;
         let head = line_end(&actions.store.peek().documents[actions.index].buffer, line);
-        press(&actions, head, modifiers, drag, input);
+        press(&actions, head, modifiers, held.then_some(drag), input);
     });
 }
 
@@ -801,7 +837,8 @@ fn hover_move(
     let actions = actions.clone();
     spawn(async move {
         futures_timer::Delay::new(HOVER_REST).await;
-        if *serial.peek() == next && actions.current() {
+        if *serial.peek() == next && pointer.peek().is_some_and(|p| p.at == at) && actions.current()
+        {
             language::ask(
                 actions.app,
                 actions.store,
@@ -824,7 +861,7 @@ fn render_runs(
     actions: &Actions,
     input_element: Signal<Option<Rc<MountedData>>>,
     drag: Signal<Option<usize>>,
-    pointer: Signal<Option<language::Pointer>>,
+    mut pointer: Signal<Option<language::Pointer>>,
     serial: Signal<u64>,
 ) -> Element {
     let mut glyphs = Vec::new();
@@ -856,10 +893,9 @@ fn render_runs(
         for (byte, text, selected, caret, token, severity) in glyphs {
             span { key: "{byte}", class: "kanto-editor-glyph", "data-token": token, "data-severity": severity, "data-selected": selected.to_string(), "data-caret": caret.to_string(),
                 onmousedown: { let actions = actions.clone(); move |e: MouseEvent| {
-                    #[cfg(target_arch = "wasm32")]
                     if e.trigger_button() != Some(dioxus::html::input_data::MouseButton::Primary) { return; }
                     e.prevent_default(); e.stop_propagation();
-                    press(&actions, byte, e.modifiers(), drag, input_element);
+                    press(&actions, byte, e.modifiers(), Some(drag), input_element);
                 } },
                 // A drag that moves over text extends the selection from the press point.
                 onmouseenter: { let actions = actions.clone(); move |_| {
@@ -870,6 +906,12 @@ fn render_runs(
                 onmousemove: { let actions = actions.clone(); move |e: MouseEvent| {
                     let point = e.client_coordinates();
                     hover_move(&actions, byte, (point.x, point.y), drag, pointer, serial);
+                } },
+                onmouseleave: { let actions = actions.clone(); move |_| {
+                    if pointer.peek().is_some_and(|p| p.at == byte) {
+                        pointer.set(None);
+                        language::clear_hover(actions.store, &actions.scope, actions.index);
+                    }
                 } },
                 "{text}"
             }

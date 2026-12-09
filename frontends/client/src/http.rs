@@ -1,5 +1,6 @@
 //! Native HTTP transport. No Dioxus global URL, cookie jar or request headers.
 use crate::connection::ClientError;
+use crate::identity::IdentityConnection;
 use crate::service::{check_response_body, Body, Deadline, ServiceConnection, Transport};
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION},
@@ -9,6 +10,14 @@ use serde_json::Value;
 use std::time::Duration;
 use url::Url;
 
+pub(crate) fn valid_session_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 4096
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub type HttpConnection = ServiceConnection<HttpTransport>;
 #[derive(Clone)]
 pub struct HttpTransport {
@@ -16,6 +25,14 @@ pub struct HttpTransport {
     client: Client,
     authorization: HeaderValue,
     binding: Option<kanto_contracts::identity::SessionBinding>,
+}
+#[cfg(feature = "iroh-client")]
+impl HttpTransport {
+    pub(crate) fn local_principal(&self) -> Option<&str> {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.principal_id.as_str())
+    }
 }
 impl HttpConnection {
     /// Supply a protected native session token, never a provider key. Daemon
@@ -35,11 +52,7 @@ impl HttpConnection {
             || origin.path() != "/"
             || origin.query().is_some()
             || origin.fragment().is_some()
-            || session_token.is_empty()
-            || session_token.len() > 4096
-            || !session_token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !valid_session_token(session_token)
         {
             return Err(ClientError::InvalidRequest);
         }
@@ -64,7 +77,7 @@ impl HttpConnection {
         }))
     }
 }
-#[cfg(all(target_os = "linux", feature = "local-client"))]
+#[cfg(all(any(unix, windows), feature = "local-client"))]
 impl HttpConnection {
     pub(crate) fn with_local_client(
         origin: &str,
@@ -81,11 +94,43 @@ impl HttpConnection {
         Ok(connection)
     }
 }
+#[cfg(feature = "iroh-client")]
+impl HttpTransport {
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        self.origin == other.origin
+            && self.binding == other.binding
+            && self.authorization == other.authorization
+    }
+}
 /// A stream must return its response head within this time. The body may then
 /// stay quiet, so no read timeout applies to it.
 const STREAM_HEAD_DEADLINE: Duration = Duration::from_secs(30);
 impl Transport for HttpTransport {
     type Body = HttpBody;
+
+    fn expected_principal(&self) -> Option<&str> {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.principal_id.as_str())
+    }
+
+    async fn bind_principal(&self) -> Result<Self, ClientError> {
+        let mut connection = ServiceConnection(self.clone());
+        let status = connection.auth_status().await?;
+        if !status.authenticated || status.setup_required {
+            return Err(ClientError::Unauthorized);
+        }
+        let binding = status.binding.ok_or(ClientError::InvalidResponse)?;
+        if !binding.is_valid()
+            || binding.runtime_id != status.runtime_id
+            || status.principal_id.as_deref() != Some(binding.principal_id.as_str())
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        connection.0.binding = Some(binding);
+        Ok(connection.0)
+    }
+
     async fn post(
         &self,
         path: &str,

@@ -21,7 +21,9 @@ pub(super) fn logo(provider_id: &str) -> &'static str {
 /// What a row says about its account when something is wrong. A working or
 /// switched-off account says nothing.
 pub(super) fn status_chip(account: &ProviderAccount) -> Option<&'static str> {
-    if !account.credential_present {
+    if account.status == ProviderAccountStatus::Claimed {
+        None
+    } else if !account.credential_present {
         Some("Reconnect required")
     } else if account.status == ProviderAccountStatus::Ready
         || account.status == ProviderAccountStatus::Disabled
@@ -33,7 +35,8 @@ pub(super) fn status_chip(account: &ProviderAccount) -> Option<&'static str> {
 }
 
 /// One connection: the company's mark, its name and method, the account name,
-/// then a problem chip if any and the on/off switch.
+/// then a problem chip if any and the on/off switch. An account whose provider
+/// this app no longer knows shows by its own name, with Remove.
 #[component]
 pub(super) fn AccountRow(
     account: ProviderAccount,
@@ -42,26 +45,44 @@ pub(super) fn AccountRow(
     on_open: EventHandler<String>,
     on_claim: EventHandler<String>,
     on_toggle: EventHandler<String>,
+    on_remove: EventHandler<String>,
 ) -> Element {
-    let title = provider_connection_label(&account.provider_id, &account.method, &account.region);
+    let unknown = find_provider(&account.provider_id).is_none();
+    let (title, meta) = if unknown {
+        (account.label.clone(), String::new())
+    } else {
+        (
+            provider_connection_label(&account.provider_id, &account.method, &account.region),
+            account.label.clone(),
+        )
+    };
     let claim = account.status == ProviderAccountStatus::ClaimRequired;
-    let chip = status_chip(&account);
-    let (open_id, claim_id, toggle_id) =
-        (account.id.clone(), account.id.clone(), account.id.clone());
+    let refresh_roster = account.status == ProviderAccountStatus::Claimed;
+    let chip = status_chip(&account).filter(|_| !unknown);
+    let (open_id, claim_id, toggle_id, remove_id) = (
+        account.id.clone(),
+        account.id.clone(),
+        account.id.clone(),
+        account.id.clone(),
+    );
     let end = rsx! {
         if let Some(chip) = chip { span { class: "sk-chip warn", "{chip}" } }
-        if claim {
+        if unknown {
+            Button { r#type: "button", class: "sk-btn danger", disabled: busy || blocked,
+                onclick: move |_| on_remove.call(remove_id.clone()), "Remove" }
+        } else if claim || refresh_roster {
             Button { r#type: "button", class: "sk-btn", disabled: busy || blocked,
-                onclick: move |_| on_claim.call(claim_id.clone()), "Claim account" }
+                onclick: move |_| on_claim.call(claim_id.clone()),
+                if refresh_roster { "Refresh account list" } else { "Claim account" } }
         } else {
             SkSwitch { label: "Use {account.label}", value: account.status != ProviderAccountStatus::Disabled,
                 disabled: busy || blocked, on_change: move |_| on_toggle.call(toggle_id.clone()) }
         }
     };
     rsx! {
-        SkRow { title, meta: account.label.clone(),
+        SkRow { title, meta,
             leading: rsx! { ProviderLogo { logo_svg: logo(&account.provider_id) } },
-            onclick: (!claim && !blocked).then(|| EventHandler::new(move |_: ()| on_open.call(open_id.clone()))),
+            onclick: (!unknown && !claim && !refresh_roster && !blocked).then(|| EventHandler::new(move |_: ()| on_open.call(open_id.clone()))),
             end }
     }
 }
@@ -184,15 +205,18 @@ pub(super) fn SecretField(
     }
 }
 
-/// "in 3 hours", "in 4 days"; a time already past reads "just now".
-pub(super) fn resets_in(reset: &str, now: i64) -> String {
+/// Relative for future resets; retain the actual timestamp for a past reset.
+fn reset_note(reset: &str, now: i64) -> String {
     let Some(at) = kanto_frontend_shared::presentation::relative_time::parse_timestamp(reset)
     else {
-        return super::format_reset(reset);
+        return format!("Resets {}", super::format_reset(reset));
     };
-    let gap = at - now;
+    let gap = at.saturating_sub(now);
+    if gap < 0 {
+        return format!("Reset at {}", super::format_reset(reset));
+    }
     if gap < 60 {
-        return "just now".to_owned();
+        return "Resets shortly".to_owned();
     }
     let (count, unit) = if gap < 3600 {
         ((gap as f64 / 60.0).round() as i64, "minute")
@@ -201,7 +225,10 @@ pub(super) fn resets_in(reset: &str, now: i64) -> String {
     } else {
         ((gap as f64 / 86_400.0).round() as i64, "day")
     };
-    format!("in {count} {unit}{}", if count == 1 { "" } else { "s" })
+    format!(
+        "Resets in {count} {unit}{}",
+        if count == 1 { "" } else { "s" }
+    )
 }
 
 /// The account's plan windows and billing, read only. Nothing when the
@@ -230,7 +257,7 @@ pub(super) fn PlanUsage(usage: ProviderUsageView, now: i64) -> Element {
                     .granted
                     .map(|granted| format!("{} credit", format_money(granted, &balance.currency))),
             ];
-            let meta = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            let meta = parts.into_iter().flatten().collect::<Vec<_>>().join(", ");
             billing.push((
                 balance.label,
                 meta,
@@ -267,7 +294,7 @@ pub(super) fn PlanUsage(usage: ProviderUsageView, now: i64) -> Element {
             for window in windows {
                 div { key: "{window.id}", class: "sk-inline",
                     span { "{window.label}"
-                        if let Some(reset) = &window.reset_at { small { "Resets {resets_in(reset, now)}" } }
+                        if let Some(reset) = &window.reset_at { small { "{reset_note(reset, now)}" } }
                     }
                     span { class: "sk-plan-end",
                         if let Some(percent) = window.used_percent {
@@ -297,10 +324,16 @@ mod tests {
     #[test]
     fn resets_read_like_the_mock() {
         let now = 1_794_657_600; // 2026-11-14 12:00:00 UTC
-        assert_eq!(resets_in("2026-11-14T15:00:00Z", now), "in 3 hours");
-        assert_eq!(resets_in("2026-11-18T12:00:00Z", now), "in 4 days");
-        assert_eq!(resets_in("2026-11-14T12:01:00Z", now), "in 1 minute");
-        assert_eq!(resets_in("2026-11-14T11:00:00Z", now), "just now");
+        assert_eq!(reset_note("2026-11-14T15:00:00Z", now), "Resets in 3 hours");
+        assert_eq!(reset_note("2026-11-18T12:00:00Z", now), "Resets in 4 days");
+        assert_eq!(
+            reset_note("2026-11-14T12:01:00Z", now),
+            "Resets in 1 minute"
+        );
+        assert_eq!(
+            reset_note("2026-11-14T11:00:00Z", now),
+            "Reset at 2026-11-14 11:00:00"
+        );
     }
 
     #[test]

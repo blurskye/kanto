@@ -39,11 +39,16 @@ pub async fn scratch_workspace(
 }
 
 /// Mark a workspace as a scratch folder so project pickers never list it.
-pub async fn register_scratch(database: &Database, workspace_id: &str) -> anyhow::Result<()> {
-    sqlx::query("insert or ignore into scratch_folders(workspace_id) values($1)")
+pub(crate) async fn register_scratch(
+    tx: &mut Transaction<'_>,
+    workspace_id: &str,
+) -> anyhow::Result<()> {
+    let inserted = sqlx::query("insert into scratch_folders(workspace_id) values($1)")
         .bind(workspace_id)
-        .execute(database.pool())
-        .await?;
+        .execute(&mut **tx.transaction_mut())
+        .await?
+        .rows_affected();
+    anyhow::ensure!(inserted == 1, "Scratch workspace was not registered.");
     Ok(())
 }
 
@@ -76,6 +81,15 @@ pub async fn attach_scratch(
             .fetch_optional(&mut **tx.transaction_mut())
             .await?;
     attached.ok_or_else(|| anyhow::anyhow!("Scratch folder could not be tied to this chat."))
+}
+
+pub(crate) async fn has_bots(tx: &mut Transaction<'_>, chat_id: i64) -> anyhow::Result<bool> {
+    Ok(
+        sqlx::query_scalar("select exists(select 1 from chat_bots where chat_id=$1)")
+            .bind(chat_id)
+            .fetch_one(&mut **tx.transaction_mut())
+            .await?,
+    )
 }
 
 /// Whether a chat may take a scratch folder. A chat with a project, bot, connector or task

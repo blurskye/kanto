@@ -20,18 +20,26 @@ fn public_query_rejects_asserted_authority() {
         cursor: None,
         page_size: 25,
     };
-    let mut value = serde_json::to_value(query).unwrap();
+    let mut value = serde_json::to_value(&query).unwrap();
+    assert_eq!(
+        serde_json::from_value::<UsageQuery>(value.clone()).unwrap(),
+        query
+    );
     value["principal_id"] = serde_json::json!("administrator");
     assert!(serde_json::from_value::<UsageQuery>(value).is_err());
-    let mut reset = serde_json::to_value(RedeemReset {
+    let reset = RedeemReset {
         provider_id: "p".into(),
         account_id: "a".into(),
         operation_id: "id".into(),
         expected_quota_revision: 1,
-    })
-    .unwrap();
-    reset["grants"] = serde_json::json!(["reset:any"]);
-    assert!(serde_json::from_value::<RedeemReset>(reset).is_err());
+    };
+    let mut value = serde_json::to_value(&reset).unwrap();
+    assert_eq!(
+        serde_json::from_value::<RedeemReset>(value.clone()).unwrap(),
+        reset
+    );
+    value["grants"] = serde_json::json!(["reset:any"]);
+    assert!(serde_json::from_value::<RedeemReset>(value).is_err());
 }
 #[test]
 fn optional_measurements_preserve_unknown_vs_reported_zero() {

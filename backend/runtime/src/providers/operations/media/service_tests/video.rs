@@ -41,7 +41,7 @@ const VEO_OPERATION: &str = "models/veo-test/operations/op-1";
 const VEO_POST: &str = "/v1beta/models/veo-test:predictLongRunning";
 const VEO_POLL: &str = "/v1beta/models/veo-test/operations/op-1";
 const VEO_FILE: &str = "/v1beta/files/f1:download?alt=media";
-const VEO_MP4: &[u8] = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+const VEO_MP4: &[u8] = include_bytes!("fixture-video.mp4");
 const OMNI_MODEL: &str = "gemini-omni-1.1-flash";
 const OMNI_CREATE: &str = "/v1beta/interactions";
 const OMNI_FILE: &str = "/v1beta/files/f2";
@@ -83,8 +83,15 @@ impl Veo {
         });
         let serving = Arc::clone(&state);
         let task = tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(answer(socket, Arc::clone(&serving)));
+            let mut responders = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((socket, _)) = accepted else { break };
+                        responders.spawn(answer(socket, Arc::clone(&serving)));
+                    }
+                    Some(_) = responders.join_next() => {}
+                }
             }
         });
         Self { state, task }
@@ -315,7 +322,7 @@ async fn veo_project_on(
         project.credentials.clone(),
     )
     .save(
-        principal,
+        &project.caller,
         SaveNetworkSettingsRequest {
             expected_revision: 0,
             configuration: NetworkConfiguration {
@@ -324,7 +331,6 @@ async fn veo_project_on(
                 overrides: vec![],
             },
         },
-        1,
     )
     .await
     .unwrap();
@@ -336,8 +342,7 @@ async fn veo_project_on(
         .selections
         .set(MediaKind::Video, Some(family.selection()));
     crate::configuration::media_settings::save(
-        database,
-        principal,
+        &project.caller,
         SaveMediaSettings {
             expected_revision: saved.revision,
             settings,
@@ -409,6 +414,48 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
     }
 }
 
+#[tokio::test]
+async fn waiting_for_the_credential_lock_ends_when_the_attempt_is_cancelled() {
+    use crate::providers::inference::attempt::AttemptControl;
+
+    let (project, veo, revision) = veo_project(Script::default()).await;
+    let database = &project.fixture.database;
+    let principal = project.caller.principal();
+    let media = MediaEffects::new(
+        database.clone(),
+        project.credentials.clone(),
+        project.resources.handles.blobs.clone(),
+        project.resources.data_dir.clone(),
+    );
+    let operation = "media-cancel-lock";
+    let mut view = media
+        .admit_foreground(
+            &project.caller,
+            video_intent(&project, operation, revision),
+            veo_selection(),
+        )
+        .await
+        .unwrap()
+        .view;
+    let control = AttemptControl::new();
+    let held = project.credentials.operations().lock().await;
+    {
+        let wait = media.lock_refresh(principal, &mut view, &control);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        control.cancel();
+        assert!(tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("a cancelled wait for the lock must end")
+            .unwrap()
+            .is_none());
+    }
+    assert_eq!(view.state, MediaState::CancelledBeforeDispatch);
+    assert_eq!(state_of(database, operation).await, view.state);
+    assert!(veo.requests().is_empty());
+    drop(held);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acknowledged_job_is_polled_until_done_then_saved_with_one_request() {
     let (project, veo, revision) = veo_project(Script {
@@ -461,7 +508,7 @@ async fn cancellation_interrupts_stalled_video_poll_and_download_without_resendi
             project.resources.data_dir.clone(),
         );
         media
-            .cancel(project.caller.principal(), "media-cancel-stalled")
+            .cancel(&project.caller, "media-cancel-stalled")
             .await
             .unwrap();
         let view = tokio::time::timeout(Duration::from_secs(2), started)
@@ -495,6 +542,7 @@ async fn a_recorded_job_is_interrupted_after_a_restart_without_sending_it_again(
     // the job name is recorded. The process stops there.
     wait_until(|| veo.count("GET", VEO_POLL) == 1).await;
     started.abort();
+    assert!(started.await.unwrap_err().is_cancelled());
     let mut tx = database.transaction().await.unwrap();
     assert!(
         media_remote_jobs::remote_job(&mut tx, "owner", "media-veo-2")
@@ -532,6 +580,7 @@ async fn an_unacknowledged_send_is_unknown_after_a_restart_and_is_not_sent_again
     wait_until(|| veo.count("POST", VEO_POST) == 1).await;
     // The request is in flight with no acknowledgement. The process stops there.
     started.abort();
+    assert!(started.await.unwrap_err().is_cancelled());
     recover_incomplete(&database).await.unwrap();
     wait_for_state(&database, "media-veo-3", MediaState::OutcomeUnknown).await;
     assert_eq!(
@@ -572,6 +621,7 @@ async fn a_poll_whose_project_grant_is_withdrawn_before_its_final_check_is_never
     let started = tokio::spawn(async move { foreground::start(&resources, &caller, intent).await });
     wait_until(|| veo.count("GET", VEO_POLL) == 1).await;
     started.abort();
+    assert!(started.await.unwrap_err().is_cancelled());
     let transport = crate::providers::inference::network::capture(
         &database,
         &project.credentials,
@@ -753,7 +803,7 @@ async fn interrupted_media_cleanup_settles_even_after_caller_revocation() {
     let started = tokio::spawn(async move { foreground::start(&resources, &caller, intent).await });
     wait_until(|| veo.count("GET", VEO_POLL) == 1).await;
     started.abort();
-    let _ = started.await;
+    assert!(started.await.unwrap_err().is_cancelled());
     crate::storage::db::queries::settings_fixtures::disable_principal(
         &project.fixture.database,
         "owner",
@@ -799,6 +849,7 @@ async fn a_recorded_job_owned_by_a_cancelled_run_is_settled_without_any_provider
     let started = tokio::spawn(async move { foreground::start(&resources, &caller, intent).await });
     wait_until(|| veo.count("GET", VEO_POLL) == 1).await;
     started.abort();
+    assert!(started.await.unwrap_err().is_cancelled());
     // The acknowledged job now carries a run's proof, as a tool call's job does. The proof is
     // immutable once written, so the operation is moved, not updated in place.
     test_support::execute(

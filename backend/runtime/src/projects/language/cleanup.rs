@@ -1,12 +1,13 @@
 //! Own language-server stop tasks until the processes exit. A request timeout
 //! does not release a still-running process or its capacity slot.
 use super::{Document, DocumentServer, DocumentState, RuntimeLifecycle};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use futures_util::{future::join_all, FutureExt};
+use kanto_contracts::projects::language::{DocumentVersion, LanguageScope};
 use std::{
     panic::AssertUnwindSafe,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -17,10 +18,11 @@ use tokio::{
 };
 
 const OBSERVATION_BOUND: Duration = Duration::from_secs(3);
+const STOP_UNCONFIRMED: &str =
+    "Language server stop is not confirmed. Try again to check whether it has stopped.";
 
 #[derive(Default)]
 struct History {
-    failed: AtomicUsize,
     interrupted: AtomicBool,
 }
 
@@ -53,7 +55,7 @@ impl CleanupTasks {
     }
     /// Called while the document lock is held. No await between taking an
     /// actual server/permit and installing its independent stop task.
-    pub(super) fn retire_cached(&self, state: &mut DocumentState) {
+    pub(super) fn retire_cached(&self, document: &Document, state: &mut DocumentState) {
         let cached = Cached {
             server: state.server.take(),
             permit: state.server_permit.take(),
@@ -61,16 +63,17 @@ impl CleanupTasks {
             control: state.stop_control.take(),
         };
         state.server_caller.take();
-        self.start(Target::Cached(cached));
+        self.start(document.into(), Target::Cached(cached));
     }
     pub(super) fn retire_document(&self, document: Arc<Document>) {
-        self.start(Target::Document(document));
+        self.start(document.as_ref().into(), Target::Document(document));
     }
     /// A request borrows a stream exclusively, but does not own permission to
     /// drop its physical process on error/timeout/ingress cancellation. Install
     /// this guard before spawning or awaiting any protocol operation.
     pub(super) fn request<'a>(
         &'a self,
+        document: &'a Document,
         state: &mut DocumentState,
         permit: OwnedSemaphorePermit,
     ) -> RequestOwner<'a> {
@@ -83,20 +86,20 @@ impl CleanupTasks {
         state.server_caller.take();
         RequestOwner {
             cleanup: self,
+            document,
             cached: Some(cached),
         }
     }
-    fn start(&self, target: Target) {
+    fn start(&self, document: DocumentKey, target: Target) -> Arc<Job> {
         let (phase, _) = watch::channel(Phase::Pending);
         let job = Arc::new(Job {
+            document,
             target: tokio::sync::Mutex::new(target),
             phase,
-            failed: AtomicBool::new(false),
             joined: AtomicBool::new(false),
             task: tokio::sync::Mutex::new(None),
         });
         let owned = job.clone();
-        let history = self.history.clone();
         let lifecycle = self.lifecycle.clone();
         // This is cleanup of existing requests, not new admission.
         // RuntimeLifecycle::spawn refuses after request_stop and may abort its
@@ -108,9 +111,6 @@ impl CleanupTasks {
                 if matches!(stopped, Ok(Ok(()))) {
                     owned.phase.send_replace(Phase::Stopped);
                     break;
-                }
-                if !owned.failed.swap(true, Ordering::AcqRel) {
-                    history.failed.fetch_add(1, Ordering::AcqRel);
                 }
                 // Cleanup diagnostics never include adapter errors, panic
                 // payloads, config or stderr. Keep the actual target to retry.
@@ -126,10 +126,46 @@ impl CleanupTasks {
         *job.task
             .try_lock()
             .expect("new cleanup job has no task waiter") = Some(task);
-        self.jobs().push(job);
+        self.jobs().push(job.clone());
+        job
     }
     pub(super) async fn wait(&self) -> Result<()> {
         self.wait_for(OBSERVATION_BOUND).await
+    }
+    pub(super) async fn wait_for_document(
+        &self,
+        principal: &str,
+        version: &DocumentVersion,
+    ) -> Result<()> {
+        tokio::time::timeout(OBSERVATION_BOUND, async {
+            loop {
+                let jobs: Vec<_> = self
+                    .jobs()
+                    .iter()
+                    .filter(|job| {
+                        let key = &job.document;
+                        key.id == version.document_id
+                            && key.principal == principal
+                            && key.scope == version.scope
+                    })
+                    .cloned()
+                    .collect();
+                if jobs.is_empty() {
+                    return Ok(());
+                }
+                join_all(jobs.iter().map(|job| job.observe(&self.history))).await;
+                self.jobs()
+                    .retain(|job| !job.joined.load(Ordering::Acquire));
+                ensure!(
+                    jobs.iter().all(|job| job.joined.load(Ordering::Acquire)),
+                    "{STOP_UNCONFIRMED}"
+                );
+                // A busy document can hand off its active server before its
+                // own stop finishes. Observe that job within the same bound.
+            }
+        })
+        .await
+        .context(STOP_UNCONFIRMED)?
     }
     #[cfg(test)]
     pub(super) async fn join_stopped_for_test(&self) {
@@ -186,7 +222,7 @@ impl CleanupTasks {
         // later wait observes them again and reports their real outcome.
         ensure!(
             failed == 0 && !interrupted && !timed_out && pending == 0,
-            "Language server stop is not confirmed. Try again to check whether it has stopped."
+            "{STOP_UNCONFIRMED}"
         );
         Ok(())
     }
@@ -198,10 +234,24 @@ enum Phase {
     Failed,
     Stopped,
 }
+struct DocumentKey {
+    id: String,
+    principal: String,
+    scope: LanguageScope,
+}
+impl From<&Document> for DocumentKey {
+    fn from(document: &Document) -> Self {
+        Self {
+            id: document.id.clone(),
+            principal: document.principal.clone(),
+            scope: document.scope.clone(),
+        }
+    }
+}
 struct Job {
+    document: DocumentKey,
     target: tokio::sync::Mutex<Target>,
     phase: watch::Sender<Phase>,
-    failed: AtomicBool,
     joined: AtomicBool,
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
@@ -253,6 +303,7 @@ impl Job {
             let joined = handle.await;
             task.take();
             if joined.is_err() {
+                self.phase.send_replace(Phase::Failed);
                 history.interrupted.store(true, Ordering::Release);
             }
         }
@@ -271,6 +322,13 @@ struct Cached {
     control: Option<StopControl>,
 }
 impl Cached {
+    fn is_empty(&self) -> bool {
+        #[cfg(test)]
+        if self.control.is_some() {
+            return false;
+        }
+        self.server.is_none() && self.permit.is_none()
+    }
     async fn stop(&mut self) -> Result<()> {
         #[cfg(test)]
         if let Some(control) = &mut self.control {
@@ -289,6 +347,7 @@ impl Cached {
 
 pub(super) struct RequestOwner<'a> {
     cleanup: &'a CleanupTasks,
+    document: &'a Document,
     cached: Option<Cached>,
 }
 impl RequestOwner<'_> {
@@ -315,7 +374,8 @@ impl Drop for RequestOwner<'_> {
         if let Some(cached) = self.cached.take() {
             // Synchronous transfer precedes release of the document lock.
             // No discarded JoinHandle or kill request stands in for stop/join.
-            self.cleanup.start(Target::Cached(cached));
+            self.cleanup
+                .start(self.document.into(), Target::Cached(cached));
         }
     }
 }

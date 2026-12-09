@@ -66,6 +66,7 @@ pub(crate) enum Turn {
     Quiet,
     Holding {
         turn: u32,
+        pointer: Option<i32>,
         release: Arc<AtomicBool>,
     },
     Sending {
@@ -75,6 +76,12 @@ pub(crate) enum Turn {
         turn: u32,
         clip: Rc<Vec<u8>>,
     },
+}
+
+impl Turn {
+    pub(super) fn is_holding(&self, turn: u32) -> bool {
+        matches!(self, Self::Holding { turn: held, .. } if *held == turn)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -120,11 +127,11 @@ impl Cursor {
         if self.dropping {
             return Step::Drop;
         }
-        if sequence != self.next {
+        let Some(next) = sequence.checked_add(1).filter(|_| sequence == self.next) else {
             self.dropping = true;
             return Step::Break;
-        }
-        self.next += 1;
+        };
+        self.next = next;
         if switched && restart {
             Step::Restart
         } else {

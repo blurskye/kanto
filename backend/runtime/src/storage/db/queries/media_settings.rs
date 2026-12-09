@@ -58,6 +58,22 @@ pub(crate) async fn save(
         settings: request.settings.clone(),
     }))
 }
+pub(crate) const MAX_VIEW_BYTES: usize = 65536;
+pub(crate) const STARTUP_BATCH_SIZE: i64 = 64;
+
+pub(crate) fn decode_view(json: &str, id: &str) -> anyhow::Result<MediaOperationView> {
+    anyhow::ensure!(
+        json.len() <= MAX_VIEW_BYTES,
+        "Media projection exceeds bounds."
+    );
+    let view: MediaOperationView = serde_json::from_str(json)?;
+    anyhow::ensure!(
+        view.operation_id == id,
+        "Media projection names a different operation."
+    );
+    Ok(view)
+}
+
 /// Not serialized across ingress.
 pub(crate) struct Operation {
     pub view: MediaOperationView,
@@ -69,18 +85,22 @@ pub(crate) async fn operation(
     principal: &str,
     id: &str,
 ) -> anyhow::Result<Option<Operation>> {
-    let row: Option<(String, String, Option<String>)> = sqlx::query_as("select view_json,project_id,transcript from media_operations where principal_id=$1 and operation_id=$2")
+    let row: Option<(String, String, Option<String>, String)> = sqlx::query_as("select view_json,project_id,transcript,state from media_operations where principal_id=$1 and operation_id=$2")
         .bind(principal).bind(id).fetch_optional(&mut **tx.transaction_mut()).await?;
-    row.map(|(view, project, transcript)| {
+    row.map(|(view, project, transcript, state)| {
         anyhow::ensure!(
-            view.len() <= 65536
-                && transcript
-                    .as_ref()
-                    .is_none_or(|s| s.len() <= MAX_TRANSCRIPT_BYTES),
+            transcript
+                .as_ref()
+                .is_none_or(|s| s.len() <= MAX_TRANSCRIPT_BYTES),
             "Media projection exceeds bounds."
         );
+        let view = decode_view(&view, id)?;
+        anyhow::ensure!(
+            view.operation_id == id && view.project_id == project && state_id(view.state) == state,
+            "Media projection is unavailable."
+        );
         Ok(Operation {
-            view: serde_json::from_str(&view)?,
+            view,
             project,
             transcript: transcript
                 .as_deref()
@@ -125,38 +145,61 @@ pub(crate) async fn transition(
 /// are not replayable after loss of the supervisor.
 pub(crate) async fn recover(database: &Database) -> anyhow::Result<()> {
     let mut tx = database.write_transaction().await?;
-    let rows: Vec<(String,String,i64)> = sqlx::query_as("select principal_id,view_json,revision from media_operations where state in ('accepted','dispatching','importing')")
-        .fetch_all(&mut **tx.transaction_mut()).await?;
-    for (principal, json, revision) in rows {
-        let mut view: MediaOperationView = serde_json::from_str(&json)?;
-        view.revision = revision
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("Media revision exhausted."))?;
-        // Accepted intent never reached its first send, so it is settled as not sent.
-        // Anything later may have reached the provider and stays unknown.
-        if view.state == MediaState::Accepted {
-            view.state = MediaState::Failed;
-            view.explanation =
-                Some("Runtime restarted before this operation was sent. Nothing was sent.".into());
-        } else {
-            view.state = MediaState::OutcomeUnknown;
-            view.explanation = Some(
-                "Kanto restarted before the result was saved. The provider may still finish and bill for it. Nothing was retried."
-                    .into(),
-            );
-        }
-        transition(
-            &mut tx,
-            &principal,
-            &view,
-            revision,
-            None,
-            crate::storage::unix_timestamp()? as i64,
+    let now = i64::try_from(crate::storage::unix_timestamp()?)?;
+    let mut after = None::<String>;
+    loop {
+        let rows: Vec<(String, String, Option<Vec<u8>>, i64, bool)> = sqlx::query_as(
+            "select operation_id,project_id,case when typeof(view_json)='text'
+                    and length(cast(view_json as blob)) <= $2 then cast(view_json as blob) end,
+                    revision,state='accepted' from media_operations
+             where ($1 is null or operation_id>$1) and state in ('accepted','dispatching','importing')
+             order by operation_id limit $3",
         )
+        .bind(after.as_deref())
+        .bind(MAX_VIEW_BYTES as i64)
+        .bind(STARTUP_BATCH_SIZE)
+        .fetch_all(&mut **tx.transaction_mut())
         .await?;
+        let Some((last, ..)) = rows.last() else { break };
+        after = Some(last.clone());
+        for (id, project, bytes, revision, accepted) in rows {
+            let json = bytes
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok());
+            let next = revision
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("Media revision exhausted."))?;
+            // The durable state says whether a request may already have been sent.
+            let (state, explanation) = if accepted {
+                (
+                    MediaState::FailedBeforeDispatch,
+                    "Runtime restarted before this operation was sent. Nothing was sent.",
+                )
+            } else {
+                (
+                    MediaState::OutcomeUnknown,
+                    "Kanto restarted before the result was saved. The provider may still finish and bill for it. Nothing was retried.",
+                )
+            };
+            let projection = match json.and_then(|json| decode_view(json, &id).ok()) {
+                Some(mut view) if view.operation_id == id && view.project_id == project => {
+                    view.revision = next;
+                    view.state = state;
+                    view.explanation = Some(explanation.into());
+                    Some(serde_json::to_string(&view)?)
+                }
+                _ => {
+                    tracing::warn!(operation_id = %id, "Media operation projection is unavailable");
+                    // Keep the unreadable projection unavailable; do not invent its missing fields.
+                    None
+                }
+            };
+            sqlx::query("update media_operations set revision=$1,view_json=coalesce($2,view_json),state=$3,updated_at=$4 where operation_id=$5")
+                .bind(next).bind(projection).bind(state_id(state)).bind(now).bind(id)
+                .execute(&mut **tx.transaction_mut()).await?;
+        }
     }
-    tx.commit().await?;
-    Ok(())
+    tx.commit().await
 }
 
 /// Whether an operation may still reserve capacity or send: journaled for this project,
@@ -168,8 +211,9 @@ pub(crate) async fn dispatchable(
     operation: &str,
     project: &str,
 ) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar("select exists(select 1 from media_operations where principal_id=$1 and operation_id=$2 and project_id=$3 and state in ('accepted','dispatching') and cancel_requested_at is null)")
-        .bind(principal).bind(operation).bind(project).fetch_one(&mut **tx.transaction_mut()).await?)
+    let json: Option<String> = sqlx::query_scalar("select view_json from media_operations where principal_id=$1 and operation_id=$2 and project_id=$3 and state in ('accepted','dispatching') and cancel_requested_at is null")
+        .bind(principal).bind(operation).bind(project).fetch_optional(&mut **tx.transaction_mut()).await?;
+    Ok(json.is_some_and(|json| decode_view(&json, operation).is_ok()))
 }
 /// Keeps a cancel that arrived before its operation was journaled. It is scoped to the
 /// caller's own operation id. It remains until admission consumes it; a delayed
@@ -179,10 +223,23 @@ pub(crate) async fn record_pending_cancel(
     principal: &str,
     operation: &str,
     now: i64,
-) -> anyhow::Result<()> {
-    sqlx::query("insert into media_cancellations(principal_id,operation_id,requested_at) values($1,$2,$3) on conflict(principal_id,operation_id) do nothing")
-        .bind(principal).bind(operation).bind(now).execute(&mut **tx.transaction_mut()).await?;
-    Ok(())
+) -> anyhow::Result<bool> {
+    const MAX_PENDING_PER_OWNER: i64 = 1024;
+
+    let recorded = sqlx::query_scalar(
+        "select exists(select 1 from media_cancellations where principal_id=$1 and operation_id=$2)",
+    )
+    .bind(principal)
+    .bind(operation)
+    .fetch_one(&mut **tx.transaction_mut())
+    .await?;
+    if recorded {
+        return Ok(true);
+    }
+    let inserted = sqlx::query("insert into media_cancellations(principal_id,operation_id,requested_at) select $1,$2,$3 where (select count(*) from (select 1 from media_cancellations where principal_id=$1 limit $4)) < $4")
+        .bind(principal).bind(operation).bind(now).bind(MAX_PENDING_PER_OWNER)
+        .execute(&mut **tx.transaction_mut()).await?;
+    Ok(inserted.rows_affected() == 1)
 }
 /// Admission takes a pending cancel for its own operation, once.
 pub(crate) async fn take_pending_cancel(
@@ -212,16 +269,16 @@ pub(crate) async fn request_cancel(
         .bind(principal).bind(operation).bind(now).execute(&mut **tx.transaction_mut()).await?;
     Ok(())
 }
-/// Whether the caller asked to cancel. A missing or unreadable operation counts as
-/// cancelled, so nothing new is sent while its state is in doubt.
+/// Whether the caller asked to cancel, or no operation was found.
 pub(crate) async fn cancel_requested(
     database: &Database,
     principal: &str,
     operation: &str,
-) -> anyhow::Result<bool> {
-    let requested: Option<bool> = sqlx::query_scalar("select cancel_requested_at is not null from media_operations where principal_id=$1 and operation_id=$2")
+) -> anyhow::Result<Option<bool>> {
+    let row: Option<(bool, String)> = sqlx::query_as("select cancel_requested_at is not null,view_json from media_operations where principal_id=$1 and operation_id=$2")
         .bind(principal).bind(operation).fetch_optional(database.pool()).await?;
-    Ok(requested.unwrap_or(true))
+    row.map(|(requested, json)| decode_view(&json, operation).map(|_| requested))
+        .transpose()
 }
 
 fn state_id(state: MediaState) -> &'static str {
@@ -230,7 +287,7 @@ fn state_id(state: MediaState) -> &'static str {
         MediaState::Dispatching => "dispatching",
         MediaState::Importing => "importing",
         MediaState::Completed => "completed",
-        MediaState::Failed => "failed",
+        MediaState::Failed | MediaState::FailedBeforeDispatch => "failed",
         MediaState::CancelledBeforeDispatch => "cancelled_before_dispatch",
         MediaState::OutcomeUnknown => "outcome_unknown",
     }
@@ -336,7 +393,7 @@ mod tests {
             .execute(db.pool())
             .await
             .unwrap();
-        // A view written with the new fields keeps them, even though its proof names chat 5.
+        // A complete view must not decode the retained proof's invalid chat ID.
         let mut newer_view = projection_view("newer", MediaState::Completed);
         newer_view.explanation = Some("kept".into());
         projection_insert(
@@ -347,10 +404,36 @@ mod tests {
             MediaState::Completed,
         )
         .await;
-        sqlx::query("insert into media_operation_authority(operation_id,principal_id,origin,run_id,chat_id) values('newer','a','run','run-2',5)")
+        sqlx::query("insert into media_operation_authority(operation_id,principal_id,origin,run_id,chat_id) values('newer','a','run','run-2','invalid')")
             .execute(db.pool())
             .await
             .unwrap();
+        for (id, json) in [("malformed", " {"), ("unprojectable", " { } ")] {
+            projection_insert(&db, id, "dir-a", json, MediaState::Accepted).await;
+        }
+        sqlx::query(
+            "insert into media_operations(operation_id,principal_id,project_id,revision,view_json,state,updated_at)
+             values('invalid-utf8','a','dir-a',1,cast(x'FF' as text),'accepted',1),
+                   ('blob-view','a','dir-a',1,x'7B7D','accepted',1)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let bad_proof = projection_view("bad-proof", MediaState::Completed);
+        let unprojected = projection_stored_before(&bad_proof);
+        projection_insert(
+            &db,
+            "bad-proof",
+            "dir-a",
+            &unprojected,
+            MediaState::Completed,
+        )
+        .await;
+        sqlx::query("insert into media_operation_authority(operation_id,principal_id,origin,run_id,chat_id) values('bad-proof','a','run','run-3','invalid')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        projection_insert(&db, "unreadable", "dir-c", "{", MediaState::Dispatching).await;
         // The upgrade runs at startup, before recovery and inspection read these views.
         crate::storage::db::migrations::canonical::migrate(&db)
             .await
@@ -376,13 +459,23 @@ mod tests {
         );
         assert_eq!(newer.view.explanation.as_deref(), Some("kept"));
         tx.rollback().await.unwrap();
+        assert_eq!(projection_json(&db, "bad-proof").await, unprojected);
         // Recovery settles the unfinished operation from its projected view. Nothing is resent.
         recover(&db).await.unwrap();
         let mut tx = db.transaction().await.unwrap();
         let recovered = operation(&mut tx, "a", "old-open").await.unwrap().unwrap();
-        assert_eq!(recovered.view.state, MediaState::Failed);
+        assert_eq!(recovered.view.state, MediaState::FailedBeforeDispatch);
         assert_eq!(recovered.view.chat_id, Some(7));
+        assert!(operation(&mut tx, "a", "unreadable").await.is_err());
         tx.rollback().await.unwrap();
+        let unreadable: (String, i64) = sqlx::query_as(
+            "select state,revision from media_operations where operation_id='unreadable'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(unreadable, ("outcome_unknown".into(), 2));
+        assert_eq!(projection_json(&db, "unreadable").await, "{");
         // Running the projection again changes no stored view, and the step stays recorded once.
         let settled_json = projection_json(&db, "old-settled").await;
         let newer_json = projection_json(&db, "newer").await;
@@ -548,7 +641,10 @@ mod tests {
             .await
             .unwrap());
         tx.commit().await.unwrap();
-        assert!(cancel_requested(&db, "a", "cancel").await.unwrap());
+        assert_eq!(
+            cancel_requested(&db, "a", "cancel").await.unwrap(),
+            Some(true)
+        );
         // A sent request keeps its state: cancellation requests do not settle it.
         let mut tx = db.write_transaction().await.unwrap();
         assert!(accept(
@@ -581,12 +677,12 @@ mod tests {
     async fn pending_cancel_is_taken_once_by_its_own_principal() {
         let db = database().await;
         let mut tx = db.write_transaction().await.unwrap();
-        record_pending_cancel(&mut tx, "a", "media-early", 100)
+        assert!(record_pending_cancel(&mut tx, "a", "media-early", 100)
             .await
-            .unwrap();
-        record_pending_cancel(&mut tx, "b", "media-later", 100000)
+            .unwrap());
+        assert!(record_pending_cancel(&mut tx, "b", "media-later", 100000)
             .await
-            .unwrap();
+            .unwrap());
         assert!(!take_pending_cancel(&mut tx, "b", "media-early")
             .await
             .unwrap());

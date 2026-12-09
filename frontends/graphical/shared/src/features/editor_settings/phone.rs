@@ -10,15 +10,17 @@ enum Sheet {
     Editor,
     Shell,
     Language(usize),
+    AddLanguage,
     Advanced,
 }
 
 #[component]
 pub(super) fn PhoneEditorSettings(
-    app: Signal<AppState>,
     mut draft: Signal<Option<Draft>>,
     error: Signal<Option<String>>,
     current: bool,
+    servers: Servers,
+    on_setup: Callback<KnownLspServer>,
     on_vim: EventHandler<()>,
     children: Element,
 ) -> Element {
@@ -50,14 +52,9 @@ pub(super) fn PhoneEditorSettings(
         Some(Sheet::Language(index)) => preferences
             .language_servers
             .get(index)
-            .map(|row| {
-                if row.language.is_empty() {
-                    "Add language".to_owned()
-                } else {
-                    row.language.clone()
-                }
-            })
+            .map(|row| row.language.clone())
             .unwrap_or_else(|| "Language".to_owned()),
+        Some(Sheet::AddLanguage) => "Add language".to_owned(),
         _ => "Editor settings".to_owned(),
     };
     rsx! {
@@ -65,22 +62,11 @@ pub(super) fn PhoneEditorSettings(
             oncompositionstart: move |_| draft.with_mut(|d| if let Some(d) = d { d.composing = true; d.edited(); }),
             oncompositionend: move |_| draft.with_mut(|d| if let Some(d) = d { d.composing = false; d.edited(); }),
             if !current { p { role: "status", "The machine or session changed. Your edits weren't applied." } }
-            if let Some(message) = error() { p { role: "alert", class: "settings-release-error", "{message}" } }
             PhoneEditorRows { preferences, vim: value.base.preferences.editor.vim_mode, blocked,
                 on_editor: move |_| sheet.set(Some(Sheet::Editor)),
                 on_shell: move |_| sheet.set(Some(Sheet::Shell)), on_vim,
                 on_language: move |index| sheet.set(Some(Sheet::Language(index))),
-                on_add: move |_| {
-                    let index = draft.with_mut(|d| {
-                        let d = d.as_mut()?;
-                        if d.pending || d.composing || d.value.language_servers.len() >= 32 { return None; }
-                        let index = d.value.language_servers.len();
-                        d.value.language_servers.push(LanguageServerChoice { language: String::new(), server_id: None, formatting: true, diagnostics: true });
-                        d.edited();
-                        Some(index)
-                    });
-                    if let Some(index) = index { sheet.set(Some(Sheet::Language(index))); }
-                }
+                on_add: move |_| if !blocked { sheet.set(Some(Sheet::AddLanguage)); }
             }
             if sheet().is_none() {
                 details { class: "phone-editor-more",
@@ -105,15 +91,34 @@ pub(super) fn PhoneEditorSettings(
                             match open {
                                 Sheet::Editor | Sheet::Shell => rsx! {
                                     PhoneCommandFields { label: if open == Sheet::Shell { "Shell" } else { "External editor" }, shell: open == Sheet::Shell,
-                                        value: if open == Sheet::Shell { value.value.shell.clone() } else { value.value.external_editor.clone() }, draft, compact: true }
+                                        value: if open == Sheet::Shell { value.value.shell.clone() } else { value.value.external_editor.clone() }, draft }
                                     p { class: "settings-release-help", if open == Sheet::Shell { "New terminals use this. Running terminals are not restarted." } else { "Graphical editors need a wait option, like code --wait." } }
                                 },
                                 Sheet::Language(index) => rsx! {
                                     if let Some(row) = value.value.language_servers.get(index) {
-                                        PhoneLanguageChoiceRow { index, row: row.clone(), draft, compact: true }
+                                        LanguageFields { row: row.clone(), on_change: move |next| draft.with_mut(|d| {
+                                            if let Some(d) = d {
+                                                if let Some(row) = d.value.language_servers.get_mut(index) {
+                                                    *row = next;
+                                                    d.edited();
+                                                }
+                                            }
+                                        }) }
+                                        Button { class: "kanto-button", r#type: "button", disabled: blocked,
+                                            onclick: move |_| {
+                                                let removed = draft.with_mut(|d| {
+                                                    let Some(d) = d else { return false; };
+                                                    if d.pending || d.composing || index >= d.value.language_servers.len() { return false; }
+                                                    d.value.language_servers.remove(index);
+                                                    d.edited();
+                                                    true
+                                                });
+                                                if removed { sheet.set(None); }
+                                            }, "Remove" }
                                         p { class: "settings-release-help", "Leave the server empty to turn this language off." }
                                     }
                                 },
+                                Sheet::AddLanguage => rsx! { AddLanguage { draft, blocked, on_added: move |_| sheet.set(None) } },
                                 Sheet::Advanced => rsx! {
                                     label { class: "settings-release-switch-row", span { "Code tools for the agent" }
                                         Input { r#type: "checkbox", role: "switch", checked: value.value.code_tools, disabled: blocked,
@@ -124,11 +129,10 @@ pub(super) fn PhoneEditorSettings(
                                         Input { r#type: "checkbox", role: "switch", checked: value.value.format_after_edits, disabled: blocked,
                                             onchange: move |_| draft.with_mut(|d| if let Some(d) = d { d.value.format_after_edits = !d.value.format_after_edits; d.edited(); }) }
                                     }
-                                    LanguageServerTrust { app, draft, error }
+                                    LanguageServerTrust { servers, draft, current, on_setup }
                                 },
                             }
                         }
-                        if let Some(message) = error() { p { role: "alert", class: "settings-release-error", "{message}" } }
                         Div { class: "phone-editor-sheet-foot", {children} }
                     }
                 }
@@ -167,7 +171,7 @@ fn PhoneEditorRows(
         Section { class: "phone-settings-section", aria_label: "Language servers",
             Div { class: "phone-editor-section-head",
                 h2 { "Language servers" }
-                Button { class: "settings-release-action", disabled: blocked || preferences.language_servers.len() >= 32, onclick: move |_| on_add.call(()), span { aria_hidden: "true", "+" } "Add language" }
+                Button { class: "settings-release-action", disabled: blocked || preferences.language_servers.len() >= 32, onclick: move |_| on_add.call(()), crate::features::settings_controls::SettingsMenuIcon { name: "add" } "Add language" }
             }
             Div { class: "phone-settings-card",
                 if preferences.language_servers.is_empty() { p { class: "phone-editor-empty", "Using the default for each language" } }
@@ -198,47 +202,168 @@ fn PhoneCommandFields(
     shell: bool,
     value: Option<EditorCommand>,
     mut draft: Signal<Option<Draft>>,
-    #[props(default)] compact: bool,
 ) -> Element {
     let command = value.unwrap_or(EditorCommand {
         executable: String::new(),
         arguments: Vec::new(),
     });
-    rsx! { Div { class: "grid gap-2",
-        label { if compact { "Program" } else { "{label} executable (empty = inherit)" } Input { class: "kanto-field", value: command.executable, oninput: move |e: FormEvent| draft.with_mut(|d| if let Some(d) = d {
-            let target = if shell { &mut d.value.shell } else { &mut d.value.external_editor };
-            if e.value().is_empty() { *target = None; } else { target.get_or_insert(EditorCommand { executable: String::new(), arguments: Vec::new() }).executable = e.value(); } d.edited();
-        }) } }
-        label { if compact { "Arguments, one per line" } else { "Arguments · one exact argument per line" } Textarea { class: "kanto-field", value: command.arguments.join("\n"), oninput: move |e: FormEvent| draft.with_mut(|d| if let Some(d) = d {
-            let target = if shell { &mut d.value.shell } else { &mut d.value.external_editor };
-            if let Some(command) = target { let text = e.value(); command.arguments = if text.is_empty() { Vec::new() } else { text.split('\n').map(str::to_owned).collect() }; } d.edited();
-        }) } }
-    } }
-}
-#[component]
-fn PhoneLanguageChoiceRow(
-    index: usize,
-    row: LanguageServerChoice,
-    mut draft: Signal<Option<Draft>>,
-    #[props(default)] compact: bool,
-) -> Element {
-    rsx! { Div { class: "grid gap-2",
-        label { class: "grid gap-1", span { "Language" }
-            Input { class: "kanto-field", value: row.language, oninput: move |e: FormEvent| draft.with_mut(|d| if let Some(d) = d { if let Some(row) = d.value.language_servers.get_mut(index) { row.language = e.value(); d.edited(); } }) }
-        }
-        label { class: "grid gap-1", span { if compact { "Server" } else { "Language server ID" } }
-            Input { class: "kanto-field", value: row.server_id.unwrap_or_default(), oninput: move |e: FormEvent| draft.with_mut(|d| if let Some(d) = d { if let Some(row) = d.value.language_servers.get_mut(index) { row.server_id = (!e.value().is_empty()).then(|| e.value()); d.edited(); } }) }
-        }
-        if compact {
-            label { class: "settings-release-switch-row", span { "Formatting" }
-                Input { r#type: "checkbox", role: "switch", checked: row.formatting, onchange: move |_| draft.with_mut(|d| if let Some(d) = d { if let Some(row) = d.value.language_servers.get_mut(index) { row.formatting = !row.formatting; d.edited(); } }) }
+    rsx! {
+        Div { class: "grid gap-2",
+            label { "Program"
+                Input { class: "kanto-field", aria_label: label, value: command.executable.clone(),
+                    oninput: move |e: FormEvent| draft.with_mut(|d| if let Some(d) = d {
+                        let target = if shell { &mut d.value.shell } else { &mut d.value.external_editor };
+                        if e.value().is_empty() {
+                            *target = None;
+                        } else {
+                            target.get_or_insert(EditorCommand { executable: String::new(), arguments: Vec::new() }).executable = e.value();
+                        }
+                        d.edited();
+                    })
+                }
+            }
+            if !command.executable.is_empty() {
+                ArgumentFields { args: command.arguments,
+                    on_change: move |args| draft.with_mut(|d| if let Some(d) = d {
+                        let target = if shell { &mut d.value.shell } else { &mut d.value.external_editor };
+                        if let Some(command) = target { command.arguments = args; d.edited(); }
+                    }) }
             }
         }
-        label { class: "settings-release-switch-row", span { if compact { "Diagnostics" } else { "Errors and warnings" } }
-            Input { r#type: "checkbox", role: compact.then_some("switch"), checked: row.diagnostics, onchange: move |_| draft.with_mut(|d| if let Some(d) = d { if let Some(row) = d.value.language_servers.get_mut(index) { row.diagnostics = !row.diagnostics; d.edited(); } }) }
+    }
+}
+
+#[component]
+fn LanguageFields(
+    row: LanguageServerChoice,
+    on_change: EventHandler<LanguageServerChoice>,
+) -> Element {
+    rsx! {
+        Div { class: "grid gap-2",
+            label { class: "grid gap-1", span { "Language" }
+                Input { class: "kanto-field", value: row.language.clone(), oninput: {
+                    let row = row.clone();
+                    move |e: FormEvent| {
+                        let mut next = row.clone();
+                        next.language = e.value();
+                        on_change.call(next);
+                    }
+                } }
+            }
+            label { class: "grid gap-1", span { "Server" }
+                Input { class: "kanto-field", value: row.server_id.clone().unwrap_or_default(), oninput: {
+                    let row = row.clone();
+                    move |e: FormEvent| {
+                        let mut next = row.clone();
+                        next.server_id = (!e.value().is_empty()).then(|| e.value());
+                        on_change.call(next);
+                    }
+                } }
+            }
+            label { class: "settings-release-switch-row", span { "Formatting" }
+                Input { r#type: "checkbox", role: "switch", checked: row.formatting, onchange: {
+                    let row = row.clone();
+                    move |_| {
+                        let mut next = row.clone();
+                        next.formatting = !next.formatting;
+                        on_change.call(next);
+                    }
+                } }
+            }
+            label { class: "settings-release-switch-row", span { "Diagnostics" }
+                Input { r#type: "checkbox", role: "switch", checked: row.diagnostics, onchange: move |_| {
+                    let mut next = row.clone();
+                    next.diagnostics = !next.diagnostics;
+                    on_change.call(next);
+                } }
+            }
         }
-        Button { class: "kanto-button", r#type: "button", onclick: move |_| draft.with_mut(|d| if let Some(d) = d { if index < d.value.language_servers.len() { d.value.language_servers.remove(index); d.edited(); } }), "Remove" }
-    } }
+    }
+}
+
+#[component]
+fn AddLanguage(
+    mut draft: Signal<Option<Draft>>,
+    blocked: bool,
+    on_added: EventHandler<()>,
+) -> Element {
+    let mut row = use_signal(|| LanguageServerChoice {
+        language: String::new(),
+        server_id: None,
+        formatting: true,
+        diagnostics: true,
+    });
+    let mut next = row();
+    next.language = next.language.trim().to_owned();
+    next.server_id = next
+        .server_id
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty());
+    let allowed = |d: &Draft, row: &LanguageServerChoice| {
+        !d.pending
+            && !d.composing
+            && row.valid()
+            && d.value.language_servers.len() < 32
+            && !d
+                .value
+                .language_servers
+                .iter()
+                .any(|other| other.language.eq_ignore_ascii_case(&row.language))
+    };
+    let can_add = draft.read().as_ref().is_some_and(|d| allowed(d, &next));
+    rsx! {
+        LanguageFields { row: row(), on_change: move |next| row.set(next) }
+        Button { class: "kanto-button", r#type: "button", disabled: blocked || !can_add,
+            onclick: move |_| {
+                let added = draft.with_mut(|d| {
+                    let Some(d) = d.as_mut().filter(|d| allowed(d, &next)) else { return false; };
+                    d.value.language_servers.push(next.clone());
+                    d.edited();
+                    true
+                });
+                if added { on_added.call(()); }
+            }, "Add" }
+    }
+}
+
+#[component]
+fn LanguageServerTrust(
+    servers: Servers,
+    draft: Signal<Option<Draft>>,
+    current: bool,
+    on_setup: Callback<KnownLspServer>,
+) -> Element {
+    let Some(draft) = draft() else {
+        return rsx! {};
+    };
+    let found = (servers.found)();
+    rsx! {
+        h3 { "Language servers" }
+        p { class: "settings-release-help", "Kanto runs a language server only after you set it up here. A server must be installed on the computer Kanto runs on." }
+        ServerDiscoveryError { servers }
+        if let Some(found) = found {
+            if found.is_empty() { p { class: "settings-release-help", "No language servers were found on this computer." } }
+            for (server, registration) in found.into_iter().map(|server| {
+                let registration = servers.registration(&server);
+                (server, registration)
+            }) {
+                Div { key: "{server.id}", class: "grid gap-2",
+                    if registration == Registration::Incompatible {
+                        p { class: "settings-release-help", "{server.id} is registered for other files." }
+                    } else if registration == Registration::Compatible && saved_server(&draft, &server) {
+                        p { "{server.id} is enabled." }
+                    } else if registration == Registration::Compatible || server.path.is_some() {
+                        p { if registration == Registration::Compatible { "{server.id} is registered." } else { "{server.id} found" } }
+                        Button { class: "kanto-button", r#type: "button", disabled: !current || setup_request(&draft, &server).is_none(),
+                            onclick: { let server = server.clone(); move |_| on_setup.call(server.clone()) },
+                            "Use for {server.language_id}" }
+                    } else {
+                        p { class: "settings-release-help", "{server.command} isn't installed where Kanto runs." }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

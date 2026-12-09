@@ -4,7 +4,7 @@
 //! local midnight. Rows, ghost labels and day extents are worked out here too,
 //! so the drawing only places what this module decides.
 use kanto_contracts::runs::history::RunRecord;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub(crate) const MINUTE: f64 = 60_000.0;
 pub(crate) const HOUR: f64 = 60.0 * MINUTE;
@@ -12,7 +12,7 @@ pub(crate) const DAY: f64 = 24.0 * HOUR;
 pub(crate) const SPAN_MIN: f64 = 2.0 * HOUR;
 pub(crate) const SPAN_MAX: f64 = 24.0 * HOUR;
 /// How far back the timeline goes, today included.
-pub(crate) const HISTORY_DAYS: f64 = 7.0;
+const HISTORY_DAYS: u8 = 7;
 /// Where now sits while following: four fifths across, so the next hour of ghosts shows.
 pub(crate) const ANCHOR: f64 = 0.78;
 /// How long a glide to another day or back to now takes, in ms.
@@ -34,8 +34,8 @@ pub(crate) struct TimelineView {
     /// The window slides with the clock and now stays at the same place on screen.
     pub following: bool,
     pub now: f64,
-    /// Minutes the local clock is ahead of UTC; days start at local midnight.
-    pub offset_minutes: i32,
+    /// Explicit offset, or the platform time zone at each instant.
+    offset_minutes: Option<i32>,
     /// A glide or fling is moving the window; the clock leaves it alone meanwhile.
     pub moving: bool,
     /// Moves whenever an animation starts or is taken over, so an older one stops.
@@ -43,7 +43,7 @@ pub(crate) struct TimelineView {
 }
 
 impl TimelineView {
-    pub(crate) fn new(now: f64, offset_minutes: i32) -> Self {
+    pub(crate) fn new(now: f64, offset_minutes: Option<i32>) -> Self {
         let span = 6.0 * HOUR;
         Self {
             span,
@@ -60,11 +60,29 @@ impl TimelineView {
     }
     /// Local midnight before `time`.
     pub(crate) fn day_start(&self, time: f64) -> f64 {
-        let shift = f64::from(self.offset_minutes) * MINUTE;
-        ((time + shift) / DAY).floor() * DAY - shift
+        if let Some(offset) = self.offset_minutes {
+            let shift = f64::from(offset) * MINUTE;
+            ((time + shift) / DAY).floor() * DAY - shift
+        } else {
+            crate::platform::clock::local_day_start((time / 1000.0).floor() as i64) as f64 * 1000.0
+        }
+    }
+    pub(crate) fn day_end(&self, day: f64) -> f64 {
+        if self.offset_minutes.is_some() {
+            day + DAY
+        } else {
+            crate::platform::clock::local_day_end((day / 1000.0).floor() as i64) as f64 * 1000.0
+        }
+    }
+    pub(crate) fn offset_at(&self, time: f64) -> i32 {
+        self.offset_minutes.unwrap_or_else(|| {
+            crate::platform::clock::utc_offset_minutes((time / 1000.0).floor() as i64)
+        })
     }
     pub(crate) fn earliest(&self) -> f64 {
-        self.day_start(self.now) - (HISTORY_DAYS - 1.0) * DAY
+        (1..HISTORY_DAYS).fold(self.day_start(self.now), |day, _| {
+            self.day_start(day - 1000.0)
+        })
     }
     pub(crate) fn latest(&self) -> f64 {
         self.now + 12.0 * HOUR
@@ -132,12 +150,19 @@ impl TimelineView {
     pub(crate) fn can_step_back(&self) -> bool {
         self.day() > self.earliest()
     }
-    pub(crate) fn can_step_forward(&self) -> bool {
-        !self.is_today()
-    }
     /// The day `steps` days from the one in view.
     pub(crate) fn step_target(&self, steps: i32) -> f64 {
-        self.day_start(self.day() + f64::from(steps) * DAY + 12.0 * HOUR)
+        let mut day = self.day();
+        if steps < 0 {
+            for _ in steps..0 {
+                day = self.day_start(day - 1000.0);
+            }
+        } else {
+            for _ in 0..steps {
+                day = self.day_end(day);
+            }
+        }
+        day
     }
     /// Earlier days open around what ran that day, with half an hour either
     /// side; today is back on the clock. `extent` is when the target day's runs
@@ -148,12 +173,14 @@ impl TimelineView {
             return self.go_now();
         }
         let Some((first, last)) = extent else {
-            let midpoint_day = self.day_start(self.start + self.span / 2.0);
-            let start = self.clamp(self.start + target - midpoint_day);
+            let midpoint = self.start + self.span / 2.0;
+            let into_day = midpoint - self.day_start(midpoint);
+            let at = (target + into_day).min(self.day_end(target) - 1000.0);
+            let start = self.clamp(at - self.span / 2.0);
             return self.begin(Target::At(start));
         };
         let from = target.max(first - 30.0 * MINUTE);
-        let to = (target + DAY).min(last + 30.0 * MINUTE);
+        let to = self.day_end(target).min(last + 30.0 * MINUTE);
         self.stop();
         self.span = (to - from).clamp(SPAN_MIN, SPAN_MAX);
         let start = self.clamp(from - (self.span - (to - from)) / 2.0);
@@ -194,6 +221,9 @@ impl TimelineView {
     /// next frame's speed, or `None` once it has settled.
     pub(crate) fn fling_frame(&mut self, speed: f64, dt: f64) -> Option<f64> {
         let dt = dt.min(48.0);
+        if dt <= 0.0 {
+            return Some(speed);
+        }
         let before = self.start;
         self.start = self.clamp(self.start + speed * dt);
         let next = speed * 0.94_f64.powf(dt / 16.0);
@@ -220,24 +250,62 @@ impl TimelineView {
         } else {
             3.0 * HOUR
         };
-        let shift = f64::from(self.offset_minutes) * MINUTE;
-        let mut tick = ((self.start + shift) / step).ceil() * step - shift;
+        let mut cursor = (self.start / 1000.0).ceil() as i64;
+        let end = (self.end() / 1000.0).floor() as i64;
+        let step = (step / 1000.0) as i64;
         let mut ticks = Vec::new();
-        while tick <= self.end() {
-            ticks.push(tick);
-            tick += step;
+        while cursor <= end {
+            let offset = self.offset_at(cursor as f64 * 1000.0);
+            let local = cursor + i64::from(offset) * 60;
+            let tick = cursor + (-local).rem_euclid(step);
+            let until = tick.min(end);
+            if self.offset_at(until as f64 * 1000.0) != offset {
+                // Re-align the grid at the clock change, including repeated hours.
+                let (mut lo, mut hi) = (cursor, until);
+                while hi - lo > 1 {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.offset_at(mid as f64 * 1000.0) == offset {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                cursor = hi;
+                continue;
+            }
+            if tick > end {
+                break;
+            }
+            ticks.push(tick as f64 * 1000.0);
+            cursor = tick + 1;
         }
         ticks
     }
     /// Midnights inside the window: a day line with the date.
     pub(crate) fn midnights(&self) -> Vec<f64> {
         let mut marks = Vec::new();
-        let mut mark = self.day_start(self.start) + DAY;
-        while mark < self.end() {
+        let mut mark = self.day_start(self.start);
+        if mark < self.start {
+            mark = self.day_end(mark);
+        }
+        while mark <= self.end() {
             marks.push(mark);
-            mark += DAY;
+            mark = self.day_end(mark);
         }
         marks
+    }
+
+    pub(crate) fn axis_ticks(&self) -> Vec<(f64, bool)> {
+        let midnights = self.midnights();
+        let mut ticks: Vec<_> = self
+            .ticks()
+            .into_iter()
+            .filter(|tick| !midnights.contains(tick))
+            .map(|tick| (tick, false))
+            .chain(midnights.iter().copied().map(|tick| (tick, true)))
+            .collect();
+        ticks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ticks
     }
     /// A tick's label gives way to the now tag: it shows only when it sits far
     /// enough from now in a track `width` px wide.
@@ -259,11 +327,11 @@ impl TimelineView {
         let margin = self.span / 4.0;
         let today = self.day_start(self.now);
         let mut day = self.day_start((self.start - margin).max(self.earliest()));
-        let last = self.day_start(self.end() + margin).min(today - DAY);
+        let last = self.day_start(self.end() + margin);
         let mut days = Vec::new();
-        while day <= last {
+        while day <= last && day < today {
             days.push((day / 1000.0) as i64);
-            day = self.day_start(day + 36.0 * HOUR);
+            day = self.day_end(day);
         }
         days
     }
@@ -292,6 +360,9 @@ impl Touches {
     pub(crate) fn active(&self) -> bool {
         !self.points.is_empty()
     }
+    pub(crate) fn moved_pointer(&self, id: i32) -> bool {
+        self.moved && self.points.iter().any(|point| point.0 == id)
+    }
     fn distance(&self) -> f64 {
         match self.points.as_slice() {
             [a, b, ..] => (a.1 - b.1).hypot(a.2 - b.2),
@@ -314,7 +385,10 @@ impl Touches {
         width: f64,
         view: &TimelineView,
     ) {
-        self.points.retain(|point| point.0 != id);
+        // The first two pointers own the gesture until they lift.
+        if self.points.len() >= 2 || self.points.iter().any(|point| point.0 == id) {
+            return;
+        }
         self.points.push((id, x, y));
         match self.points.len() {
             1 => {
@@ -421,28 +495,51 @@ pub(crate) fn run_end(run: &RunRecord) -> Option<f64> {
     (!run.status.is_active())
         .then_some(run.settled_at)
         .flatten()
-        .map(|at| at as f64 * 1000.0)
+        .map(|at| at.max(run.created_at) as f64 * 1000.0)
 }
 
 /// Runs packed into rows so overlapping ones never sit on top of each other
 /// (first fit, by start). `range` is the room a run takes on its row, label
 /// included, when that is wider than the bar.
 pub(crate) fn pack_rows<T: Clone>(items: &[T], range: impl Fn(&T) -> (f64, f64)) -> Vec<Vec<T>> {
-    let mut sorted: Vec<&T> = items.iter().collect();
-    sorted.sort_by(|a, b| range(a).0.total_cmp(&range(b).0));
-    let mut rows: Vec<(f64, Vec<T>)> = Vec::new();
-    for item in sorted {
-        let (from, to) = range(item);
-        let end = to + 2.0 * MINUTE;
-        match rows.iter_mut().find(|(row_end, _)| *row_end <= from) {
-            Some(row) => {
-                row.1.push(item.clone());
-                row.0 = end;
-            }
-            None => rows.push((end, vec![item.clone()])),
+    pack_intervals(items.iter().map(range))
+        .into_iter()
+        .map(|row| row.into_iter().map(|index| items[index].clone()).collect())
+        .collect()
+}
+
+/// Pack each interval once, returning indices so callers can borrow visible records.
+pub(crate) fn pack_intervals(intervals: impl IntoIterator<Item = (f64, f64)>) -> Vec<Vec<usize>> {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+
+    let mut sorted: Vec<_> = intervals.into_iter().enumerate().collect();
+    sorted.sort_by(|(_, (start, _)), (_, (other, _))| start.total_cmp(other));
+    let mut occupied = BinaryHeap::<Reverse<(i64, usize)>>::new();
+    let mut available = BinaryHeap::<Reverse<usize>>::new();
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for (item, (from, to)) in sorted {
+        let from = from.floor() as i64;
+        while occupied
+            .peek()
+            .is_some_and(|Reverse((end, _))| *end <= from)
+        {
+            let Some(Reverse((_, row))) = occupied.pop() else {
+                break;
+            };
+            available.push(Reverse(row));
         }
+        let row = available.pop().map_or_else(
+            || {
+                rows.push(Vec::new());
+                rows.len() - 1
+            },
+            |Reverse(row)| row,
+        );
+        rows[row].push(item);
+        let end = (to + 2.0 * MINUTE).ceil() as i64;
+        occupied.push(Reverse((end, row)));
     }
-    rows.into_iter().map(|(_, row)| row).collect()
+    rows
 }
 
 /// A scheduled occurrence past now: a ghost on the timeline.
@@ -492,7 +589,7 @@ pub(crate) fn labelled_ghosts(
 /// When a day's settled runs began first and ended last, inside the day and
 /// the next morning, or `None` for a day with nothing.
 pub(crate) fn day_extent(view: &TimelineView, runs: &[RunRecord], day: f64) -> Option<(f64, f64)> {
-    let next = view.day_start(day + 36.0 * HOUR);
+    let next = view.day_end(day);
     let spans: Vec<(f64, f64)> = runs
         .iter()
         .filter_map(|run| run_end(run).map(|end| (run_start(run), end)))
@@ -509,15 +606,16 @@ pub(crate) fn day_label(view: &TimelineView, day: f64) -> String {
     if day == today {
         return "Today".into();
     }
-    if day == view.day_start(today - 1.0) {
+    if day == view.day_start(today - 1000.0) {
         return "Yesterday".into();
     }
     const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let local = ((day + f64::from(view.offset_minutes) * MINUTE) / DAY).floor() as i64;
-    let (_, month, date) = crate::features::formatting::civil_from_days(local);
+    let local = ((day + f64::from(view.offset_at(day)) * MINUTE) / DAY).floor() as i64;
+    let (_, month, date) =
+        kanto_frontend_shared::presentation::relative_time::civil_from_days(local);
     format!(
         "{} {date} {}",
         WEEKDAYS[local.rem_euclid(7) as usize],
@@ -527,11 +625,14 @@ pub(crate) fn day_label(view: &TimelineView, day: f64) -> String {
 
 /// Every run the timeline knows: today's first (they are the freshest), then
 /// each earlier day's; a run that spans midnight is in two days and drawn once.
-pub(crate) fn merged(today: &[RunRecord], days: &BTreeMap<i64, Vec<RunRecord>>) -> Vec<RunRecord> {
+pub(crate) fn merged<'a>(
+    today: impl IntoIterator<Item = &'a RunRecord>,
+    earlier: impl IntoIterator<Item = &'a RunRecord>,
+) -> Vec<RunRecord> {
     let mut seen = BTreeSet::new();
     today
-        .iter()
-        .chain(days.values().rev().flatten())
+        .into_iter()
+        .chain(earlier)
         .filter(|run| seen.insert(run.run_id.clone()))
         .cloned()
         .collect()
@@ -545,6 +646,7 @@ mod tests {
         history::{RunKind, RunOrigin},
         RunLifecycleState,
     };
+    use std::collections::BTreeMap;
 
     /// 2026-11-15 20:10 UTC.
     const NOW: f64 = 1_794_773_400_000.0;
@@ -557,6 +659,8 @@ mod tests {
             kind: RunKind::Chat,
             title: id.into(),
             agent_id: None,
+            agent_name: None,
+            assignment: None,
             model: None,
             project_id: None,
             bot_id: None,
@@ -581,7 +685,7 @@ mod tests {
     #[test]
     fn timeline_follows_the_clock_pans_and_zooms_within_bounds_and_steps_days() {
         let now = NOW;
-        let mut view = TimelineView::new(now, 0);
+        let mut view = TimelineView::new(now, Some(0));
         assert!(view.following);
         assert!(close(view.at(now), ANCHOR * 100.0));
         assert!(view.is_today());
@@ -619,7 +723,6 @@ mod tests {
         view.land(target);
         assert!(!view.is_today());
         assert_eq!(day_label(&view, view.day()), "Yesterday");
-        assert!(view.can_step_forward());
         let target = view.step_day(1, None);
         assert_eq!(target, Target::Now);
         view.land(target);
@@ -631,7 +734,7 @@ mod tests {
     fn following_uses_the_current_local_day_even_when_the_midpoint_is_yesterday() {
         for offset in [-480, 330] {
             let midnight = 20_000.0 * DAY - f64::from(offset) * MINUTE;
-            let mut view = TimelineView::new(midnight - MINUTE, offset);
+            let mut view = TimelineView::new(midnight - MINUTE, Some(offset));
             assert_eq!(view.day(), midnight - DAY);
             view.tick(midnight + MINUTE);
             assert_eq!(view.day_start(view.start + view.span / 2.0), midnight - DAY);
@@ -651,7 +754,7 @@ mod tests {
 
     #[test]
     fn timeline_glides_leave_the_clock_until_they_land() {
-        let mut view = TimelineView::new(NOW, 0);
+        let mut view = TimelineView::new(NOW, Some(0));
         view.pan(-2.0 * HOUR);
         let from = view.start;
         let target = view.go_now();
@@ -676,7 +779,7 @@ mod tests {
 
     #[test]
     fn timeline_fling_slows_down_and_stops_at_the_edge() {
-        let mut view = TimelineView::new(NOW, 0);
+        let mut view = TimelineView::new(NOW, Some(0));
         view.pan(-HOUR);
         view.fling();
         let mut speed = Some(200_000.0);
@@ -693,7 +796,7 @@ mod tests {
     #[test]
     fn timeline_day_step_opens_around_that_days_runs_clamped_to_the_day() {
         let view_now = NOW;
-        let mut view = TimelineView::new(view_now, 0);
+        let mut view = TimelineView::new(view_now, Some(0));
         let yesterday = view.day_start(view_now) - DAY;
         let runs = vec![
             run("a", yesterday + 9.0 * HOUR, Some(yesterday + 10.0 * HOUR)),
@@ -720,7 +823,7 @@ mod tests {
     fn timeline_ticks_midnights_and_day_labels() {
         // 2026-11-15 01:00 UTC.
         let now = NOW - 19.0 * HOUR - 10.0 * MINUTE;
-        let view = TimelineView::new(now, 0);
+        let view = TimelineView::new(now, Some(0));
         let ticks = view.ticks();
         assert!(ticks
             .iter()
@@ -732,7 +835,7 @@ mod tests {
         assert_eq!(day_label(&view, today - DAY), "Yesterday");
         assert_eq!(day_label(&view, today - 2.0 * DAY), "Fri 13 Nov");
         // Ticks and midnights follow the local clock, not UTC.
-        let east = TimelineView::new(now, 90);
+        let east = TimelineView::new(now, Some(90));
         assert!(east
             .ticks()
             .iter()
@@ -742,7 +845,7 @@ mod tests {
 
     #[test]
     fn timeline_now_tag_hides_the_ticks_it_would_cover() {
-        let mut view = TimelineView::new(NOW, 0);
+        let mut view = TimelineView::new(NOW, Some(0));
         let width = 600.0;
         // 6 h over 600 px: 100 px an hour, so a tick within 30 min of now hides.
         let near = view
@@ -764,13 +867,13 @@ mod tests {
 
     #[test]
     fn timeline_run_spanning_midnight_is_on_both_days_and_drawn_once() {
-        let mut view = TimelineView::new(NOW, 0);
+        let mut view = TimelineView::new(NOW, Some(0));
         let today = view.day_start(NOW);
         let late = run("late", today - 30.0 * MINUTE, Some(today + 30.0 * MINUTE));
         let yesterday_secs = ((today - DAY) / 1000.0) as i64;
         let mut days = BTreeMap::new();
         days.insert(yesterday_secs, vec![late.clone()]);
-        let all = merged(std::slice::from_ref(&late), &days);
+        let all = merged(std::slice::from_ref(&late), days.values().rev().flatten());
         assert_eq!(all.len(), 1);
         assert!(day_extent(&view, &all, today - DAY).is_some());
         assert!(day_extent(&view, &all, today).is_some());
@@ -819,7 +922,7 @@ mod tests {
 
     #[test]
     fn timeline_phone_swipe_pans_flings_and_swallows_the_tap() {
-        let mut view = TimelineView::new(NOW, 0);
+        let mut view = TimelineView::new(NOW, Some(0));
         let mut touches = Touches::default();
         let width = 360.0;
         let start = view.start;
@@ -853,13 +956,15 @@ mod tests {
 
     #[test]
     fn timeline_phone_pinch_zooms_around_the_fingers() {
-        let mut view = TimelineView::new(NOW, 0);
+        let mut view = TimelineView::new(NOW, Some(0));
         view.pan(-HOUR);
         let mut touches = Touches::default();
         let width = 400.0;
         let span = view.span;
         touches.down(1, 150.0, 0.0, 0.0, width, &view);
         touches.down(2, 250.0, 0.0, 5.0, width, &view);
+        touches.down(3, 380.0, 0.0, 10.0, width, &view);
+        assert_eq!(touches.up(3, 12.0, true, width, &view), None);
         // The moment under the fingers' middle (200 px, half way) stays there.
         let pinned = view.start + view.span / 2.0;
         // Spreading the fingers to twice their distance halves the span.

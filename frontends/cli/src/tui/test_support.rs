@@ -65,19 +65,25 @@ pub(super) fn dump_frame(dir: &Path, name: &str, app: &mut TuiApp, width: u16, h
     let original = app.state.no_color;
     app.state.no_color |= std::env::var_os("NO_COLOR").is_some();
     // Connected, synthetic provider selection for captures without a fixture pin.
-    let default = app.default_runtime.clone();
-    if default.1.is_none() {
-        app.default_runtime = (
-            Some(app.state.connection.context().runtime_id.clone()),
-            Some(
-                kanto_contracts::conversations::sessions::DefaultRuntimeSelection {
+    let previous = app.editor_preferences.clone();
+    if app.default_runtime().is_none() {
+        use kanto_contracts::{
+            configuration::Configuration, conversations::sessions::DefaultRuntimeSelection,
+            providers::ThinkingVariant,
+        };
+        app.editor_preferences.observe(
+            &app.state.connection,
+            Configuration {
+                revision: i64::MAX,
+                default_runtime: Some(DefaultRuntimeSelection {
                     agent_id: "Sisyphus".into(),
                     provider_id: "opencode-zen".into(),
                     model_id: "DeepSeek V4.1 Flash".into(),
                     model_selection: None,
-                    thinking_variant: kanto_contracts::providers::ThinkingVariant::Medium,
-                },
-            ),
+                    thinking_variant: ThinkingVariant::Medium,
+                }),
+                ..Default::default()
+            },
         );
     }
     std::fs::create_dir_all(dir).unwrap();
@@ -89,7 +95,7 @@ pub(super) fn dump_frame(dir: &Path, name: &str, app: &mut TuiApp, width: u16, h
     .unwrap();
     std::fs::write(path.with_extension("ans"), ansi_bytes(app, width, height)).unwrap();
     app.state.no_color = original;
-    app.default_runtime = default;
+    app.editor_preferences = previous;
 }
 
 /// Same production full-frame Crossterm bytes used by capture and NO_COLOR checks.

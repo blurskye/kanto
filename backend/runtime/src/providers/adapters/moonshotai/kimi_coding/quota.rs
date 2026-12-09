@@ -43,7 +43,7 @@ fn parse_detail(id: &str, label: &str, period: Period, detail: &Value) -> Option
         return None;
     }
     let used_percent = match (used, limit) {
-        (Some(used), Some(limit)) if limit > 0.0 => Some((used / limit) * 100.0),
+        (Some(used), Some(limit)) if limit > 0.0 && used <= limit => Some((used / limit) * 100.0),
         _ => None,
     };
     Some(Window {
@@ -97,7 +97,7 @@ fn number(value: Option<&Value>) -> Option<f64> {
     value
         .as_f64()
         .or_else(|| value.as_str()?.parse::<f64>().ok())
-        .filter(|number| number.is_finite())
+        .filter(|number| number.is_finite() && *number >= 0.0)
 }
 
 #[cfg(test)]

@@ -260,10 +260,7 @@ fn deferred_inspection_retries_without_losing_source_or_reading_position() {
     for width in [80, 120] {
         let shown = screen_rows(&mut app, width, 36).join("\n");
         assert!(screen(&mut app, width, 36).contains("original output 日本🙂"));
-        assert_eq!(
-            shown.matches("Couldn't open details. Try again.").count(),
-            1
-        );
+        assert_eq!(shown.matches("Couldn't open details.").count(), 1);
         println!("INSPECTOR_FAILURE_FRAME_{width}\n{shown}\nEND_INSPECTOR_FRAME");
     }
     key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
@@ -403,8 +400,8 @@ fn spawned_agent_rows_show_the_profile_and_task_without_inventing_failed_workers
                     AgentEvent::ChildRunStarted {
                         run_id: "child".into(),
                         agent_id: "agent-7".into(),
-                        agent_name: Some("Sisyphus".into()),
-                        task: Some("Check the tests".into()),
+                        agent_name: "Sisyphus".into(),
+                        task: "Check the tests".into(),
                         depth: 1,
                     },
                 );
@@ -656,7 +653,7 @@ fn incomplete_original_output_is_not_copyable_from_the_menu() {
     let mut app = refused_copy("prefix", 100);
     assert_eq!(
         app.copy_menu.as_ref().unwrap().action_error,
-        Some("Couldn't copy. Try again.")
+        Some("Couldn't copy.")
     );
     assert!(app.selected().transcript.status.is_empty());
     assert!(app.clipboard_request.is_none());
@@ -711,7 +708,8 @@ fn copy_without_a_selection_does_not_fall_back_to_first_tool() {
 fn ctrl_o_and_a_click_work_while_reading_a_folded_group() {
     use crossterm::event::{Event, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
     let (mut app, owner) = begin();
-    for (sequence, path) in [(1, "first.rs"), (2, "second.rs")] {
+    let numeric_path = format!("{} files", usize::MAX);
+    for (sequence, path) in [(1, numeric_path.as_str()), (2, "second.rs")] {
         add(
             &mut app,
             &owner,
@@ -766,7 +764,7 @@ fn ctrl_o_and_a_click_work_while_reading_a_folded_group() {
     .unwrap();
     let opened = screen(&mut app, 120, 46);
     assert!(
-        opened.contains("first.rs") && opened.contains("second.rs"),
+        opened.contains(numeric_path.as_str()) && opened.contains("second.rs"),
         "{opened}"
     );
 }
@@ -865,6 +863,7 @@ fn response_copy_queues_full_latest_completed_answer_not_streaming_or_tool_text(
         },
     );
     key(&mut app, KeyCode::F(11), KeyModifiers::NONE);
+    app.selected_mut().transcript.content_pending = true;
     key(
         &mut app,
         KeyCode::Char('C'),
@@ -877,20 +876,26 @@ fn response_copy_queues_full_latest_completed_answer_not_streaming_or_tool_text(
         .transcript
         .last_response()
         .unwrap();
+    assert_eq!(
+        app.selected().transcript.block_copy.as_ref(),
+        Some(&(target.clone(), "Copy last response"))
+    );
     let request = app
         .selected()
         .transcript
         .transcript
         .next_content_request(target.block)
         .unwrap();
+    let tab = app.selected_id();
     let copy_owner = app
         .sessions
-        .capture_request(app.selected_id(), RequestKind::View)
+        .capture_request(tab, RequestKind::View)
         .unwrap();
-    app.apply_completion(Completion::CopyContent(
+    app.selected_mut().transcript.content_read = (copy_owner.request_generation, 0);
+    app.dispatch_intent(UiIntent::ActivateTab(tab)).unwrap();
+    assert!(app.selected().transcript.content_pending);
+    app.apply_completion(Completion::Content(
         copy_owner,
-        target,
-        "Copy last response",
         request,
         Ok(ContentPage {
             text: exact.chars().skip(4096).collect(),
@@ -962,7 +967,7 @@ fn terminal_copy_feedback_distinguishes_emission_unsupported_and_failure() {
                 terminal::draw(&mut terminal, &mut app).unwrap();
                 assert_eq!(input.result.is_some(), outcome == 3);
                 let shown = visible_cells(terminal.backend().buffer());
-                assert_eq!(shown.contains("Copied"), outcome == 0);
+                assert_eq!(shown.contains("Copy request sent"), outcome == 0);
                 assert_eq!(
                     shown.contains("Couldn't copy"),
                     outcome == 1 || outcome == 2
@@ -1021,7 +1026,7 @@ fn copy_feedback_expires_without_clearing_a_newer_failure() {
                 })
                 .unwrap();
             let shown = visible_cells(terminal.backend().buffer());
-            assert_eq!(shown.contains("Copied"), visible);
+            assert_eq!(shown.contains("Copy request sent"), visible);
             assert_eq!(shown.contains("Couldn't save"), newer);
         }
     }
@@ -1078,6 +1083,7 @@ fn folded_reasoning_copies_full_unicode_after_authorized_paging() {
                 "{shown}"
             );
         }
+        app.selected_mut().transcript.content_pending = true;
         key(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
         assert!(app.clipboard_request.is_none());
         let target = app
@@ -1086,6 +1092,10 @@ fn folded_reasoning_copies_full_unicode_after_authorized_paging() {
             .transcript
             .reasoning_target(block)
             .unwrap();
+        assert_eq!(
+            app.selected().transcript.block_copy.as_ref(),
+            Some(&(target, "Copy reasoning"))
+        );
         let request = app
             .selected()
             .transcript
@@ -1096,10 +1106,8 @@ fn folded_reasoning_copies_full_unicode_after_authorized_paging() {
             .sessions
             .capture_request(app.selected_id(), RequestKind::View)
             .unwrap();
-        app.apply_completion(Completion::CopyContent(
+        app.apply_completion(Completion::Content(
             owner,
-            target,
-            "Copy reasoning",
             request,
             Ok(ContentPage {
                 text: exact.chars().skip(4096).collect(),

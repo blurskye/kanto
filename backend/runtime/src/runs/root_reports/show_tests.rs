@@ -3,6 +3,7 @@
 use super::questions_tests::{pending_question, start_run_and_wait_for_question};
 use super::*;
 use kanto_contracts::conversations::transcript::TranscriptRequest;
+use kanto_contracts::runs::pieces::{ChartKind, Link, Piece, Series};
 use kanto_contracts::runs::questions::{AnswerQuestion, QuestionStatus};
 use kanto_contracts::runs::AgentEvent;
 use kanto_contracts::tools::ToolPresentation;
@@ -45,6 +46,10 @@ pub(super) fn answer(results: &[&str]) -> String {
                 json!({"kind":"progress","label":"Upload","value":40}),
             ),
             ("piece-bad", json!({"kind":"gauge"})),
+            (
+                "piece-bad-link",
+                json!({"kind":"card","title":"No destination","link":{"url":"https://"}}),
+            ),
         ]);
     }
     if !results.contains(&"piece-choices") {
@@ -66,14 +71,24 @@ pub(super) fn answer(results: &[&str]) -> String {
     text("PIECES-DONE")
 }
 
-fn tool_result(events: &[(i64, AgentEvent)], id: &str) -> Option<(String, bool)> {
+fn tool_result<'a>(
+    events: &'a [(i64, AgentEvent)],
+    id: &str,
+) -> Option<(&'a str, bool, Option<ToolPresentation>)> {
     events.iter().find_map(|(_, event)| match event {
         AgentEvent::ToolResult {
             call_id,
             output,
             ok,
+            presentation_json,
             ..
-        } if call_id == id => Some((output.clone(), *ok)),
+        } if call_id == id => Some((
+            output.as_str(),
+            *ok,
+            presentation_json
+                .as_deref()
+                .map(|json| serde_json::from_str(json).unwrap()),
+        )),
         _ => None,
     })
 }
@@ -92,15 +107,59 @@ async fn show_displays_pieces_and_returns_choice_and_form_answers_to_the_model()
     let events = crate::runs::events::events_after(h.database(), ROOT, 0)
         .await
         .unwrap();
-    for id in ["piece-table", "piece-chart", "piece-card", "piece-progress"] {
-        assert_eq!(
-            tool_result(&events, id),
-            Some(("Shown to the user.".into(), true)),
-            "{id}"
-        );
+    let display = [
+        (
+            "piece-table",
+            Piece::Table {
+                title: Some("Fruit".into()),
+                columns: vec!["Name".into(), "Qty".into()],
+                rows: vec![
+                    vec!["Apple".into(), "3".into()],
+                    vec!["Pear".into(), "12".into()],
+                ],
+            },
+        ),
+        (
+            "piece-chart",
+            Piece::Chart {
+                title: None,
+                chart: ChartKind::Bar,
+                labels: vec!["Q1".into(), "Q2".into()],
+                series: vec![Series {
+                    name: "Sales".into(),
+                    values: vec![5.0, 9.0],
+                }],
+            },
+        ),
+        (
+            "piece-card",
+            Piece::Card {
+                title: "Docs".into(),
+                body: "Read the guide".into(),
+                link: Some(Link {
+                    url: "https://example.com".into(),
+                    label: Some("Guide".into()),
+                }),
+            },
+        ),
+        (
+            "piece-progress",
+            Piece::Progress {
+                label: "Upload".into(),
+                value: 40.0,
+                max: 100.0,
+            },
+        ),
+    ];
+    for (id, expected) in &display {
+        let (output, ok, presentation) = tool_result(&events, id).unwrap();
+        assert_eq!((output, ok), ("Shown to the user.", true), "{id}");
+        assert_eq!(presentation.unwrap().piece.as_ref(), Some(expected), "{id}");
     }
-    let (bad, ok) = tool_result(&events, "piece-bad").unwrap();
+    let (bad, ok, _) = tool_result(&events, "piece-bad").unwrap();
     assert!(!ok && bad.contains("unknown variant"), "{bad}");
+    let (bad, ok, _) = tool_result(&events, "piece-bad-link").unwrap();
+    assert!(!ok && bad.contains("with a host"), "{bad}");
     assert_eq!(h.status(ROOT).await, Some(RunLifecycleState::Running));
 
     // Answering the choice returns it to the model, which then asks the form.
@@ -203,13 +262,13 @@ async fn show_displays_pieces_and_returns_choice_and_form_answers_to_the_model()
         serde_json::from_str(entry.message.tool_presentation_json.as_ref().unwrap()).unwrap()
     };
     let kind = |id: &str| serde_json::to_value(stored(id).piece.unwrap()).unwrap()["kind"].clone();
-    assert_eq!(kind("piece-table"), "table");
-    assert_eq!(kind("piece-chart"), "chart");
-    assert_eq!(kind("piece-card"), "card");
-    assert_eq!(kind("piece-progress"), "progress");
+    for (id, expected) in display {
+        assert_eq!(stored(id).piece, Some(expected), "{id}");
+    }
     assert_eq!(kind("piece-choices"), "choices");
     assert_eq!(kind("piece-form"), "form");
     assert!(stored("piece-bad").piece.is_none());
+    assert!(stored("piece-bad-link").piece.is_none());
     let table = stored("piece-table");
     assert_eq!(table.title, "Table");
     assert!(table.question.is_none());

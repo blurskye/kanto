@@ -13,6 +13,12 @@ pub struct OrdinaryChatBudget {
     pub elapsed_seconds: u32,
 }
 impl OrdinaryChatBudget {
+    pub const MINIMUM: Self = Self {
+        model_attempts: 1,
+        tool_calls: 0,
+        elapsed_seconds: 1,
+    };
+
     /// What a chat gets when the user has saved no limits: the largest values the
     /// fields hold, so a fresh install can chat without a setup step.
     pub const UNLIMITED: Self = Self {
@@ -22,7 +28,8 @@ impl OrdinaryChatBudget {
     };
 
     pub fn valid(self) -> bool {
-        self.model_attempts > 0 && self.elapsed_seconds > 0
+        self.model_attempts >= Self::MINIMUM.model_attempts
+            && self.elapsed_seconds >= Self::MINIMUM.elapsed_seconds
     }
 }
 

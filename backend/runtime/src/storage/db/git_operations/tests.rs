@@ -13,7 +13,6 @@ fn request(id: &str) -> GitApplyRequest {
             object_id: "a".repeat(40),
         },
         expected_state: "exact-preview".into(),
-        confirmation: Some("confirmed-preview".into()),
     }
 }
 async fn database() -> Database {
@@ -26,19 +25,23 @@ async fn database() -> Database {
         .unwrap();
     db
 }
-#[test]
-fn duplicate_identity_binds_every_intent_field() {
+#[tokio::test]
+async fn duplicate_identity_binds_every_intent_field() {
+    let db = database().await;
     let a = request("captured-request-0001");
-    identical(&a, &a).unwrap();
-    for n in 0..7 {
+    let Admission::Inserted(stored) = admit(&db, "owner", &a, "Switch branch").await.unwrap()
+    else {
+        panic!("expected a new Git operation");
+    };
+    identical(&stored, &a).unwrap();
+    for n in 0..6 {
         let mut b = a.clone();
         match n {
             0 => b.scope.runtime_id.push('x'),
             1 => b.scope.project_directory_id.push('x'),
             2 => b.scope.chat_id = None,
             3 => b.expected_state.push('x'),
-            4 => b.confirmation = None,
-            5 => {
+            4 => {
                 b.operation = GitOperation::AddWorktree {
                     branch: "other".into(),
                     commit: "b".repeat(40),
@@ -46,7 +49,7 @@ fn duplicate_identity_binds_every_intent_field() {
             }
             _ => b.request_id.push('x'),
         }
-        assert!(identical(&a, &b).is_err());
+        assert!(identical(&stored, &b).is_err());
     }
 }
 #[tokio::test]
@@ -161,11 +164,8 @@ async fn settlement_is_retained_immutable_and_complete_across_owner_restart() {
     for (n, outcome) in [
         GitOperationState::Succeeded,
         GitOperationState::Unknown,
-        GitOperationState::Waiting(GitWaitReason::Conflicts),
         GitOperationState::Failed,
         GitOperationState::Cancelled,
-        GitOperationState::Aborted,
-        GitOperationState::Quit,
     ]
     .into_iter()
     .enumerate()
@@ -235,13 +235,13 @@ async fn settlement_is_retained_immutable_and_complete_across_owner_restart() {
         .await
         .unwrap()
         .0;
-    assert_eq!(records.len(), 8);
+    assert_eq!(records.len(), 5);
     assert_eq!(
         records
             .iter()
             .filter(|r| r.message == "exact\r\nno final newline")
             .count(),
-        7
+        4
     );
 }
 #[tokio::test]
@@ -326,13 +326,11 @@ async fn pagination_uses_stable_full_identity_and_never_omits_the_boundary_row()
     let (b, cursor) = list(&db, "owner", &scope, cursor, 2).await.unwrap();
     let (c, cursor) = list(&db, "owner", &scope, cursor, 2).await.unwrap();
     assert_eq!((a.len(), b.len(), c.len(), cursor), (2, 2, 1, None));
-    let ids: std::collections::BTreeSet<_> = a
-        .into_iter()
-        .chain(b)
-        .chain(c)
-        .map(|r| r.request_id)
-        .collect();
-    assert_eq!(ids.len(), 5);
+    let ids =
+        |page: Vec<GitOperationRecord>| page.into_iter().map(|r| r.request_id).collect::<Vec<_>>();
+    assert_eq!(ids(a), ["captured-request-0004", "captured-request-0003"]);
+    assert_eq!(ids(b), ["captured-request-0002", "captured-request-0001"]);
+    assert_eq!(ids(c), ["captured-request-0000"]);
     assert!(list(&db, "owner", &scope, Some(0), 20).await.is_err());
 }
 #[tokio::test]

@@ -1,5 +1,11 @@
-use super::{protocol, DispatchGuard};
-use reqwest::{header::HeaderMap, Client, Response};
+use super::{
+    protocol::{self, Message},
+    DispatchGuard,
+};
+use reqwest::{
+    header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE},
+    Client, Response,
+};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -16,7 +22,7 @@ pub struct Session<'a> {
     capture: Option<&'a crate::configuration::network::CapturedHttpClient>,
     endpoint: &'a str,
     authorization: &'a str,
-    session_id: Option<String>,
+    session_id: Option<HeaderValue>,
     protocol_version: String,
     next_id: u64,
 }
@@ -71,7 +77,7 @@ impl<'a> Session<'a> {
         Ok(session)
     }
 
-    pub async fn list_tools(&mut self) -> anyhow::Result<Vec<Value>> {
+    pub(crate) async fn list_tools(&mut self) -> anyhow::Result<Vec<protocol::ListedTool>> {
         let mut list = protocol::ToolList::default();
         loop {
             let page = self.request("tools/list", list.params()).await?;
@@ -96,6 +102,24 @@ impl<'a> Session<'a> {
 
     fn start_cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         let runtime = tokio::runtime::Handle::try_current().ok()?;
+        if let Some((capture, guard)) = self.capture.zip(self.guard.http_dispatch_guard()) {
+            let session_id = self.session_id.take()?;
+            let mut headers = HeaderMap::new();
+            headers.insert("mcp-session-id", session_id);
+            let mut request = capture
+                .request(reqwest::Method::DELETE, self.endpoint)
+                .headers(headers)
+                .header("mcp-protocol-version", &self.protocol_version)
+                .timeout(CLEANUP_DEADLINE)
+                .current()
+                .guarded(guard);
+            if !self.authorization.is_empty() {
+                request = request.bearer_auth(self.authorization);
+            }
+            return Some(runtime.spawn(async move {
+                let _ = tokio::time::timeout(CLEANUP_DEADLINE, request.send()).await;
+            }));
+        }
         let request = self.cleanup_request()?;
         Some(runtime.spawn(async move {
             let _ = tokio::time::timeout(CLEANUP_DEADLINE, request.send()).await;
@@ -127,17 +151,12 @@ impl<'a> Session<'a> {
                 "params":params
             }))
             .await?;
-        let value = response_value(response, Some(id), self).await?;
-        if value.get("error").is_some() {
-            anyhow::bail!("MCP `{method}` failed; upstream message withheld")
+        if method == "initialize" {
+            self.session_id = initialized_session_id(response.headers())?;
         }
-        if value.get("id").and_then(Value::as_u64) != Some(id) {
-            anyhow::bail!("MCP `{method}` returned an unexpected response id")
-        }
-        value
-            .get("result")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("MCP response omitted result"))
+        response_value(response, Some(id), self)
+            .await?
+            .map_err(|()| anyhow::anyhow!("MCP `{method}` failed; upstream message withheld"))
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> anyhow::Result<()> {
@@ -147,62 +166,70 @@ impl<'a> Session<'a> {
         if response.status().as_u16() == 202 || response.content_length() == Some(0) {
             return Ok(());
         }
-        let value = response_value(response, None, self).await?;
-        if value.get("error").is_some() {
-            anyhow::bail!("MCP `{method}` failed; upstream message withheld")
-        }
+        response_value(response, None, self)
+            .await?
+            .map_err(|()| anyhow::anyhow!("MCP `{method}` failed; upstream message withheld"))?;
         Ok(())
     }
 
-    async fn post(&mut self, body: Value) -> anyhow::Result<Response> {
-        self.guard.before_dispatch().await?;
-        let mut request = self
-            .client
-            .post(self.endpoint)
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", &self.protocol_version)
-            .timeout(REQUEST_DEADLINE)
-            .json(&body);
-        if !self.authorization.is_empty() {
-            request = request.bearer_auth(self.authorization);
-        }
+    async fn post(&self, body: Value) -> anyhow::Result<Response> {
+        let tool_call = body["method"] == "tools/call";
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        headers.insert(
+            "mcp-protocol-version",
+            HeaderValue::from_str(&self.protocol_version)?,
+        );
         if let Some(session_id) = &self.session_id {
-            request = request.header("mcp-session-id", session_id);
+            headers.insert("mcp-session-id", session_id.clone());
         }
+
         let response = if let Some(capture) = self.capture {
-            let mut captured = capture
+            let mut request = capture
                 .post(self.endpoint)
-                .header("content-type", "application/json")
-                .header("accept", "application/json, text/event-stream")
-                .header("mcp-protocol-version", &self.protocol_version)
+                .headers(headers)
                 .timeout(REQUEST_DEADLINE)
                 .json(&body);
             if !self.authorization.is_empty() {
-                captured = captured.bearer_auth(self.authorization);
+                request = request.bearer_auth(self.authorization);
             }
-            if let Some(session_id) = &self.session_id {
-                captured = captured.header("mcp-session-id", session_id);
-            }
-            captured
+            request
                 .send_with_final_guard(
                     || async { Ok(()) },
-                    || async { self.guard.before_dispatch().await },
+                    || async {
+                        self.guard.before_dispatch().await?;
+                        if tool_call {
+                            self.guard.mark_tool_request_started();
+                        }
+                        Ok(())
+                    },
                 )
                 .await?
         } else {
+            let mut request = self
+                .client
+                .post(self.endpoint)
+                .headers(headers)
+                .timeout(REQUEST_DEADLINE)
+                .json(&body);
+            if !self.authorization.is_empty() {
+                request = request.bearer_auth(self.authorization);
+            }
+            self.guard.before_dispatch().await?;
+            if tool_call {
+                self.guard.mark_tool_request_started();
+            }
             request.send().await?
         };
-        if let Some(session_id) = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|value| value.to_str().ok())
-        {
-            self.session_id = Some(session_id.to_owned());
-        }
-        if !response.status().is_success() {
-            anyhow::bail!("MCP server returned HTTP {}", response.status())
-        }
+        anyhow::ensure!(
+            response.status().is_success(),
+            "MCP server returned HTTP {}",
+            response.status()
+        );
         Ok(response)
     }
 }
@@ -215,39 +242,81 @@ impl Drop for Session<'_> {
     }
 }
 
+fn initialized_session_id(headers: &HeaderMap) -> anyhow::Result<Option<HeaderValue>> {
+    let values = headers.get_all("mcp-session-id");
+    let mut values = values.iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let bytes = value.as_bytes();
+    anyhow::ensure!(
+        values.next().is_none()
+            && !bytes.is_empty()
+            && bytes.iter().all(|byte| (0x21..=0x7e).contains(byte)),
+        "Invalid MCP session ID"
+    );
+    Ok(Some(value.clone()))
+}
+
 async fn response_value(
     mut response: Response,
     id: Option<u64>,
-    session: &mut Session<'_>,
-) -> anyhow::Result<Value> {
+    session: &Session<'_>,
+) -> anyhow::Result<Result<Value, ()>> {
     let is_sse =
         content_type(response.headers()).is_some_and(|value| value.contains("text/event-stream"));
     if !is_sse {
         let bytes = bounded_bytes(response).await?;
-        return Ok(serde_json::from_slice(&bytes)?);
+        let Message::Response {
+            id: response_id,
+            outcome,
+        } = protocol::parse_message(serde_json::from_slice(&bytes)?)?
+        else {
+            anyhow::bail!("MCP server returned no JSON-RPC response")
+        };
+        anyhow::ensure!(
+            matches_id(&response_id, id),
+            "MCP response ID did not match"
+        );
+        return Ok(outcome);
     }
-    // An event stream may stay open after its answer, so each event is checked as it arrives.
-    let mut buffered = Vec::new();
-    let mut received = 0usize;
-    while let Some(chunk) = response.chunk().await? {
-        received = received.saturating_add(chunk.len());
-        anyhow::ensure!(received <= MAX_RESPONSE_BYTES, "MCP response exceeds bound");
-        buffered.extend_from_slice(&chunk);
-        while let Some(value) = take_matching_event(&mut buffered, id)? {
-            if let Some(reply) = super::server_response(&value) {
-                // Respond on the same session while the original SSE response
-                // remains open. Request IDs belong to each sender independently.
-                let response = session.post(reply).await?;
-                bounded_bytes(response).await?;
-            } else if value.get("method").is_none() {
-                return Ok(value);
+
+    // An event stream may stay open after its answer; consume complete events
+    // before reading another chunk. At EOF, also process an unterminated event.
+    let mut events = EventStream::default();
+    loop {
+        let eof = match response.chunk().await? {
+            Some(chunk) => {
+                anyhow::ensure!(
+                    events.bytes.len().saturating_add(chunk.len()) <= MAX_RESPONSE_BYTES,
+                    "MCP response exceeds bound"
+                );
+                events.bytes.extend_from_slice(&chunk);
+                false
+            }
+            None => {
+                events.bytes.extend_from_slice(b"\n\n");
+                true
+            }
+        };
+        while let Some(event) = events.next_event() {
+            match event_message(std::str::from_utf8(event)?, id)? {
+                Some(Message::Request { method, id }) => {
+                    // The status is enough; a body on this secondary POST is unused.
+                    session.post(super::server_response(&method, id)).await?;
+                }
+                Some(Message::Response { outcome, .. }) => return Ok(outcome),
+                _ => {}
             }
         }
+        if eof {
+            anyhow::bail!("MCP server returned no JSON-RPC event");
+        }
     }
-    // The last event may lack its blank-line terminator when the stream ends.
-    buffered.extend_from_slice(b"\n\n");
-    take_matching_event(&mut buffered, id)?
-        .ok_or_else(|| anyhow::anyhow!("MCP server returned no JSON-RPC event"))
+}
+
+fn matches_id(response_id: &Value, id: Option<u64>) -> bool {
+    id.is_none_or(|id| response_id.as_u64() == Some(id))
 }
 
 async fn bounded_bytes(mut response: Response) -> anyhow::Result<Vec<u8>> {
@@ -266,58 +335,63 @@ fn content_type(headers: &HeaderMap) -> Option<&str> {
     headers.get("content-type")?.to_str().ok()
 }
 
-/// Removes complete SSE events from the front of `buffer` until one answers `id`
-/// (any JSON event when `id` is None). Bytes of an incomplete event stay buffered.
-fn take_matching_event(buffer: &mut Vec<u8>, id: Option<u64>) -> anyhow::Result<Option<Value>> {
-    while let Some((end, width)) = event_boundary(buffer) {
-        let value = event_value(std::str::from_utf8(&buffer[..end])?, id);
-        buffer.drain(..end + width);
-        if value.is_some() {
-            return Ok(value);
-        }
-    }
-    Ok(None)
+/// The response is byte-bounded, so keep its bytes and advance offsets without
+/// rescanning an incomplete event or moving the rest of the buffer on each event.
+#[derive(Default)]
+struct EventStream {
+    bytes: Vec<u8>,
+    cursor: usize,
+    line_start: usize,
+    event_start: usize,
+    skip_lf: bool,
 }
 
-/// The first blank line that ends an SSE event: its offset and length.
-fn event_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
-    let mut start = 0;
-    let mut at = 0;
-    while at < buffer.len() {
-        let width = match buffer[at] {
-            b'\n' => 1,
-            b'\r' if buffer.get(at + 1) == Some(&b'\n') => 2,
-            b'\r' if at + 1 < buffer.len() || at == start => 1,
-            b'\r' => return None, // Wait to distinguish a chunk-split CRLF.
-            _ => {
-                at += 1;
+impl EventStream {
+    fn next_event(&mut self) -> Option<&[u8]> {
+        while let Some(&byte) = self.bytes.get(self.cursor) {
+            let at = self.cursor;
+            self.cursor += 1;
+            if std::mem::take(&mut self.skip_lf) && byte == b'\n' {
+                self.line_start = self.cursor;
+                if self.event_start == at {
+                    self.event_start = self.cursor;
+                }
                 continue;
             }
-        };
-        if at == start {
-            return Some((at, width));
+            if !matches!(byte, b'\r' | b'\n') {
+                continue;
+            }
+            self.skip_lf = byte == b'\r';
+            let blank = at == self.line_start;
+            self.line_start = self.cursor;
+            if blank {
+                let start = std::mem::replace(&mut self.event_start, self.cursor);
+                return Some(&self.bytes[start..at]);
+            }
         }
-        at += width;
-        start = at;
+        None
     }
-    None
 }
 
-/// The JSON-RPC message in one SSE event, when it answers `id`. Servers may send
-/// notifications or log messages first, and those are not the result.
-fn event_value(block: &str, id: Option<u64>) -> Option<Value> {
-    let normalized = block.replace("\r\n", "\n").replace('\r', "\n");
-    let data = normalized
-        .lines()
+fn event_message(block: &str, id: Option<u64>) -> anyhow::Result<Option<Message>> {
+    let data = block
+        .split(['\r', '\n'])
         .filter_map(|line| line.strip_prefix("data:"))
         .map(str::trim_start)
         .collect::<Vec<_>>()
         .join("\n");
-    let value: Value = serde_json::from_str(&data).ok()?;
-    (super::server_response(&value).is_some()
-        || (value.get("method").is_none()
-            && id.is_none_or(|id| value.get("id").and_then(Value::as_u64) == Some(id))))
-    .then_some(value)
+    let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        return Ok(None);
+    };
+    // Notifications (including batches) do not answer this call. Requests
+    // carry their own IDs, independent of the one the client is waiting for.
+    let Some(message_id) = value.get("id") else {
+        return Ok(None);
+    };
+    if value.get("method").is_none() && !matches_id(message_id, id) {
+        return Ok(None);
+    }
+    Ok(Some(protocol::parse_message(value)?))
 }
 
 #[cfg(test)]
@@ -336,7 +410,24 @@ mod tests {
 
     #[tokio::test]
     async fn remote_sessions_are_deleted_on_success_failed_initialize_and_cancelled_call() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct ObserveTool(AtomicBool);
+        impl DispatchGuard for ObserveTool {
+            fn before_dispatch(
+                &self,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn mark_tool_request_started(&self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
         for mode in ["success", "failed-initialize", "timeout"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -382,7 +473,11 @@ mod tests {
                         continue;
                     }
                     let result = if method == "initialize" {
-                        json!({"protocolVersion": if mode == "failed-initialize" { "unsupported" } else { INITIAL_PROTOCOL_VERSION }})
+                        json!({
+                            "protocolVersion": if mode == "failed-initialize" { "unsupported" } else { INITIAL_PROTOCOL_VERSION },
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "fixture", "version": "1"}
+                        })
                     } else {
                         json!({"content":[]})
                     };
@@ -393,13 +488,28 @@ mod tests {
                     } else {
                         "200 OK"
                     };
-                    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nMcp-Session-Id: fixture-session\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+                    let session_id = if method == "initialize" {
+                        "fixture-session"
+                    } else {
+                        assert!(headers
+                            .to_ascii_lowercase()
+                            .contains("mcp-session-id: fixture-session"));
+                        "unexpected-session"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Mcp-Session-Id: {session_id}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{response}",
+                        response.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
                 }
             });
             let client = Client::builder().no_proxy().build().unwrap();
-            let guard = Allowed;
+            let guard = ObserveTool::default();
             let session =
                 Session::connect_guarded(&client, &endpoint, "fixture-token", &guard).await;
+            assert!(!guard.0.load(Ordering::Relaxed));
             if mode == "failed-initialize" {
                 assert!(session.is_err());
             } else {
@@ -416,6 +526,7 @@ mod tests {
                     session.call_tool("tool", &json!({})).await.unwrap();
                     session.close().await;
                 }
+                assert!(guard.0.load(Ordering::Relaxed));
             }
             tokio::time::timeout(Duration::from_secs(3), peer)
                 .await
@@ -467,14 +578,20 @@ mod tests {
             );
             let result = format!(
                 "data: {}\n\n",
-                json!({"jsonrpc":"2.0","id":body["id"],"result":{"protocolVersion":INITIAL_PROTOCOL_VERSION}})
+                json!({"jsonrpc":"2.0","id":body["id"],"result":{
+                    "protocolVersion": INITIAL_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture", "version": "1"}
+                }})
             );
             initialize.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}", ping.len()+result.len()).as_bytes()).await.unwrap();
             let (mut reply, value) = request(&listener).await;
             assert_eq!(value, json!({"jsonrpc":"2.0","id":body["id"],"result":{}}));
+            // Leave the acknowledgement body unfinished until the client consumes
+            // the result on the original stream and posts its next message.
             reply
                 .write_all(
-                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
                 )
                 .await
                 .unwrap();
@@ -574,25 +691,40 @@ mod tests {
         assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(guard.0.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
+    fn matching_result(events: &mut EventStream, id: Option<u64>) -> anyhow::Result<Option<Value>> {
+        while let Some(event) = events.next_event() {
+            if let Some(Message::Response {
+                id: response_id,
+                outcome: Ok(result),
+            }) = event_message(std::str::from_utf8(event)?, id)?
+            {
+                return Ok(Some(json!({"id":response_id,"result":result})));
+            }
+        }
+        Ok(None)
+    }
+
     fn sse(bytes: &[u8], id: Option<u64>) -> anyhow::Result<Value> {
-        let mut buffer = bytes.to_vec();
-        buffer.extend_from_slice(b"\n\n");
-        take_matching_event(&mut buffer, id)?
+        let mut events = EventStream::default();
+        events.bytes.extend_from_slice(bytes);
+        events.bytes.extend_from_slice(b"\n\n");
+        matching_result(&mut events, id)?
             .ok_or_else(|| anyhow::anyhow!("MCP server returned no JSON-RPC event"))
     }
 
     #[test]
     fn the_matching_answer_is_taken_before_the_stream_ends() {
         // The server keeps the stream open: nothing follows the complete answer.
-        let mut buffer = b"data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n\n".to_vec();
+        let mut events = EventStream::default();
+        events
+            .bytes
+            .extend_from_slice(b"data: {\"jsonrpc\":\"2.0\",\"id\":7");
+        assert!(matching_result(&mut events, Some(7)).unwrap().is_none());
+        events.bytes.extend_from_slice(b",\"result\":{}}\n\n");
         assert_eq!(
-            take_matching_event(&mut buffer, Some(7)).unwrap().unwrap()["id"],
+            matching_result(&mut events, Some(7)).unwrap().unwrap()["id"],
             7
         );
-        let mut partial = b"data: {\"jsonrpc\":\"2.0\",\"id\":7".to_vec();
-        assert!(take_matching_event(&mut partial, Some(7))
-            .unwrap()
-            .is_none());
     }
 
     #[test]
@@ -604,13 +736,15 @@ mod tests {
             ("\r\n", "\r"),
             ("\n", "\r\n"),
         ] {
-            let event =
-                format!("event: message{line}data: {{\"id\":7,\"result\":{{}}}}{line}{blank}");
+            let event = format!(
+                "event: message{line}data: {{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{{}}}}{line}{blank}"
+            );
             for split in 0..=event.len() {
-                let mut buffer = event.as_bytes()[..split].to_vec();
-                let first = take_matching_event(&mut buffer, Some(7)).unwrap();
-                buffer.extend_from_slice(&event.as_bytes()[split..]);
-                let answer = first.or_else(|| take_matching_event(&mut buffer, Some(7)).unwrap());
+                let mut events = EventStream::default();
+                events.bytes.extend_from_slice(&event.as_bytes()[..split]);
+                let first = matching_result(&mut events, Some(7)).unwrap();
+                events.bytes.extend_from_slice(&event.as_bytes()[split..]);
+                let answer = first.or_else(|| matching_result(&mut events, Some(7)).unwrap());
                 assert_eq!(answer.unwrap()["id"], 7, "{line:?}/{blank:?} split {split}");
             }
         }
@@ -620,7 +754,7 @@ mod tests {
     fn parses_crlf_events_and_refuses_an_empty_stream() {
         assert_eq!(
             sse(
-                b"event: message\r\ndata: {\"id\":1,\"result\":{}}\r\n\r\n",
+                b"event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\r\n\r\n",
                 Some(1)
             )
             .unwrap()["id"],
@@ -641,9 +775,14 @@ mod tests {
 
     #[test]
     fn a_notification_before_the_answer_is_not_the_result() {
-        let stream = b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}\n\n";
+        let stream = b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n\n\
+                       data: [{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}]\n\n\
+                       data: {\"id\":9,\"result\":{}}\n\n\
+                       data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}\n\n";
         let value = sse(stream, Some(7)).unwrap();
         assert_eq!(value["id"], 7);
         assert!(sse(stream, Some(8)).is_err());
+        let error = sse(stream, Some(9)).unwrap_err();
+        assert!(error.to_string().contains("Invalid MCP JSON-RPC version"));
     }
 }

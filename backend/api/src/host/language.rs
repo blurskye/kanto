@@ -8,7 +8,7 @@ use kanto_runtime::{
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::Duration,
 };
@@ -18,8 +18,7 @@ pub struct LanguageRuntime(Arc<InstalledLanguage>);
 struct InstalledLanguage {
     owner: Arc<LanguageService>,
     lifecycle: Arc<RuntimeLifecycle>,
-    maintenance: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    cleanup: tokio::sync::Mutex<()>,
+    maintenance: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     cleanup_failed: AtomicBool,
     started: AtomicBool,
 }
@@ -51,8 +50,7 @@ impl LanguageRuntime {
         Ok(Self(Arc::new(InstalledLanguage {
             owner,
             lifecycle: resources.handles.lifecycle.clone(),
-            maintenance: Mutex::new(None),
-            cleanup: tokio::sync::Mutex::new(()),
+            maintenance: tokio::sync::Mutex::new(None),
             cleanup_failed: AtomicBool::new(false),
             started: AtomicBool::new(false),
         })))
@@ -69,6 +67,11 @@ impl LanguageRuntime {
             !self.0.started.swap(true, Ordering::AcqRel),
             "Language maintenance already started."
         );
+        let mut maintenance = self
+            .0
+            .maintenance
+            .try_lock()
+            .context("Language server cleanup is in progress.")?;
         let installed = self.0.clone();
         let task = self
             .0
@@ -87,11 +90,7 @@ impl LanguageRuntime {
                 }
             })
             .context("The server stopped before language server cleanup.")?;
-        *self
-            .0
-            .maintenance
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Language server cleanup failed."))? = Some(task);
+        *maintenance = Some(task);
         Ok(())
     }
     /// Called while the daemon still holds canonical resources/executor/lease.
@@ -100,37 +99,28 @@ impl LanguageRuntime {
         let deadline = tokio::time::Instant::now() + bound;
         // A second clone cannot report success while the actual owner still
         // awaits cleanup. Process-stop retries remain owned by the service.
-        let _cleanup = match tokio::time::timeout_at(deadline, self.0.cleanup.lock()).await {
-            Ok(guard) => guard,
-            Err(_) => {
-                anyhow::bail!("Language server cleanup timed out.");
-            }
-        };
-        let task = self
-            .0
-            .maintenance
-            .lock()
-            .map(|mut task| task.take())
-            .map_err(|_| anyhow::anyhow!("Language server cleanup failed."));
+        let mut maintenance = tokio::time::timeout_at(deadline, self.0.maintenance.lock())
+            .await
+            .context("Language server cleanup timed out.")?;
         let joining = async {
-            let Some(mut task) = task? else {
+            let Some(task) = maintenance.as_mut() else {
                 return Ok(());
             };
-            match tokio::time::timeout_at(deadline, &mut task).await {
-                Ok(joined) => joined.context("Language maintenance was forced or panicked."),
+            let joined = match tokio::time::timeout_at(deadline, &mut *task).await {
+                Ok(joined) => {
+                    *maintenance = None;
+                    joined.context("Language maintenance was forced or panicked.")
+                }
                 Err(_) => {
                     task.abort();
-                    // Keep custody until a later cleanup observes its join;
-                    // dropping a timed-out JoinHandle would detach the owner.
-                    *self
-                        .0
-                        .maintenance
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("Language server cleanup failed."))? =
-                        Some(task);
-                    anyhow::bail!("Language maintenance join timed out.");
+                    Err(anyhow::anyhow!("Language maintenance join timed out."))
                 }
+            };
+            // Record failure before the other half of join can yield again.
+            if joined.is_err() {
+                self.0.cleanup_failed.store(true, Ordering::Release);
             }
+            joined
         };
         // A failed/timed-out service stop must not skip maintenance cleanup,
         // and a failed maintenance join must not skip the service stop.
@@ -142,10 +132,6 @@ impl LanguageRuntime {
             },
             joining,
         );
-        // Losing the maintenance task is not recoverable by a process-stop retry.
-        if joined.is_err() {
-            self.0.cleanup_failed.store(true, Ordering::Release);
-        }
         let result = match (stopped, joined) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),

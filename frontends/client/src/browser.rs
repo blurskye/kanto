@@ -8,9 +8,9 @@ use std::time::Duration;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    js_sys::{Date, Promise, Reflect, Uint8Array},
-    AbortController, ReadableStreamDefaultReader, Request, RequestCache, RequestCredentials,
-    RequestInit, RequestMode, RequestRedirect, Response,
+    js_sys::{Promise, Reflect, Uint8Array},
+    AbortController, Performance, ReadableStreamDefaultReader, Request, RequestCache,
+    RequestCredentials, RequestInit, RequestMode, RequestRedirect, Response,
 };
 
 pub type BrowserConnection = ServiceConnection<BrowserTransport>;
@@ -38,7 +38,7 @@ impl BrowserConnection {
         }))
     }
     pub fn for_runtime(mut self, runtime: String) -> Result<Self, ClientError> {
-        if runtime.len() != 32 || !runtime.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !kanto_contracts::identity::valid_runtime_id(&runtime) {
             return Err(ClientError::Incompatible);
         }
         self.0.runtime = Some(runtime);
@@ -113,6 +113,13 @@ async fn bounded(
 }
 impl Transport for BrowserTransport {
     type Body = BrowserBody;
+
+    fn expected_principal(&self) -> Option<&str> {
+        self.binding
+            .as_ref()
+            .map(|binding| binding.principal_id.as_str())
+    }
+
     async fn post(
         &self,
         path: &str,
@@ -180,13 +187,14 @@ impl Transport for BrowserTransport {
                 .set("x-kanto-session", "anonymous")
                 .map_err(|_| ClientError::InvalidRequest)?;
         }
-        // A unary call has its whole budget. A stream bounds only its response
-        // head; its body may stay quiet (see `Deadline::Stream`).
+        // A unary call has one budget. Streams keep that budget until both the
+        // response head and any refusal have been checked.
         let budget_ms = match deadline {
             Deadline::Unary(limit) => limit.as_secs_f64() * 1000.0,
             Deadline::Stream => 15_000.0,
         };
-        let expires_at = Date::now() + budget_ms;
+        let clock = window.performance().ok_or(ClientError::Offline)?;
+        let expires_at = clock.now() + budget_ms;
         let response: Response = bounded(window.fetch_with_request(&request), &abort, budget_ms)
             .await?
             .dyn_into()
@@ -205,16 +213,21 @@ impl Transport for BrowserTransport {
         let mut body = BrowserBody {
             reader,
             abort,
-            deadline: (!streaming).then_some(expires_at),
+            clock,
+            deadline: Some(expires_at),
             ended: false,
         };
         check_response_body(status, content_type.as_deref(), streaming, &mut body).await?;
+        if streaming {
+            body.deadline = None;
+        }
         Ok(body)
     }
 }
 pub struct BrowserBody {
     reader: ReadableStreamDefaultReader,
     abort: AbortOnDrop,
+    clock: Performance,
     deadline: Option<f64>,
     ended: bool,
 }
@@ -234,7 +247,7 @@ impl Body for BrowserBody {
         // A stream body has no deadline: a quiet run is not a dead connection.
         let result = match self.deadline {
             Some(deadline) => {
-                bounded(self.reader.read(), &self.abort, deadline - Date::now()).await?
+                bounded(self.reader.read(), &self.abort, deadline - self.clock.now()).await?
             }
             None => JsFuture::from(self.reader.read())
                 .await

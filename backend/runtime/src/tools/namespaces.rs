@@ -110,7 +110,7 @@ pub(crate) const METHODS: &[Method] = &[
         "ls",
         "command_list",
         [],
-        "",
+        "{before?: {started_at, id}}?",
         "list background commands",
         true
     ),
@@ -118,8 +118,8 @@ pub(crate) const METHODS: &[Method] = &[
         "subagent",
         "spawn",
         "subagent_start",
-        ["task"],
-        "task | {agent_id?, task, background?, isolation?}",
+        [],
+        "{agent_id, task, background?, isolation?: 'worktree'}",
         "start a worker",
         true
     ),
@@ -127,8 +127,8 @@ pub(crate) const METHODS: &[Method] = &[
         "subagent",
         "message",
         "subagent_message",
-        ["run_id"],
-        "run_id | {run_id, message, background?}",
+        [],
+        "{run_id, message, background?}",
         "message a worker",
         true
     ),
@@ -146,7 +146,7 @@ pub(crate) const METHODS: &[Method] = &[
         "list",
         "subagent_list",
         [],
-        "",
+        "{offset?}?",
         "list workers",
         true
     ),
@@ -182,7 +182,7 @@ pub(crate) const METHODS: &[Method] = &[
         "fetch",
         "web_fetch",
         ["url"],
-        "url | {url}",
+        "url | {url, offset?, max_chars?}",
         "read a web page",
         true
     ),
@@ -191,7 +191,7 @@ pub(crate) const METHODS: &[Method] = &[
         "ask",
         "ask_user",
         ["question"],
-        "{questions: {question, header?, options: {label, description?}[], multiSelect?}[]}",
+        "question | {questions: {question, header?, options: {label, description?}[], multi_select?}[], handoff?: 'browser' | 'desktop'}",
         "ask and wait for the answer",
         true
     ),
@@ -200,8 +200,8 @@ pub(crate) const METHODS: &[Method] = &[
         "search",
         "tool_search",
         ["query"],
-        "query | {query}",
-        "find more tool calls and arguments",
+        "query | {query, offset?}",
+        "find tool calls and arguments; pass next_offset to read the next page",
         true
     ),
     method!(
@@ -227,8 +227,8 @@ pub(crate) const METHODS: &[Method] = &[
         "open",
         "project_open",
         ["name"],
-        "name | {name}",
-        "confirm the project this run works in",
+        "name | {name} | {directory_id}",
+        "confirm the project this run works in by directory ID or unique name",
         true
     ),
     method!(
@@ -236,8 +236,8 @@ pub(crate) const METHODS: &[Method] = &[
         "diff",
         "project_diff",
         ["name"],
-        "name | {name}",
-        "show what a project copy changed",
+        "name | {name} | {directory_id}",
+        "show what a project copy changed by directory ID or unique name",
         true
     ),
 ];
@@ -248,27 +248,27 @@ pub(crate) fn script_name(tool: &str) -> Option<String> {
         .find(|method| method.tool == tool)
         .map(|method| format!("{}.{}", method.namespace, method.method))
 }
-pub(crate) fn target(method: &Method, allowed: &[String]) -> String {
-    if method.tool == "web_fetch" && !allowed.iter().any(|n| n == "web_fetch") {
-        if let Some(reader) = allowed
-            .iter()
-            .find(|n| super::registry::is_provider_reader(n))
-        {
-            return reader.clone();
-        }
-    }
-    method.tool.to_owned()
-}
-pub(crate) fn prompt(bot: bool) -> String {
+pub(crate) fn prompt(bot: bool, tools: &[ToolDefinition]) -> String {
+    let native_fetch = tools.iter().any(|tool| tool.name == "web_fetch");
     METHODS
         .iter()
         .filter(|m| m.listed && (bot || !bot_only(m.namespace)))
+        .filter(|m| native_fetch || m.tool != "web_fetch")
         .map(|m| {
             format!(
                 "{}.{}({}): Promise<string>  // {}",
                 m.namespace, m.method, m.signature, m.summary
             )
         })
+        .chain(
+            tools
+                .iter()
+                .filter(|tool| {
+                    super::registry::is_provider_reader(&tool.name)
+                        || tool.name == super::schedule_outcome::NAME
+                })
+                .map(call_line),
+        )
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -281,13 +281,16 @@ pub(crate) fn call_line(tool: &ToolDefinition) -> String {
         .chars()
         .take(160)
         .collect();
-    if let Some(m) = METHODS.iter().find(|m| {
-        m.tool == tool.name
-            || (m.tool == "web_fetch" && super::registry::is_provider_reader(&tool.name))
-    }) {
+    if let Some(m) = METHODS.iter().find(|m| m.tool == tool.name) {
         return format!(
             "{}.{}({}): Promise<string>  // {}",
             m.namespace, m.method, m.signature, summary
+        );
+    }
+    if super::registry::is_provider_reader(&tool.name) {
+        return format!(
+            "tools.call(\"{}\", args): Promise<string>  // {summary}\n  args schema: {}",
+            tool.name, tool.parameters
         );
     }
     let params = tool.parameters["properties"]

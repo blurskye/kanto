@@ -96,7 +96,12 @@ async fn all_projects_lists_only_granted_copies_and_the_callers_personal_locatio
         settings::SkillSettings::new(database.clone(), sandbox.locations.data_dir.clone());
     let personal = sandbox.skill("data/skills", "review", "My review.");
     let mut allowed = Vec::new();
-    for (label, principal) in [("one", &owner), ("two", &owner), ("denied", &stranger)] {
+    for (label, principal) in [
+        ("one", &owner),
+        ("two", &owner),
+        ("forgotten", &owner),
+        ("denied", &stranger),
+    ] {
         let path = sandbox.skill(&format!("{label}/.agents/skills"), "review", label);
         let root = sandbox.root.join(label);
         let grant = projects
@@ -116,7 +121,20 @@ async fn all_projects_lists_only_granted_copies_and_the_callers_personal_locatio
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        if label != "denied" {
+        if label == "forgotten" {
+            let mut tx = database.write_transaction().await.unwrap();
+            let project = kanto_contracts::projects::SavedProjectIdentity {
+                project_id: record,
+                directory_id: grant.id,
+            };
+            assert_eq!(
+                db::queries::projects::forget_owned_project(&mut tx, owner.user_id(), &project)
+                    .await
+                    .unwrap(),
+                Some(true)
+            );
+            tx.commit().await.unwrap();
+        } else if label != "denied" {
             allowed.push((Some(record), Some(grant.id), path.display().to_string()));
         }
     }
@@ -169,6 +187,63 @@ async fn all_projects_lists_only_granted_copies_and_the_callers_personal_locatio
 }
 
 #[tokio::test]
+async fn revoked_session_cannot_remove_or_disable_a_skill() {
+    use crate::identity::caller::AuthenticatedCaller;
+    use crate::resources::RuntimeResources;
+    use crate::storage::installed::DurableStore;
+    use kanto_contracts::skills::{SetSkillEnabled, SkillTarget};
+
+    let sandbox = Sandbox::new(false);
+    let path = sandbox.skill("data/skills", "review", "My review.");
+    let data_dir = &sandbox.locations.data_dir;
+    let store = DurableStore::connect_at("sqlite::memory:", data_dir)
+        .await
+        .unwrap();
+    let identity = store.identity().clone();
+    identity
+        .create_local_owner("owner", "owner", 1)
+        .await
+        .unwrap();
+    let now = crate::storage::unix_timestamp().unwrap() as i64;
+    let session = identity.issue_session("owner", now).await.unwrap();
+    let resources = RuntimeResources::from_store(store.clone(), data_dir).unwrap();
+    let caller = AuthenticatedCaller::from_session(resources, session.token.clone())
+        .await
+        .unwrap();
+    let settings = settings::SkillSettings::new(store.database.clone(), data_dir.clone());
+
+    identity.revoke_session(&session.token).await.unwrap();
+    assert!(settings
+        .remove(
+            &caller,
+            SkillTarget {
+                name: "review".into(),
+                scope: SkillScope::Personal,
+                project_directory_id: None,
+            },
+        )
+        .await
+        .is_err());
+    assert!(path.join("SKILL.md").is_file());
+    assert!(settings
+        .set_enabled(
+            &caller,
+            SetSkillEnabled {
+                name: "review".into(),
+                enabled: false,
+            },
+        )
+        .await
+        .is_err());
+    assert!(
+        crate::storage::db::queries::skills::disabled_skills(&store.database)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn personal_and_project_pages_keep_the_existing_winner() {
     use crate::{identity::Principal, projects::Projects, storage::db};
     use kanto_contracts::skills::{SkillListingRequest, SkillListingScope};
@@ -209,6 +284,7 @@ async fn personal_and_project_pages_keep_the_existing_winner() {
     assert_eq!(first.entries[0].description, "Project review.");
     let second = list(project, first.next_cursor).await.unwrap();
     assert_eq!(second.entries[0].target.scope, SkillScope::Personal);
+    assert_eq!(second.entries[0].description, "My review.");
     assert!(first.entries[0].precedence < second.entries[0].precedence);
     assert!(second.next_cursor.is_none());
 }
@@ -230,7 +306,9 @@ fn discovery_bounds_descriptions_and_entries_before_prompt_construction() {
         .iter()
         .all(|skill| skill.description.len() <= MAX_DESCRIPTION));
     let disabled = found.iter().map(|skill| skill.name.clone()).collect();
-    assert!(active(&sandbox.locations, &disabled).is_empty());
+    let (active, total) = active(&sandbox.locations, &disabled);
+    assert!(active.is_empty());
+    assert_eq!(total, 0);
 }
 
 #[test]
@@ -262,6 +340,9 @@ fn folders_without_a_description_are_not_skills() {
     fs::write(folder.join("SKILL.md"), "no frontmatter here").unwrap();
     fs::create_dir_all(sandbox.root.join("data/skills/empty")).unwrap();
     assert!(discover(&sandbox.locations, SkillScope::Personal).is_empty());
+    let views = list(&sandbox.locations, &HashSet::new());
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].name, "broken");
 }
 
 #[test]
@@ -272,10 +353,11 @@ fn project_copy_wins_and_disabled_skills_are_dropped() {
     sandbox.skill("data/skills", "deploy", "Deploy.");
     let disabled: HashSet<String> = ["deploy".to_owned()].into();
 
-    let active = active(&sandbox.locations, &disabled);
+    let (active, total) = active(&sandbox.locations, &disabled);
+    assert_eq!(total, 1);
     assert_eq!(active.len(), 1);
-    assert_eq!(active[0].description, "Project review.");
-    assert_eq!(active[0].scope, SkillScope::Project);
+    assert_eq!(active[0].0.description, "Project review.");
+    assert_eq!(active[0].0.scope, SkillScope::Project);
 
     let views = list(&sandbox.locations, &disabled);
     let review = views.iter().find(|view| view.name == "review").unwrap();
@@ -302,7 +384,8 @@ fn the_prompt_names_each_skill_with_its_absolute_path() {
         "---\nname: review\ndescription: >\n  Reviews\n  changes.\n---\nBody\n",
     )
     .unwrap();
-    let skills = active(&sandbox.locations, &HashSet::new());
+    let (captured, _) = active(&sandbox.locations, &HashSet::new());
+    let skills: Vec<_> = captured.into_iter().map(|(skill, _)| skill).collect();
     let text = prompt(&skills);
     assert!(text.contains("- review: Reviews changes. ("));
     assert!(text.contains(&skills[0].file().display().to_string()));
@@ -317,7 +400,7 @@ fn only_files_inside_a_listed_skill_folder_are_readable() {
     fs::write(folder.join("refs/a.md"), "a").unwrap();
     let outside = sandbox.root.join("secret.txt");
     fs::write(&outside, "secret").unwrap();
-    let listed = vec![folder.join("SKILL.md").display().to_string()];
+    let listed = vec![SkillFolder::from_root(&Root::new(&folder).unwrap()).unwrap()];
 
     let read = |path: &Path| readable_skill_file(&listed, &path.display().to_string());
     assert!(read(&folder.join("SKILL.md")).is_some());
@@ -326,6 +409,11 @@ fn only_files_inside_a_listed_skill_folder_are_readable() {
     assert!(read(&folder.join("refs/../../../secret.txt")).is_none());
     assert!(readable_skill_file(&listed, "relative/SKILL.md").is_none());
     assert!(readable_skill_file(&[], &folder.join("SKILL.md").display().to_string()).is_none());
+
+    fs::remove_dir_all(&folder).unwrap();
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("SKILL.md"), "replacement").unwrap();
+    assert!(read(&folder.join("SKILL.md")).is_none());
 }
 
 #[cfg(unix)]
@@ -336,7 +424,7 @@ fn a_link_out_of_a_skill_folder_is_not_readable() {
     let outside = sandbox.root.join("secret.txt");
     fs::write(&outside, "secret").unwrap();
     std::os::unix::fs::symlink(&outside, folder.join("link.md")).unwrap();
-    let listed = vec![folder.join("SKILL.md").display().to_string()];
+    let listed = vec![SkillFolder::from_root(&Root::new(&folder).unwrap()).unwrap()];
     assert!(readable_skill_file(&listed, &folder.join("link.md").display().to_string()).is_none());
 }
 
@@ -362,6 +450,8 @@ async fn multilingual_body_split_at_discovery_limit_is_discovered_previewed_and_
         source,
         "multilingual",
         SkillScope::Personal,
+        None,
+        || Ok(()),
     )
     .await
     .unwrap();
@@ -384,9 +474,16 @@ async fn preview_counts_files_and_scripts_beyond_the_display_limit() {
     assert_eq!(previews[0].files.len(), 200);
     assert_eq!(previews[0].total_files, 202);
     assert!(previews[0].has_scripts);
-    store::install(&sandbox.locations, source, "large", SkillScope::Personal)
-        .await
-        .unwrap();
+    store::install(
+        &sandbox.locations,
+        source,
+        "large",
+        SkillScope::Personal,
+        None,
+        || Ok(()),
+    )
+    .await
+    .unwrap();
     assert!(sandbox
         .locations
         .data_dir
@@ -416,9 +513,16 @@ async fn installs_from_a_folder_with_a_preview_first() {
     assert_eq!(previews[0].description, "The alpha skill.");
     assert!(discover(&sandbox.locations, SkillScope::Personal).is_empty());
 
-    store::install(&sandbox.locations, &source, "alpha", SkillScope::Project)
-        .await
-        .unwrap();
+    store::install(
+        &sandbox.locations,
+        &source,
+        "alpha",
+        SkillScope::Project,
+        None,
+        || Ok(()),
+    )
+    .await
+    .unwrap();
     let installed = discover(&sandbox.locations, SkillScope::Project);
     assert_eq!(installed.len(), 1);
     assert!(installed[0].dir.join("scripts/run.sh").is_file());
@@ -428,20 +532,29 @@ async fn installs_from_a_folder_with_a_preview_first() {
     let view = &list(&sandbox.locations, &HashSet::new())[0];
     assert!(view.copies[0].updatable);
 
-    store::install(&sandbox.locations, &source, "missing", SkillScope::Project)
-        .await
-        .unwrap_err();
+    store::install(
+        &sandbox.locations,
+        &source,
+        "missing",
+        SkillScope::Project,
+        None,
+        || Ok(()),
+    )
+    .await
+    .unwrap_err();
 }
 
 #[tokio::test]
 async fn project_install_needs_a_project() {
     let sandbox = Sandbox::new(false);
-    let source = sandbox.skill("pack", "alpha", "Alpha.");
+    // This source would fail if fetching ran before the destination check.
     let error = store::install(
         &sandbox.locations,
-        &source.parent().unwrap().display().to_string(),
+        "not-an-absolute-source",
         "alpha",
         SkillScope::Project,
+        None,
+        || Ok(()),
     )
     .await
     .unwrap_err();
@@ -469,9 +582,16 @@ async fn copy_move_remove_and_update() {
     let source = sandbox.skill("pack", "alpha", "Alpha v1.");
     let pack = source.parent().unwrap().display().to_string();
     let locations = &sandbox.locations;
-    store::install(locations, &pack, "alpha", SkillScope::Personal)
-        .await
-        .unwrap();
+    store::install(
+        locations,
+        &pack,
+        "alpha",
+        SkillScope::Personal,
+        None,
+        || Ok(()),
+    )
+    .await
+    .unwrap();
 
     store::transfer(
         locations,
@@ -479,6 +599,7 @@ async fn copy_move_remove_and_update() {
         SkillScope::Personal,
         SkillScope::Project,
         false,
+        || Ok(()),
     )
     .await
     .unwrap();
@@ -490,6 +611,7 @@ async fn copy_move_remove_and_update() {
         SkillScope::Personal,
         SkillScope::Project,
         false,
+        || Ok(()),
     )
     .await
     .unwrap_err();
@@ -500,11 +622,12 @@ async fn copy_move_remove_and_update() {
         SkillScope::Project,
         SkillScope::Personal,
         true,
+        || Ok(()),
     )
     .await
     .unwrap_err();
     assert_eq!(discover(locations, SkillScope::Project).len(), 1);
-    store::remove(locations, "alpha", SkillScope::Project)
+    store::remove(locations, "alpha", SkillScope::Project, || Ok(()))
         .await
         .unwrap();
     store::transfer(
@@ -513,6 +636,7 @@ async fn copy_move_remove_and_update() {
         SkillScope::Personal,
         SkillScope::Project,
         true,
+        || Ok(()),
     )
     .await
     .unwrap();
@@ -524,31 +648,134 @@ async fn copy_move_remove_and_update() {
         "---\nname: alpha\ndescription: Alpha v2.\n---\n",
     )
     .unwrap();
-    store::update(locations, "alpha", SkillScope::Project)
+    store::update(locations, "alpha", SkillScope::Project, || Ok(()))
         .await
         .unwrap();
+    let installed = &discover(locations, SkillScope::Project)[0];
+    assert_eq!(installed.description, "Alpha v2.");
+    fs::remove_file(installed.file()).unwrap();
+    assert!(discover(locations, SkillScope::Project).is_empty());
     assert_eq!(
-        discover(locations, SkillScope::Project)[0].description,
-        "Alpha v2."
+        list(locations, &HashSet::new())[0].description,
+        "Cannot read SKILL.md."
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
 
-    store::remove(locations, "alpha", SkillScope::Project)
+        let path = installed
+            .dir
+            .join(std::ffi::OsStr::from_bytes(b"notes-\xff"));
+        match fs::write(path, "notes") {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) => {
+            }
+            Err(error) => panic!("Could not write test filename: {error}"),
+        }
+    }
+
+    store::remove(locations, "alpha", SkillScope::Project, || Ok(()))
         .await
         .unwrap();
     assert!(discover(locations, SkillScope::Project).is_empty());
-    store::remove(locations, "alpha", SkillScope::Project)
+    assert!(fs::read_dir(installed.dir.parent().unwrap())
+        .unwrap()
+        .next()
+        .is_none());
+    store::remove(locations, "alpha", SkillScope::Project, || Ok(()))
         .await
         .unwrap_err();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn move_leaves_the_original_when_a_filename_cannot_be_copied() {
+    use std::os::unix::ffi::OsStrExt;
+
+    for (folder, reason) in [
+        ("refs", "entries that cannot be moved safely"),
+        (".git", "contains a .git folder"),
+    ] {
+        let sandbox = Sandbox::new(true);
+        let skill = sandbox.skill("data/skills", "alpha", "Alpha.");
+        let filename = if folder == "refs" {
+            std::ffi::OsStr::from_bytes(b"notes-\xff")
+        } else {
+            std::ffi::OsStr::new("notes")
+        };
+        let raw = skill.join(folder).join(filename);
+        fs::create_dir(raw.parent().unwrap()).unwrap();
+        match fs::write(&raw, "notes") {
+            Ok(()) => {}
+            Err(error)
+                if folder == "refs"
+                    && error.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) =>
+            {
+                continue
+            }
+            Err(error) => panic!("Could not write test filename: {error}"),
+        }
+
+        let error = store::transfer(
+            &sandbox.locations,
+            "alpha",
+            SkillScope::Personal,
+            SkillScope::Project,
+            true,
+            || Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains(reason), "{folder}: {error:#}");
+        assert_eq!(fs::read_to_string(raw).unwrap(), "notes");
+        assert!(skill.join("SKILL.md").is_file());
+        assert!(!sandbox.root.join("project/.agents/skills/alpha").exists());
+    }
 }
 
 #[tokio::test]
 async fn update_needs_a_recorded_source() {
     let sandbox = Sandbox::new(false);
     sandbox.skill("data/skills", "hand-made", "Mine.");
-    let error = store::update(&sandbox.locations, "hand-made", SkillScope::Personal)
-        .await
-        .unwrap_err();
+    let error = store::update(
+        &sandbox.locations,
+        "hand-made",
+        SkillScope::Personal,
+        || Ok(()),
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("nothing to update from"));
+
+    for moving in [false, true] {
+        let sandbox = Sandbox::new(true);
+        sandbox.skill("data/skills", "hand-made", "Mine.");
+        store::transfer(
+            &sandbox.locations,
+            "hand-made",
+            SkillScope::Personal,
+            SkillScope::Project,
+            moving,
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        let installed = sandbox.root.join("project/.agents/skills/hand-made");
+        fs::remove_file(installed.join("SKILL.md")).unwrap();
+        let views = list(&sandbox.locations, &HashSet::new());
+        let project = views[0]
+            .copies
+            .iter()
+            .find(|copy| copy.scope == SkillScope::Project)
+            .unwrap();
+        assert!(!project.updatable);
+        store::remove(&sandbox.locations, "hand-made", SkillScope::Project, || {
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(!installed.exists());
+    }
 }
 
 #[tokio::test]
@@ -560,9 +787,11 @@ async fn install_leaves_an_existing_skill_alone() {
     // A hand-made skill in the Claude folder must not be overwritten.
     let mine = sandbox.skill("project/.agents/skills", "alpha", "Mine.");
     fs::write(mine.join("notes.txt"), "keep").unwrap();
-    let error = store::install(locations, &pack, "alpha", SkillScope::Project)
-        .await
-        .unwrap_err();
+    let error = store::install(locations, &pack, "alpha", SkillScope::Project, None, || {
+        Ok(())
+    })
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("already"));
     assert_eq!(fs::read_to_string(mine.join("notes.txt")).unwrap(), "keep");
 }
@@ -575,7 +804,7 @@ async fn update_replaces_the_skill_where_it_was_found() {
     let locations = &sandbox.locations;
     let placed = sandbox.skill("project/.claude/skills", "alpha", "Old.");
     fs::write(placed.join(SOURCE_FILE), &pack).unwrap();
-    store::update(locations, "alpha", SkillScope::Project)
+    store::update(locations, "alpha", SkillScope::Project, || Ok(()))
         .await
         .unwrap();
     let found = discover(locations, SkillScope::Project);
@@ -614,9 +843,16 @@ async fn a_source_whose_skill_file_is_a_link_is_not_a_skill() {
     store::preview(&sandbox.locations, &source)
         .await
         .unwrap_err();
-    store::install(&sandbox.locations, &source, "alpha", SkillScope::Project)
-        .await
-        .unwrap_err();
+    store::install(
+        &sandbox.locations,
+        &source,
+        "alpha",
+        SkillScope::Project,
+        None,
+        || Ok(()),
+    )
+    .await
+    .unwrap_err();
     assert!(discover(&sandbox.locations, SkillScope::Project).is_empty());
 }
 

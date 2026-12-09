@@ -20,25 +20,25 @@ fn prompt_cache_identity_is_stable_and_scoped() {
     );
 }
 
-#[test]
-fn system_prompt_includes_user_and_agent_instructions() {
-    let prompt = system_prompt(
+#[tokio::test]
+async fn selected_stack_only_includes_own_text_on_a_fresh_machine() {
+    let db = crate::storage::db::Database::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::storage::db::migrations::canonical::migrate(&db)
+        .await
+        .unwrap();
+    let cfg = crate::configuration::service::current(&db).await.unwrap();
+    let selected = kanto_contracts::prompts::StackOwner::Agent(cfg.primary_prompt_agent().into());
+    let assembled = crate::configuration::prompts::assemble(
+        &cfg.preferences.prompts,
+        &selected,
         "Prefer short answers.",
-        Some("Inspect files first.".into()),
-        Some("You are Researcher, a durable teammate the user keeps.".into()),
-    );
-    assert!(prompt.contains("User instructions:\nPrefer short answers."));
-    assert!(prompt.contains("Selected agent instructions:\nInspect files first."));
-    assert!(prompt.contains("This thread belongs to a durable bot:\nYou are Researcher"));
-    assert!(prompt.contains("externally observable boundary"));
-    assert!(prompt.contains("Batch independent tool calls"));
-    assert!(prompt.contains("choices that depend on unseen results"));
-    assert!(prompt.contains("smallest root-cause change"));
-    assert!(prompt.contains("Run focused checks"));
-    assert!(!prompt.contains("work ledger"));
-    assert!(!prompt.contains("Set a concise chat title"));
-    assert!(!prompt.contains("Save durable memory"));
-    assert!(system_prompt("", None, None).split_whitespace().count() < 130);
+    )
+    .unwrap();
+    assert_eq!(assembled.system, "Prefer short answers.");
+    assert!(assembled.reminder.is_empty());
+    assert_eq!(assembled.remind_every, 0);
 }
 
 #[test]
@@ -101,6 +101,7 @@ fn selected_model_is_not_silently_replaced_by_provider_fallback() {
 #[test]
 fn promotes_reasoning_when_provider_returns_no_answer_channel() {
     let mut turn = AgentTurn {
+        public_tool_calls: None,
         replay: None,
         context_tokens: None,
         response: ChatResponse {
@@ -120,6 +121,7 @@ fn promotes_reasoning_when_provider_returns_no_answer_channel() {
 #[test]
 fn truncated_reasoning_is_not_promoted_to_an_answer() {
     let mut turn = AgentTurn {
+        public_tool_calls: None,
         response: ChatResponse {
             finish_reason: None,
             text: String::new(),
@@ -138,6 +140,7 @@ fn truncated_reasoning_is_not_promoted_to_an_answer() {
 #[test]
 fn unknown_finish_reasoning_is_not_promoted_to_an_answer() {
     let mut turn = AgentTurn {
+        public_tool_calls: None,
         response: ChatResponse {
             finish_reason: None,
             text: String::new(),
@@ -147,7 +150,7 @@ fn unknown_finish_reasoning_is_not_promoted_to_an_answer() {
         replay: None,
         context_tokens: None,
         thinking: "unfinished internal reasoning".into(),
-        finish_reason: Some(FinishReason::Other("unrecognized_future_state".into())),
+        finish_reason: Some(FinishReason::Unknown),
     };
     assert!(!promote_orphaned_thinking(&mut turn));
     assert!(turn.response.text.is_empty());
@@ -174,13 +177,19 @@ fn execution_errors_map_to_one_terminal_decision() {
 }
 
 #[test]
-fn secret_prompt_line_lists_names_and_never_values() {
-    assert_eq!(super::secret_prompt_line(&[]), None);
-    let line =
-        super::secret_prompt_line(&["GITHUB_TOKEN".to_owned(), "NPM_TOKEN".to_owned()]).unwrap();
-    assert!(line.contains("GITHUB_TOKEN, NPM_TOKEN"));
+fn secret_prompt_line_points_to_discovery_without_listing_policy_names() {
+    assert_eq!(super::secret_prompt_line(&[], false), None);
+    let line = super::secret_prompt_line(&["GITHUB_TOKEN".to_owned()], false).unwrap();
+    assert_eq!(super::secret_prompt_line(&[], true), Some(line));
+    assert!(!line.contains("GITHUB_TOKEN"));
     assert!(line.contains(
-        "Use secrets through shell.execute({secrets:[...]}). Never print, write or send their values."
+        "In Codemode, use secret.list() inside exec to find saved secrets for shell.execute()"
     ));
+    assert!(
+        line.contains("For direct calls, use secret_list to find saved secrets for command_run")
+    );
+    assert!(line.contains("Pass only the names in the secrets argument."));
+    assert!(!line.contains("Never print, write or send their values."));
+    assert!(super::SECRET_RULE.contains("Never print, write or send their values."));
     assert!(!line.contains('\n'));
 }

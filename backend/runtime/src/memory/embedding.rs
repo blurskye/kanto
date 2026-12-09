@@ -1,19 +1,34 @@
 //! Registered embedding backends. Chat providers remain authoritative for chat only.
 pub use kanto_contracts::memory::{EmbeddingDescriptor, LOCAL_MINILM_DIMENSIONS, LOCAL_MINILM_ID};
-use std::path::Path;
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    time::SystemTime,
+};
+
+mod cache;
 mod download;
 pub mod provider;
 use crate::identity::caller::AuthenticatedCaller;
 pub use crate::storage::db::queries::settings_context_memory::EmbeddingRevisionConflict;
 
-/// The single registered embedding descriptor, with its readiness probed on disk.
-pub fn descriptor(data_dir: &Path) -> EmbeddingDescriptor {
+const REPO: &str = "embedding-models/models--Qdrant--all-MiniLM-L6-v2-onnx";
+const FILES: [(&str, usize); 5] = [
+    ("model.onnx", 256 * 1024 * 1024),
+    ("tokenizer.json", 16 * 1024 * 1024),
+    ("config.json", 1024 * 1024),
+    ("special_tokens_map.json", 1024 * 1024),
+    ("tokenizer_config.json", 1024 * 1024),
+];
+
+fn descriptor(ready: bool) -> EmbeddingDescriptor {
     EmbeddingDescriptor {
         id: LOCAL_MINILM_ID.into(),
         label: "All MiniLM L6 v2".into(),
         source: "Local · FastEmbed".into(),
         dimensions: LOCAL_MINILM_DIMENSIONS,
-        ready: local_model_ready(data_dir),
+        ready,
         provider: None,
     }
 }
@@ -22,13 +37,42 @@ pub fn dimensions(descriptor_id: &str) -> Option<usize> {
     (descriptor_id == LOCAL_MINILM_ID).then_some(LOCAL_MINILM_DIMENSIONS)
 }
 
-/// One loaded model per installed runtime, replaced when its snapshot changes.
+/// The validated model (or its load failure) for this installation's snapshot.
 #[derive(Default)]
 pub(crate) struct LocalModel {
-    loaded: std::sync::Mutex<Option<(std::path::PathBuf, fastembed::TextEmbedding)>>,
+    loaded: Mutex<Option<CachedSnapshot>>,
+}
+
+struct CachedSnapshot {
+    key: SnapshotKey,
+    model: Result<fastembed::TextEmbedding, String>,
+}
+
+#[derive(PartialEq)]
+struct SnapshotKey {
+    directory: ((u64, u128), Option<SystemTime>),
+    files: Vec<FileStamp>,
+}
+
+#[derive(PartialEq)]
+struct FileStamp {
+    identity: (u64, u128),
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+struct Snapshot {
+    key: SnapshotKey,
+    files: Vec<File>,
 }
 
 impl LocalModel {
+    pub(crate) fn ready(&self, data_dir: &Path) -> bool {
+        self.with_model(data_dir, false, |_| Ok(())).is_ok()
+    }
+
     pub(crate) fn embed(
         &self,
         data_dir: &Path,
@@ -47,15 +91,7 @@ impl LocalModel {
         {
             anyhow::bail!("Embedding text is empty or too long.")
         }
-        let root = snapshot(data_dir)?.canonicalize()?;
-        let mut loaded = self
-            .loaded
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Local embedding model lock is poisoned."))?;
-        if loaded.as_ref().is_none_or(|(path, _)| path != &root) {
-            *loaded = Some((root.clone(), model_at(data_dir, &root)?));
-        }
-        let embeddings = loaded.as_mut().unwrap().1.embed(texts, None)?;
+        let embeddings = self.with_model(data_dir, false, |model| Ok(model.embed(texts, None)?))?;
         if embeddings.is_empty()
             || embeddings.iter().any(|vector| {
                 vector.len() != LOCAL_MINILM_DIMENSIONS || !vector.iter().all(|v| v.is_finite())
@@ -65,47 +101,124 @@ impl LocalModel {
         }
         Ok(embeddings)
     }
+
+    fn lock(&self) -> MutexGuard<'_, Option<CachedSnapshot>> {
+        self.loaded.lock().unwrap_or_else(|error| {
+            // A panicking owned task cannot be trusted to leave a usable model.
+            // This is a derived cache, so discard it and let the next probe reload.
+            let mut loaded = error.into_inner();
+            *loaded = None;
+            self.loaded.clear_poison();
+            loaded
+        })
+    }
+
+    fn with_model<T>(
+        &self,
+        data_dir: &Path,
+        retry_failed: bool,
+        use_model: impl FnOnce(&mut fastembed::TextEmbedding) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut loaded = self.lock();
+        let opened = (|| {
+            let root = cache::open_root(data_dir)?;
+            Snapshot::open(&root, &snapshot(&root)?)
+        })();
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                *loaded = None;
+                return Err(error);
+            }
+        };
+        use_model(Self::validated(&mut loaded, opened, retry_failed)?)
+    }
+
+    fn validated(
+        loaded: &mut Option<CachedSnapshot>,
+        opened: Snapshot,
+        retry_failed: bool,
+    ) -> anyhow::Result<&mut fastembed::TextEmbedding> {
+        if loaded.as_ref().is_none_or(|cached| {
+            cached.key != opened.key || (retry_failed && cached.model.is_err())
+        }) {
+            *loaded = Some(opened.validate());
+        }
+        match &mut loaded.as_mut().expect("snapshot was validated").model {
+            Ok(model) => Ok(model),
+            Err(message) => Err(anyhow::Error::msg(message.clone())),
+        }
+    }
 }
 
-fn local_model(data_dir: &Path) -> anyhow::Result<fastembed::TextEmbedding> {
-    model_at(data_dir, &snapshot(data_dir)?)
+impl Snapshot {
+    fn open(root: &File, relative: &Path) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        let directory = cache::open_relative(root, relative, true)?;
+        let metadata = directory.metadata()?;
+        let mut key = SnapshotKey {
+            directory: (
+                cache::file_id(&directory, &metadata)?,
+                metadata.created().ok(),
+            ),
+            files: Vec::with_capacity(FILES.len()),
+        };
+        let mut files = Vec::with_capacity(FILES.len());
+        for (name, bound) in FILES {
+            let file = cache::open_child(&directory, name.as_ref(), false)?;
+            let metadata = file.metadata()?;
+            require_regular(&metadata, bound)?;
+            key.files.push(FileStamp {
+                identity: cache::file_id(&file, &metadata)?,
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                #[cfg(unix)]
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+            });
+            files.push(file);
+        }
+        Ok(Self { key, files })
+    }
+
+    fn validate(self) -> CachedSnapshot {
+        CachedSnapshot {
+            key: self.key,
+            model: load_model(self.files).map_err(|error| format!("{error:#}")),
+        }
+    }
 }
 
-/// Loads one snapshot folder of the model cache, so a new download is checked
-/// before the refs file points at it.
-pub(super) fn model_at(data_dir: &Path, root: &Path) -> anyhow::Result<fastembed::TextEmbedding> {
-    let read = |file: &str, bound: u64| -> anyhow::Result<Vec<u8>> {
-        let cache = data_dir.join("embedding-models").canonicalize()?;
-        let path = root.join(file).canonicalize()?;
-        anyhow::ensure!(
-            path.starts_with(cache) && path.metadata()?.len() <= bound,
-            "Local embedding artifact is outside its installation or exceeds bounds."
-        );
-        Ok(std::fs::read(path)?)
-    };
+fn load_model(files: Vec<File>) -> anyhow::Result<fastembed::TextEmbedding> {
+    let mut files = files
+        .into_iter()
+        .zip(FILES)
+        .map(|(file, (_, bound))| read_regular(file, bound));
     let model_name = fastembed::EmbeddingModel::AllMiniLML6V2;
     let mut model = fastembed::UserDefinedEmbeddingModel::new(
-        read("model.onnx", 256 * 1024 * 1024)?,
+        files.next().unwrap()?,
         fastembed::TokenizerFiles {
-            tokenizer_file: read("tokenizer.json", 16 * 1024 * 1024)?,
-            config_file: read("config.json", 1024 * 1024)?,
-            special_tokens_map_file: read("special_tokens_map.json", 1024 * 1024)?,
-            tokenizer_config_file: read("tokenizer_config.json", 1024 * 1024)?,
+            tokenizer_file: files.next().unwrap()?,
+            config_file: files.next().unwrap()?,
+            special_tokens_map_file: files.next().unwrap()?,
+            tokenizer_config_file: files.next().unwrap()?,
         },
     );
     model.pooling = fastembed::TextEmbedding::get_default_pooling_method(&model_name);
     model.quantization = fastembed::TextEmbedding::get_quantization_mode(&model_name);
     // User-defined loading takes bytes and cannot retrieve missing model files.
-    // No process-global model from another data root is used.
     Ok(fastembed::TextEmbedding::try_new_from_user_defined(
         model,
         Default::default(),
     )?)
 }
-fn snapshot(data_dir: &Path) -> anyhow::Result<std::path::PathBuf> {
-    let repo = data_dir.join("embedding-models/models--Qdrant--all-MiniLM-L6-v2-onnx");
-    let revision = std::fs::read_to_string(repo.join("refs/main"))?;
-    let revision = revision.trim();
+
+fn snapshot(root: &File) -> anyhow::Result<PathBuf> {
+    let repo = Path::new(REPO);
+    let reference = cache::open_relative(root, &repo.join("refs/main"), false)?;
+    let revision = read_regular(reference, 129)?;
+    let revision = std::str::from_utf8(&revision)?.trim();
     anyhow::ensure!(
         !revision.is_empty()
             && revision.len() <= 128
@@ -114,26 +227,25 @@ fn snapshot(data_dir: &Path) -> anyhow::Result<std::path::PathBuf> {
     );
     Ok(repo.join("snapshots").join(revision))
 }
-fn local_model_ready(data_dir: &Path) -> bool {
-    let Ok(root) = snapshot(data_dir) else {
-        return false;
-    };
-    let Ok(cache) = data_dir.join("embedding-models").canonicalize() else {
-        return false;
-    };
-    [
-        "model.onnx",
-        "tokenizer.json",
-        "config.json",
-        "special_tokens_map.json",
-        "tokenizer_config.json",
-    ]
-    .iter()
-    .all(|file| {
-        root.join(file)
-            .canonicalize()
-            .is_ok_and(|p| p.starts_with(&cache) && p.is_file())
-    })
+
+fn require_regular(metadata: &std::fs::Metadata, bound: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= bound as u64,
+        "Local embedding artifact is not regular or exceeds bounds."
+    );
+    Ok(())
+}
+
+fn read_regular(file: File, bound: usize) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    require_regular(&file.metadata()?, bound)?;
+    let mut bytes = Vec::new();
+    file.take(bound as u64 + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() <= bound,
+        "Local embedding artifact exceeds bounds."
+    );
+    Ok(bytes)
 }
 
 /// The installed runtime's SAME lifecycle owns explicit model initialization.
@@ -160,10 +272,6 @@ pub async fn initialize_for_settings(
     anyhow::ensure!(
         principal.is_admin() && dimensions(&descriptor_id).is_some(),
         "Embedding initialization requires a registered descriptor and administrator."
-    );
-    anyhow::ensure!(
-        std::env::var_os("HF_HOME").is_none(),
-        "HF_HOME override is not supported for runtime-owned model initialization."
     );
     let db = database.clone();
     let id = operation_id.clone();
@@ -194,15 +302,66 @@ pub async fn initialize_for_settings(
                     .await?;
             live.verify().await?;
             queries::start_initialization(&db, actor.user_id(), &id).await?;
-            download::initialize(transport, db.clone(), live, id.clone(), data_dir, owner).await
+            download::initialize(
+                transport,
+                db.clone(),
+                live,
+                id.clone(),
+                data_dir,
+                owner.clone(),
+            )
+            .await
         }
         .await;
         let state = match outcome {
             Ok(()) => "completed",
-            Err(error) if error.is::<download::UnknownInitialization>() => "unknown",
             Err(_) => "failed",
         };
-        let _ = queries::settle_initialization(&db, &id, state).await;
+        // Preserve a known result even if stop arrived before its first write.
+        // Give that write a short grace period without restarting it.
+        const STOP_WRITE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+        let mut result = {
+            let first =
+                async { settle_initialization(db.write_transaction().await?, &id, state).await };
+            tokio::pin!(first);
+            tokio::select! {
+                biased;
+                result = &mut first => result,
+                _ = owner.wait_for_stop() => {
+                    match tokio::time::timeout(STOP_WRITE_GRACE, &mut first).await {
+                        Ok(result) => result,
+                        Err(error) => Err(error.into()),
+                    }
+                }
+            }
+        };
+        // Retry only the terminal write, never the download. Once stopped,
+        // startup recovery handles any claim the first write could not settle.
+        let mut delay = std::time::Duration::from_millis(250);
+        loop {
+            match result {
+                Ok(()) => break,
+                Err(error) => tracing::warn!(%error, "Could not settle embedding initialization"),
+            }
+            tokio::select! {
+                biased;
+                _ = owner.wait_for_stop() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            let writer = tokio::select! {
+                biased;
+                _ = owner.wait_for_stop() => break,
+                writer = db.write_transaction() => writer,
+            };
+            if owner.is_stopping() {
+                break;
+            }
+            result = match writer {
+                Ok(tx) => settle_initialization(tx, &id, state).await,
+                Err(error) => Err(error),
+            };
+            delay = (delay * 2).min(std::time::Duration::from_secs(5));
+        }
     });
     anyhow::ensure!(
         task.is_some(),
@@ -214,6 +373,46 @@ pub async fn initialize_for_settings(
         .map_err(|_| anyhow::anyhow!("Embedding initialization stopped."))??;
     queries::initialization(&database, principal.user_id(), &operation_id).await
 }
+/// Enqueue a rebuild without changing memory or making provider requests.
+pub async fn reembed_for_settings(
+    caller: &AuthenticatedCaller,
+    request: kanto_contracts::memory::ReembedMemory,
+) -> anyhow::Result<kanto_contracts::memory::ReembeddedMemory> {
+    anyhow::ensure!(
+        request.chat_id.is_none_or(|chat| chat >= 0)
+            && request.revision > 0
+            && !request.operation_id.is_empty()
+            && request.operation_id.len() <= 200
+            && !request.operation_id.chars().any(char::is_control),
+        "Invalid memory rebuild."
+    );
+    caller.verify().await?;
+    let resources = caller.resources();
+    let mut tx = resources.store.database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    let queued = crate::storage::db::queries::memory::rebuild_local_index(
+        &mut tx,
+        caller.principal().user_id(),
+        &request,
+    )
+    .await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    tx.commit().await?;
+    Ok(kanto_contracts::memory::ReembeddedMemory { request, queued })
+}
+
+async fn settle_initialization(
+    mut tx: crate::storage::db::Transaction<'_>,
+    operation: &str,
+    state: &str,
+) -> anyhow::Result<()> {
+    crate::storage::db::queries::settings_context_memory::settle_initialization_in(
+        &mut tx, operation, state,
+    )
+    .await?;
+    tx.commit().await
+}
+
 /// Parent calls once during installed-runtime recovery, before serving requests.
 /// No network effect is resumed from an incomplete initialization record.
 pub async fn recover_initializations(
@@ -233,31 +432,15 @@ pub async fn recover_embedding_jobs(
 }
 pub async fn inspect_initialization(
     database: &crate::storage::db::Database,
-    data_dir: &Path,
     principal: &crate::identity::Principal,
     operation_id: &str,
-    lifecycle: &std::sync::Arc<crate::resources::RuntimeLifecycle>,
 ) -> anyhow::Result<kanto_contracts::memory::EmbeddingInitialization> {
-    use crate::storage::db::queries::settings_context_memory as queries;
-    let value = queries::initialization(database, principal.user_id(), operation_id).await?;
-    let verified = if matches!(value.state.as_str(), "accepted" | "running" | "unknown")
-        && local_model_ready(data_dir)
-    {
-        let root = data_dir.to_path_buf();
-        match lifecycle.spawn_blocking_effect(None, move || local_model(&root).is_ok()) {
-            Some(task) => task.await.unwrap_or(false),
-            None => false,
-        }
-    } else {
-        false
-    };
-    if verified {
-        // Offline artifact verification reconciles the SAME operation. It does
-        // not repeat GETs, inference or model initialization on the network.
-        queries::settle_initialization(database, operation_id, "completed").await?;
-        return queries::initialization(database, principal.user_id(), operation_id).await;
-    }
-    Ok(value)
+    crate::storage::db::queries::settings_context_memory::initialization(
+        database,
+        principal.user_id(),
+        operation_id,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -268,8 +451,9 @@ mod tests {
     fn missing_model_is_not_ready_and_offline_embedding_never_initializes_or_downloads() {
         let root =
             std::env::temp_dir().join(format!("kanto-missing-embedding-{}", uuid::Uuid::new_v4()));
-        assert!(!descriptor(&root).ready);
-        assert!(LocalModel::default()
+        let model = LocalModel::default();
+        assert!(!model.ready(&root));
+        assert!(model
             .embed(&root, LOCAL_MINILM_ID, vec!["exact 日本語".into()])
             .is_err());
         assert!(

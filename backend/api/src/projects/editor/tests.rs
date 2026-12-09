@@ -1,6 +1,9 @@
 //! Registered ingress with an owned installation/project and no listener/provider.
 use super::*;
-use crate::{auth::http::HttpState, host, resources::RuntimeResources};
+use crate::{
+    projects::tests::{project_fixture, Root},
+    resources::RuntimeResources,
+};
 use dioxus::server::axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -12,11 +15,38 @@ use tower::ServiceExt;
 
 mod custody;
 
-struct Root(std::path::PathBuf);
-impl Drop for Root {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+type DisclosurePause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[derive(Clone)]
+struct PauseBeforeDisclosure(std::sync::Arc<std::sync::Mutex<Option<DisclosurePause>>>);
+
+pub(super) fn pause_before_disclosure(
+    revalidate: kanto_runtime::projects::effect::LiveAuthority,
+) -> kanto_runtime::projects::effect::LiveAuthority {
+    let Some(pause) = dioxus::fullstack::FullstackContext::current()
+        .and_then(|context| context.extension::<PauseBeforeDisclosure>())
+    else {
+        return revalidate;
+    };
+    let admitted = std::sync::atomic::AtomicBool::new(false);
+    std::sync::Arc::new(move || {
+        // The first check is before opening the file; the next is after the read.
+        let pause = admitted
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+            .then(|| pause.0.lock().unwrap().take())
+            .flatten();
+        let revalidate = revalidate.clone();
+        Box::pin(async move {
+            if let Some((entered, resume)) = pause {
+                entered.send(()).expect("wait for the completed read");
+                resume.await.expect("resume disclosure after revocation");
+            }
+            revalidate().await
+        })
+    })
 }
 
 async fn fixture() -> (
@@ -27,45 +57,17 @@ async fn fixture() -> (
     String,
     FileTarget,
 ) {
-    let root =
-        Root(std::env::temp_dir().join(format!("kanto-editor-ingress-{}", uuid::Uuid::new_v4())));
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir(&root.0).unwrap();
-    std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let project = root.0.join("project");
-    std::fs::create_dir(&project).unwrap();
-    std::fs::write(project.join("file"), "original 日本\r\n").unwrap();
-    let store = DurableStore::connect("sqlite::memory:").await.unwrap();
-    store.migrate().await.unwrap();
-    store
-        .identity()
-        .create_initial_admin("owner", "Owner", "unused-fixture-hash", 1)
-        .await
-        .unwrap();
-    let now = crate::auth::http::now().unwrap();
-    let session = store.identity().issue_session("owner", now).await.unwrap();
-    let owner = store
-        .identity()
-        .authenticate(&session.token, now)
-        .await
-        .unwrap()
-        .unwrap();
-    let grant = Projects::new(store.database.clone())
-        .register(&owner, project.to_str().unwrap())
-        .await
-        .unwrap();
-    let resources =
-        RuntimeResources::from_store(store.clone(), &root.0.join("installation")).unwrap();
-    let state = HttpState::new(&store, resources.data_dir.clone(), "https://editor.test").unwrap();
-    let router = host::router(host::headless_frontend(), resources.clone(), state);
+    let (root, store, router, resources, token, project_directory_id) =
+        project_fixture("editor-ingress", "https://editor.test").await;
+    std::fs::write(root.0.join("project/file"), "original 日本\r\n").unwrap();
     (
         root,
         store,
         router,
         resources,
-        session.token,
+        token,
         FileTarget {
-            project_directory_id: grant.id,
+            project_directory_id,
             path: "file".into(),
         },
     )
@@ -146,32 +148,26 @@ async fn editor_routes_preserve_revision_conflicts_empty_files_and_absence() {
         ("/api/projects/editor/open", json!({"target": target})),
         ("/api/projects/editor/save", json!({"request": save})),
     ] {
-        assert!(!app
-            .clone()
-            .oneshot(request(path, Some(&token), body))
-            .await
-            .unwrap()
-            .status()
-            .is_success());
+        assert_eq!(
+            app.clone()
+                .oneshot(request(path, Some(&token), body))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::GONE
+        );
     }
     assert!(!root.0.join("project/file").exists());
 }
 
 #[tokio::test]
-async fn legacy_registered_writer_refuses_without_publishing_or_creating_files() {
+async fn retired_workspace_writer_is_not_registered() {
     let (root, _store, app, _resources, token, target) = fixture().await;
     for path in ["file", "legacy-new-file"] {
         let response = app.clone().oneshot(request("/api/workspace/write-file", Some(&token), json!({
             "project_directory_id": target.project_directory_id, "path": path, "content": "must not publish",
         }))).await.unwrap();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        let error = std::str::from_utf8(&body).unwrap();
-        assert!(
-            error.contains("Unrevisioned writes are unsupported"),
-            "registered legacy refusal must execute: {error}"
-        );
-        assert!(error.contains("/api/projects/editor/save"));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(
             std::fs::read_to_string(root.0.join("project/file")).unwrap(),
             "original 日本\r\n"
@@ -215,7 +211,37 @@ async fn editor_routes_reject_missing_forged_foreign_and_revoked_authority() {
             assert_eq!(app.clone().oneshot(forged).await.unwrap().status(), status);
         }
     }
+    // Hold this request after the file was read but before it can disclose bytes.
+    let (entered, reading) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    let mut call = request(
+        "/api/projects/editor/open",
+        Some(&token),
+        json!({"target": target}),
+    );
+    call.extensions_mut()
+        .insert(PauseBeforeDisclosure(std::sync::Arc::new(
+            std::sync::Mutex::new(Some((entered, paused))),
+        )));
+    let open = tokio::spawn(app.clone().oneshot(call));
+    let bound = std::time::Duration::from_secs(5);
+    tokio::time::timeout(bound, reading)
+        .await
+        .expect("the admitted open reached the disclosure check")
+        .unwrap();
     store.identity().revoke_session(&token).await.unwrap();
+    resume.send(()).unwrap();
+    let response = tokio::time::timeout(bound, open)
+        .await
+        .expect("the editor open returned after the read")
+        .unwrap()
+        .unwrap();
+    assert!(!response.status().is_success());
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    assert!(body.contains("A live revocable HTTP session or verified paired device is required."));
+    assert!(!body.contains("original"));
+
     assert_eq!(
         app.oneshot(request(
             "/api/projects/editor/save",
@@ -234,7 +260,7 @@ async fn editor_routes_reject_missing_forged_foreign_and_revoked_authority() {
 }
 
 #[tokio::test]
-async fn principal_only_in_process_read_does_not_mint_editor_save_continuation() {
+async fn principal_only_in_process_calls_cannot_open_or_save_editor_files() {
     let (root, store, app, _resources, token, target) = fixture().await;
     let owner = store
         .identity()
@@ -253,19 +279,23 @@ async fn principal_only_in_process_read_does_not_mint_editor_save_continuation()
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(snapshot.target, target);
     assert_eq!(snapshot.content, "original 日本\r\n");
-    let mut call = request(
-        "/api/projects/editor/save",
-        None,
-        json!({"request": SaveFile {
-            target, expected_revision: snapshot.revision, content: "in-process saved".into(),
-        }}),
-    );
-    call.extensions_mut().insert(owner);
-    let response = app.oneshot(call).await.unwrap();
-    assert!(
-        !response.status().is_success(),
-        "principal-only composition cannot mint live save authority"
-    );
+    for (path, body) in [
+        ("/api/projects/editor/open", json!({"target": target})),
+        (
+            "/api/projects/editor/save",
+            json!({"request": SaveFile {
+                target, expected_revision: snapshot.revision, content: "in-process saved".into(),
+            }}),
+        ),
+    ] {
+        let mut call = request(path, None, body);
+        call.extensions_mut().insert(owner.clone());
+        let response = app.clone().oneshot(call).await.unwrap();
+        assert!(
+            !response.status().is_success(),
+            "principal-only composition cannot mint live authority for {path}"
+        );
+    }
     assert_eq!(
         std::fs::read_to_string(root.0.join("project/file")).unwrap(),
         "original 日本\r\n"
@@ -282,20 +312,15 @@ async fn device_rpc_calls_real_editor_and_access_routes_without_http_credentials
         ControlRequest, SecretKey, PROTOCOL_VERSION,
     };
     use std::sync::{Arc, OnceLock};
-    let (root, store, app, _resources, token, target) = fixture().await;
+    let (root, store, app, _resources, _token, target) = fixture().await;
     let now = crate::auth::http::now().unwrap();
-    let owner = store
-        .identity()
-        .authenticate(&token, now)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_pairing_root, pairing_caller) = crate::test_directory::pairing_caller(&store).await;
     let peer = SecretKey::from_bytes(&[5; 32]).public();
-    let id = "device_AAAAAAAAAAAAAAAAAAAA";
+    let id = "dev_AAAAAAAAAAAAAAAAAAAA";
     store
         .machines()
         .create_pairing_invitation(
-            &owner,
+            &pairing_caller,
             "invite_AAAAAAAAAAAAAAAAAAAA",
             &kanto_runtime::machines::secret_hash(&[1; 32]),
             now + 60,
@@ -375,9 +400,19 @@ async fn device_rpc_calls_real_editor_and_access_routes_without_http_credentials
         access_scope: None,
         worktree: None,
     };
-    kanto_runtime::conversations::service::save_chat_runtime(&store.database, &selection)
+    assert_eq!(
+        rpc.handle(
+            peer,
+            call(
+                "/api/app/chat/runtime/save",
+                json!({"selection": selection})
+            ),
+        )
         .await
-        .unwrap();
+        .head
+        .status,
+        200
+    );
     assert_eq!(
         rpc.handle(
             peer,
@@ -402,7 +437,7 @@ async fn device_rpc_calls_real_editor_and_access_routes_without_http_credentials
     );
     store
         .machines()
-        .revoke_device(&owner, id, now)
+        .revoke_device(&pairing_caller, id)
         .await
         .unwrap();
     for (path, body) in [
@@ -413,7 +448,7 @@ async fn device_rpc_calls_real_editor_and_access_routes_without_http_credentials
             json!({"request": {"chat_id": chat_id, "access_scope": "full_access"}}),
         ),
     ] {
-        assert_eq!(rpc.handle(peer, call(path, body)).await.head.status, 403);
+        assert_eq!(rpc.handle(peer, call(path, body)).await.head.status, 401);
     }
     assert_eq!(
         std::fs::read_to_string(root.0.join("project/file")).unwrap(),

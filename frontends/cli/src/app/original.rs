@@ -1,6 +1,6 @@
 //! Original chat admission only. No retry, execution owner or persistence store.
-use crate::connection::Session;
-use kanto_client::connection::ClientError;
+use crate::connection::{Session, Target};
+use kanto_client::{connection::ClientError, runs::submissions::receipt_matches};
 use kanto_contracts::runs::submissions::*;
 use std::time::Duration;
 
@@ -20,13 +20,17 @@ fn reference_with(
     })
 }
 
-/// The caller retains `submitted` in its original private owner before calling.
-/// Even a 4xx may be a current-authority failure for an already accepted nonce;
-/// no dispatch error establishes absence. Look up only this original reference.
+pub(crate) enum SubmitError {
+    Refused(ClientError),
+    Unconfirmed(ClientError),
+}
+
+/// Look up only the retained original reference. Only the initial input refusal
+/// proves a send was refused; a matching receipt still takes precedence.
 pub(crate) async fn submit_once(
     session: &Session,
     submitted: &SubmitComposerRun,
-) -> Result<ComposerAdmission, ClientError> {
+) -> Result<ComposerAdmission, SubmitError> {
     let dispatched = tokio::time::timeout(
         REQUEST_TIMEOUT,
         session.submit_original_composer(submitted.clone()),
@@ -39,6 +43,18 @@ pub(crate) async fn submit_once(
         },
         Err(_) => ClientError::Offline,
     };
+    // An authority failure may hide an acceptance. Only a definite input
+    // refusal can resolve the send without a matching receipt.
+    let refused = matches!(
+        &original_error,
+        ClientError::InvalidRequest
+            | ClientError::ProviderSignInRequired(_)
+            | ClientError::Rejected(400 | 410 | 422)
+            | ClientError::Refused {
+                status: 400 | 410 | 422,
+                ..
+            }
+    );
     match observe_bounded(session, &submitted.reference).await {
         Ok(ComposerSubmissionStatus::Accepted(receipt)) if receipt_matches(submitted, &receipt) => {
             Ok(ComposerAdmission {
@@ -46,45 +62,15 @@ pub(crate) async fn submit_once(
                 startup: ComposerStartup::NotAttemptedForObservedAcceptance,
             })
         }
-        Ok(ComposerSubmissionStatus::Accepted(_)) => Err(ClientError::InvalidResponse),
-        // NotObserved is still Unknown. Never re-prepare, resave or retransmit.
-        Ok(ComposerSubmissionStatus::NotObserved) | Err(_) => Err(original_error),
-    }
-}
-
-pub(crate) fn receipt_matches(
-    submitted: &SubmitComposerRun,
-    receipt: &ComposerSubmissionReceipt,
-) -> bool {
-    receipt.reference == submitted.reference
-        && receipt.user_message_id > 0
-        && receipt.accepted_at > 0
-        && receipt.run.chat_id > 0
-        && !receipt.run.run_id.is_empty()
-        && (submitted.intent.chat_id == 0 || submitted.intent.chat_id == receipt.run.chat_id)
-        && match (&submitted.composer_draft, &receipt.draft) {
-            (None, ComposerDraftDisposition::NotSubmitted) => true,
-            (
-                Some(draft),
-                ComposerDraftDisposition::Consumed {
-                    chat_id,
-                    submitted_revision,
-                    resulting_revision,
-                },
-            ) => {
-                draft.chat_id == *chat_id
-                    && draft.revision == *submitted_revision
-                    && submitted_revision.checked_add(1) == Some(*resulting_revision)
-            }
-            (
-                Some(draft),
-                ComposerDraftDisposition::Retained {
-                    chat_id,
-                    submitted_revision,
-                },
-            ) => draft.chat_id == *chat_id && draft.revision == *submitted_revision,
-            _ => false,
+        _ if refused => Err(SubmitError::Refused(original_error)),
+        Ok(ComposerSubmissionStatus::Accepted(_)) => {
+            Err(SubmitError::Unconfirmed(ClientError::InvalidResponse))
         }
+        // Absence alone cannot resolve an ambiguous dispatch.
+        Ok(ComposerSubmissionStatus::NotObserved) | Err(_) => {
+            Err(SubmitError::Unconfirmed(original_error))
+        }
+    }
 }
 
 pub(crate) async fn observe_bounded(
@@ -154,7 +140,11 @@ impl std::fmt::Display for Unconfirmed {
         write!(f, "Couldn't confirm the run started: {}", self.error)
     }
 }
-impl std::error::Error for Unconfirmed {}
+impl std::error::Error for Unconfirmed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
 
 /// Ordinary inspect interaction, not an ID/receipt form. EOF/q leaves Unknown.
 /// The same process/private original owner retains all intent until observation;
@@ -162,6 +152,7 @@ impl std::error::Error for Unconfirmed {}
 pub(super) async fn inspect_unconfirmed(
     result: anyhow::Result<()>,
     current: &Session,
+    target: &Target,
     input: &mut dyn std::io::Read,
     interactive: bool,
     output: &mut impl std::io::Write,
@@ -206,6 +197,7 @@ pub(super) async fn inspect_unconfirmed(
             {
                 return super::consume_run(
                     &original.session,
+                    target,
                     &receipt.run.run_id,
                     receipt.run.chat_id,
                     original.json,
@@ -221,7 +213,11 @@ pub(super) async fn inspect_unconfirmed(
             Ok(ComposerSubmissionStatus::NotObserved) => {
                 writeln!(error, "Still can't tell if the run started")?
             }
-            Err(read_error) => writeln!(error, "Couldn't check the run: {read_error}")?,
+            Err(read_error) => writeln!(
+                error,
+                "Couldn't check the run: {}",
+                super::run_output::terminal_safe(&read_error.to_string())
+            )?,
         }
     }
 }

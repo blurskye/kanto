@@ -4,19 +4,37 @@ use anyhow::{ensure, Result};
 use serde_json::Value;
 
 /// No $ref network/file access: references can only resolve within this schema.
-fn validator(schema: &Value) -> Result<jsonschema::Validator> {
+pub(crate) fn validate_schema(schema: &Value) -> Result<()> {
     jsonschema::validator_for(schema).map_err(|_| {
         anyhow::anyhow!("Captured tool schema is invalid or needs unsupported external references.")
-    })
+    })?;
+    Ok(())
 }
-pub(crate) fn validate_catalog(tools: &[ToolDefinition]) -> Result<()> {
+pub(crate) fn validate_catalog<'a>(
+    tools: impl IntoIterator<Item = &'a ToolDefinition>,
+) -> Result<()> {
     let mut names = std::collections::BTreeSet::new();
     for tool in tools {
+        crate::providers::validate_tool_name(&tool.name)?;
         ensure!(
-            names.insert(tool.name.as_str()),
-            "Captured tool catalog contains duplicate names."
+            tool.parameters.is_object(),
+            "Captured tool schema must be an object."
         );
-        validator(&tool.parameters)?;
+        ensure!(
+            !tool.name.is_empty()
+                && tool.name.len() <= 128
+                && tool
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                && names.insert(tool.name.as_str()),
+            "Captured tool name is invalid or repeated."
+        );
+        ensure!(
+            tool.parameters.is_object(),
+            "Captured tool schema must be an object."
+        );
+        validate_schema(&tool.parameters)?;
     }
     Ok(())
 }

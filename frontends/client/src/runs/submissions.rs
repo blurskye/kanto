@@ -9,7 +9,8 @@ use kanto_contracts::{
     daemon::admission,
     runs::submissions::{
         ComposerAdmission, ComposerDraftDisposition, ComposerSubmissionReceipt,
-        ComposerSubmissionReference, ComposerSubmissionStatus, SubmitComposerRun,
+        ComposerSubmissionReference, ComposerSubmissionStatus, SendUnsentMessage,
+        SubmitComposerRun, UnsentMessage,
     },
 };
 use serde_json::json;
@@ -34,8 +35,7 @@ pub(super) async fn submit<T: Transport>(
         .await
         .map_err(incompatible_route)?;
     if !valid_receipt(&result.receipt, &submitted.reference)
-        || (submitted.intent.chat_id > 0 && result.receipt.run.chat_id != submitted.intent.chat_id)
-        || !original_draft(&result.receipt.draft, submitted.composer_draft.as_ref())
+        || !receipt_matches(&submitted, &result.receipt)
     {
         return Err(ClientError::InvalidResponse);
     }
@@ -60,6 +60,42 @@ pub(super) async fn status<T: Transport>(
     }
     // NotObserved is a factual read, not permission to submit again.
     Ok(result)
+}
+
+/// The run answers in the kept message's own chat, and no composer draft is part of it.
+pub(super) async fn send_unsent<T: Transport>(
+    client: &ServiceConnection<T>,
+    reference: ComposerSubmissionReference,
+    message: UnsentMessage,
+) -> Result<ComposerAdmission, ClientError> {
+    if !reference.is_valid() || message.chat_id <= 0 || message.message_id <= 0 {
+        return Err(ClientError::InvalidRequest);
+    }
+    let sent = SendUnsentMessage { reference, message };
+    let result: ComposerAdmission = client
+        .json(admission::SEND_UNSENT, json!({"sent": &sent}))
+        .await
+        .map_err(incompatible_route)?;
+    if !valid_receipt(&result.receipt, &sent.reference)
+        || result.receipt.run.chat_id != message.chat_id
+        || result.receipt.draft != ComposerDraftDisposition::NotSubmitted
+    {
+        return Err(ClientError::InvalidResponse);
+    }
+    Ok(result)
+}
+
+pub(super) async fn discard_unsent<T: Transport>(
+    client: &ServiceConnection<T>,
+    message: UnsentMessage,
+) -> Result<(), ClientError> {
+    if message.chat_id <= 0 || message.message_id <= 0 {
+        return Err(ClientError::InvalidRequest);
+    }
+    client
+        .json(admission::DISCARD_UNSENT, json!({"message": message}))
+        .await
+        .map_err(incompatible_route)
 }
 
 fn incompatible_route(error: ClientError) -> ClientError {
@@ -94,6 +130,14 @@ fn valid_receipt(
             } => chat_id >= 0 && submitted_revision < i64::MAX as u64,
         }
 }
+/// Correlate a decoded receipt with the original submission. Both client reply
+/// paths validate receipt shape before callers use this check.
+pub fn receipt_matches(submitted: &SubmitComposerRun, receipt: &ComposerSubmissionReceipt) -> bool {
+    receipt.reference == submitted.reference
+        && (submitted.intent.chat_id == 0 || receipt.run.chat_id == submitted.intent.chat_id)
+        && original_draft(&receipt.draft, submitted.composer_draft.as_ref())
+}
+
 fn original_draft(disposition: &ComposerDraftDisposition, draft: Option<&ComposerDraft>) -> bool {
     match (disposition, draft) {
         (ComposerDraftDisposition::NotSubmitted, None) => true,

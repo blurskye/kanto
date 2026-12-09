@@ -21,7 +21,9 @@ mod requests;
 mod snapshot;
 mod submission;
 mod tabs;
-pub(crate) use snapshot::{load_chat_snapshot, valid_transcript_page, ChatSnapshot};
+#[cfg(test)]
+pub(crate) use snapshot::ChatSnapshot;
+pub(crate) use snapshot::{load_chat_snapshot, valid_transcript_page, ValidatedChatSnapshot};
 #[cfg(test)]
 mod original_tests;
 #[cfg(test)]
@@ -53,6 +55,8 @@ pub(crate) struct ComposerContext {
 pub(crate) enum RequestKind {
     /// Read-only view replies expire on navigation, including errors.
     View,
+    /// A read for a retained pane, independent of tab focus or closure.
+    RetainedRead,
     /// Admission can arrive after navigation or closing its view.
     Submission,
     /// The accepted attempt's subscription, independent of selected view.
@@ -70,7 +74,7 @@ struct CapturedRequest {
 /// A pending send keeps its request and draft revision until the server answers.
 pub(crate) struct PendingSend {
     pub owner: RequestOwner,
-    pub access: crate::access::NextRunAccess,
+    pub access: AccessScope,
     pub context: ComposerContext,
     pub display: String,
     editor_revision: u64,
@@ -93,7 +97,7 @@ impl PendingSend {
 /// Send choices captured before the asynchronous preparation starts.
 pub(crate) struct SubmissionPreparation {
     owner: RequestOwner,
-    access: crate::access::NextRunAccess,
+    access: AccessScope,
     context: ComposerContext,
     original_reference: kanto_contracts::runs::submissions::ComposerSubmissionReference,
     submitted: Arc<OnceLock<kanto_contracts::runs::submissions::SubmitComposerRun>>,
@@ -101,6 +105,7 @@ pub(crate) struct SubmissionPreparation {
 pub(crate) struct Admission {
     pub receipt: PendingSend,
     pub cleared_unchanged_draft: bool,
+    pub existing_tab: Option<TabId>,
 }
 
 pub(crate) struct RunObservation {
@@ -213,6 +218,12 @@ impl<T, W> SessionState<T, W> {
     }
     pub(crate) fn selection_generation(&self) -> u64 {
         self.selection_generation
+    }
+
+    pub(super) fn has_view_request(&self, generation: u64) -> bool {
+        self.requests.get(&generation).is_some_and(|request| {
+            request.kind == RequestKind::View && self.request_matches(&request.owner).is_some()
+        })
     }
 
     pub(crate) fn blockers(&self, resources: ResourceBlockers) -> CloseBlockers {

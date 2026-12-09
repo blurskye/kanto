@@ -7,6 +7,7 @@ use transfers::check_transfers;
 fn attachments_in_owned_process() {
     if std::env::var_os("KANTO_ATTACHMENT_FIXTURE").is_some() {
         tokio::runtime::Runtime::new().unwrap().block_on(check());
+        println!("owned attachment fixture completed");
         return;
     }
     let directory = crate::test_directory::TestDirectory::new("kanto-attachments");
@@ -33,7 +34,9 @@ fn attachments_in_owned_process() {
         .output()
         .unwrap();
     assert!(
-        result.status.success(),
+        result.status.success()
+            && String::from_utf8_lossy(&result.stdout)
+                .contains("owned attachment fixture completed"),
         "Owned attachment fixture failed:\n{}\n{}",
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
@@ -89,8 +92,13 @@ async fn check() {
     let b = probe::FixtureConnection::new(&origin, &sb.token);
     std::fs::create_dir(root.join("a")).unwrap();
     std::fs::create_dir(root.join("b")).unwrap();
+    std::fs::create_dir(root.join("a-other")).unwrap();
     let wa = a
         .register_project(root.join("a").to_str().unwrap().into())
+        .await
+        .unwrap();
+    let wa_other = a
+        .register_project(root.join("a-other").to_str().unwrap().into())
         .await
         .unwrap();
     let wb = b
@@ -133,14 +141,29 @@ async fn check() {
         b.retire_attachment(wb.id.clone(), aa.file.id.clone()).await,
         Err(ClientError::Forbidden)
     ));
+    assert_eq!(
+        a.attachment_directory(aa.file.id.clone()).await.unwrap(),
+        wa.id
+    );
+    assert_eq!(
+        b.attachment_directory(aa.file.id.clone()).await,
+        Err(ClientError::Forbidden)
+    );
+    assert_eq!(
+        a.claim_attachment(wa.id.clone(), aa.file.id.clone())
+            .await
+            .unwrap(),
+        aa
+    );
+    assert!(matches!(
+        b.claim_attachment(wb.id.clone(), aa.file.id.clone()).await,
+        Err(ClientError::Forbidden)
+    ));
     let chunk = a
         .attachment_chunk(wa.id.clone(), aa.file.id.clone(), 0)
         .await
         .unwrap();
-    assert_eq!(
-        STANDARD.decode(chunk.data_base64).unwrap(),
-        b"private fixture text"
-    );
+    assert_eq!(chunk.bytes, b"private fixture text");
     let mut run: crate::agent_runtime::AdmittedRunRequest = serde_json::from_value(serde_json::json!({"prompt":"fixture","execution_principal":"a","workspace_id":wa.id,"attachment_ids":[aa.file.id]})).unwrap();
     run.install_authorized_attachments(
         resources
@@ -150,6 +173,7 @@ async fn check() {
                 &resources.handles.blobs,
                 &pa,
                 &run,
+                true,
             ))
             .await
             .unwrap(),
@@ -161,7 +185,8 @@ async fn check() {
             &resources.data_dir,
             &resources.handles.blobs,
             &pb,
-            &forged
+            &forged,
+            true,
         ))
         .await
         .is_err());
@@ -179,6 +204,10 @@ async fn check() {
         .await
         .unwrap();
     assert!(matches!(
+        a.claim_attachment(wa.id.clone(), aa.file.id.clone()).await,
+        Err(ClientError::Forbidden)
+    ));
+    assert!(matches!(
         a.attachment_chunk(wa.id.clone(), aa.file.id.clone(), 0)
             .await,
         Err(ClientError::Forbidden)
@@ -189,7 +218,8 @@ async fn check() {
             &resources.data_dir,
             &resources.handles.blobs,
             &pa,
-            &run
+            &run,
+            true,
         ))
         .await
         .is_err());
@@ -219,10 +249,19 @@ async fn check() {
         .fetch_one(pool)
         .await
         .unwrap();
-    assert!(a
-        .upload_attachment(request(wa.id.clone(), "failed.txt"))
-        .await
-        .is_err());
+    let failed = UploadAttachment {
+        data_base64: STANDARD.encode(b"must not become a permanent object"),
+        ..request(wa.id.clone(), "failed.txt")
+    };
+    let body = STANDARD.decode(&failed.data_base64).unwrap();
+    use sha2::{Digest as _, Sha256};
+    let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(body));
+    assert_eq!(
+        a.upload_attachment(failed).await.unwrap_err(),
+        ClientError::Rejected(507)
+    );
+    let key = format!("sha256/{}/{}/{hash}.zst", &hash[..2], &hash[2..4]);
+    assert!(!resources.handles.blobs.root().join(key).exists());
     let after: i64 = sqlx::query_scalar("select count(*) from attachments")
         .fetch_one(pool)
         .await
@@ -237,6 +276,7 @@ async fn check() {
         kanto_runtime::storage::db::queries::attachments::attachment_payload_metadata(
             &store.database,
             &bb.file.id,
+            0,
         )
         .await
         .unwrap()
@@ -253,45 +293,36 @@ async fn check() {
         .is_err());
     std::fs::rename(&path, path.with_extension("rejected-symlink")).unwrap();
     std::fs::rename(&backup, &path).unwrap();
-    // Legacy bytes remain unclaimed by migration; explicit claim reserves one owner.
-    let legacy = format!("att_{}", aa.sha256);
-    let compressed = zstd::stream::encode_all(&b"private fixture text"[..], 3).unwrap();
-    sqlx::query("insert into attachments(id,name,content_type,original_size,compressed_data,storage_backend,object_key,compression,compressed_size) values($1,'legacy.txt','text/plain',20,$2,'embedded','','zstd',$3)")
-        .bind(&legacy)
-        .bind(&compressed)
-        .bind(compressed.len() as i64)
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("update attachments set object_key=null where id=$1")
-        .bind(&legacy)
-        .execute(pool)
-        .await
-        .unwrap();
-    assert!(a
-        .attachment_chunk(wa.id.clone(), legacy.clone(), 0)
-        .await
-        .is_err());
-    a.claim_attachment(wa.id.clone(), legacy.clone())
-        .await
-        .unwrap();
-    assert!(b
-        .claim_attachment(wb.id.clone(), legacy.clone())
-        .await
-        .is_err());
-    assert_eq!(
-        a.attachment_chunk(wa.id.clone(), legacy, 0)
-            .await
-            .unwrap()
-            .total,
-        20
-    );
-    check_transfers(&a, &b, &wa.id, &wb.id, &resources, &pa).await;
+    check_transfers(&a, &b, &wa.id, &wa_other.id, &wb.id, &resources, &pa).await;
     media::check_media(&a, &origin, &runtime, &sa.token, &sb.token, &wa.id).await;
+    // Put a page of newer rows before beta. Its ID sorts below the first
+    // page's cursor but is still the next entry in creation order.
+    sqlx::query(
+        "with recursive n(i) as (values(1) union all select i+1 from n where i<256)
+         insert into attachments(id,name,content_type,original_size,compressed_data)
+         select printf('page_%03d',i),'saved.txt','text/plain',0,x'' from n",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into attachment_scopes(id,principal_id,workspace_id,sha256,created_at)
+         select id,'b',$1,$2,'9999-01-01 00:00:00' from attachments where id glob 'page_*'",
+    )
+    .bind(&wb.id)
+    .bind(&bb.sha256)
+    .execute(pool)
+    .await
+    .unwrap();
+    let all = b.attachments(wb.id.clone()).await.unwrap();
+    assert_eq!(all.len(), 257);
+    assert_eq!(all[255].file.id, "page_001");
+    assert_eq!(all[256], bb);
+
     server.abort();
     let _ = server.await;
     println!(
-        "Different-principal registered HTTP ownership, no content-hash identity collision, retirement/frozen manifest, atomic failure, symlink denial and explicit legacy claim checked. No inference; SQLite only."
+        "Different-principal registered HTTP ownership, no content-hash identity collision, retirement/frozen manifest, atomic failure, and symlink denial checked. No inference; SQLite only."
     );
 }
 

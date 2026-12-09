@@ -15,6 +15,28 @@ fn budget_option(model: &Model) -> Option<&Value> {
     options(model).find(|option| option["type"] == "budget_tokens")
 }
 
+fn budget_range(model: &Model, option: &Value) -> Option<(u32, u32)> {
+    let output_cap = model
+        .capabilities
+        .max_output_tokens
+        .value()
+        .map(|limit| limit.saturating_sub(1));
+    let maximum = match option.get("max") {
+        None | Some(Value::Null) => output_cap?,
+        Some(maximum) => maximum.as_u64()?,
+    };
+    let maximum = output_cap.map_or(maximum, |cap| maximum.min(cap));
+    // ThinkingConfig's wire budget is a signed 32-bit integer.
+    let maximum = u32::try_from(maximum)
+        .ok()
+        .filter(|maximum| *maximum <= i32::MAX as u32)?;
+    let minimum = match option.get("min") {
+        None | Some(Value::Null) => 0,
+        Some(minimum) => u32::try_from(minimum.as_u64()?).ok()?,
+    };
+    (maximum > 0 && minimum <= maximum).then_some((minimum, maximum))
+}
+
 pub(super) fn configure_model(model: &mut Model) {
     // Only chat models reach this hook. An explicit route restriction wins.
     let tools_restricted = [&model.metadata, &model.metadata["models_dev"]]
@@ -50,7 +72,8 @@ pub(super) fn configure_model(model: &mut Model) {
             .flatten()
             .any(|value| value.as_bool() == Some(false))
         });
-    if explicit_no {
+    let budget = budget_option(model);
+    if explicit_no || budget.is_some_and(|option| budget_range(model, option).is_none()) {
         model.capabilities.reasoning =
             super::CapabilityStatus::available(super::ReasoningCapabilities {
                 supported: false,
@@ -60,7 +83,7 @@ pub(super) fn configure_model(model: &mut Model) {
         model.thinking_variants = vec![ThinkingVariant::Default];
         return;
     }
-    let budget = budget_option(model).is_some();
+    let budget = budget.is_some();
     let older = model.id.starts_with("gemini-2.5-");
     let toggle = options(model).any(|option| option["type"] == "toggle");
     let mut reasoning = model.capabilities.reasoning.value().cloned();
@@ -116,34 +139,14 @@ pub(super) fn budget(model: &Model, effort: &str) -> anyhow::Result<i64> {
         return Ok(0);
     }
     if let Some(option) = budget_option(model) {
-        let maximum = option
-            .get("max")
-            .and_then(Value::as_u64)
-            .or_else(|| {
-                model
-                    .capabilities
-                    .max_output_tokens
-                    .value()
-                    .copied()
-                    .map(|limit| limit.saturating_sub(1))
-            })
-            .ok_or_else(|| anyhow::anyhow!("Model thinking budget limit is missing."))?;
-        let maximum = model
-            .capabilities
-            .max_output_tokens
-            .value()
-            .map_or(maximum, |limit| maximum.min(limit.saturating_sub(1)));
-        let minimum = option.get("min").and_then(Value::as_u64).unwrap_or(0);
-        anyhow::ensure!(
-            maximum > 0 && minimum <= maximum,
-            "Model thinking budget range is invalid."
-        );
+        let (minimum, maximum) = budget_range(model, option)
+            .ok_or_else(|| anyhow::anyhow!("Model thinking budget range is invalid."))?;
         let tokens = match effort {
-            "high" => ((maximum + 1) / 2).max(minimum).min(maximum),
+            "high" => maximum.div_ceil(2).max(minimum),
             "max" => maximum,
             _ => anyhow::bail!("Selected thinking budget is not supported."),
         };
-        return i64::try_from(tokens).map_err(Into::into);
+        return Ok(i64::from(tokens));
     }
     // Pi's documented Gemini 2.5 level-to-budget mapping, using the existing
     // thinking preference rather than introducing another user setting.

@@ -12,8 +12,8 @@ mod quota;
 use super::ThinkingVariant;
 use super::{
     protocols::{body_for_model, normalize_response, ProtocolStreamParser},
-    ChatResponse, HeaderPair, Model, ModelProtocol, PreparedRequest, Provider, ProviderAdapter,
-    ProviderCapability, ProviderStreamParser, ToolDefinition,
+    CapabilityStatus, ChatResponse, ChatRole, HeaderPair, Model, ModelProtocol, PreparedRequest,
+    Provider, ProviderAdapter, ProviderCapability, ProviderStreamParser, ToolDefinition,
 };
 use serde_json::{json, Value};
 
@@ -23,8 +23,10 @@ use super::{
     quota as quota_contract, AuthenticatedRequest, OAuthConnection, OAuthDeviceAuthorization,
     ProviderFuture, ProviderRemoteState,
 };
+use crate::providers::adapter::{device_code_field, device_code_timing, device_verification_uri};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::{self, Instant};
 
 const DEFAULT_BASE_URL: &str = "https://api.individual.githubcopilot.com";
 
@@ -53,7 +55,7 @@ impl ProviderAdapter for GitHubCopilotAdapter {
     }
 
     fn output_limit_field(&self, model: &Model) -> Option<&'static str> {
-        crate::providers::model_settings::protocol_output_field(self.spec().id, model.protocol)
+        crate::providers::response_budget::protocol_output_field(self.spec().id, model.protocol)
     }
 
     fn prepare_request(
@@ -123,9 +125,9 @@ impl ProviderAdapter for GitHubCopilotAdapter {
     fn start_oauth<'a>(
         &'a self,
         client: &'a crate::providers::data::AdapterClient,
-        enterprise_domain: Option<&'a str>,
+        _enterprise_domain: Option<&'a str>,
     ) -> ProviderFuture<'a, OAuthDeviceAuthorization> {
-        Box::pin(start_device_flow(client, enterprise_domain))
+        Box::pin(start_device_flow(client))
     }
 
     fn finish_oauth<'a>(
@@ -142,7 +144,12 @@ impl ProviderAdapter for GitHubCopilotAdapter {
         stored_credential: &'a str,
         _region: &'a str,
     ) -> ProviderFuture<'a, ProviderRemoteState> {
-        Box::pin(async move { refresh_remote_state(client, stored_credential).await })
+        Box::pin(async move {
+            let stored = StoredOAuthCredential::decode(stored_credential)?;
+            let (token, base_url) = inference_token(client, &stored).await?;
+            let models = discover_models(client, &token, &base_url).await?;
+            Ok(remote_state(client, &stored, models).await)
+        })
     }
 
     fn authenticate<'a>(
@@ -153,9 +160,9 @@ impl ProviderAdapter for GitHubCopilotAdapter {
         stored_credential: &'a str,
     ) -> ProviderFuture<'a, AuthenticatedRequest> {
         Box::pin(async move {
-            let (token, base_url) = inference_token(client, stored_credential).await?;
+            let stored = StoredOAuthCredential::decode(stored_credential)?;
+            let (token, base_url) = inference_token(client, &stored).await?;
             let mut headers = self.auth_headers(model, &token)?;
-            headers.push(header("x-initiator", initiator_from_body(&prepared.body)));
             if body_has_vision_input(&prepared.body) {
                 headers.push(header("copilot-vision-request", "true"));
             }
@@ -166,6 +173,21 @@ impl ProviderAdapter for GitHubCopilotAdapter {
                 updated_credential: None,
             })
         })
+    }
+
+    fn request_headers(&self, request: &super::ChatRequest) -> Vec<HeaderPair> {
+        // Anthropic lowers system updates and tool results to the wire's user role.
+        // Only turn input counts, not context appended to it during assembly.
+        let latest_turn = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role != ChatRole::System && !message.injected);
+        let initiator = match latest_turn {
+            Some(message) if message.role == ChatRole::User => "user",
+            _ => "agent",
+        };
+        vec![header("x-initiator", initiator)]
     }
 }
 
@@ -190,28 +212,6 @@ fn body_has_vision_input(value: &Value) -> bool {
     }
 }
 
-fn initiator_from_body(body: &Value) -> &'static str {
-    let messages = body
-        .get("messages")
-        .or_else(|| body.get("input"))
-        .and_then(Value::as_array);
-    let last = messages.and_then(|messages| messages.last());
-    let role = last
-        .and_then(|message| message.get("role"))
-        .and_then(Value::as_str);
-    let tool_result_only = last
-        .and_then(|message| message.get("content"))
-        .and_then(Value::as_array)
-        .is_some_and(|parts| {
-            !parts.is_empty() && parts.iter().all(|part| part["type"] == "tool_result")
-        });
-    if role == Some("user") && !tool_result_only {
-        "user"
-    } else {
-        "agent"
-    }
-}
-
 fn endpoint_for(base_url: &str, protocol: ModelProtocol) -> String {
     let base = base_url.trim_end_matches('/');
     match protocol {
@@ -227,12 +227,31 @@ fn endpoint_for(base_url: &str, protocol: ModelProtocol) -> String {
 
 const CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 const MAX_DISCOVERY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DEVICE_SECONDS: u64 = 3600;
+const SLOW_DOWN_SECONDS: u64 = 5;
+
+#[derive(Serialize, Deserialize)]
+enum CredentialKind {
+    #[serde(rename = "github_copilot_oauth")]
+    OAuth,
+}
 
 #[derive(Serialize, Deserialize)]
 struct StoredOAuthCredential {
-    kind: String,
+    kind: CredentialKind,
     github_token: String,
-    enterprise_domain: Option<String>,
+}
+
+impl StoredOAuthCredential {
+    fn decode(raw: &str) -> anyhow::Result<Self> {
+        let stored: Self = serde_json::from_str(raw)
+            .map_err(|_| anyhow::anyhow!("Invalid GitHub Copilot OAuth credential"))?;
+        anyhow::ensure!(
+            !stored.github_token.trim().is_empty(),
+            "GitHub Copilot OAuth credential is empty"
+        );
+        Ok(stored)
+    }
 }
 
 #[derive(Deserialize)]
@@ -250,11 +269,9 @@ struct CopilotEndpoints {
 
 async fn start_device_flow(
     client: &crate::providers::data::AdapterClient,
-    enterprise_domain: Option<&str>,
 ) -> anyhow::Result<OAuthDeviceAuthorization> {
-    let domain = normalize_domain(enterprise_domain)?.unwrap_or_else(|| "github.com".to_owned());
     let response = client
-        .post(format!("https://{domain}/login/device/code"))
+        .post("https://github.com/login/device/code")
         .header("accept", "application/json")
         .header("user-agent", "GitHubCopilotChat/0.35.0")
         .form(&[("client_id", CLIENT_ID), ("scope", "read:user")])
@@ -265,44 +282,76 @@ async fn start_device_flow(
     if !status.is_success() {
         anyhow::bail!("GitHub device authorization returned HTTP {status}; upstream body withheld")
     }
-    let device_code = required_string(&raw, "device_code")?;
-    let verification_uri = required_string(&raw, "verification_uri")?;
-    let parsed_uri = reqwest::Url::parse(&verification_uri)?;
-    if !matches!(parsed_uri.scheme(), "https" | "http") {
-        anyhow::bail!("GitHub returned an unsafe device verification URL")
-    }
+    let (expires_in_seconds, poll_interval_seconds) = device_code_timing(&raw)?;
     Ok(OAuthDeviceAuthorization {
-        verification_uri,
-        user_code: required_string(&raw, "user_code")?,
-        expires_in_seconds: raw.get("expires_in").and_then(Value::as_u64).unwrap_or(900),
-        poll_interval_seconds: raw
-            .get("interval")
-            .and_then(Value::as_u64)
-            .unwrap_or(5)
-            .max(1),
-        state: device_code,
-        enterprise_domain: (domain != "github.com").then_some(domain),
+        verification_uri: device_verification_uri(&raw, "github.com")?,
+        user_code: device_code_field(&raw, "user_code", 128)?.to_owned(),
+        expires_in_seconds,
+        poll_interval_seconds,
+        state: device_code_field(&raw, "device_code", 4096)?.to_owned(),
+        enterprise_domain: None,
     })
+}
+
+fn device_seconds(raw: &Value, key: &str, default: Option<u64>) -> anyhow::Result<u64> {
+    match raw.get(key) {
+        Some(value) => value.as_u64(),
+        None => default,
+    }
+    .filter(|seconds| (1..=MAX_DEVICE_SECONDS).contains(seconds))
+    .ok_or_else(|| anyhow::anyhow!("GitHub returned an invalid device authorization {key}"))
 }
 
 async fn complete_device_flow(
     client: &crate::providers::data::AdapterClient,
     authorization: OAuthDeviceAuthorization,
 ) -> anyhow::Result<OAuthConnection> {
-    let domain = authorization
-        .enterprise_domain
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(authorization.expires_in_seconds))
+        .ok_or_else(|| anyhow::anyhow!("GitHub device authorization deadline is out of range"))?;
+    let github_token = time::timeout_at(
+        deadline,
+        poll_device_token(client, &authorization, deadline),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("GitHub device authorization expired"))??;
+
+    let stored = StoredOAuthCredential {
+        kind: CredentialKind::OAuth,
+        github_token,
+    };
+    let credential = serde_json::to_string(&stored)?;
+    client.token_received(credential.clone()).await?;
+
+    let (token, base_url) = retry_setup_read(|| inference_token(client, &stored)).await?;
+    let models = retry_setup_read(|| discover_models(client, &token, &base_url)).await?;
+    let remote = remote_state(client, &stored, models).await;
+    let account_label = remote
+        .account_label
         .as_deref()
-        .unwrap_or("github.com")
-        .to_owned();
-    let deadline = Instant::now() + Duration::from_secs(authorization.expires_in_seconds);
+        .map(|login| format!("GitHub Copilot ({login})"))
+        .unwrap_or_else(|| "GitHub Copilot".to_owned());
+    Ok(OAuthConnection {
+        credential,
+        account_label,
+        remote,
+    })
+}
+
+async fn poll_device_token(
+    client: &crate::providers::data::AdapterClient,
+    authorization: &OAuthDeviceAuthorization,
+    deadline: Instant,
+) -> anyhow::Result<String> {
     let mut interval = authorization.poll_interval_seconds;
-    let github_token = loop {
-        if Instant::now() >= deadline {
-            anyhow::bail!("GitHub device authorization expired")
-        }
-        tokio::time::sleep(Duration::from_secs(interval)).await;
+    loop {
+        time::sleep(Duration::from_secs(interval)).await;
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "GitHub device authorization expired"
+        );
         let response = client
-            .post(format!("https://{domain}/login/oauth/access_token"))
+            .post("https://github.com/login/oauth/access_token")
             .header("accept", "application/json")
             .header("user-agent", "GitHubCopilotChat/0.35.0")
             .form(&[
@@ -319,117 +368,98 @@ async fn complete_device_flow(
                 "GitHub device token endpoint returned HTTP {status}; upstream body withheld"
             )
         }
-        if let Some(token) = raw.get("access_token").and_then(Value::as_str) {
-            break token.to_owned();
+        if let Some(token) = raw
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
+        {
+            return Ok(token.to_owned());
         }
         match raw.get("error").and_then(Value::as_str) {
-            Some("authorization_pending") => continue,
+            Some("authorization_pending") => {}
             Some("slow_down") => {
-                interval = raw
-                    .get("interval")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(interval + 5)
-                    .max(interval + 1);
+                let minimum = interval
+                    .saturating_add(SLOW_DOWN_SECONDS)
+                    .min(MAX_DEVICE_SECONDS);
+                interval = device_seconds(&raw, "interval", Some(minimum))?.max(minimum);
             }
+            Some("expired_token") => anyhow::bail!("GitHub device authorization expired"),
             Some(_) => {
                 anyhow::bail!("GitHub device authorization failed; upstream description withheld")
             }
             None => anyhow::bail!("GitHub device token response had no token or OAuth error"),
         }
-    };
+    }
+}
 
-    let stored = serde_json::to_string(&StoredOAuthCredential {
-        kind: "github_copilot_oauth".to_owned(),
-        github_token: github_token.clone(),
-        enterprise_domain: authorization.enterprise_domain,
-    })?;
-    let remote = refresh_remote_state(client, &stored).await?;
-    let account_label = remote
-        .account_label
-        .as_deref()
-        .map(|login| format!("GitHub Copilot ({login})"))
-        .unwrap_or_else(|| "GitHub Copilot".to_owned());
-    Ok(OAuthConnection {
-        credential: stored,
-        account_label,
-        remote,
-    })
+// Keep each read's normal client timeout. The owned sign-in deadline bounds
+// the delay and retry together with the rest of setup.
+async fn retry_setup_read<T, F>(mut read: impl FnMut() -> F) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    if let Ok(value) = read().await {
+        return Ok(value);
+    }
+    time::sleep(Duration::from_secs(1)).await;
+    read().await
 }
 
 async fn inference_token(
     client: &crate::providers::data::AdapterClient,
-    stored_credential: &str,
+    stored: &StoredOAuthCredential,
 ) -> anyhow::Result<(String, String)> {
-    match serde_json::from_str::<StoredOAuthCredential>(stored_credential) {
-        Ok(stored) if stored.kind == "github_copilot_oauth" => {
-            let token = exchange_copilot_token(
-                client,
-                &stored.github_token,
-                stored.enterprise_domain.as_deref(),
-            )
-            .await?;
-            let base_url = token
-                .endpoints
-                .as_ref()
-                .and_then(|endpoints| endpoints.api.as_deref())
-                .and_then(valid_copilot_api_endpoint)
-                .unwrap_or_else(|| {
-                    base_url_from_token(&token.token, stored.enterprise_domain.as_deref())
-                });
-            Ok((token.token, base_url))
-        }
-        _ => Ok((
-            stored_credential.to_owned(),
-            base_url_from_token(stored_credential, None),
-        )),
-    }
+    let token = exchange_copilot_token(client, &stored.github_token).await?;
+    let base_url = token
+        .endpoints
+        .as_ref()
+        .and_then(|endpoints| endpoints.api.as_deref())
+        .and_then(valid_copilot_api_endpoint)
+        .unwrap_or_else(|| base_url_from_token(&token.token));
+    Ok((token.token, base_url))
 }
 
-async fn refresh_remote_state(
+async fn remote_state(
     client: &crate::providers::data::AdapterClient,
-    stored_credential: &str,
-) -> anyhow::Result<ProviderRemoteState> {
-    let stored = serde_json::from_str::<StoredOAuthCredential>(stored_credential).ok();
-    let (copilot_token, base_url) = inference_token(client, stored_credential).await?;
-    let models = discover_models(client, &copilot_token, &base_url).await?;
-    let (subscription_quota, account_label) = if let Some(stored) = stored {
-        match fetch_quota(
-            client,
-            &stored.github_token,
-            stored.enterprise_domain.as_deref(),
-        )
-        .await
-        {
-            Ok((snapshot, account_label)) => {
-                (quota_contract::Status::Available(snapshot), account_label)
-            }
-            // Quota is advisory. Token and model discovery already succeeded, so a
-            // failed or unusable quota read must not fail the whole refresh.
-            Err(error) => {
-                tracing::warn!(%error, "GitHub Copilot quota could not be read.");
-                (quota_contract::Status::Unavailable, None)
-            }
+    stored: &StoredOAuthCredential,
+    mut models: Vec<Model>,
+) -> ProviderRemoteState {
+    let (_, quota) = tokio::join!(
+        time::timeout(
+            Duration::from_secs(15),
+            enrich_model_metadata(
+                client,
+                &mut models,
+                ModelMetadataSource::new("https://models.dev/api.json", "github-copilot"),
+            ),
+        ),
+        fetch_quota(client, &stored.github_token),
+    );
+    // Quota is advisory. Neither missing windows nor a quota failure make a
+    // successfully discovered catalog unusable.
+    let (subscription_quota, account_label) = match quota {
+        Ok((status, label)) => (status, label),
+        Err(error) => {
+            tracing::warn!(%error, "GitHub Copilot quota could not be read.");
+            (quota_contract::Status::Unavailable, None)
         }
-    } else {
-        (quota_contract::Status::Unavailable, None)
     };
-    Ok(ProviderRemoteState {
+    ProviderRemoteState {
         models,
         subscription_quota,
         payg: super::payg::Status::Unavailable,
         account_label,
         updated_credential: None,
-    })
+        codex_usage: None,
+    }
 }
 
 async fn exchange_copilot_token(
     client: &crate::providers::data::AdapterClient,
     github_token: &str,
-    enterprise_domain: Option<&str>,
 ) -> anyhow::Result<CopilotTokenResponse> {
-    let domain = enterprise_domain.unwrap_or("github.com");
     let response = client
-        .get(format!("https://api.{domain}/copilot_internal/v2/token"))
+        .get("https://api.github.com/copilot_internal/v2/token")
         .header("accept", "application/json")
         .header("authorization", format!("Bearer {github_token}"))
         .header("user-agent", "GitHubCopilotChat/0.35.0")
@@ -465,14 +495,7 @@ async fn discover_models(
     if !status.is_success() {
         anyhow::bail!("GitHub Copilot model discovery returned HTTP {status}")
     }
-    let mut models = parse_discovered_models(&raw)?;
-    enrich_model_metadata(
-        client,
-        &mut models,
-        ModelMetadataSource::new("https://models.dev/api.json", "github-copilot"),
-    )
-    .await;
-    Ok(models)
+    parse_discovered_models(&raw)
 }
 
 fn parse_discovered_models(raw: &Value) -> anyhow::Result<Vec<Model>> {
@@ -510,18 +533,35 @@ fn parse_discovered_models(raw: &Value) -> anyhow::Result<Vec<Model>> {
         {
             metadata["tool_call"] = json!(tools);
         }
-        if let Some(modalities) = item.pointer("/capabilities/modalities") {
+        if let Some(modalities) = item
+            .pointer("/capabilities/modalities")
+            .filter(|modalities| modalities.is_object())
+        {
             metadata["modalities"] = modalities.clone();
         } else if item.pointer("/capabilities/type").and_then(Value::as_str) == Some("chat") {
-            let vision = item
-                .pointer("/capabilities/supports/vision")
-                .and_then(Value::as_bool);
-            metadata["modalities"] = json!({
-                "input": if vision == Some(true) { vec!["text", "image"] } else { vec!["text"] },
-                "output": ["text"],
-            });
+            metadata["modalities"] = json!({"output": ["text"]});
         }
-        let capabilities = capabilities_from_metadata(&metadata, protocol);
+        let valid_native_input = metadata
+            .pointer("/modalities/input")
+            .or_else(|| metadata.pointer("/architecture/input_modalities"))
+            .and_then(Value::as_array)
+            .is_some_and(|list| {
+                !list.is_empty()
+                    && list.iter().all(|value| {
+                        value.as_str().is_some_and(|value| !value.trim().is_empty())
+                    })
+            });
+        let mut capabilities = capabilities_from_metadata(&metadata, protocol);
+        if !valid_native_input {
+            capabilities.input_modalities = match item
+                .pointer("/capabilities/supports/vision")
+                .and_then(Value::as_bool)
+            {
+                Some(true) => CapabilityStatus::available(vec!["text".into(), "image".into()]),
+                Some(false) => CapabilityStatus::available(vec!["text".into()]),
+                None => CapabilityStatus::Unavailable,
+            };
+        }
         let thinking_variants = capabilities
             .reasoning
             .value()
@@ -589,11 +629,9 @@ fn copilot_protocol(item: &Value) -> Option<ModelProtocol> {
 async fn fetch_quota(
     client: &crate::providers::data::AdapterClient,
     github_token: &str,
-    enterprise_domain: Option<&str>,
-) -> anyhow::Result<(quota_contract::Snapshot, Option<String>)> {
-    let domain = enterprise_domain.unwrap_or("github.com");
+) -> anyhow::Result<(quota_contract::Status, Option<String>)> {
     let response = client
-        .get(format!("https://api.{domain}/copilot_internal/user"))
+        .get("https://api.github.com/copilot_internal/user")
         .header("accept", "application/json")
         .header("authorization", format!("Bearer {github_token}"))
         .header("user-agent", "GitHubCopilotChat/0.35.0")
@@ -604,7 +642,10 @@ async fn fetch_quota(
     if !status.is_success() {
         anyhow::bail!("GitHub Copilot quota discovery returned HTTP {status}")
     }
-    Ok((quota::parse(&raw)?, quota::account_label(&raw)))
+    let status = quota::parse(&raw)
+        .map(quota_contract::Status::Available)
+        .unwrap_or(quota_contract::Status::Unavailable);
+    Ok((status, quota::account_label(&raw)))
 }
 
 fn copilot_headers(token: &str) -> anyhow::Result<reqwest::header::HeaderMap> {
@@ -649,63 +690,75 @@ fn valid_copilot_api_endpoint(endpoint: &str) -> Option<String> {
     Some(endpoint.trim_end_matches('/').to_owned())
 }
 
-fn base_url_from_token(token: &str, enterprise_domain: Option<&str>) -> String {
+fn base_url_from_token(token: &str) -> String {
     token
         .split(';')
         .find_map(|part| part.strip_prefix("proxy-ep="))
         .filter(|host| !host.is_empty())
         .map(|host| format!("https://{}", host.replacen("proxy.", "api.", 1)))
-        .or_else(|| enterprise_domain.map(|domain| format!("https://copilot-api.{domain}")))
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned())
 }
 
-fn normalize_domain(input: Option<&str>) -> anyhow::Result<Option<String>> {
-    let Some(input) = input.map(str::trim).filter(|input| !input.is_empty()) else {
-        return Ok(None);
-    };
-    let url = reqwest::Url::parse(if input.contains("://") {
-        input
-    } else {
-        // The temporary String must live through parsing.
-        return normalize_domain_owned(format!("https://{input}"));
-    })?;
-    validate_domain_url(url)
+/// The GitHub token inside a stored Copilot sign-in.
+pub(crate) fn github_token(raw: &str) -> anyhow::Result<String> {
+    Ok(StoredOAuthCredential::decode(raw)?.github_token)
 }
 
-fn normalize_domain_owned(input: String) -> anyhow::Result<Option<String>> {
-    validate_domain_url(reqwest::Url::parse(&input)?)
-}
+pub(crate) const REPO_PAGE: usize = 30;
 
-fn validate_domain_url(url: reqwest::Url) -> anyhow::Result<Option<String>> {
-    if url.scheme() != "https"
-        || url.username() != ""
-        || url.password().is_some()
-        || url.port().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        anyhow::bail!("GitHub Enterprise must be an HTTPS hostname without a path or port")
+/// One page (from 1) of the signed-in account's repositories, newest push
+/// first, and whether another page may follow.
+pub(crate) async fn repositories(
+    client: &crate::providers::data::AdapterClient,
+    github_token: &str,
+    page: u32,
+) -> anyhow::Result<(Vec<kanto_contracts::projects::GithubRepo>, bool)> {
+    let response = client
+        .get(format!(
+            "https://api.github.com/user/repos?per_page={REPO_PAGE}&page={page}&sort=pushed"
+        ))
+        .header("accept", "application/vnd.github+json")
+        .header("authorization", format!("Bearer {github_token}"))
+        .header("x-github-api-version", "2022-11-28")
+        .send()
+        .await?;
+    let status = response.status();
+    let raw = read_json(response).await?;
+    if !status.is_success() {
+        anyhow::bail!("GitHub returned HTTP {status} for the repository list.")
     }
-    Ok(Some(
-        url.host_str()
-            .ok_or_else(|| anyhow::anyhow!("GitHub Enterprise hostname is missing"))?
-            .to_owned(),
+    let items = raw
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("GitHub returned an unexpected repository list."))?;
+    Ok((
+        items.iter().filter_map(repository).take(REPO_PAGE).collect(),
+        items.len() >= REPO_PAGE,
     ))
 }
 
-async fn read_json(response: reqwest::Response) -> anyhow::Result<Value> {
-    let bytes =
-        crate::providers::discovery::read_bounded_bytes(response, MAX_DISCOVERY_BYTES).await?;
-    Ok(serde_json::from_slice(&bytes)?)
+fn repository(value: &Value) -> Option<kanto_contracts::projects::GithubRepo> {
+    let text = |key: &str| value.get(key).and_then(Value::as_str);
+    Some(kanto_contracts::projects::GithubRepo {
+        full_name: text("full_name").filter(|name| (1..=200).contains(&name.len()))?.to_owned(),
+        description: text("description").map(|text| text.chars().take(500).collect()),
+        private: value.get("private").and_then(Value::as_bool).unwrap_or(false),
+        clone_url: text("clone_url")
+            .filter(|url| url.starts_with("https://") && url.len() <= 2048)?
+            .to_owned(),
+        pushed_at: text("pushed_at")
+            .filter(|time| time.len() <= 64)
+            .map(str::to_owned),
+    })
 }
 
-fn required_string(raw: &Value, key: &str) -> anyhow::Result<String> {
-    raw.get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow::anyhow!("GitHub response omitted {key}"))
+async fn read_json(response: reqwest::Response) -> anyhow::Result<Value> {
+    let bytes = crate::providers::inference::network::read_bounded_bytes(
+        response,
+        MAX_DISCOVERY_BYTES,
+        None,
+    )
+    .await?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[cfg(test)]
@@ -714,9 +767,32 @@ mod tests {
     use crate::providers::{ChatMessage, ChatRequest, ChatRole, ToolChoice};
     use serde_json::json;
 
+    #[test]
+    fn repositories_keep_only_usable_rows() {
+        let row = repository(&json!({
+            "full_name": "me/tool",
+            "description": "A tool",
+            "private": true,
+            "clone_url": "https://github.com/me/tool.git",
+            "pushed_at": "2026-11-30T10:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(row.full_name, "me/tool");
+        assert!(row.private);
+        assert_eq!(row.pushed_at.as_deref(), Some("2026-11-30T10:00:00Z"));
+        assert!(repository(&json!({"full_name": "me/x", "clone_url": "git://github.com/me/x"})).is_none());
+        assert!(repository(&json!({"clone_url": "https://github.com/me/x.git"})).is_none());
+        assert_eq!(
+            repository(&json!({"full_name": "me/x", "clone_url": "https://github.com/me/x.git", "description": null}))
+                .unwrap()
+                .description,
+            None
+        );
+    }
+
     fn request(model: &str) -> ChatRequest {
         ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: None,
             realtime_call: None,
             realtime_text_only: false,
@@ -749,20 +825,29 @@ mod tests {
     }
 
     #[test]
-    fn tool_continuations_are_agent_initiated_for_every_wire_family() {
-        for key in ["messages", "input"] {
-            assert_eq!(
-                initiator_from_body(&json!({key:[{"role":"user","content":"hello"}]})),
-                "user"
-            );
+    fn initiator_depends_on_turn_input_not_appended_context() {
+        let mut request = request("remote-model");
+        assert_eq!(ADAPTER.request_headers(&request)[0].value, "user");
+
+        let plan = ChatMessage {
+            injected: true,
+            ..ChatMessage::text(ChatRole::SystemUpdate, "Planning mode is active")
+        };
+        request.messages.push(plan.clone());
+        assert_eq!(ADAPTER.request_headers(&request)[0].value, "user");
+
+        for role in [ChatRole::Tool, ChatRole::SystemUpdate] {
+            request.messages.push(ChatMessage::text(role, "continue"));
+            assert_eq!(ADAPTER.request_headers(&request)[0].value, "agent");
+            request.messages.truncate(2);
         }
-        for body in [
-            json!({"messages":[{"role":"tool","content":"result"}]}),
-            json!({"input":[{"type":"function_call_output","call_id":"c","output":"result"}]}),
-            json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"result"}]}]}),
-        ] {
-            assert_eq!(initiator_from_body(&body), "agent");
-        }
+
+        request.messages = vec![
+            ChatMessage::text(ChatRole::Assistant, "Previous answer"),
+            ChatMessage::text(ChatRole::User, "Uploaded files:\n- notes.txt"),
+            plan,
+        ];
+        assert_eq!(ADAPTER.request_headers(&request)[0].value, "user");
     }
 
     #[test]
@@ -835,10 +920,7 @@ mod tests {
     #[test]
     fn reads_proxy_host_and_normalizes_quota() {
         assert_eq!(
-            base_url_from_token(
-                "tid=x;proxy-ep=proxy.business.githubcopilot.com;exp=1",
-                None
-            ),
+            base_url_from_token("tid=x;proxy-ep=proxy.business.githubcopilot.com;exp=1"),
             "https://api.business.githubcopilot.com"
         );
         assert_eq!(

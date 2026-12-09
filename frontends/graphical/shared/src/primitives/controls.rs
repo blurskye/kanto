@@ -5,6 +5,28 @@ use dioxus::prelude::*;
 
 mod value;
 
+#[cfg(not(target_arch = "wasm32"))]
+fn textarea_default(attributes: &[Attribute]) -> Option<String> {
+    let value = attributes.iter().find(|a| a.name == "value")?;
+    let dioxus::core::AttributeValue::Text(value) = &value.value else {
+        return None;
+    };
+    let mut escaped = String::with_capacity(value.len());
+    // The parser ignores the first LF immediately after a textarea start tag.
+    if value.starts_with('\n') {
+        escaped.push('\n');
+    }
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '\r' => escaped.push_str("&#13;"),
+            ch => escaped.push(ch),
+        }
+    }
+    Some(escaped)
+}
+
 macro_rules! forward {
     ($attributes:ident, $($handler:ident),*) => { $(
         if let Some(handler) = $handler { $attributes.push(dioxus::html::$handler(handler)); }
@@ -14,12 +36,19 @@ macro_rules! element {
     (input, $attributes:ident, $children:ident) => {
         rsx! { input { ..$attributes } }
     };
-    (textarea, $attributes:ident, $children:ident) => {
-        // Textareas carry their editable state through `value`, never children.
-        // Even an empty dynamic child emits an SSR comment, which HTML parses
-        // as literal RCDATA here rather than as a hydration marker.
+    (textarea, $attributes:ident, $children:ident) => {{
+        // The HTML parser takes the initial value from RCDATA. Don't emit a
+        // dynamic child: its hydration markers would become editable text.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(body) = textarea_default(&$attributes) {
+            let index = $attributes.partition_point(|a| a.name < "dangerous_inner_html");
+            $attributes.insert(
+                index,
+                Attribute::new("dangerous_inner_html", body, None, false),
+            );
+        }
         rsx! { textarea { ..$attributes } }
-    };
+    }};
     ($tag:ident, $attributes:ident, $children:ident) => {
         rsx! { $tag { ..$attributes, {$children} } }
     };
@@ -180,10 +209,6 @@ macro_rules! control {
                 focused.focused(event.clone());
                 if let Some(handler) = onfocus { handler.call(event); }
             }));
-            #[cfg(all(target_os = "linux", feature = "webview", not(feature = "server")))]
-            let editor_window = if matches!(stringify!($tag), "input" | "textarea") {
-                try_consume_context::<dioxus_desktop::DesktopContext>()
-            } else { None };
             attributes.push(dioxus::html::onkeydown(move |event: KeyboardEvent| {
                 // Composition keys belong to the OS editor/candidate window, not
                 // dialog Escape handlers, menu selection, or submit shortcuts.
@@ -193,8 +218,6 @@ macro_rules! control {
                 if let Some(handler) = onkeydown {
                     handler.call(event.clone());
                 }
-                #[cfg(all(target_os = "linux", feature = "webview", not(feature = "server")))]
-                if let Some(window) = &editor_window { crate::platform::input::editing::handle(window, &event); }
                 control.key(&event);
             }));
             attributes.push(dioxus::html::onkeyup(move |event: KeyboardEvent| {
@@ -284,7 +307,7 @@ mod tests {
             }};
         }
         dioxus::html::with_html_event_groups!(converter);
-        dioxus::html::set_event_converter(Box::new(CancelEvents));
+        let _converter = crate::install_test_event_converter(CancelEvents);
         fn fixture(calls: Rc<Cell<u8>>) -> Element {
             rsx! { Input { r#type: "file", oncancel: move |event: dioxus::html::CancelEvent| {
                 calls.set(calls.get() + event.downcast::<Cancelled>().unwrap().0);

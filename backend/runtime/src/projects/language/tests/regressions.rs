@@ -24,13 +24,30 @@ async fn close_rejects_changes_and_lsp_registered_after_its_cancellation_sweep()
     let f = Fixture::new().await;
     f.install_fake();
     let version = f.open("main.rs", "unsaved", "rust").await.document;
-    let document = f.service.document(&f.principal, &version).await.unwrap();
+    let document = f
+        .service
+        .document(&f.caller().await, &version)
+        .await
+        .unwrap();
     let lock = document.state.lock().await;
     let caller = f.caller().await;
-    let mut close = Box::pin(f.service.close(&f.principal, version.clone()));
-    poll_until(close.as_mut(), || Arc::strong_count(&document) == 3).await;
+    let sweep_key = (version.document_id.clone(), "sweep".into());
+    let (cancel, swept) = watch::channel(false);
+    f.service
+        .pending
+        .lock()
+        .unwrap()
+        .insert(sweep_key.clone(), (version.revision, cancel));
+    let mut close = Box::pin(f.service.close(&caller, version.clone()));
+    poll_until(close.as_mut(), || *swept.borrow()).await;
+    f.service.pending.lock().unwrap().remove(&sweep_key);
+
+    // Once change looks up and touches the document, its next await is the
+    // state lock, already held here with close queued ahead of it.
+    let before_change = Instant::now() - Duration::from_secs(1);
+    *document.last_used.lock().unwrap() = before_change;
     let mut change = Box::pin(f.service.change(
-        &f.principal,
+        &caller,
         ChangeDocument {
             document: version.clone(),
             next_revision: 2,
@@ -40,7 +57,10 @@ async fn close_rejects_changes_and_lsp_registered_after_its_cancellation_sweep()
             }],
         },
     ));
-    poll_until(change.as_mut(), || Arc::strong_count(&document) == 4).await;
+    poll_until(change.as_mut(), || {
+        *document.last_used.lock().unwrap() != before_change
+    })
+    .await;
     let mut lsp = Box::pin(f.service.lsp(
         &caller,
         LanguageRequest {
@@ -60,7 +80,7 @@ async fn close_rejects_changes_and_lsp_registered_after_its_cancellation_sweep()
         assert_eq!(error.downcast_ref::<LanguageRefusal>().unwrap().status, 410);
     }
     assert_eq!(document.state.lock().await.syntax.text, "unsaved");
-    assert!(!f.root.join("project/processes.json").exists());
+    assert!(fixture_server::process_receipts(&f.root.join("project")).is_empty());
     assert_eq!(f.service.servers.available_permits(), 8);
     f.finish().await;
 }
@@ -92,25 +112,25 @@ async fn simultaneous_proposals_check_final_size_not_intermediate_size() {
         }],
     };
     f.service
-        .validate_edits(&f.principal, request.clone())
+        .validate_edits(&f.caller().await, request.clone())
         .await
         .unwrap();
     request.proposals[0].edits.pop();
     assert!(f
         .service
-        .validate_edits(&f.principal, request.clone())
+        .validate_edits(&f.caller().await, request.clone())
         .await
         .is_err());
     let duplicate = request.proposals[0].edits[0].clone();
     request.proposals[0].edits.push(duplicate);
     assert!(f
         .service
-        .validate_edits(&f.principal, request)
+        .validate_edits(&f.caller().await, request)
         .await
         .is_err());
     assert_eq!(
         f.service
-            .document(&f.principal, &version)
+            .document(&f.caller().await, &version)
             .await
             .unwrap()
             .state
@@ -150,13 +170,15 @@ async fn maintenance_stops_disabled_and_changed_registrations_with_active_buffer
             .await
             .unwrap();
         } else {
-            let mut config = lsp::find_server(&f.root, "fixture").unwrap();
+            let mut config = f.fixture_config();
             config.args.push("--changed".into());
-            lsp::register_server(&f.root, &f.principal, config).unwrap();
+            lsp::register_server(&f.configuration_caller, config)
+                .await
+                .unwrap();
         }
         f.service
             .syntax(
-                &f.principal,
+                &f.caller().await,
                 SyntaxRequest {
                     document: version.clone(),
                     range: ByteRange { start: 0, end: 14 },
@@ -169,7 +191,7 @@ async fn maintenance_stops_disabled_and_changed_registrations_with_active_buffer
         assert_eq!(f.service.servers.available_permits(), 8);
         assert_eq!(
             f.service
-                .document(&f.principal, &version)
+                .document(&f.caller().await, &version)
                 .await
                 .unwrap()
                 .state
@@ -188,7 +210,8 @@ async fn maintenance_stops_disabled_and_changed_registrations_with_active_buffer
 async fn queued_agent_preparation_does_not_block_other_files_and_obeys_its_deadline() {
     let f = Fixture::new().await;
     f.install_fake();
-    let caller = f.caller().await;
+    let caller = f.agent_caller(7).await;
+    let other_caller = f.agent_caller(8).await;
     let mut scope = f.scope.clone();
     scope.chat_id = Some(7);
     scope.client_epoch = "agent".into();
@@ -210,7 +233,7 @@ async fn queued_agent_preparation_does_not_block_other_files_and_obeys_its_deadl
         .lock()
         .unwrap()
         .values()
-        .find(|document| document.scope == scope)
+        .find(|document| document.owner == DocumentOwner::Agent && document.scope == scope)
         .unwrap()
         .clone();
     let lock = document.state.lock().await;
@@ -227,7 +250,7 @@ async fn queued_agent_preparation_does_not_block_other_files_and_obeys_its_deadl
     let (_, result) = f
         .service
         .on_disk(
-            &caller,
+            &other_caller,
             &f.scope.project_directory_id,
             8,
             "two.rs",

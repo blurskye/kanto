@@ -35,8 +35,13 @@ fn exact_receipt_requires_reference_revision_and_result_not_equal_metadata() {
     assert!(!wrong.matches(&submitted));
     wrong = status.clone();
     wrong.expected_revision = Some(3);
+    let mut wrong_value = value.clone();
+    wrong_value.revision = 4;
+    wrong.outcome = MemoryOperationOutcome::ConfirmedSettings(wrong_value);
+    assert!(wrong.valid_for(&submitted.reference));
     assert!(!wrong.matches(&submitted));
-    value.settings.mode = MemoryMode::Direct;
+    wrong = status.clone();
+    value.settings.layers = MemoryLayers::LEARNER;
     wrong.outcome = MemoryOperationOutcome::ConfirmedSettings(value);
     assert!(!wrong.matches(&submitted));
     let unknown = MemoryOperationStatus {
@@ -76,7 +81,7 @@ fn public_original_wire_rejects_asserted_principal_grants_and_protected_caller()
     assert!(serde_json::from_value::<UpdateMemoryRequest>(request).is_err());
 }
 #[test]
-fn deletion_receipt_is_exact_original_deleted_version_not_absence_or_newer_version() {
+fn memory_receipts_confirm_the_exact_intent() {
     let intent = MemoryOperationIntent::Delete(DeleteMemory {
         chat_id: 7,
         id: "record".into(),
@@ -120,8 +125,45 @@ fn deletion_receipt_is_exact_original_deleted_version_not_absence_or_newer_versi
     newer.version = 5;
     status.outcome = MemoryOperationOutcome::ConfirmedMemory(newer);
     assert!(!status.matches(&submitted));
-    let mut invalid = memory;
+    let mut invalid = memory.clone();
     invalid.content = "not deleted".into();
     status.outcome = MemoryOperationOutcome::ConfirmedMemory(invalid);
+    assert!(!status.matches(&submitted));
+
+    let mut remembered = StoredMemory {
+        version: 1,
+        content: "Remember this".into(),
+        lifecycle: MemoryLifecycle::Active,
+        ..memory
+    };
+    let submitted = SubmitMemoryOperation {
+        reference: MemoryOperationReference {
+            operation_id: "original-remember".into(),
+            ..submitted.reference
+        },
+        intent: MemoryOperationIntent::Remember(RememberMemoryRequest {
+            chat_id: 7,
+            title: remembered.title.clone(),
+            folder: remembered.folder.clone(),
+            kind: remembered.kind,
+            when: remembered.when.clone(),
+            content: remembered.content.clone(),
+            pinned: remembered.pinned,
+            scope: Some(MemoryScope::Session),
+            mutation_id: "original-remember".into(),
+            call_id: None,
+            provenance: None,
+        }),
+    };
+    status.reference = submitted.reference.clone();
+    status.expected_revision = Some(0);
+    status.outcome = MemoryOperationOutcome::ConfirmedMemory(remembered.clone());
+    assert!(status.matches(&submitted));
+    remembered.scope_id = 8;
+    status.outcome = MemoryOperationOutcome::ConfirmedMemory(remembered.clone());
+    assert!(!status.matches(&submitted));
+    remembered.scope_id = 7;
+    remembered.scope = MemoryScope::User;
+    status.outcome = MemoryOperationOutcome::ConfirmedMemory(remembered);
     assert!(!status.matches(&submitted));
 }

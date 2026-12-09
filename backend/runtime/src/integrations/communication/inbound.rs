@@ -16,109 +16,140 @@ struct SavedInbound {
     message: VerifiedMessage,
     capture: BindingCapture,
 }
+
+fn decode_saved(payload: &str) -> anyhow::Result<SavedInbound> {
+    // A 32 KiB message can expand sixfold in JSON, plus the captured IDs.
+    anyhow::ensure!(
+        payload.len() <= 256 * 1024,
+        "Stored connector event exceeds its bound."
+    );
+    let saved: SavedInbound = serde_json::from_str(payload)?;
+    anyhow::ensure!(
+        !saved.message.text.trim().is_empty() && saved.message.text.len() <= 32768,
+        "Stored verified connector text is invalid."
+    );
+    Ok(saved)
+}
+
 impl ConnectorRuntime {
     /// Called only by authenticated platform transport adapters. Ledger + cursor
     /// commit precedes Slack ACK and the next Telegram offset/Gateway resume seq.
     pub(crate) async fn receive(
         &self,
-        connection: &db::ConnectionRecord,
-        binding_revision: i64,
+        listener: &network::CurrentConnector,
         message: Option<VerifiedMessage>,
         cursor: &str,
     ) -> anyhow::Result<()> {
+        let message = message.filter(|message| {
+            !message.event_id.is_empty()
+                && message.event_id.len() <= 128
+                && !message.sender_id.is_empty()
+                && message.sender_id.len() <= 128
+                && validate_destination(listener.service(), &message.destination).is_ok()
+        });
         let mut tx = self.database.write_transaction().await?;
-        let current = db::capture_current(
-            &mut tx,
-            &connection.principal_id,
-            &connection.definition.id,
-            connection.definition.revision,
-            binding_revision,
-        )
-        .await?;
-        if let Some(message) = message {
-            anyhow::ensure!(
-                message.event_id.len() <= 128 && message.sender_id.len() <= 128,
-                "Platform event exceeds bounded input."
-            );
-            validate_destination(current.definition.draft.service, &message.destination)?;
-            let access = &current.definition.draft.access;
-            let oversized = message.text.len() > 32768;
-            let allowed = !oversized
-                && access.sender_ids.contains(&message.sender_id)
-                && !message.text.trim().is_empty()
-                && permits(access, &message.destination, ConnectorAction::ReceiveText)
-                && (access.response_mode == ResponseMode::AllPermitted
-                    || message.mentioned
-                    || message.destination.direct);
-            let capture = BindingCapture {
-                principal_id: current.principal_id.clone(),
-                bot_id: current.definition.draft.bot_id.clone(),
-                connection_id: current.definition.id.clone(),
-                connection_revision: current.definition.revision,
-                binding_revision,
-                service: current.definition.draft.service,
-                destination: message.destination.clone(),
-                work_run_id: None,
-            };
-            // The sender is part of the thread: one sender's private tool results and
-            // memory must not be replayed into another sender's inference.
-            let conversation_key = digest(&serde_json::to_vec(&(
-                &capture.connection_id,
-                capture.connection_revision,
-                capture.binding_revision,
-                &capture.bot_id,
-                &capture.destination,
-                &message.sender_id,
-            ))?);
-            let id = format!(
-                "inbound_{}",
-                digest(&serde_json::to_vec(&(
-                    &current.definition.id,
-                    &message.event_id
-                ))?)
-            );
-            let sender = message.sender_id.clone();
-            let event_id = message.event_id.clone();
-            // Denied messages retain only dedupe/source facts, never message text.
-            let payload = if allowed {
-                serde_json::to_string(&SavedInbound { message, capture })?
+        let (current, binding_revision) = listener.check_ingress(&mut tx).await?;
+        let mut pairing = None;
+        if let Some(mut message) = message {
+            if let Some(code) = super::pairing::command(&message.text) {
+                pairing = Some((
+                    code.map(str::to_owned),
+                    message.sender_id,
+                    message.destination,
+                ));
             } else {
-                "{}".into()
-            };
-            let inserted = db::receive(
-                &mut tx,
-                &id,
-                &current.definition.id,
-                current.definition.revision,
-                binding_revision,
-                &event_id,
-                &conversation_key,
-                &sender,
-                &payload,
-                allowed,
-                now()?,
-            )
-            .await?;
-            if inserted {
-                db::audit(
-                    &mut tx,
-                    &current.definition.id,
-                    if allowed {
-                        "inbound_received"
+                if current.definition.draft.service == ConnectorService::Telegram {
+                    let bot = current.identity.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!("Verified Telegram bot identity is unavailable.")
+                    })?;
+                    // Update IDs can collide between bots on the same saved connection.
+                    message.event_id = format!("{bot}:{}", message.event_id);
+                }
+                let access = &current.definition.draft.access;
+                let oversized = message.text.len() > 32768;
+                let allowed = !oversized
+                    && access.sender_ids.contains(&message.sender_id)
+                    && !message.text.trim().is_empty()
+                    && permits(access, &message.destination, ConnectorAction::ReceiveText)
+                    && (access.response_mode == ResponseMode::AllPermitted
+                        || message.mentioned
+                        || message.destination.direct);
+                // Keep a bounded replay window for platforms that can repeat denials.
+                let inserted =
+                    if allowed || current.definition.draft.service != ConnectorService::Discord {
+                        let capture = BindingCapture {
+                            principal_id: current.principal_id.clone(),
+                            bot_id: current.definition.draft.bot_id.clone(),
+                            connection_id: current.definition.id.clone(),
+                            connection_revision: current.definition.revision,
+                            binding_revision,
+                            service: current.definition.draft.service,
+                            destination: message.destination.clone(),
+                            work_run_id: None,
+                        };
+                        // The sender is part of the thread: one sender's private tool results and
+                        // memory must not be replayed into another sender's inference.
+                        let conversation_key = digest(&serde_json::to_vec(&(
+                            &capture.connection_id,
+                            capture.connection_revision,
+                            capture.binding_revision,
+                            &capture.bot_id,
+                            &capture.destination,
+                            &message.sender_id,
+                        ))?);
+                        let id = format!(
+                            "inbound_{}",
+                            digest(&serde_json::to_vec(&(
+                                &current.definition.id,
+                                &message.event_id
+                            ))?)
+                        );
+                        let sender = message.sender_id.clone();
+                        let event_id = message.event_id.clone();
+                        // Denied messages retain only dedupe/source facts, never message text.
+                        let payload = if allowed {
+                            serde_json::to_string(&SavedInbound { message, capture })?
+                        } else {
+                            "{}".into()
+                        };
+                        db::receive(
+                            &mut tx,
+                            &id,
+                            &current.definition.id,
+                            current.definition.revision,
+                            binding_revision,
+                            &event_id,
+                            &conversation_key,
+                            &sender,
+                            &payload,
+                            allowed,
+                            now()?,
+                        )
+                        .await?
                     } else {
-                        "inbound_denied"
-                    },
-                    now()?,
-                    if allowed {
-                        "Verified text saved for normal scoped admission."
-                    } else if oversized {
-                        "External text exceeds the 32768-byte limit; body discarded."
-                    } else {
-                        "External event denied by explicit access policy."
-                    },
-                    None,
-                )
-                .await?;
+                        true
+                    };
+                if inserted {
+                    db::audit(
+                        &mut tx,
+                        &current.definition.id,
+                        if allowed {
+                            "inbound_received"
+                        } else {
+                            "inbound_denied"
+                        },
+                        now()?,
+                        if allowed {
+                            "Verified text saved for normal scoped admission."
+                        } else if oversized {
+                            "External text exceeds the 32768-byte limit; body discarded."
+                        } else {
+                            "External event denied by explicit access policy."
+                        },
+                        None,
+                    )
+                    .await?;
+                }
             }
         }
         db::cursor(
@@ -128,10 +159,39 @@ impl ConnectorRuntime {
             cursor,
         )
         .await?;
+        listener.check_running()?;
         tx.commit().await?;
+        if let Some((Some(code), sender, destination)) = pairing {
+            self.observe_pair(
+                &current,
+                binding_revision,
+                listener.epochs(),
+                &code,
+                sender,
+                destination,
+            )?;
+        }
         self.wake.notify_one();
         Ok(())
     }
+    pub(crate) async fn record_inbound_gap(
+        &self,
+        connection: &db::ConnectionRecord,
+        binding: i64,
+        explanation: &str,
+        reset_cursor: bool,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.database.write_transaction().await?;
+        let id = &connection.definition.id;
+        let revision = connection.definition.revision;
+        db::capture_current(&mut tx, &connection.principal_id, id, revision, binding).await?;
+        db::audit(&mut tx, id, "inbound_gap", now()?, explanation, None).await?;
+        if reset_cursor {
+            db::cursor(&mut tx, id, revision, "{}").await?;
+        }
+        tx.commit().await
+    }
+
     pub(crate) async fn admit_pending(&self) -> anyhow::Result<()> {
         let mut after = self.inbound_after.lock().await;
         for row in db::pending_inbound(&self.database, &after).await? {
@@ -167,12 +227,31 @@ impl ConnectorRuntime {
                 }
                 continue;
             }
-            let input: SavedInbound = serde_json::from_str(&row.payload)?;
-            let capture = &input.capture;
             let mut tx = self.database.write_transaction().await?;
+            let Some(saved) = db::delegation::verified_event(&mut tx, &row.id).await? else {
+                continue;
+            };
+            let input = match verified_input(&row.id, &saved) {
+                Ok(input) => input,
+                Err(_) => {
+                    db::settle_inbound(
+                        &mut tx,
+                        &row.id,
+                        "blocked",
+                        None,
+                        None,
+                        "Saved message data is invalid; no work was started.",
+                        now()?,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    continue;
+                }
+            };
+            let capture = &input.reply_binding;
             let authority = db::capture_current(
                 &mut tx,
-                &row.principal_id,
+                &capture.principal_id,
                 &capture.connection_id,
                 capture.connection_revision,
                 capture.binding_revision,
@@ -254,15 +333,9 @@ pub(crate) fn verified_input(
     event: &str,
     row: &db::delegation::VerifiedInbound,
 ) -> anyhow::Result<VerifiedInput> {
-    // JSON can expand every accepted ASCII control byte to six bytes. This
-    // separate stored-read bound includes the COMPLETE 32 KiB verified text
-    // plus captured IDs, never a silently omitted/truncated body.
-    anyhow::ensure!(
-        row.payload.len() <= 256 * 1024,
-        "Stored connector event exceeds its bound."
-    );
-    let saved: SavedInbound = serde_json::from_str(&row.payload)?;
+    let saved = decode_saved(&row.payload)?;
     let c = &saved.capture;
+    validate_destination(c.service, &c.destination)?;
     anyhow::ensure!(
         c.principal_id == row.owner_id
             && c.connection_id == row.connection_id
@@ -282,10 +355,8 @@ pub(crate) fn verified_input(
         &saved.message.sender_id,
     ))?);
     anyhow::ensure!(
-        row.conversation_key == conversation_key
-            && !saved.message.text.trim().is_empty()
-            && saved.message.text.len() <= 32768,
-        "Stored verified connector thread or text is invalid."
+        row.conversation_key == conversation_key,
+        "Stored verified connector thread is invalid."
     );
     let id = format!(
         "inbound_{}",

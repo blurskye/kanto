@@ -1,251 +1,73 @@
-//! A bot's avatar: its picture, else the plush face its seed draws (a lit body
-//! with a felt grain and two eyes), alive the way the crisp mock's is. Left
-//! alone it glances about every few seconds; while it works it keeps one busy
-//! glance and shows typing dots; when it needs you its eyes lift. Inside an
-//! [`AvatarHost`] it turns to the pointer. Reduced motion keeps it still.
-//! Rust timers and pointer handlers drive it; CSS transitions move the eyes.
+//! Pictures and faces, for bots only: an agent is its name, with no picture or
+//! face. A bot is its uploaded picture, else the plush face its seed
+//! draws (a lit body with a felt grain and two eyes), alive the way the mock's
+//! `BotFace` is:
+//! - alone, it glances about every few seconds, keeps one busy glance while it
+//!   works, and inside an [`AvatarHost`] turns to the pointer;
+//! - in a list row (`row`), it sits still looking away; hovering or keyboard
+//!   focusing the row turns it to you with a new look and a blink, and while
+//!   it works it changes look by itself (see [`reactions`]).
+//!
+//! When it needs you its eyes lift. Reduced motion keeps it still.
 use crate::models::AppState;
-use crate::primitives::controls::Div;
 use dioxus::{core::Task, prelude::*};
 use kanto_frontend_shared::presentation::bot_face::{
-    bot_face, hash, EyeStyle, Face, Shape, BUSY_GLANCE, GLANCES,
+    aim, body, bot_face, eyes, glance_jump, glance_wait_ms, hash, idle_glance, ink, mix, Eye, Face,
 };
+use reactions::{Expression, Look};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     time::Duration,
 };
 
-/// Styles for avatars, clusters and the editor's New look; included once by
-/// each surface that shows a face.
+mod reactions;
+
+/// Styles for pictures, faces and clusters; included once by each surface that shows one.
 pub(crate) const STYLE: &str = include_str!("avatar.css");
 
-/// The same profile picture or monogram wherever an agent appears.
-#[component]
-pub(crate) fn AgentFace(
-    name: String,
-    size: u32,
-    #[props(default)] agent_id: Option<String>,
-    #[props(default)] done: bool,
-) -> Element {
-    use kanto_frontend_shared::presentation::agent_face::{hue_index, initial, HUES};
+/// A bot's validated uploaded picture.
+pub(crate) fn bot_picture(id: &str) -> Option<String> {
+    try_consume_context::<Signal<AppState>>()
+        .filter(|_| !id.is_empty())
+        .and_then(|app| app.read().bots.by_id(id).map(|bot| bot.icon.clone()))
+        .filter(|value| kanto_contracts::avatars::raster(value))
+}
 
-    let picture = try_consume_context::<Signal<AppState>>()
-        .and_then(|app| {
-            let state = app.read();
-            let agents = &state.agents.items;
-            agent_id
-                .as_deref()
-                .and_then(|id| agents.iter().find(|agent| agent.id == id))
-                .or_else(|| agents.iter().find(|agent| agent.name == name))
-                .map(|agent| agent.icon.clone())
+/// The names of these bots, joined for a tooltip.
+fn bot_names(ids: &[String]) -> String {
+    let app = try_consume_context::<Signal<AppState>>();
+    ids.iter()
+        .map(|id| {
+            app.and_then(|app| app.read().bots.by_id(id).map(|bot| bot.name.clone()))
+                .unwrap_or_else(|| id.clone())
         })
-        .filter(|value| kanto_contracts::avatars::raster(value));
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// An uploaded picture at `size`, with a typing badge while its owner works.
+/// A picture that fails to load leaves nothing behind.
+#[component]
+pub(crate) fn Picture(src: String, size: u32, #[props(default)] working: bool) -> Element {
     let mut broken = use_signal(|| None::<String>);
-    let hue = HUES[hue_index(&name)];
-    let initial = initial(&name);
-    let class = if done {
-        "agent-face done"
-    } else {
-        "agent-face"
-    };
-    let transition = if crate::features::appearance::motion_reduced() {
-        "none"
-    } else {
-        "opacity .15s, filter .15s"
-    };
-    let dim = if done {
-        "opacity:.45;filter:grayscale(1);"
-    } else {
-        ""
-    };
+    if broken.read().as_ref() == Some(&src) {
+        return VNode::empty();
+    }
+    let still = crate::features::appearance::motion_reduced();
     rsx! {
-        span { class, aria_hidden: "true", title: "{name}",
-            style: "display:grid;place-items:center;flex:none;width:{size}px;height:{size}px;overflow:hidden;font-weight:600;font-size:calc({size}px * .5);line-height:1;font-family:var(--ui-font,inherit);letter-spacing:0;user-select:none;transition:{transition};border-radius:calc({size}px * .3);background:color-mix(in srgb,{hue} 17%,var(--bg,var(--kanto-canvas)));box-shadow:inset 0 0 0 1px color-mix(in srgb,{hue} 24%,transparent);color:color-mix(in srgb,{hue} 70%,var(--text,var(--kanto-text-primary)));{dim}",
-            if let Some(value) = picture.filter(|value| broken.read().as_ref() != Some(value)) {
-                img { src: value.clone(), alt: "", draggable: "false", style: "width:100%;height:100%;object-fit:cover",
-                    onerror: move |_| broken.set(Some(value.clone())),
-                }
-            } else { "{initial}" }
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn completed_agent_face_is_dimmed() {
-    fn root() -> Element {
-        rsx! { AgentFace { name: "Sisyphus", size: 20, done: true } }
-    }
-    let mut dom = VirtualDom::new(root);
-    dom.rebuild_in_place();
-    assert!(dioxus::ssr::render(&dom).contains("class=\"agent-face done\""));
-}
-
-/// A silhouette in the 100-unit box, and where its eyes sit: centre height,
-/// half the gap between them and their scale.
-struct Body {
-    path: &'static str,
-    eye_y: f64,
-    apart: f64,
-    scale: f64,
-}
-
-const fn body(shape: Shape) -> Body {
-    match shape {
-        Shape::Squircle => Body { path: "M29 6H71C87 6 94 13 94 29V71C94 87 87 94 71 94H29C13 94 6 87 6 71V29C6 13 13 6 29 6Z", eye_y: 46.0, apart: 17.0, scale: 1.45 },
-        Shape::Diamond => Body { path: "M41.5 8.5Q50 0 58.5 8.5L91.5 41.5Q100 50 91.5 58.5L58.5 91.5Q50 100 41.5 91.5L8.5 58.5Q0 50 8.5 41.5Z", eye_y: 48.0, apart: 14.5, scale: 1.28 },
-        Shape::Cloud => Body { path: "M24 86C11 86 3 77 4 65 5 55 12 49 20 48 19 34 29 24 42 25 48 14 62 10 73 17 83 23 86 34 84 43 93 46 97 55 96 65 95 77 86 86 75 86Z", eye_y: 58.0, apart: 15.5, scale: 1.3 },
-        Shape::Blob => Body { path: "M50 5C77 5 95 23 95 51 95 77 76 95 50 95S5 78 5 51C5 23 23 5 50 5Z", eye_y: 47.0, apart: 17.0, scale: 1.45 },
-    }
-}
-
-/// One eye, centred on 0,0.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Eye {
-    Rect {
-        x: f64,
-        y: f64,
-        width: f64,
-        height: f64,
-        rx: f64,
-    },
-    Circle {
-        r: f64,
-    },
-    Ellipse {
-        rx: f64,
-        ry: f64,
-    },
-}
-
-impl Eye {
-    #[cfg(test)]
-    fn size(self) -> (f64, f64) {
-        match self {
-            Self::Rect { width, height, .. } => (width, height),
-            Self::Circle { r } => (2.0 * r, 2.0 * r),
-            Self::Ellipse { rx, ry } => (2.0 * rx, 2.0 * ry),
-        }
-    }
-    fn render(self) -> Element {
-        match self {
-            Self::Rect {
-                x,
-                y,
-                width,
-                height,
-                rx,
-            } => {
-                rsx! { rect { "x": "{x}", "y": "{y}", "width": "{width}", "height": "{height}", "rx": "{rx}" } }
+        span { class: if still { "bot-avatar still" } else { "bot-avatar" }, aria_hidden: "true", style: "--size:{size}px",
+            span { class: "bot-avatar-picture",
+                img { src: src.clone(), alt: "", draggable: "false", onerror: move |_| broken.set(Some(src.clone())) }
             }
-            Self::Circle { r } => rsx! { circle { "r": "{r}" } },
-            Self::Ellipse { rx, ry } => rsx! { ellipse { "rx": "{rx}", "ry": "{ry}" } },
+            if working {
+                span { class: "bot-avatar-working", title: "Working", i {} i {} i {} }
+            }
         }
     }
 }
 
-/// Tall pills: alert and curious.
-const PILL: Eye = Eye::Rect {
-    x: -4.6,
-    y: -8.4,
-    width: 9.2,
-    height: 16.8,
-    rx: 4.6,
-};
-/// Soft rounded squares: calm.
-const SOFT: Eye = Eye::Rect {
-    x: -5.4,
-    y: -6.2,
-    width: 10.8,
-    height: 12.4,
-    rx: 4.2,
-};
-
-/// Each style's left and right eye and its lean in degrees (positive tips the
-/// tops toward each other). Every style is open at rest; only a blink closes them.
-const fn eyes(style: EyeStyle) -> (Eye, Eye, f64) {
-    match style {
-        EyeStyle::Curious => (PILL, PILL, 0.0),
-        EyeStyle::Friendly => (Eye::Circle { r: 5.6 }, Eye::Circle { r: 5.6 }, 0.0),
-        EyeStyle::Focused => (
-            Eye::Ellipse { rx: 5.0, ry: 7.4 },
-            Eye::Ellipse { rx: 5.0, ry: 7.4 },
-            18.0,
-        ),
-        EyeStyle::Quirky => (
-            Eye::Ellipse { rx: 6.2, ry: 7.4 },
-            Eye::Ellipse { rx: 4.2, ry: 5.0 },
-            0.0,
-        ),
-        EyeStyle::Calm => (SOFT, SOFT, 0.0),
-        EyeStyle::Chill => (
-            Eye::Ellipse { rx: 5.4, ry: 7.0 },
-            Eye::Ellipse { rx: 5.4, ry: 7.0 },
-            -18.0,
-        ),
-    }
-}
-
-/// Mix a `#rrggbb` colour toward white (255) or black (0).
-fn mix(hex: &str, toward: f64, amount: f64) -> String {
-    let channel = |at: usize| {
-        let value = hex
-            .get(at..at + 2)
-            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-            .unwrap_or(0);
-        (f64::from(value) * (1.0 - amount) + toward * amount).round() as u8
-    };
-    format!("#{:02x}{:02x}{:02x}", channel(1), channel(3), channel(5))
-}
-
-/// A look direction as a fraction of full eye travel.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Point {
-    x: f64,
-    y: f64,
-}
-
-/// Where the eyes turn for a pointer at `at`, given the avatar's box (left,
-/// top, width, height) in the same client pixels. Inside a short reach (about
-/// the avatar's own size) the look scales with distance; past it, full travel,
-/// so the edges of its row already read as a clear look.
-fn aim(rect: (f64, f64, f64, f64), at: (f64, f64)) -> Point {
-    let (left, top, width, height) = rect;
-    let dx = at.0 - (left + width / 2.0);
-    let dy = at.1 - (top + height / 2.0);
-    let reach = dx.hypot(dy).max(20f64.max(width * 0.8));
-    Point {
-        x: dx / reach,
-        y: dy / reach,
-    }
-}
-
-/// Where a bot looks on its own: one busy glance while it works, else one of
-/// the six glances, picked from its seed and moved on by `wander`.
-fn idle_glance(look: &str, wander: u64, working: bool) -> Point {
-    let (x, y) = if working {
-        BUSY_GLANCE
-    } else {
-        let index = (u64::from(hash(&format!("{look}/glance"))) + wander) % GLANCES.len() as u64;
-        GLANCES[index as usize]
-    };
-    Point { x, y }
-}
-
-/// How long one bot waits before its next glance: its own 3 to 7 seconds, so
-/// neighbours drift out of step.
-fn glance_wait(look: &str, step: u64) -> Duration {
-    let start = u64::from(hash(&format!("{look}/wander")));
-    Duration::from_millis(3000 + (start + step * 7919) % 4000)
-}
-
-/// How far the next glance moves along the six, never back to the same one.
-fn glance_jump(look: &str, step: u64) -> u64 {
-    1 + u64::from(hash(&format!("{look}/{step}"))) % (GLANCES.len() as u64 - 1)
-}
-
-/// The pointer over an [`AvatarHost`], shared by every avatar inside it.
+/// The pointer over an [`AvatarHost`], for faces that turn to it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Hover {
     /// Client pixels; `None` after a tap, which makes the eyes look straight out.
@@ -256,55 +78,98 @@ struct Hover {
     noticed: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Host(Signal<Hover>);
+/// Whether a row's faces react: the pointer is over the row, a key focused
+/// it, or a tap holds it a moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Engaged {
+    pointed: bool,
+    focused: bool,
+    tapped: bool,
+}
 
-/// After `after`, the eyes drift back to their own glance (and, after a tap,
-/// close back from wide). A newer pointer event cancels it.
-fn settle(mut hover: Signal<Hover>, mut hold: Signal<Option<Task>>, after: Duration, tapped: bool) {
+impl Engaged {
+    fn any(self) -> bool {
+        self.pointed || self.focused || self.tapped
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Host {
+    hover: Signal<Hover>,
+    engaged: Signal<Engaged>,
+}
+
+/// After `after`, run `then`; a newer call cancels it.
+fn later(mut hold: Signal<Option<Task>>, after: Duration, then: impl FnOnce() + 'static) {
     if let Some(task) = hold.write().take() {
         task.cancel();
     }
     hold.set(Some(spawn(async move {
         futures_timer::Delay::new(after).await;
-        hover.with_mut(|hover| {
-            hover.noticed = false;
-            hover.hovering &= !tapped;
-        });
+        then();
     })));
 }
 
-/// A row or page whose avatars look at the pointer while it is over it (the
-/// mock's `data-avatar-host`). Hovered, the eyes turn to the pointer; left,
-/// they hold on it 700 ms and drift back. A touch tap makes them look straight
-/// out for a moment instead.
+/// A row or page whose faces react to the pointer and to keyboard focus (the
+/// mock's `data-avatar-host`).
 #[component]
 pub(crate) fn AvatarHost(
     #[props(into)] class: String,
     #[props(default)] role: Option<&'static str>,
+    #[props(default)] label: Option<String>,
+    #[props(default)] style: Option<String>,
+    #[props(default)] oncontextmenu: Option<EventHandler<MouseEvent>>,
     children: Element,
 ) -> Element {
     let mut hover = use_signal(Hover::default);
-    let mut hold = use_signal(|| None::<Task>);
-    use_context_provider(|| Host(hover));
+    let mut engaged = use_signal(Engaged::default);
+    let hold = use_signal(|| None::<Task>);
+    let tap = use_signal(|| None::<Task>);
+    let cancel_hold = move || {
+        let mut held = hold;
+        let task = held.write().take();
+        if let Some(task) = task {
+            task.cancel();
+        }
+    };
+    let mut pressed = use_signal(|| false);
+    use_context_provider(|| Host { hover, engaged });
     rsx! {
-        Div { class, role, "data-avatar-host": "true",
+        div { class, role, aria_label: label, style, "data-avatar-host": "true",
+            oncontextmenu: move |event| if let Some(handler) = oncontextmenu { handler.call(event) },
+            onpointerenter: move |event: PointerEvent| {
+                if event.pointer_type() != "touch" { engaged.with_mut(|e| e.pointed = true); }
+            },
             onpointermove: move |event: PointerEvent| {
                 if event.pointer_type() == "touch" { return; }
-                if let Some(task) = hold.write().take() { task.cancel(); }
+                cancel_hold();
                 let point = event.client_coordinates();
                 hover.set(Hover { at: Some((point.x, point.y)), hovering: true, noticed: true });
+                if !engaged.peek().pointed { engaged.with_mut(|e| e.pointed = true); }
             },
             onpointerleave: move |event: PointerEvent| {
                 if event.pointer_type() == "touch" { return; }
                 hover.with_mut(|hover| hover.hovering = false);
-                settle(hover, hold, Duration::from_millis(700), false);
+                engaged.with_mut(|e| e.pointed = false);
+                later(hold, Duration::from_millis(700), move || hover.with_mut(|hover| hover.noticed = false));
             },
             onpointerdown: move |event: PointerEvent| {
+                pressed.set(true);
                 if event.pointer_type() != "touch" { return; }
+                // A tap makes the eyes look straight out, and plays a row's reaction, for a moment.
                 hover.set(Hover { at: None, hovering: true, noticed: true });
-                settle(hover, hold, Duration::from_millis(1200), true);
+                later(hold, Duration::from_millis(1200), move || hover.with_mut(|hover| { hover.noticed = false; hover.hovering = false; }));
+                engaged.with_mut(|e| e.tapped = true);
+                later(tap, Duration::from_millis(1200), move || engaged.with_mut(|e| e.tapped = false));
             },
+            onpointerup: move |_| pressed.set(false),
+            onpointercancel: move |_| pressed.set(false),
+            // Keyboard focus only: a click's focus leaves the face alone.
+            onfocusin: move |_| {
+                let keyboard = !*pressed.peek();
+                if engaged.peek().focused != keyboard { engaged.with_mut(|e| e.focused = keyboard); }
+            },
+            onfocusout: move |_| if engaged.peek().focused { engaged.with_mut(|e| e.focused = false) },
             {children}
         }
     }
@@ -319,22 +184,25 @@ struct Looks {
     changed: bool,
 }
 
-/// A bot's avatar. The look comes from `seed`, else the bot's stored seed
-/// (found by `id`), else its id, else `name`. A bounded raster picture, given
-/// or stored, replaces the face.
+/// A bot's avatar: its uploaded picture, else its face. The look comes from
+/// `seed`, else the bot's stored seed (found by `id`), else its id.
 #[component]
 pub(crate) fn BotAvatar(
     #[props(default)] id: String,
     #[props(default)] seed: String,
-    #[props(default)] name: String,
-    #[props(default)] picture: String,
     size: u32,
-    /// The bot is running: one busy glance and a typing badge.
+    /// The bot is running: a busy look and, with `badge`, typing dots.
     #[props(default)]
     working: bool,
     /// The bot needs you: its eyes lift a little.
     #[props(default)]
     attention: bool,
+    /// A list row's face: still at rest, reacting to its row.
+    #[props(default)]
+    row: bool,
+    /// Show the typing dots while working; off where the row says it is running.
+    #[props(default = true)]
+    badge: bool,
 ) -> Element {
     let stored = try_consume_context::<Signal<AppState>>()
         .filter(|_| !id.is_empty())
@@ -345,50 +213,50 @@ pub(crate) fn BotAvatar(
                 .map(|bot| (bot.avatar_seed.clone(), bot.icon.clone()))
         });
     let (stored_seed, stored_icon) = stored.unwrap_or_default();
-    let look = [&seed, &stored_seed, &id, &name]
+    let look = [&seed, &stored_seed, &id]
         .into_iter()
         .find(|value| !value.is_empty())
         .cloned()
         .unwrap_or_default();
-    let picture = [picture.as_str(), stored_icon.as_str()]
-        .into_iter()
-        .find(|value| !value.is_empty())
+    let mut broken = use_signal(|| None::<String>);
+    let picture = Some(stored_icon)
         .filter(|value| kanto_contracts::avatars::raster(value))
-        .map(str::to_owned);
+        .filter(|value| broken.read().as_deref() != Some(value.as_str()));
     let still = crate::features::appearance::motion_reduced();
     let alive = picture.is_none() && !still;
+    let host = try_consume_context::<Host>();
 
-    // Left alone it drifts between its own glances.
+    // Alone and idle, it drifts between its own glances.
     let mut wander = use_signal(|| 0u64);
-    let drifting = alive && !working;
+    let drifting_alone = alive && !working && !row;
     let wander_look = look.clone();
-    use_resource(use_reactive!(|wander_look, drifting| async move {
-        if !drifting {
+    use_resource(use_reactive!(|wander_look, drifting_alone| async move {
+        if !drifting_alone {
             return;
         }
         for step in 0u64.. {
-            futures_timer::Delay::new(glance_wait(&wander_look, step)).await;
+            futures_timer::Delay::new(Duration::from_millis(glance_wait_ms(&wander_look, step)))
+                .await;
             let jump = glance_jump(&wander_look, step);
             wander.with_mut(|wander| *wander += jump);
         }
     }));
 
-    // Inside a host it turns to the pointer, measured on each move because
-    // the sidebar slides its panels with transforms.
-    let host = try_consume_context::<Host>();
+    // Alone inside a host, it turns to the pointer, measured on each move
+    // because the sidebar slides its panels with transforms.
     let hover = match host {
-        Some(Host(hover)) if alive => hover(),
+        Some(host) if alive && !row => (host.hover)(),
         _ => Hover::default(),
     };
-    let mut pointer = use_signal(Point::default);
+    let mut pointer = use_signal(|| (0.0, 0.0));
     let mut element = use_signal(|| None::<Rc<MountedData>>);
     let measuring = use_hook(|| Rc::new(Cell::new(false)));
     let at = hover.at;
     use_effect(use_reactive!(|at| {
-        let Some(Host(hover)) = host else { return };
+        let Some(host) = host else { return };
         if at.is_none() {
-            if *pointer.peek() != Point::default() {
-                pointer.set(Point::default());
+            if *pointer.peek() != (0.0, 0.0) {
+                pointer.set((0.0, 0.0));
             }
             return;
         }
@@ -400,7 +268,7 @@ pub(crate) fn BotAvatar(
             let node = element.peek().clone();
             if let Some(node) = node {
                 if let Ok(rect) = node.get_client_rect().await {
-                    if let Some(at) = hover.peek().at {
+                    if let Some(at) = host.hover.peek().at {
                         let rect = (
                             rect.origin.x,
                             rect.origin.y,
@@ -414,12 +282,92 @@ pub(crate) fn BotAvatar(
             measuring.set(false);
         });
     }));
-    let idle = idle_glance(&look, wander(), working);
-    let (gaze, lean) = if hover.noticed {
-        (pointer(), pointer())
+
+    // In a row: a look while engaged, a cycle while working, none at rest.
+    let engaged = row && host.is_some_and(|host| (host.engaged)().any());
+    let mut mood = use_signal(|| None::<Expression>);
+    let mut blink = use_signal(|| (0u32, false));
+    let mut drifting = use_signal(|| false);
+    let mut hovers = use_signal(|| 0u64);
+    let mut last_hover = use_signal(|| None::<Look>);
+    let mut reacting = use_signal(|| None::<Task>);
+    let reacting_look = look.clone();
+    let reacts = row && alive;
+    use_effect(use_reactive!(|reacting_look, reacts, engaged, working| {
+        if let Some(task) = reacting.write().take() {
+            task.cancel();
+        }
+        if *drifting.peek() {
+            drifting.set(false);
+        }
+        if !reacts || !(engaged || working) {
+            if mood.peek().is_some() {
+                mood.set(None);
+            }
+            return;
+        }
+        let seed = reacting_look.clone();
+        let mut blink_now = move |twice: bool| {
+            blink.with_mut(|(count, double)| {
+                *count += 1;
+                *double = twice;
+            })
+        };
+        let task = spawn(async move {
+            use reactions::{blink_step, expression, first_blink_ms, hover_look, working_step};
+            let sleep = |ms: u64| futures_timer::Delay::new(Duration::from_millis(ms));
+            if working {
+                // Hover does not interrupt a working face.
+                let mut previous = None;
+                let mut held = 0;
+                for step in 0u64.. {
+                    let (wait, next) = working_step(&seed, step, previous);
+                    if step > 0 {
+                        sleep(wait.saturating_sub(held)).await;
+                    }
+                    previous = Some(next);
+                    mood.set(Some(expression(next, &seed)));
+                    held = first_blink_ms(&seed, step);
+                    sleep(held).await;
+                    blink_now(false);
+                }
+                return;
+            }
+            let k = *hovers.peek();
+            hovers.set(k + 1);
+            let next = hover_look(&seed, k, *last_hover.peek());
+            last_hover.set(Some(next));
+            let face = expression(next, &seed);
+            mood.set(Some(face));
+            let first = first_blink_ms(&seed, k);
+            sleep(first).await;
+            blink_now(false);
+            // The eyes drift a hair once the turn has settled.
+            sleep(face.glide_ms.saturating_sub(first)).await;
+            drifting.set(true);
+            for n in 0u64.. {
+                let (wait, twice) = blink_step(&seed, n);
+                sleep(wait).await;
+                blink_now(twice);
+            }
+        });
+        reacting.set(Some(task));
+    }));
+
+    let mood = mood();
+    let gaze = if row {
+        mood.map_or_else(|| reactions::rest_gaze(&look), |mood| mood.gaze)
+    } else if hover.noticed {
+        pointer()
     } else {
-        (idle, Point::default())
+        idle_glance(&look, wander(), working)
     };
+    let lean = if !row && hover.noticed {
+        pointer()
+    } else {
+        (0.0, 0.0)
+    };
+    let glide = mood.map_or(reactions::GLIDE_MS, |mood| mood.glide_ms);
 
     // A New look pops in over the old one as it fades; instant when still.
     let looks = use_hook(|| {
@@ -459,6 +407,8 @@ pub(crate) fn BotAvatar(
     let face = picture.is_none().then(|| bot_face(&look));
     let mut class = String::from("bot-avatar");
     for (on, name) in [
+        (row, " row"),
+        (row && drifting(), " drifting"),
         (hover.hovering, " hovering"),
         (hover.noticed, " noticed"),
         (still, " still"),
@@ -469,9 +419,17 @@ pub(crate) fn BotAvatar(
         }
     }
     let style = format!(
-        "--size:{size}px;--gx:{:.3};--gy:{:.3};--lx:{:.3};--ly:{:.3}",
-        gaze.x, gaze.y, lean.x, lean.y
+        "--size:{size}px;--glide:{glide}ms;--gx:{:.3};--gy:{:.3};--lx:{:.3};--ly:{:.3}",
+        gaze.0, gaze.1, lean.0, lean.1
     );
+    let (blinks, twice) = blink();
+    let blinking = (row && blinks > 0).then(|| {
+        format!(
+            "{}{}",
+            if blinks % 2 == 0 { "a" } else { "b" },
+            if twice { "2" } else { "" }
+        )
+    });
     let uid = dioxus::core::current_scope_id().0;
     let mut shown: Vec<(String, &'static str)> = Vec::new();
     if face.is_some() {
@@ -480,80 +438,131 @@ pub(crate) fn BotAvatar(
         }
         shown.push((look.clone(), if entering { "entering" } else { "" }));
     }
+    let art = Art {
+        size,
+        still,
+        row,
+        mood,
+    };
     rsx! {
         span { class, aria_hidden: "true", style,
             "data-shape": face.map(|face| face.shape.key()),
             "data-eyes": face.map(|face| face.eyes.key()),
+            "data-look": row.then(|| mood.map_or("rest", |mood| mood.look.key())),
+            "data-blink": blinking,
             onmounted: move |event: MountedEvent| element.set(Some(event.data())),
             if let Some(src) = picture {
-                span { class: "bot-avatar-picture", img { src, alt: "" } }
+                span { class: "bot-avatar-picture",
+                    img { src: src.clone(), alt: "", draggable: "false", onerror: move |_| broken.set(Some(src.clone())) }
+                }
             }
             for (seed, phase) in shown {
                 svg { key: "{seed}", class: phase, view_box: "3 3 94 94", width: "{size}", height: "{size}",
-                    {face_art(&bot_face(&seed), &format!("ba{uid}-{:x}", hash(&seed)), size, still)}
+                    {art.draw(&bot_face(&seed), &format!("ba{uid}-{:x}", hash(&seed)))}
                 }
             }
-            if working {
+            if working && badge {
                 span { class: "bot-avatar-working", title: "Working", i {} i {} i {} }
             }
         }
     }
 }
 
-/// The face inside the SVG: a body lit from above with a soft darker rim, felt
-/// grain when there is room for it (20px and up), and two eyes, dark on light
-/// colours. Gradient and filter ids are per avatar and per look, so an outgoing
-/// look keeps its own during the crossfade.
-fn face_art(face: &Face, ids: &str, size: u32, still: bool) -> Element {
-    let body = body(face.shape);
-    let (left, right, lean) = eyes(face.eyes);
-    let felt = size >= 20;
-    let ink = if face.light { "#2a2238" } else { "#fbefdc" };
-    let blink = (!still).then(|| format!("animation-delay:{}s", face.blink_delay));
-    rsx! {
-        defs {
-            linearGradient { id: "{ids}-fill", "x1": "0", "y1": "0", "x2": "0", "y2": "1",
-                stop { "offset": "0", "stop-color": mix(face.color, 255.0, 0.16) }
-                stop { "offset": ".55", "stop-color": face.color }
-                stop { "offset": "1", "stop-color": mix(face.color, 0.0, 0.16) }
-            }
-            radialGradient { id: "{ids}-top", "cx": ".5", "cy": ".12", "r": ".62",
-                stop { "offset": "0", "stop-color": "#fff", "stop-opacity": ".2" }
-                stop { "offset": "1", "stop-color": "#fff", "stop-opacity": "0" }
-            }
-            // Plush volume: the body darkens softly toward its rim, with no shine.
-            radialGradient { id: "{ids}-rim", "cx": ".5", "cy": ".4", "r": ".62",
-                stop { "offset": ".55", "stop-color": "#000", "stop-opacity": "0" }
-                stop { "offset": "1", "stop-color": "#000", "stop-opacity": ".2" }
-            }
-            if felt {
-                // Felt: a fine grain laid softly over the body, and an edge that frays a fraction of a pixel.
-                filter { id: "{ids}-felt", "x": "-8%", "y": "-8%", "width": "116%", "height": "116%", "color-interpolation-filters": "sRGB",
-                    // Nap: soft streaks, taller than wide, laid lightly over the colour.
-                    feTurbulence { "type": "fractalNoise", "baseFrequency": ".5 .14", "numOctaves": "3", "seed": "4", "result": "nap" }
-                    feColorMatrix { "in": "nap", "type": "matrix", "values": "0 0 0 1.3 -.15  0 0 0 1.3 -.15  0 0 0 1.3 -.15  0 0 0 0 1", "result": "grey" }
-                    feBlend { "in": "grey", "in2": "SourceGraphic", "mode": "soft-light", "result": "napped" }
-                    feComposite { "in": "napped", "in2": "SourceGraphic", "operator": "arithmetic", "k2": ".32", "k3": ".68", "result": "mixed" }
-                    feComposite { "in": "mixed", "in2": "SourceGraphic", "operator": "in", "result": "body" }
-                    // Fuzz: the outline frays and softens into a faint halo of the same colour.
-                    feTurbulence { "type": "fractalNoise", "baseFrequency": ".8", "numOctaves": "1", "seed": "9", "result": "fuzz" }
-                    feDisplacementMap { "in": "body", "in2": "fuzz", "scale": "3.4", "xChannelSelector": "R", "yChannelSelector": "G", "result": "frayed" }
-                    feGaussianBlur { "in": "frayed", "stdDeviation": "1.4", "result": "halo" }
-                    feMerge { feMergeNode { "in": "halo" } feMergeNode { "in": "frayed" } }
+/// One eye, centred on 0,0.
+fn eye_shape(eye: Eye) -> Element {
+    match eye {
+        Eye::Rect {
+            x,
+            y,
+            width,
+            height,
+            rx,
+        } => {
+            rsx! { rect { "x": "{x}", "y": "{y}", "width": "{width}", "height": "{height}", "rx": "{rx}" } }
+        }
+        Eye::Circle { r } => rsx! { circle { "r": "{r}" } },
+        Eye::Ellipse { rx, ry } => rsx! { ellipse { "rx": "{rx}", "ry": "{ry}" } },
+    }
+}
+
+/// How a face is drawn this render.
+#[derive(Clone, Copy)]
+struct Art {
+    size: u32,
+    still: bool,
+    row: bool,
+    mood: Option<Expression>,
+}
+
+impl Art {
+    /// The face inside the SVG: a body lit from above with a soft darker rim,
+    /// felt grain when there is room for it (20px and up), and two eyes, dark
+    /// on light colours. Gradient and filter ids are per avatar and per look,
+    /// so an outgoing look keeps its own during the crossfade.
+    fn draw(self, face: &Face, ids: &str) -> Element {
+        let body = body(face.shape);
+        let (left, right, lean) = eyes(face.eyes);
+        let felt = self.size >= 20;
+        let blink =
+            (!self.still && !self.row).then(|| format!("animation-delay:{}s", face.blink_delay));
+        let drift = format!("animation-delay:-{}ms", hash(ids) % 9000);
+        let pose = |side: f64| {
+            self.row.then(|| {
+                let eye = self.mood.map_or(reactions::RESTING_EYES, |mood| {
+                    if side < 0.0 {
+                        mood.left
+                    } else {
+                        mood.right
+                    }
+                });
+                format!("transform:{}", reactions::posed(eye, body.scale))
+            })
+        };
+        rsx! {
+            defs {
+                linearGradient { id: "{ids}-fill", "x1": "0", "y1": "0", "x2": "0", "y2": "1",
+                    stop { "offset": "0", "stop-color": mix(face.color, 255.0, 0.16) }
+                    stop { "offset": ".55", "stop-color": face.color }
+                    stop { "offset": "1", "stop-color": mix(face.color, 0.0, 0.16) }
+                }
+                radialGradient { id: "{ids}-top", "cx": ".5", "cy": ".12", "r": ".62",
+                    stop { "offset": "0", "stop-color": "#fff", "stop-opacity": ".2" }
+                    stop { "offset": "1", "stop-color": "#fff", "stop-opacity": "0" }
+                }
+                // Plush volume: the body darkens softly toward its rim, with no shine.
+                radialGradient { id: "{ids}-rim", "cx": ".5", "cy": ".4", "r": ".62",
+                    stop { "offset": ".55", "stop-color": "#000", "stop-opacity": "0" }
+                    stop { "offset": "1", "stop-color": "#000", "stop-opacity": ".2" }
+                }
+                if felt {
+                    // Felt: a fine grain laid softly over the body, and an edge that frays a fraction of a pixel.
+                    filter { id: "{ids}-felt", "x": "-8%", "y": "-8%", "width": "116%", "height": "116%", "color-interpolation-filters": "sRGB",
+                        feTurbulence { "type": "fractalNoise", "baseFrequency": ".5 .14", "numOctaves": "3", "seed": "4", "result": "nap" }
+                        feColorMatrix { "in": "nap", "type": "matrix", "values": "0 0 0 1.3 -.15  0 0 0 1.3 -.15  0 0 0 1.3 -.15  0 0 0 0 1", "result": "grey" }
+                        feBlend { "in": "grey", "in2": "SourceGraphic", "mode": "soft-light", "result": "napped" }
+                        feComposite { "in": "napped", "in2": "SourceGraphic", "operator": "arithmetic", "k2": ".32", "k3": ".68", "result": "mixed" }
+                        feComposite { "in": "mixed", "in2": "SourceGraphic", "operator": "in", "result": "body" }
+                        feTurbulence { "type": "fractalNoise", "baseFrequency": ".8", "numOctaves": "1", "seed": "9", "result": "fuzz" }
+                        feDisplacementMap { "in": "body", "in2": "fuzz", "scale": "3.4", "xChannelSelector": "R", "yChannelSelector": "G", "result": "frayed" }
+                        feGaussianBlur { "in": "frayed", "stdDeviation": "1.4", "result": "halo" }
+                        feMerge { feMergeNode { "in": "halo" } feMergeNode { "in": "frayed" } }
+                    }
                 }
             }
-        }
-        g { class: "face",
-            g { "filter": felt.then(|| format!("url(#{ids}-felt)")),
-                path { "d": body.path, "fill": "url(#{ids}-fill)" }
-                path { "d": body.path, "fill": "url(#{ids}-rim)" }
-                path { "d": body.path, "fill": "url(#{ids}-top)" }
-            }
-            g { class: "eyes", "fill": ink,
-                for (side, eye) in [(-1.0f64, left), (1.0, right)] {
-                    g { key: "{side}", "transform": "translate({50.0 + side * body.apart} {body.eye_y}) rotate({-side * lean}) scale({body.scale})",
-                        g { class: "eye-open",
-                            g { class: "eye", style: blink.clone(), {eye.render()} }
+            g { class: "face",
+                g { "filter": felt.then(|| format!("url(#{ids}-felt)")),
+                    path { "d": body.path, "fill": "url(#{ids}-fill)" }
+                    path { "d": body.path, "fill": "url(#{ids}-rim)" }
+                    path { "d": body.path, "fill": "url(#{ids}-top)" }
+                }
+                g { class: "eyes", "fill": ink(face.light),
+                    g { class: "drift", style: drift,
+                        for (side, eye) in [(-1.0f64, left), (1.0, right)] {
+                            g { key: "{side}", "transform": "translate({50.0 + side * body.apart} {body.eye_y}) rotate({-side * lean}) scale({body.scale})",
+                                g { class: "eye-open", style: pose(side),
+                                    g { class: "eye", style: blink.clone(), {eye_shape(eye)} }
+                                }
+                            }
                         }
                     }
                 }
@@ -562,27 +571,98 @@ fn face_art(face: &Face, ids: &str, size: u32, still: bool) -> Element {
     }
 }
 
-/// A group chat's face: the bots in it, up to four. Two sit larger, corner to
-/// corner and overlapping; three or four share a 2×2 grid.
+/// A group chat's face: the bots in it, up to four, later ones on top. Two sit
+/// larger, corner to corner; three sit two over one; four in a 2×2 that
+/// overlaps a little. Every face reacts to the row on its own.
 #[component]
-pub(crate) fn BotCluster(ids: Vec<String>, size: u32) -> Element {
+pub(crate) fn BotCluster(
+    ids: Vec<String>,
+    size: u32,
+    /// Someone in the group is working: one set of typing dots on the corner.
+    #[props(default)]
+    working: bool,
+    #[props(default = true)] badge: bool,
+) -> Element {
     let shown: Vec<String> = ids.into_iter().take(4).collect();
     let count = shown.len();
-    let mini = cluster_face(size, count);
+    let share = cluster_share(count);
+    let mini = (f64::from(size) * share).round() as u32;
+    let spots = cluster_spots(count, share);
+    let still = crate::features::appearance::motion_reduced();
     rsx! {
-        span { class: "bot-cluster", aria_hidden: "true", "data-count": "{count}",
-            style: "--size:{size}px;--mini:{mini}px",
-            for id in shown {
-                BotAvatar { key: "{id}", id: id.clone(), size: mini }
+        span { class: if still { "bot-cluster still" } else { "bot-cluster" }, aria_hidden: "true", "data-count": "{count}",
+            style: "--size:{size}px",
+            for (id, spot) in shown.into_iter().zip(spots) {
+                span { key: "{id}", class: "bot-cluster-spot", style: spot,
+                    BotAvatar { id: id.clone(), size: mini, row: true, badge: false, working }
+                }
+            }
+            if working && badge {
+                span { class: "bot-avatar-working", title: "Working", i {} i {} i {} }
             }
         }
     }
 }
 
-/// Each face's size in a cluster of `count`.
-fn cluster_face(size: u32, count: usize) -> u32 {
-    let share = if count == 2 { 0.62 } else { 0.5 };
-    (f64::from(size) * share).round() as u32
+/// Each face's share of a cluster of `count`.
+fn cluster_share(count: usize) -> f64 {
+    match count {
+        1 => 1.0,
+        2 => 0.62,
+        _ => 0.54,
+    }
+}
+
+/// Where each face's top-left corner sits, as `left` and `top` percentages of the box.
+fn cluster_spots(count: usize, share: f64) -> Vec<String> {
+    let (far, near) = (1.0 - share - 0.045, 0.045);
+    let spots = match count {
+        0 => Vec::new(),
+        1 => vec![(0.0, 0.0)],
+        2 => vec![(0.0, 0.0), (1.0 - share, 1.0 - share)],
+        3 => vec![(near, near), (far, near), ((1.0 - share) / 2.0, far)],
+        _ => vec![(near, near), (far, near), (near, far), (far, far)],
+    };
+    spots
+        .into_iter()
+        .map(|(left, top)| format!("left:{:.1}%;top:{:.1}%", left * 100.0, top * 100.0))
+        .collect()
+}
+
+/// The mark of a chat a bot runs: the bot's own face, plain, for its chat and
+/// every chat it started; a group chat's faces together. Tabs and sidebar
+/// rows use it. Its row's own spinner is the running mark, so no dots here.
+#[component]
+pub(crate) fn BotMark(bots: Vec<String>, size: u32, #[props(default)] working: bool) -> Element {
+    if bots.is_empty() {
+        return VNode::empty();
+    }
+    let names = bot_names(&bots);
+    rsx! {
+        span { class: "bot-mark", title: names, style: "--bot-mark:{size}px",
+            if bots.len() > 1 {
+                BotCluster { ids: bots, size, working, badge: false }
+            } else {
+                BotAvatar { id: bots[0].clone(), size, row: true, working, badge: false }
+            }
+        }
+    }
+}
+
+/// A project a bot made: the folder, with the bot's small face on its
+/// lower-right corner, so it never reads as the bot itself.
+#[component]
+pub(crate) fn BadgedIcon(icon: String, size: u32, bot: String) -> Element {
+    let badge = ((f64::from(size) * 0.85).round() as u32).max(14);
+    let names = bot_names(std::slice::from_ref(&bot));
+    rsx! {
+        span { class: "badged-icon", style: "--badged-icon:{size}px",
+            crate::features::settings::kit::SkIcon { name: icon, size }
+            span { class: "badged-icon-badge", title: names,
+                BotAvatar { id: bot, size: badge, row: true, badge: false }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

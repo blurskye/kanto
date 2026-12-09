@@ -166,6 +166,12 @@ pub(crate) fn ReorderList(
     on_load_chat: EventHandler<usize>,
     #[props(default)] group: Option<usize>,
     #[props(default)] revision: Option<i64>,
+    #[props(default)] refresh_failed: bool,
+    #[props(default)] project_tree: bool,
+    /// A project's Show all / Show less: rows from this index on (but the open
+    /// chat) grow in or fold away.
+    #[props(default)]
+    fold: Option<(usize, &'static str)>,
 ) -> Element {
     let organizer = try_consume_context::<Organizer>();
     let menu = try_consume_context::<crate::features::conversations::menu::Menu>();
@@ -214,7 +220,7 @@ pub(crate) fn ReorderList(
         nodes.write().retain(|id, _| identity.0.contains(id));
     }));
     let completion_ids = ids.clone();
-    use_effect(use_reactive!(|completion_ids| {
+    use_effect(use_reactive!(|(completion_ids, refresh_failed)| {
         let Some(g) = gesture.read().clone().filter(|g| g.released) else {
             return;
         };
@@ -242,11 +248,12 @@ pub(crate) fn ReorderList(
                 });
             }
         } else if !pending
-            && app.is_none_or(|a| {
-                let state = a.read();
-                state.ui.project_load_error.is_some()
-                    || state.projects.chat_order_revision <= g.revision
-            })
+            && (refresh_failed
+                || app.is_none_or(|a| {
+                    let state = a.read();
+                    state.ui.project_load_error.is_some()
+                        || state.projects.chat_order_revision <= g.revision
+                }))
         {
             cancel.call(());
         }
@@ -386,37 +393,6 @@ pub(crate) fn ReorderList(
             organizer.place(anchor, g.to > g.from);
         }
     });
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    {
-        let active = gesture.read().clone();
-        let tracking = active
-            .as_ref()
-            .is_some_and(|g| g.active && g.touch && !g.released);
-        let (epoch, id) = active.as_ref().map_or((0, -1), |g| (g.epoch, g.pointer));
-        let on_move = use_callback(move |(epoch, id, x, y): (u32, i32, f64, f64)| {
-            if gesture
-                .peek()
-                .as_ref()
-                .is_some_and(|g| g.epoch == epoch && g.pointer == id && g.active && !g.released)
-            {
-                move_point.call((id, x, y));
-            }
-        });
-        let on_cancel = use_callback(move |(epoch, id): (u32, i32)| {
-            if gesture
-                .peek()
-                .as_ref()
-                .is_some_and(|g| g.epoch == epoch && g.pointer == id && !g.released)
-            {
-                cancel.call(());
-            }
-        });
-        crate::platform::touch::observe(tracking, epoch, id, on_move, Some(on_cancel));
-    }
     let active = gesture
         .read()
         .clone()
@@ -477,6 +453,7 @@ pub(crate) fn ReorderList(
                         if let Some(g) = gesture.write().as_mut().filter(|g| g.ids.get(g.from) == Some(&id)) { g.transition_ended(crate::platform::frame::now()); }
                     } },
                     "data-held": active.as_ref().is_some_and(|g| g.active && g.from == index && !g.released && !g.rects.is_empty()).to_string(),
+                    "data-fold": fold.filter(|(from, _)| index >= *from && chat.id != selected_chat).map(|(_, kind)| kind),
                     onmounted: { let id = chat.id; move |event: MountedEvent| { nodes.write().insert(id, event.data()); } },
                     oncontextmenu: { let chat = chat.clone(); move |event: MouseEvent| {
                         event.prevent_default(); event.stop_propagation();
@@ -564,12 +541,11 @@ pub(crate) fn ReorderList(
                         }
                     } },
                     Div { ontransitionend: move |event: TransitionEvent| event.stop_propagation(),
-                        ChatRow { chat: chat.clone(), selected_chat, on_load_chat, group }
+                        ChatRow { chat: chat.clone(), selected_chat, on_load_chat, group, project_tree }
                     }
                 }
             }
-            // Mouse has no implicit capture. Touch keeps its original target;
-            // Android streams claimed moves through the shared native mailbox.
+            // Mouse has no implicit capture. Touch keeps its original target.
             if active.as_ref().is_some_and(|g| g.active && !g.touch && !g.released) {
                 Div { class: "sidebar-reorder-capture", aria_hidden: "true",
                     onpointermove: move |e| moving.call(e), onpointerup: move |e| release.call(e),

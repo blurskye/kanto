@@ -7,7 +7,7 @@ use crate::{
 use kanto_contracts::memory::{operations::*, MemoryScope, StoredMemory};
 
 pub(crate) struct Original {
-    pub intent: Option<String>,
+    pub intent: String,
     pub status: MemoryOperationStatus,
 }
 
@@ -19,6 +19,8 @@ pub(crate) async fn scope_epoch(
     settings::authorize(tx, principal, chat).await?;
     match chat {
         None => Ok(None),
+        // User-only Forget has no chat binding that can change.
+        Some(0) => Ok(Some(0)),
         Some(chat) => Ok(Some(
             sqlx::query_scalar("select epoch from memory_original_scope_epochs where chat_id=$1")
                 .bind(chat)
@@ -44,16 +46,29 @@ pub(crate) async fn require_memory_scope(
     memory: &StoredMemory,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        match memory.scope {
-            MemoryScope::Session => memory.scope_id == chat,
-            MemoryScope::Project => project(tx, chat).await? == Some(memory.scope_id),
-            MemoryScope::User => memory.owner_id == principal,
+        if chat == 0 {
+            memory.scope == MemoryScope::User && memory.owner_id == principal
+        } else {
+            match memory.scope {
+                MemoryScope::Session => memory.scope_id == chat,
+                MemoryScope::Project => project(tx, chat).await? == Some(memory.scope_id),
+                MemoryScope::User => memory.owner_id == principal,
+                MemoryScope::Bot => {
+                    super::super::settings_context_memory::owns_chat_bot_in(
+                        tx,
+                        principal,
+                        chat,
+                        &memory.owner_id,
+                    )
+                    .await?
+                }
+            }
         },
         "Original memory scope changed."
     );
     Ok(())
 }
-pub(crate) async fn legacy_mutation(
+pub(crate) async fn mutation_exists_in(
     tx: &mut Transaction<'_>,
     operation: &str,
 ) -> anyhow::Result<bool> {
@@ -63,6 +78,18 @@ pub(crate) async fn legacy_mutation(
             .fetch_one(&mut **tx.transaction_mut())
             .await?,
     )
+}
+
+pub(crate) async fn operation_exists_in(
+    tx: &mut Transaction<'_>,
+    operation: &str,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from memory_original_operations where operation_id=$1)",
+    )
+    .bind(operation)
+    .fetch_one(&mut **tx.transaction_mut())
+    .await?)
 }
 
 /// Exact ID lookup; neither latest record nor row absence adjudicates intent.
@@ -105,36 +132,26 @@ pub(crate) async fn find(
     };
     anyhow::ensure!(
         owner == principal && fingerprint == reference.fingerprint,
-        "Original memory identity belongs to another owner or intent."
+        crate::memory::service::original::ReferenceConflict
     );
     settings::authorize(tx, principal, chat).await?;
-    // Partial122 entries retain original protected custody and Unknown. Do not
-    // read credentials or synthesize a newly authenticated effect from them.
-    if runtime.is_none() || intent.is_none() || revision.is_none() {
-        return Ok(Some(Original {
-            intent: None,
-            status: MemoryOperationStatus {
-                reference: reference.clone(),
-                expected_revision: None,
-                outcome: MemoryOperationOutcome::Unknown,
-            },
-        }));
-    }
+    let (Some(runtime), Some(intent), Some(revision)) = (runtime, intent, revision) else {
+        anyhow::bail!("Original memory journal could not be read.");
+    };
     anyhow::ensure!(
-        runtime.as_deref() == Some(reference.runtime_id.as_str()),
+        runtime == reference.runtime_id,
         "Original memory runtime differs."
     );
-    let original_intent = intent.as_ref().unwrap();
     anyhow::ensure!(
-        original_intent.len() <= 65536,
+        intent.len() <= 65536,
         "Original memory journal exceeds bounds."
     );
-    let decoded: MemoryOperationIntent = serde_json::from_str(original_intent)
+    let decoded: MemoryOperationIntent = serde_json::from_str(&intent)
         .map_err(|_| anyhow::anyhow!("Original memory intent is unavailable."))?;
     anyhow::ensure!(
         decoded.operation_id() == reference.operation_id
             && decoded.chat_id() == chat
-            && Some(decoded.expected_revision()) == revision
+            && decoded.expected_revision() == revision
             && crate::memory::service::original::fingerprint(&decoded)? == fingerprint,
         "Original memory intent does not match its receipt."
     );
@@ -176,7 +193,7 @@ pub(crate) async fn find(
     };
     let status = MemoryOperationStatus {
         reference: reference.clone(),
-        expected_revision: revision,
+        expected_revision: Some(revision),
         outcome,
     };
     anyhow::ensure!(
@@ -267,6 +284,17 @@ pub(crate) async fn settle(
 #[cfg(test)]
 pub(crate) mod tests;
 
+#[derive(Debug)]
+pub(crate) struct OriginalConsentUnavailable;
+
+impl std::fmt::Display for OriginalConsentUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Original provider embedding consent grant was revoked or expired.")
+    }
+}
+
+impl std::error::Error for OriginalConsentUnavailable {}
+
 /// Rechecks the ORIGINAL Settings session/device and its monotonic epochs. A new
 /// login for the same owner cannot revive a revoked consent grant.
 pub(crate) async fn require_original_authority_in(
@@ -278,9 +306,8 @@ pub(crate) async fn require_original_authority_in(
     let now = i64::try_from(crate::storage::unix_timestamp()?)?;
     let valid: bool = sqlx::query_scalar("select exists(select 1 from memory_original_operations o join connector_authority_epochs owner on owner.kind='owner' and owner.id=o.principal_id and owner.epoch=o.owner_epoch where o.operation_id=$1 and o.principal_id=$2 and o.kind='settings' and o.state='confirmed_settings' and ((o.origin='session' and exists(select 1 from auth_sessions s join connector_authority_epochs e on e.kind='session' and e.id=s.token_hash where s.token_hash=o.origin_hash and s.user_id=o.principal_id and s.expires_at>$3 and e.epoch=o.origin_epoch)) or (o.origin='device' and exists(select 1 from iroh_devices d join connector_authority_epochs e on e.kind='device' and e.id=d.id where d.id=o.device_id and d.user_id=o.principal_id and d.endpoint_id=o.endpoint_id and d.auth_secret_hash=o.origin_hash and d.enabled=1 and d.revoked_at is null and e.epoch=o.origin_epoch))))")
         .bind(operation).bind(principal).bind(now).fetch_one(&mut **tx.transaction_mut()).await?;
-    anyhow::ensure!(
-        valid,
-        "Original provider embedding consent grant was revoked or expired."
-    );
+    if !valid {
+        return Err(OriginalConsentUnavailable.into());
+    }
     Ok(())
 }

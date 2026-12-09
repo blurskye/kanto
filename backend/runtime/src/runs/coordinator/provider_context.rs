@@ -15,6 +15,7 @@ pub(crate) struct ProviderContext {
     admission_caller: Option<crate::identity::caller::AuthenticatedCaller>,
     engine_caller: Option<crate::identity::caller::AuthenticatedCaller>,
     dispatched: bool,
+    delegating_skills: Option<(String, crate::instructions::ProjectContext)>,
     accepted_connector:
         Option<Arc<crate::runs::admission::delegated_connectors::AcceptedConnectorRun>>,
     hook_runtime: Option<(
@@ -38,6 +39,7 @@ impl RunContext<'_> {
             admission_caller: self.admission_caller.clone(),
             engine_caller: self.engine_caller.clone(),
             dispatched: self.dispatched,
+            delegating_skills: self.delegating_skills.clone(),
             accepted_connector: self.accepted_connector.clone(),
             hook_runtime: self.hook_runtime.clone(),
             hook_attempts: self.hook_attempts.clone(),
@@ -58,6 +60,7 @@ impl ProviderContext {
             admission_caller: self.admission_caller.clone(),
             engine_caller: self.engine_caller.clone(),
             dispatched: self.dispatched,
+            delegating_skills: self.delegating_skills.clone(),
             accepted_connector: self.accepted_connector.clone(),
             hook_runtime: self.hook_runtime.clone(),
             hook_attempts: self.hook_attempts.clone(),

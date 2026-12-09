@@ -4,13 +4,13 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
-async fn done_finishes_a_real_http_tool_turn_without_waiting_for_eof() {
+async fn http_tool_turns_finish_on_done_but_keep_only_observations_on_read_error() {
     let body = format!(
         "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
         json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}})
     );
-    let (events, result) = exchange(body.into_bytes(), &[], &[], None, None, None).await;
+    let (events, result) = exchange(body.into_bytes(), &[], &[], None, None, false, None).await;
     result.unwrap();
     assert!(events.iter().any(|event| matches!(event, ChatStreamEvent::ToolCall { call } if call.id == "call" && call.name == "read")));
     assert!(events.iter().any(|event| matches!(
@@ -22,6 +22,27 @@ async fn done_finishes_a_real_http_tool_turn_without_waiting_for_eof() {
         }
     )));
     assert!(matches!(events.last(), Some(ChatStreamEvent::Done)));
+
+    let body = format!(
+        "data: {}\n\n",
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call",
+            "function":{"name":"read","arguments":"{}"}}]}}]})
+    );
+    let (events, result) = exchange(body.into_bytes(), &[], &[], None, None, true, None).await;
+    assert!(result.unwrap_err().is::<reqwest::Error>());
+    assert_eq!(
+        events,
+        vec![
+            ChatStreamEvent::ToolCallStart {
+                id: "call".into(),
+                name: "read".into(),
+            },
+            ChatStreamEvent::ToolCallArgumentsDelta {
+                id: "call".into(),
+                delta: "{}".into(),
+            },
+        ]
+    );
 }
 
 #[tokio::test]
@@ -32,7 +53,7 @@ async fn invalid_utf8_preserves_the_received_reasoning_prefix() {
     )
     .into_bytes();
     body.push(0xff);
-    let (events, result) = exchange(body, &[], &[], None, None, None).await;
+    let (events, result) = exchange(body, &[], &[], None, None, false, None).await;
     assert!(result.is_err());
     assert!(
         matches!(&events[..], [ChatStreamEvent::ThinkingDelta { text }] if text == "思考 🦀 آخر")
@@ -43,14 +64,15 @@ async fn invalid_utf8_preserves_the_received_reasoning_prefix() {
 async fn pv3c_5_keepalive_bytes_allow_long_reasoning() {
     assert_eq!(PROVIDER_TTFT_TIMEOUT.as_secs(), 300);
     let body = b"data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec();
-    let (_, result) = exchange(body, &[], &[130, 130, 130], None, None, None).await;
+    let (events, result) = exchange(body, &[], &[130, 130, 130], None, None, false, None).await;
     result.unwrap();
+    assert!(matches!(events.last(), Some(ChatStreamEvent::Done)));
 }
 
 #[tokio::test]
 async fn pv3c_9_transient_rejections_retry_in_the_same_admission() {
     let body = b"data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec();
-    let (_, result) = exchange(body, &[503, 429], &[], None, None, None).await;
+    let (_, result) = exchange(body, &[429, 429], &[], None, None, false, None).await;
     result.unwrap();
 }
 
@@ -58,35 +80,66 @@ async fn pv3c_9_transient_rejections_retry_in_the_same_admission() {
 async fn pv3c_18_retry_after_delays_the_transport_retry() {
     let body = b"data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec();
     let started = tokio::time::Instant::now();
-    let (_, result) = exchange(body, &[429], &[], Some("2"), None, None).await;
+    let (_, result) = exchange(body, &[429], &[], Some("2"), None, false, None).await;
     result.unwrap();
     assert!(started.elapsed() >= Duration::from_secs(2));
 }
 
 #[tokio::test]
 async fn accepted_idle_streams_fail_without_replay() {
-    let (_, result) = exchange(Vec::new(), &[], &[301], None, None, None).await;
+    let (_, result) = exchange(Vec::new(), &[], &[301], None, None, false, None).await;
     let error = result.unwrap_err();
-    assert_eq!(error.to_string(), "provider response body timed out");
+    assert!(matches!(
+        error.downcast_ref::<ProviderTimeout>(),
+        Some(ProviderTimeout::TransportIdle)
+    ));
     assert!(!super::super::provider_error_retryable(&error));
 }
 
 #[tokio::test]
 async fn rejection_retries_stop_after_three_sends_and_keep_advice() {
-    let (_, result) = exchange(Vec::new(), &[529, 500, 502], &[], Some("0"), None, None).await;
+    let (_, result) = exchange(
+        Vec::new(),
+        &[429, 429, 429],
+        &[],
+        Some("0"),
+        None,
+        false,
+        None,
+    )
+    .await;
     let error = result.unwrap_err().downcast::<ProviderHttpError>().unwrap();
-    assert_eq!(error.status, Some(502));
+    assert_eq!(error.status, Some(429));
     assert_eq!(error.retry_after, Some(Duration::ZERO));
 }
 
 #[tokio::test]
 async fn accepted_stream_errors_keep_typed_advice_without_replay() {
-    let body = b"data: {\"error\":{\"code\":429,\"message\":\"Try later\",\"headers\":{\"retry-after\":\"4\"}}}\n\n".to_vec();
-    let (_, result) = exchange(body, &[], &[], None, None, None).await;
+    let body = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call",
+            "function":{"name":"read","arguments":"{}"}}]}}]}),
+        json!({"error":{"code":429,"message":"Try later","headers":{"retry-after":"4"}}})
+    );
+    let (events, result) = exchange(body.into_bytes(), &[], &[], None, None, false, None).await;
+    assert_eq!(
+        events,
+        vec![
+            ChatStreamEvent::ToolCallStart {
+                id: "call".into(),
+                name: "read".into(),
+            },
+            ChatStreamEvent::ToolCallArgumentsDelta {
+                id: "call".into(),
+                delta: "{}".into(),
+            },
+        ]
+    );
     let error = result.unwrap_err().downcast::<ProviderHttpError>().unwrap();
     assert_eq!(error.retry_after, Some(Duration::from_secs(4)));
     assert_eq!(error.reason, super::super::ProviderFailureReason::RateLimit);
     assert_eq!(error.message, "Try later");
+    assert!(!error.retryable);
 }
 
 #[tokio::test]
@@ -94,10 +147,11 @@ async fn review_broken_rejection_bodies_keep_status_and_retry_advice() {
     for body in [b"".as_slice(), b"{"] {
         let (_, result) = exchange(
             Vec::new(),
-            &[503, 429, 502],
+            &[502, 429],
             &[],
             Some("2"),
             Some(body),
+            false,
             None,
         )
         .await;
@@ -117,6 +171,7 @@ async fn review_rejections_are_observed_before_retrying() {
         &[],
         None,
         None,
+        false,
         Some((&mut observed, &mut retries)),
     )
     .await;
@@ -149,6 +204,7 @@ async fn exchange(
     heartbeats: &[u64],
     retry_after: Option<&str>,
     rejection_body: Option<&[u8]>,
+    close_early: bool,
     observations: Option<(&mut Vec<reqwest::header::HeaderMap>, &mut Vec<AgentEvent>)>,
 ) -> (Vec<ChatStreamEvent>, anyhow::Result<()>) {
     let root =
@@ -235,14 +291,26 @@ async fn exchange(
                     tokio::time::sleep(Duration::from_secs(delay)).await;
                     socket.write_all(b"3\r\n:\n\n\r\n").await.unwrap();
                 }
+                // Paused time models the idle gaps, not the asynchronous SQL
+                // read that rechecks credential custody before publication.
+                if !body.is_empty() && peer_paused.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    tokio::time::resume();
+                }
                 socket
                     .write_all(format!("{:x}\r\n", body.len()).as_bytes())
                     .await
                     .unwrap();
                 socket.write_all(&body).await.unwrap();
                 socket.write_all(b"\r\n").await.unwrap();
-                // No terminating HTTP chunk or EOF until the assertion finishes.
-                let _ = held.await;
+                // Close early or hold the socket open; neither sends a terminating HTTP chunk.
+                if !close_early {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(if body.is_empty() { 1001 } else { 2 }),
+                        held,
+                    )
+                    .await;
+                }
                 return;
             }
         }
@@ -253,7 +321,7 @@ async fn exchange(
         credential:json!({"api_key":"fixture-only","models_url":format!("{address}/models"),"inference_url":format!("{address}/chat/completions"),"protocol":"openai_compatible"}).to_string(),
     }, &caller).await.unwrap();
     let request = ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: None,
         realtime_text_only: false,
@@ -270,8 +338,7 @@ async fn exchange(
     let (accepted, _slot) = crate::providers::inference::admission::accept(
         &resources,
         &caller,
-        "completion",
-        1200,
+        crate::providers::inference::admission::IntentBounds::new("completion", 1200).unwrap(),
         &request,
     )
     .await
@@ -311,6 +378,7 @@ async fn exchange(
             providers::adapters::find_adapter("custom", "").unwrap(),
             std::sync::Arc::new(accepted.clone()),
             &control.0,
+            &crate::credentials::scrub::Scrubber::default(),
             Some(RetryRecording {
                 run_id: "retry-run",
                 turn: 3,
@@ -355,9 +423,9 @@ async fn exchange(
         tokio::time::resume();
     }
     let mut events = Vec::new();
-    while let Some(event) = rx.recv().await {
+    while let Some(mut event) = rx.recv().await {
         if !matches!(event, ChatStreamEvent::NativeReplay { .. }) {
-            accepted.record(&event).await.unwrap();
+            accepted.record(&mut event).await.unwrap();
         }
         events.push(event);
     }
@@ -375,7 +443,7 @@ async fn exchange(
         restored,
         events
             .iter()
-            .filter(|event| !matches!(event, ChatStreamEvent::NativeReplay { .. }))
+            .filter(|event| matches!(event, ChatStreamEvent::Usage { .. }))
             .cloned()
             .collect::<Vec<_>>()
     );

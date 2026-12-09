@@ -1,50 +1,38 @@
 //! Chat access, next-send pool and worktree preferences. Existing choices stay unchanged.
-use crate::storage::{db::Database, unix_timestamp};
+use super::bookkeeping::{add_column, applied_in, record_in};
+use crate::storage::db::Database;
 
 pub async fn migrate(database: &Database) -> anyhow::Result<()> {
     let mut tx = database.write_transaction().await?;
-    // Versions through 23 belong to retained installation history, even though
-    // this worktree's base predates those handoffs. Never reuse their slots.
-    let recorded: Option<String> =
-        sqlx::query_scalar("select name from canonical_schema_migrations where version=25")
-            .fetch_optional(&mut **tx.transaction_mut())
-            .await?;
-    if let Some(name) = recorded {
-        anyhow::ensure!(name == "chat_access_scope", "Schema version 25 belongs to another migration; access migration refused without changing data.");
-    } else {
-        super::bookkeeping::add_column(&mut tx, "chat_runtime_selections", "access_scope", "alter table chat_runtime_selections add column access_scope text check(access_scope in ('read_only','project_only','full_access'))").await?;
-        sqlx::query("insert into canonical_schema_migrations(version,name,applied_at) values(25,'chat_access_scope',$1)")
-            .bind(unix_timestamp()? as i64).execute(&mut **tx.transaction_mut()).await?;
+    // Versions through 23 belong to retained installation history.
+    if !applied_in(&mut tx, 25, "chat_access_scope").await? {
+        add_column(&mut tx, "chat_runtime_selections", "access_scope", "alter table chat_runtime_selections add column access_scope text check(access_scope in ('read_only','project_only','full_access'))").await?;
+        record_in(&mut tx, 25, "chat_access_scope").await?;
     }
-    let pool_owner: Option<String> =
-        sqlx::query_scalar("select name from canonical_schema_migrations where version=710044")
-            .fetch_optional(&mut **tx.transaction_mut())
-            .await?;
-    anyhow::ensure!(
-        pool_owner
-            .as_deref()
-            .is_none_or(|name| name == "settings_chat_pool_selection"),
-        "Pool selection migration belongs to another owner."
-    );
-    super::bookkeeping::add_column(
+    let pool_applied = applied_in(&mut tx, 710044, "settings_chat_pool_selection").await?;
+    add_column(
         &mut tx,
         "chat_runtime_selections",
         "model_selection_json",
         "alter table chat_runtime_selections add column model_selection_json text",
     )
     .await?;
-    sqlx::query("insert into canonical_schema_migrations(version,name,applied_at) values(710044,'settings_chat_pool_selection',$1) on conflict(version) do nothing").bind(unix_timestamp()? as i64).execute(&mut **tx.transaction_mut()).await?;
+    if !pool_applied {
+        record_in(&mut tx, 710044, "settings_chat_pool_selection").await?;
+    }
     // The chat's worktree: a path inside its project. Null is the project folder.
-    super::bookkeeping::add_column(
+    let worktree_applied = applied_in(&mut tx, 710052, "chat_worktree").await?;
+    add_column(
         &mut tx,
         "chat_runtime_selections",
         "worktree_path",
         "alter table chat_runtime_selections add column worktree_path text",
     )
     .await?;
-    sqlx::query("insert into canonical_schema_migrations(version,name,applied_at) values(710052,'chat_worktree',$1) on conflict(version) do nothing").bind(unix_timestamp()? as i64).execute(&mut **tx.transaction_mut()).await?;
-    tx.commit().await?;
-    Ok(())
+    if !worktree_applied {
+        record_in(&mut tx, 710052, "chat_worktree").await?;
+    }
+    tx.commit().await
 }
 
 #[cfg(test)]
@@ -96,6 +84,28 @@ mod tests {
         let columns: i64 = sqlx::query_scalar("select count(*) from pragma_table_info('chat_runtime_selections') where name='access_scope'").fetch_one(database.pool()).await.unwrap();
         assert_eq!(columns, 0);
         sqlx::query("drop trigger refuse_access_record")
+            .execute(database.pool())
+            .await
+            .unwrap();
+        sqlx::query("alter table chat_runtime_selections drop column worktree_path")
+            .execute(database.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "update canonical_schema_migrations set name='other_owner' where version=710052",
+        )
+        .execute(database.pool())
+        .await
+        .unwrap();
+        assert!(migrate(&database).await.is_err());
+        let columns: i64 = sqlx::query_scalar(
+            "select count(*) from pragma_table_info('chat_runtime_selections') where name in ('access_scope','worktree_path')",
+        )
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+        assert_eq!(columns, 0);
+        sqlx::query("delete from canonical_schema_migrations where version=710052")
             .execute(database.pool())
             .await
             .unwrap();

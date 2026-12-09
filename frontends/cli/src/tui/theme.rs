@@ -29,11 +29,6 @@ pub(crate) const SYNTAX_NUMBER: Color = Color::Rgb(0x79, 0xc0, 0xff);
 pub(crate) const SYNTAX_TYPE: Color = Color::Rgb(0xff, 0xa6, 0x57);
 pub(crate) const SYNTAX_COMMENT: Color = Color::Rgb(0x6e, 0x76, 0x81);
 
-pub(super) fn subagent_name_color(name: &str) -> Color {
-    use kanto_frontend_shared::presentation::agents::agent_hue_index;
-    [LINK, GREEN, ORANGE, PURPLE, TEXT, TEXT, TEXT][agent_hue_index(name)]
-}
-
 pub(super) fn task_line(task: &str) -> &str {
     task.trim().lines().next().unwrap_or_default().trim()
 }

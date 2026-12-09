@@ -34,6 +34,7 @@ impl<F: Fn()> Drop for ReleaseProbe<F> {
 mod arbitration;
 mod ownership;
 mod provider_session;
+
 /// The intent as a new chat of a bot. Unlike an ordinary chat, which starts in
 /// its own scratch folder, a bot's chat has no project until it picks one.
 async fn bot_intent(f: &original::Fixture, mut intent: AgentChatIntent) -> AgentChatIntent {
@@ -41,7 +42,10 @@ async fn bot_intent(f: &original::Fixture, mut intent: AgentChatIntent) -> Agent
         &f.resources.store.database,
         f.caller.principal(),
         &kanto_contracts::bots::NewBot {
+            id: None,
+            memory: None,
             secrets: Vec::new(),
+
             name: "Fixture bot".into(),
             icon: "agent".into(),
             avatar_seed: String::new(),
@@ -52,8 +56,13 @@ async fn bot_intent(f: &original::Fixture, mut intent: AgentChatIntent) -> Agent
             model: "original-model".into(),
             thinking_variant: "Default".into(),
             engine: Default::default(),
-            projects: kanto_contracts::bots::BotProjects::All { copy: false },
+            projects: kanto_contracts::bots::BotProjects {
+                any_project: true,
+                ..Default::default()
+            },
             ask_first: vec![],
+            tag: None,
+            browser: false,
         },
     )
     .await
@@ -61,6 +70,15 @@ async fn bot_intent(f: &original::Fixture, mut intent: AgentChatIntent) -> Agent
     intent.bot_id = Some(bot.id);
     intent
 }
+impl McpRequestProof {
+    async fn receive(&self, bytes: &[u8], session: Option<&str>) -> Result<McpResponse> {
+        self.reserve_request(session)
+            .await?
+            .receive(bytes, session)
+            .await
+    }
+}
+
 fn rpc(id: u64, method: &str, params: Value) -> Vec<u8> {
     serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap()
 }
@@ -119,19 +137,25 @@ async fn owned_with_hooks(
             &accepted.run_id,
             &request,
             owner,
-            PluginEngine::ProviderSession,
             "native-original",
         )
         .await
         .unwrap();
+    // Queued fixture admission doesn't launch the coordinator. Bind the same
+    // directory run startup would, including provisioning a bot's first copy.
     let directory = match request.project_directory_id() {
         Some(id) => Some((
             id.to_owned(),
             Arc::new(
-                crate::projects::Projects::new(f.resources.store.database.clone())
-                    .open_frozen(f.caller.principal().user_id(), id)
-                    .await
-                    .unwrap(),
+                Box::pin(crate::bots::grants::frozen_directory(
+                    &f.resources.store.database,
+                    &f.resources.data_dir,
+                    f.caller.principal().user_id(),
+                    &request,
+                    id,
+                ))
+                .await
+                .expect("MCP fixture must bind its admitted project grant"),
             ),
         )),
         None => None,
@@ -153,28 +177,48 @@ async fn owned_with_hooks(
     .unwrap();
     (accepted.run_id, request, lease, tools)
 }
-async fn ready(f: &original::Fixture, tools: &ToolLease) -> (McpRequestProof, String) {
-    let proof = f
-        .resources
+async fn proof(f: &original::Fixture, tools: &ToolLease) -> McpRequestProof {
+    f.resources
         .handles
         .engine_plugins
         .authorize_mcp(&f.resources, tools.token())
         .await
-        .unwrap();
-    let initialized=proof.receive(&rpc(1,"initialize",json!({"protocolVersion":MCP_PROTOCOL_VERSION,"capabilities":{},"clientInfo":{"name":"original-native-fixture","version":"1"}})),None).await.unwrap();
-    assert_eq!(
-        initialized.payload.unwrap()["result"]["protocolVersion"],
-        MCP_PROTOCOL_VERSION
-    );
+        .unwrap()
+}
+
+fn initialize() -> Vec<u8> {
+    rpc(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name":"original-native-fixture","version":"1"}
+        }),
+    )
+}
+
+async fn notify_ready(proof: &McpRequestProof, session: &str) {
     let notification = proof
         .receive(
             br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            Some(&initialized.session_id),
+            Some(session),
         )
         .await
         .unwrap();
     assert!(notification.payload.is_none());
-    (proof, initialized.session_id)
+}
+
+async fn ready(f: &original::Fixture, tools: &ToolLease) -> (McpRequestProof, String) {
+    let proof = proof(f, tools).await;
+    let initialized = proof.receive(&initialize(), None).await.unwrap();
+    assert_eq!(
+        initialized.payload.unwrap()["result"]["protocolVersion"],
+        MCP_PROTOCOL_VERSION
+    );
+    let session = initialized.session_id.unwrap();
+    notify_ready(&proof, &session).await;
+    (proof, session)
 }
 async fn end(f: &original::Fixture, run: &str) {
     lifecycle::settle(
@@ -223,17 +267,21 @@ async fn the_run_scope_uses_the_actual_shared_tool_owner_without_observation_or_
             !catalog.to_string().contains("subagent_start"),
             "subagents are off, so there is nothing to delegate to"
         );
-        assert!(proof
+        let denied = proof
             .receive(
                 &rpc(
                     3,
                     "tools/call",
-                    json!({"name":"subagent_start","arguments":{}})
+                    json!({"name":"subagent_start","arguments":{}}),
                 ),
-                Some(&session)
+                Some(&session),
             )
             .await
-            .is_err());
+            .unwrap()
+            .payload
+            .unwrap();
+        assert_eq!(denied["id"], 3);
+        assert_eq!(denied["error"]["code"], -32602);
         for id in 100..400 {
             proof
                 .receive(
@@ -526,11 +574,8 @@ async fn auto_project_requires_new_admission_before_enabling_project_effects() {
     assert!(selected
         .to_string()
         .contains("hooks, instructions and Skills"));
-    assert!(lease
-        .scope
-        .effective_request()
-        .project_directory_id()
-        .is_none());
+    assert!(lease.scope.request.project_directory_id().is_none());
+    assert!(tools.tools.project.get().is_none());
     let exact = "Auto 日本語 e\u{301}\n▎\n";
     let written = proof
         .receive(
@@ -560,11 +605,17 @@ async fn auto_project_requires_new_admission_before_enabling_project_effects() {
     std::fs::remove_dir_all(root).unwrap();
 }
 #[tokio::test]
-async fn original_epoch_revocation_after_mcp_writer_wait_denies_claim_event_effect_and_fresh_equal_login_rebinding(
-) {
+async fn original_epoch_revocation_before_mcp_writer_acquisition_denies_the_registered_claim() {
+    use crate::identity::caller::CallerRevoked;
+    use crate::storage::db::queries::runs::submissions::tests::execution_facts;
+
     let f = original::fixture().await;
     let (run, _, lease, tools) = owned(&f, "mcp-revoked-writer", original::intent()).await;
     let (proof, session) = ready(&f, &tools).await;
+    let database = &f.resources.store.database;
+    let debit_before = execution_facts(database, &run).await.tool_used;
+    let registered = Probe::new(Stage::Registered);
+    assert!(tools.tools.probe.set(registered.clone()).is_ok());
     let before = serde_json::to_value(
         crate::runs::events::events_after(&f.resources.store.database, &run, 0)
             .await
@@ -593,7 +644,10 @@ async fn original_epoch_revocation_after_mcp_writer_wait_denies_claim_event_effe
                 .await
         }
     });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // The actual owner has passed the receive-time check. Hold the writer
+    // until revocation is committed; only the check at claim can reject it.
+    bounded(registered.reached()).await;
+    registered.release();
     crate::storage::db::queries::runs::original_authority::fixture_revoke_session_in(
         &mut writer,
         &f.token,
@@ -601,11 +655,20 @@ async fn original_epoch_revocation_after_mcp_writer_wait_denies_claim_event_effe
     .await;
     writer.commit().await.unwrap();
     f.fresh().await.verify().await.unwrap();
-    assert!(tokio::time::timeout(Duration::from_secs(10), waiting)
+    let error = bounded(waiting)
         .await
         .unwrap()
-        .unwrap()
-        .is_err());
+        .err()
+        .expect("revoked call must fail at the writer");
+    assert_eq!(
+        error.to_string(),
+        "MCP claim no longer authorized after acquiring the writer."
+    );
+    assert!(error.is::<CallerRevoked>(), "{error:#}");
+    assert_eq!(
+        execution_facts(database, &run).await.tool_used,
+        debit_before
+    );
     assert_eq!(
         serde_json::to_value(
             crate::runs::events::events_after(&f.resources.store.database, &run, 0)
@@ -634,18 +697,31 @@ async fn mcp_session_initialization_unknown_methods_and_foreign_headers_do_not_c
     let f = original::fixture().await;
     let (run, _, mut lease, tools) = owned(&f, "mcp-protocol-boundaries", original::intent()).await;
     assert!(lease.enable_tools().await.is_err());
-    let (proof, session) = ready(&f, &tools).await;
+    let proof = proof(&f, &tools).await;
+    let malformed = rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": MCP_PROTOCOL_VERSION}),
+    );
+    let refusal = proof.receive(&malformed, None).await.unwrap();
+    assert!(refusal.session_id.is_none());
+    let error = refusal.payload.unwrap();
+    assert_eq!(error["id"], 1);
+    assert_eq!(error["error"]["code"], -32602);
+    let original = proof.receive(&initialize(), None).await.unwrap();
+    let retry = proof.receive(&initialize(), None).await.unwrap();
+    assert_eq!(retry.session_id, original.session_id);
+    assert_eq!(retry.payload, original.payload);
+    let session = original.session_id.unwrap();
     assert!(proof
         .receive(
-            &rpc(
-                2,
-                "initialize",
-                json!({"protocolVersion":MCP_PROTOCOL_VERSION})
-            ),
-            None
+            br#"{"jsonrpc":"2.0","id":null,"method":"notifications/initialized"}"#,
+            Some(&session),
         )
         .await
         .is_err());
+    notify_ready(&proof, &session).await;
+    assert!(proof.receive(&initialize(), None).await.is_err());
     assert!(proof
         .receive(
             &rpc(

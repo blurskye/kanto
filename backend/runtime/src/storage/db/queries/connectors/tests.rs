@@ -108,7 +108,7 @@ async fn terminal_history_does_not_exhaust_live_connection_capacity_or_deduplica
     tx.commit().await.unwrap();
     assert_eq!(pending_inbound(&db, "").await.unwrap()[0].id, "new");
     assert_eq!(
-        pending_deliveries(&db, None).await.unwrap()[0].1.id,
+        next_pending_delivery(&db, &[]).await.unwrap().unwrap().id,
         "new-send"
     );
 }
@@ -129,7 +129,7 @@ async fn rate_limited_delivery_keeps_the_same_payload_until_its_retry_is_due() {
         "bot_a",
         "same payload",
         "same hash",
-        now,
+        now - 1,
     )
     .await
     .unwrap();
@@ -146,15 +146,115 @@ async fn rate_limited_delivery_keeps_the_same_payload_until_its_retry_is_due() {
             .state,
         DeliveryState::Pending
     );
-    assert!(pending_deliveries(&db, None).await.unwrap().is_empty());
+    assert!(next_pending_delivery(&db, &[]).await.unwrap().is_none());
+
+    let mut tx = db.write_transaction().await.unwrap();
+    enqueue(
+        &mut tx,
+        "later-message",
+        "owner",
+        "connection",
+        1,
+        1,
+        "bot_a",
+        "later payload",
+        "later hash",
+        now,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        next_pending_delivery(&db, &[]).await.unwrap().unwrap().id,
+        "later-message"
+    );
+    assert!(next_pending_delivery(&db, &["connection".into()])
+        .await
+        .unwrap()
+        .is_none());
+
     sqlx::query("update connector_deliveries set updated_at=0 where id='message'")
         .execute(db.pool())
         .await
         .unwrap();
-    let pending = pending_deliveries(&db, None).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].1.id, "message");
-    assert_eq!(pending[0].1.payload, "same payload");
+    let pending = next_pending_delivery(&db, &[]).await.unwrap().unwrap();
+    assert_eq!(pending.id, "message");
+    assert_eq!(pending.payload.as_deref(), Some("same payload"));
+}
+
+#[tokio::test]
+async fn unreadable_delivery_revision_is_blocked_without_hiding_the_next_receipt() {
+    let db = fixture().await;
+    create(&db, "owner", "connection", "bot_a", "platform").await;
+    create(&db, "owner", "other", "bot_b", "other-platform").await;
+    let mut tx = db.write_transaction().await.unwrap();
+    for (id, connection, bot, created) in [
+        ("invalid", "connection", "bot_a", 1),
+        ("valid", "other", "bot_b", 2),
+    ] {
+        enqueue(
+            &mut tx, id, "owner", connection, 1, 1, bot, "text", "hash", created,
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    sqlx::query("update connector_deliveries set binding_revision='invalid' where id='invalid'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let pending = next_pending_delivery(&db, &[]).await.unwrap().unwrap();
+    assert_eq!(pending.id, "valid");
+    assert_eq!(
+        delivery(&db, "owner", "invalid")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        DeliveryState::Blocked
+    );
+}
+
+#[tokio::test]
+async fn non_text_delivery_payload_preserves_the_key_and_other_candidates() {
+    let db = fixture().await;
+    create(&db, "owner", "connection", "bot_a", "platform").await;
+    create(&db, "owner", "other", "bot_b", "other-platform").await;
+    let mut tx = db.write_transaction().await.unwrap();
+    for (id, connection, bot, created) in [
+        ("invalid", "connection", "bot_a", 1),
+        ("valid", "other", "bot_b", 2),
+    ] {
+        enqueue(
+            &mut tx, id, "owner", connection, 1, 1, bot, "text", "hash", created,
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    sqlx::query("update connector_deliveries set payload=$1 where id='invalid'")
+        .bind(&[0xff_u8][..])
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let invalid = next_pending_delivery(&db, &[]).await.unwrap().unwrap();
+    assert_eq!(invalid.id, "invalid");
+    assert!(invalid.payload.is_none());
+    let next = next_pending_delivery(&db, &[invalid.connection_id])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.id, "valid");
+    assert_eq!(next.payload.as_deref(), Some("text"));
+
+    let mut tx = db.write_transaction().await.unwrap();
+    assert!(claim_delivery(&mut tx, &invalid.id, 3).await.unwrap());
+    tx.commit().await.unwrap();
+    let receipts = uncertain_deliveries(&db, "connection", 1, 1).await.unwrap();
+    assert_eq!(receipts[0].id, "invalid");
+    assert!(receipts[0].payload.is_none());
 }
 
 fn draft(bot: &str) -> ConnectorDraft {
@@ -268,9 +368,10 @@ async fn swap_a_b_a_keeps_a_new_epoch_and_rejects_old_reply() {
     );
     tx.commit().await.unwrap();
     let mut tx = db.write_transaction().await.unwrap();
-    assert!(capture_current(&mut tx, "owner", "c_a", 1, 1)
-        .await
-        .is_err());
+    assert!(matches!(
+        capture_current(&mut tx, "owner", "c_a", 1, 1).await,
+        Err(error) if error.is::<BindingChanged>()
+    ));
     assert!(capture_current(&mut tx, "owner", "c_a", 1, 3).await.is_ok());
     tx.commit().await.unwrap();
 }
@@ -394,7 +495,7 @@ async fn claim_lost_ack_restart_remains_unknown_and_not_sendable() {
     tx.commit().await.unwrap();
     recover(&db).await.unwrap();
     recover(&db).await.unwrap();
-    assert!(pending_deliveries(&db, None).await.unwrap().is_empty());
+    assert!(next_pending_delivery(&db, &[]).await.unwrap().is_none());
     let state: String =
         sqlx::query_scalar("select state from connector_deliveries where id='send_a'")
             .fetch_one(db.pool())
@@ -473,30 +574,57 @@ async fn current_principal_or_bot_revocation_blocks_effects_and_visibility() {
         .await
         .unwrap();
     let mut tx = db.write_transaction().await.unwrap();
-    assert!(capture_current(&mut tx, "owner", "c_a", 1, 1)
-        .await
-        .is_err());
+    assert!(matches!(
+        capture_current(&mut tx, "owner", "c_a", 1, 1).await,
+        Err(error) if error.is::<BindingChanged>()
+    ));
     tx.rollback().await.unwrap();
 }
 #[tokio::test]
 async fn pause_invalidates_reply_epoch_without_deleting_accepted_work() {
-    let db = fixture().await;
-    create(&db, "owner", "c_a", "bot_a", "identity").await;
-    bind(&db, switch_intent("bot_a", "c_a", 0, None))
+    use crate::storage::db::queries::runs::{chat_admission, connector_admission};
+
+    let db = delegation::tests::fixture().await;
+    delegation::tests::grant(&db).await;
+    let event = delegation::tests::event(&db, "accepted").await;
+    let unclaimed = delegation::tests::event(&db, "unclaimed").await;
+    let mut tx = db.write_transaction().await.unwrap();
+    let (authority, _, reply) = crate::policy::connector_delegation::capture(&mut tx, &event)
         .await
         .unwrap();
-    let mut tx = db.write_transaction().await.unwrap();
-    receive(
-        &mut tx, "accepted", "c_a", 1, 1, "event", "group", "sender", "{}", true, 1,
+    let chat = chat_admission::insert_chat(&mut tx, "external", Some(1))
+        .await
+        .unwrap();
+    assert!(chat_admission::bind_chat_bot(&mut tx, chat, "bot", "owner")
+        .await
+        .unwrap());
+    chat_admission::insert_run(&mut tx, "accepted-run", chat, "{}")
+        .await
+        .unwrap();
+    assert!(claim_inbound(&mut tx, &event).await.unwrap());
+    connector_admission::record_acceptance(&mut tx, &authority, "intent", "accepted-run", chat, 60)
+        .await
+        .unwrap();
+    settle_inbound(
+        &mut tx,
+        &event,
+        "admitted",
+        Some("accepted-run"),
+        Some(chat),
+        "accepted",
+        1,
     )
     .await
     .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = db.write_transaction().await.unwrap();
     lifecycle(
         &mut tx,
         "owner",
         &ConnectorLifecycle {
-            id: "c_a".into(),
-            expected_revision: 1,
+            id: reply.connection_id.clone(),
+            expected_revision: reply.connection_revision,
             action: LifecycleAction::Pause,
         },
         2,
@@ -504,12 +632,84 @@ async fn pause_invalidates_reply_epoch_without_deleting_accepted_work() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(pending_inbound(&db, "").await.unwrap().len(), 1);
+
+    let pending = pending_inbound(&db, "").await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, unclaimed);
+    assert_eq!(pending[0].state, "received");
     let mut tx = db.transaction().await.unwrap();
-    let binding = binding(&mut tx, "owner", "bot_a").await.unwrap();
+    let accepted = connector_admission::accepted(&mut tx, &event)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.run_id, "accepted-run");
+    assert_eq!(accepted.chat_id, chat);
+    let run_chat: i64 = sqlx::query_scalar("select chat_id from agent_runs where id=$1")
+        .bind(&accepted.run_id)
+        .fetch_one(&mut **tx.transaction_mut())
+        .await
+        .unwrap();
+    assert_eq!(run_chat, chat);
+    let inbound: (String, String) =
+        sqlx::query_as("select id,work_id from connector_inbound where id=$1 and state='admitted'")
+            .bind(&event)
+            .fetch_one(&mut **tx.transaction_mut())
+            .await
+            .unwrap();
+    assert_eq!(inbound, (event, accepted.run_id));
+    let binding = binding(&mut tx, "owner", "bot").await.unwrap();
     assert_eq!(binding.revision, 2);
     assert!(binding.connection_id.is_none());
+    assert!(capture_current(
+        &mut tx,
+        &reply.principal_id,
+        &reply.connection_id,
+        reply.connection_revision,
+        reply.binding_revision,
+    )
+    .await
+    .is_err());
     tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_inbound_queue_refuses_new_text_but_acknowledges_replays() {
+    let db = fixture().await;
+    create(&db, "owner", "c_a", "bot_a", "identity").await;
+    let mut tx = db.write_transaction().await.unwrap();
+    sqlx::query("with recursive n(x) as (values(1) union all select x+1 from n where x<128)
+        insert into connector_inbound(id,connection_id,connection_revision,binding_revision,event_id,conversation_key,sender_id,payload,state,explanation,created_at)
+        select 'message-'||x,'c_a',1,1,'event-'||x,'thread','sender','{}','received','',1 from n")
+        .execute(&mut **tx.transaction_mut())
+        .await
+        .unwrap();
+    let replay = receive(
+        &mut tx,
+        "message-1",
+        "c_a",
+        1,
+        1,
+        "event-1",
+        "thread",
+        "sender",
+        "{}",
+        true,
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(!replay);
+    let error = receive(
+        &mut tx, "new", "c_a", 1, 1, "new", "thread", "sender", "new text", true, 2,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.is::<InboundQueueFull>());
+    let pending: i64 = sqlx::query_scalar("select count(*) from connector_inbound")
+        .fetch_one(&mut **tx.transaction_mut())
+        .await
+        .unwrap();
+    assert_eq!(pending, 128);
 }
 
 /// One conversation with many waiting rows takes one slot in the pending list, so

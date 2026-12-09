@@ -51,7 +51,9 @@ pub(crate) fn NetworkSettingsPanel(
     let mut refs = use_signal(Vec::<SecretView>::new);
     let mut user_agent = use_signal(|| None::<UserAgentView>);
     let mut error = use_signal(|| None::<String>);
+    let notices = crate::features::notice::use_notices();
     let mut check = use_signal(|| None::<NetworkCheck>);
+    let mut checking = use_signal(|| false);
     let mut pending = use_signal(|| false);
     let mut refresh = use_signal(|| 0u64);
     let mut load_generation = use_signal(crate::features::draft::Edit::default);
@@ -68,13 +70,7 @@ pub(crate) fn NetworkSettingsPanel(
     let identity = use_memo(move || {
         let state = app.read();
         (
-            state.auth.selection_epoch.clone(),
-            state.runtime.selection_epoch.clone(),
             state.auth.owner_identity(),
-            state.projects.selected_id.clone(),
-            state.chat.selected_chat,
-            state.chat.attachment_epoch,
-            state.ui.project_selection_view.clone(),
             state.chat_sessions.authority.clone(),
         )
     });
@@ -87,7 +83,7 @@ pub(crate) fn NetworkSettingsPanel(
         let source = run_view::capture(app);
         let generation = crate::features::draft::Edit::default();
         load_generation.set(generation.clone());
-        let owner = super::settings_services::RequestOwner::view(source);
+        let owner = super::settings_services::RequestOwner::machine(source);
         spawn(async move {
             let result = async {
                 owner.revalidate().await?;
@@ -105,9 +101,12 @@ pub(crate) fn NetworkSettingsPanel(
             }
             match result {
                 Ok(view) => {
-                    if draft.peek().as_ref().is_none_or(|d| {
-                        !d.dirty() && !d.activity.composing && !pending() && d.source.current()
-                    }) {
+                    if !*pending.peek()
+                        && draft
+                            .peek()
+                            .as_ref()
+                            .is_none_or(|d| !d.dirty() && !d.activity.composing)
+                    {
                         draft.set(Some(Draft {
                             revision: view.revision,
                             configuration: view.configuration.clone(),
@@ -117,7 +116,7 @@ pub(crate) fn NetworkSettingsPanel(
                         }));
                     }
                     saved.set(Some(view));
-                    if !pending() {
+                    if !*pending.peek() {
                         error.set(None);
                     }
                 }
@@ -226,9 +225,9 @@ pub(crate) fn NetworkSettingsPanel(
                     saved.set(Some(view));
                     error.set(None);
                 }
-                Err(e) => error.set(Some(format!(
+                Err(e) => notices.show(format!(
                     "{e} Your edits were kept. Compare before saving again."
-                ))),
+                )),
             }
         });
     };
@@ -254,51 +253,76 @@ pub(crate) fn NetworkSettingsPanel(
         };
     }
     rsx! {
-        Section { class: "grid gap-2", inert: if active { None } else { Some("") }, aria_hidden: (!active).to_string(),
-            oncompositionstart: move |_| if let Some(d) = draft.write().as_mut() { d.activity.composition(true); },
-            oncompositionend: move |_| if let Some(d) = draft.write().as_mut() { d.activity.composition(false); },
-            if let Some(message) = error() { p { role: "alert", class: "text-xs text-kanto-danger", "{message}" } }
-            if stale { p { role: "alert", "The machine or session changed. Discard your edits to continue." } }
-            if let Some(d) = current {
-                if saved().is_some_and(|view| view.revision != d.revision) { p { role: "alert", "Settings changed elsewhere. Compare below or discard your edits." } }
-                phone::PhoneNetworkSettings { draft, configuration: d.configuration.clone(), references: refs(), targets: targets.clone(), disabled: blocked }
-                Button { class: "settings-release-action", onclick: move |_| support_open.set(true), "More settings" }
-                if d.dirty() || busy || stale {
-                Div { class: "flex flex-wrap gap-2",
-                    Button { class: "kanto-button", disabled: busy, onclick: move |_| {
-                        if pending() { return; } flight.set(Default::default());
-                        draft.set(None); saved.set(None); check.set(None); refresh += 1;
-                    }, "Discard changes" }
-                    Button { class: "kanto-button", disabled: blocked || !d.dirty() || d.activity.composing, onclick: move |_| submit(()), "Save configuration" }
-                }
-                }
-                if active && support_open() {
-                crate::features::dialogs::SettingsDialog { title: "Connection support", on_close: move |_| support_open.set(false),
-                    p { class: "text-xs text-kanto-muted", "Applies to new connections. SOCKS and custom certificates aren't supported. If the proxy fails, the request fails." }
-                    Button { class: "kanto-button", disabled: stale, onclick: move |_| refresh += 1, "Reload saved settings" }
-                    Button { class: "kanto-button", disabled: blocked || d.dirty(), onclick: move |_| {
-                        let source = d.source.clone(); let revision = d.revision;
-                        if !source.current() { return; }
-                        let operation = crate::features::draft::Edit::default(); flight.set(operation.clone()); pending.set(true);
-                        let edit = d.activity.edit.clone();
-                        spawn(async move { let result = async { source.revalidate().await?;
-                            if *flight.peek() != operation || !draft.peek().as_ref().is_some_and(|d| d.revision == revision && d.activity.accepts(&edit)) { return Err(kanto_client::connection::ClientError::StaleContext); }
-                            source.endpoint()?.check_network_settings(revision).await }.await;
-                            if source.revalidate().await.is_err() || !source.current() || *flight.peek() != operation || !draft.peek().as_ref().is_some_and(|d| d.revision == revision && d.activity.accepts(&edit)) { return; } pending.set(false);
-                            match result { Ok(value) => check.set(Some(value)), Err(e) => error.set(Some(e.to_string())) }
-                        });
-                    }, "Check settings" }
-                    if let Some(result) = check() { p { role: "status", class: "text-xs", "{result.explanation}" } }
-                    if let Some(view) = saved() {
-                        p { class: "text-xs", "Saved version {view.revision}" }
-                        for proxy in view.configuration.proxies { p { class: "text-xs", "{proxy.label}: {proxy.url}" } }
-                        for row in view.applicability { p { class: "text-xs text-kanto-muted", "{row.transport} — {row.reason}" } }
-                    }
-                }}
-            } else if error().is_some() { Button { class: "kanto-button", onclick: move |_| refresh += 1, "Retry" } }
-        }
-    }
+           Section { class: "grid gap-2", inert: if active { None } else { Some("") }, aria_hidden: (!active).to_string(),
+               oncompositionstart: move |_| if let Some(d) = draft.write().as_mut() { d.activity.composition(true); },
+               oncompositionend: move |_| if let Some(d) = draft.write().as_mut() { d.activity.composition(false); },
+               if let Some(message) = error() { p { role: "alert", class: "text-xs text-kanto-danger", "{message}" } }
+               if stale { p { role: "alert", "The machine or session changed. Discard your edits to continue." } }
+               if let Some(d) = current {
+                   if saved().is_some_and(|view| view.revision != d.revision) { p { role: "alert", "Settings changed elsewhere. Compare below or discard your edits." } }
+                   phone::PhoneNetworkSettings { draft, revision: d.revision, configuration: d.configuration.clone(), references: refs(), targets: targets.clone(), disabled: blocked,
+                       changed_elsewhere: saved().is_some_and(|view| view.revision != d.revision) }
+                   Button { class: "settings-release-action", onclick: move |_| support_open.set(true), "More settings" }
+                   if d.dirty() || busy || stale {
+                   Div { class: "flex flex-wrap gap-2",
+                       Button { class: "kanto-button", disabled: busy, onclick: move |_| {
+                           if pending() { return; } flight.set(Default::default());
+                           draft.set(None); saved.set(None); check.set(None); refresh += 1;
+                       }, "Discard changes" }
+                       Button { class: "kanto-button", disabled: blocked || !d.dirty() || d.activity.composing, onclick: move |_| submit(()), "Save configuration" }
+                   }
+                   }
+                   if active && support_open() {
+                   crate::features::dialogs::SettingsDialog { title: "Connection support", on_close: move |_| support_open.set(false),
+                       p { class: "text-xs text-kanto-muted", "Applies to new connections. SOCKS and custom certificates aren't supported. If the proxy fails, the request fails." }
+                       Button { class: "kanto-button", disabled: stale, onclick: move |_| refresh += 1, "Reload saved settings" }
+                       Button { class: "kanto-button", disabled: blocked || d.dirty() || checking(), onclick: move |_| {
+                           let source = d.source.clone();
+                           let revision = d.revision;
+                           let edit = d.activity.edit.clone();
+                           if *checking.peek() || !source.current() { return; }
+                           checking.set(true);
+                           check.set(None);
+                           spawn(async move {
+                               let unchanged = || draft.peek().as_ref().is_some_and(|d| {
+                                   d.revision == revision && d.activity.accepts(&edit)
+                               });
+                               let result = async {
+                                   source.revalidate().await?;
+                                   if !unchanged() { return Err(kanto_client::connection::ClientError::StaleContext); }
+                                   source.endpoint()?.check_network_settings(revision).await
+                               }.await;
+                               let verified = source.revalidate().await.is_ok();
+                               checking.set(false);
+                               if !verified || !source.current() || !unchanged() { return; }
+                               match result { Ok(value) => check.set(Some(value)), Err(e) => notices.show(e.to_string()) }
+                           });
+                       }, if checking()
+    { "Checking…" } else { "Check settings" } }
+                       if let Some(result) = check() { p { role: "status", class: "text-xs", "{result.explanation}" } }
+                       if let Some(view) = saved() {
+                           p { class: "text-xs", "Saved version {view.revision}" }
+                           for proxy in view.configuration.proxies { p { class: "text-xs", "{proxy.label}: {proxy.url}" } }
+                           for row in view.applicability { p { class: "text-xs text-kanto-muted", "{row.transport} — {row.reason}" } }
+                       }
+                   }}
+               } else if error().is_some() { Button { class: "kanto-button", onclick: move |_| refresh += 1, "Retry" } }
+           }
+       }
 }
+fn proxy_edit_current(draft: Signal<Option<Draft>>, revision: i64, id: &str, new: bool) -> bool {
+    draft.peek().as_ref().is_some_and(|d| {
+        d.source.current()
+            && d.revision == revision
+            && if new {
+                d.configuration.proxies.len() < 32
+                    && !d.configuration.proxies.iter().any(|p| p.id == id)
+            } else {
+                d.configuration.proxies.iter().any(|p| p.id == id)
+            }
+    })
+}
+
 fn binding_uses(binding: &EgressBinding, id: &str) -> bool {
     matches!(binding, EgressBinding::Proxy(p) if p == id)
 }
@@ -308,19 +332,7 @@ fn mutate(mut draft: Signal<Option<Draft>>, update: impl FnOnce(&mut Draft)) {
         draft.activity.edited();
     }
 }
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(
-        feature = "server",
-        not(any(
-            feature = "desktop-client",
-            feature = "webview",
-            feature = "device-store"
-        ))
-    )
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 #[cfg(test)]
 mod tests {
@@ -365,9 +377,9 @@ mod tests {
                 configuration: NetworkConfiguration::default(),
                 baseline: NetworkConfiguration::default(),
                 activity: Activity::default(),
-                source: crate::features::settings_services::RequestOwner::view(run_view::capture(
-                    app,
-                )),
+                source: crate::features::settings_services::RequestOwner::machine(
+                    run_view::capture(app),
+                ),
             };
             let submitted = d.activity.edit.clone();
             d.configuration.default_egress = EgressBinding::Direct;

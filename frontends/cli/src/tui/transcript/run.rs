@@ -2,7 +2,7 @@
 use super::*;
 use kanto_contracts::runs::AgentEvent;
 use kanto_frontend_shared::conversations::run_projection::{
-    MessageChange, MessageRole, RunProgress,
+    child_display_name, MessageChange, MessageRole, RunProgress,
 };
 
 impl Transcript {
@@ -46,7 +46,13 @@ impl Transcript {
         frame: &SequencedAgentEvent,
         replay: bool,
     ) {
-        if let kanto_contracts::runs::AgentEvent::QuestionUpdated { question } = &frame.event {
+        if let AgentEvent::QuestionUpdated { question } = &frame.event {
+            if question.chat_id != ticket.chat_id
+                || question.run_id != ticket.run_id
+                || question.tool_call_id.is_empty()
+            {
+                return;
+            }
             self.observe_question(question);
         }
         let terminal_detail = match &frame.event {
@@ -112,7 +118,7 @@ impl Transcript {
                     let was_shown = !reasoning || self.reasoning_shown(&self.blocks[i]);
                     let b = &mut self.blocks[i];
                     let from = b.markdown.lines.len().saturating_sub(1);
-                    b.markdown.append(delta, reasoning, self.no_color);
+                    let changed = b.markdown.append(delta, reasoning, self.no_color);
                     b.revision += 1;
                     b.streaming = message.streaming;
                     b.received_chars += delta.chars().count() as u64;
@@ -120,7 +126,7 @@ impl Transcript {
                     let shown = !reasoning || self.reasoning_shown(&self.blocks[i]);
                     if was_shown != shown {
                         self.refresh(i);
-                    } else {
+                    } else if changed {
                         self.refresh_text_tail(i, from);
                     }
                 }
@@ -129,6 +135,12 @@ impl Transcript {
                         self.record_event(id, frame.sequence);
                         self.complete(id);
                     }
+                }
+                MessageChange::Paused(index) => {
+                    let id = self.projected[&index];
+                    let i = self.index[&id];
+                    self.blocks[i].streaming = false;
+                    self.refresh(i);
                 }
                 MessageChange::Promoted(index) => {
                     let id = self.projected[&index];
@@ -146,13 +158,15 @@ impl Transcript {
                     let mut display = ToolDisplay::projected(message.tool.as_ref().unwrap());
                     let completed = message.persisted;
                     let finished = display.state != ToolState::Running;
-                    if !replay && display.state == ToolState::Succeeded {
-                        if let Some(todos) = &mut self.saved_todos {
-                            kanto_contracts::todos::apply(
-                                todos,
-                                &display.name,
-                                display.arguments(),
-                            );
+                    if !replay
+                        && display.state == ToolState::Succeeded
+                        && display.name == "todo_write"
+                    {
+                        if let AgentEvent::ToolResult { output, .. } = &frame.event {
+                            if let Ok(list) = serde_json::from_str(output) {
+                                self.saved_todos = Some(list);
+                                self.todo_sequence = frame.sequence;
+                            }
                         }
                     }
                     let id = self.ensure_tool(ticket, &display.call_id, replay);
@@ -196,8 +210,8 @@ impl Transcript {
         }
         if let AgentEvent::ChildRunStarted {
             agent_id,
-            agent_name: Some(name),
-            task: Some(task),
+            agent_name: name,
+            task,
             ..
         } = &frame.event
         {
@@ -223,7 +237,8 @@ impl Transcript {
                             })
                     })
             }) {
-                self.blocks[index].child_label = Some((name.clone(), task.clone()));
+                self.blocks[index].child_label =
+                    Some((child_display_name(name).to_owned(), task.clone()));
                 self.refresh(index);
             }
         }

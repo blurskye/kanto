@@ -15,7 +15,7 @@ pub async fn load_network_settings() -> Result<NetworkSettingsView, ServerFnErro
     #[cfg(not(feature = "server"))]
     unreachable!("generated transport")
 }
-#[post("/api/settings/network/save", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/network/save", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn save_network_settings(
     request: SaveNetworkSettingsRequest,
 ) -> Result<NetworkSettingsView, ServerFnError> {
@@ -23,7 +23,7 @@ pub async fn save_network_settings(
     {
         owner()
             .await?
-            .save(&principal, request, now()?)
+            .save(&caller, request)
             .await
             .map_err(public_error)
     }
@@ -61,16 +61,14 @@ pub async fn load_user_agent_settings() -> Result<UserAgentView, ServerFnError> 
     #[cfg(not(feature = "server"))]
     unreachable!("generated transport")
 }
-#[post("/api/settings/network/user-agent/save", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/network/user-agent/save", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn save_user_agent_settings(
     request: SaveUserAgentSettings,
 ) -> Result<UserAgentView, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let store = crate::resources::store().await.map_err(|_| unavailable())?;
         kanto_runtime::configuration::network::user_agent::save(
-            &store.database,
-            &principal,
+            &caller,
             request.expected_revision,
             request.settings,
             now()?,
@@ -121,7 +119,7 @@ fn public_error(error: kanto_runtime::credentials::named::Failure) -> ServerFnEr
             403,
             "Network configuration or the proxy credential is not authorized.",
         ),
-        Failure::Conflict => (
+        Failure::Conflict | Failure::SpaceNameTaken => (
             409,
             "Network settings changed. Reload and check your edits.",
         ),

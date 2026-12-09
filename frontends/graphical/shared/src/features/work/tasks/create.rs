@@ -100,6 +100,9 @@ impl Draft {
         {
             return Err("Enter a goal and limits above zero.".into());
         }
+        if self.request.prompt.len() > 8192 {
+            return Err("The objective must be no more than 8192 bytes.".into());
+        }
         Ok(SubmitTask {
             operation_id: String::new(),
             request: self.request.clone(),
@@ -168,6 +171,7 @@ fn send(
             return;
         }
     };
+    let retry = value.operation.is_some();
     pending.set(true);
     spawn(async move {
         let result = async {
@@ -192,9 +196,30 @@ fn send(
         }
         .await;
         pending.set(false);
-        draft.with_mut(|d|if let Some(d)=d{match result {
-            Ok(handle)=>{if value.source.runtime_current(){on_created.call(handle.task_id)} d.notice=Some(format!("Task {} started.",handle.task_id));d.accepted=Some(handle);},
-            Err(error)=>d.notice=Some(format!("Couldn't confirm the task started: {error}. Retry instead of creating a new one.")),
-        }});
+        let created = draft.with_mut(|d| {
+            let d = d.as_mut()?;
+            match result {
+                Ok(handle) => {
+                    let id = handle.task_id;
+                    d.notice = Some(format!("Task {id} started."));
+                    d.accepted = Some(handle);
+                    Some(id)
+                }
+                Err(error) if !retry && (d.operation.is_none() || error.definitely_rejected()) => {
+                    d.operation = None;
+                    d.notice = Some(format!("Couldn't start the task: {error}"));
+                    None
+                }
+                Err(error) => {
+                    d.notice = Some(format!(
+                        "Couldn't confirm the task started: {error} Check before creating a new one."
+                    ));
+                    None
+                }
+            }
+        });
+        if let Some(id) = created.filter(|_| value.source.runtime_current()) {
+            on_created.call(id);
+        }
     });
 }

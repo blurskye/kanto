@@ -34,24 +34,20 @@ pub(crate) const CUSTOM: &str = "  common 雪 e\u{301}\r\nline\rfinal ▎\n\n";
 pub(crate) const WORKER: &str = "  own worker ROLE 雪\r\nline\rfinal ▎\n\n";
 pub(crate) const CHILD_ROLE: &str = "\n\nYou are a delegated worker. Complete only your assigned scope; the shared root goal is context, not permission to expand the assignment. Report observed evidence and blockers to the lead.";
 
-/// Keep the entire common baseline and every original selected byte. Calling
-/// system_prompt with the original fields would hide its current trim defect.
-pub(crate) fn instructions(custom: &str, agent: Option<&str>) -> String {
-    let mut expected = coordinator::system_prompt("", None, None);
-    if !custom.is_empty() {
-        expected.push_str("\n\nUser instructions:\n");
-        expected.push_str(custom);
+/// Check the selected stack's exact bytes independently of the assembler.
+pub(crate) fn root_instructions(blocks: &[&str]) -> String {
+    const SAVED_SECRET_RULE: &str =
+        "Saved secrets are used by name. Never print, write or send their values.";
+    let mut body = blocks.join("\n\n");
+    if !body.is_empty() {
+        body.push_str("\n\n");
     }
-    if let Some(agent) = agent {
-        expected.push_str("\n\nSelected agent instructions:\n");
-        expected.push_str(agent);
-    }
-    expected
+    body.push_str(SAVED_SECRET_RULE);
+    body
 }
-pub(crate) fn worker_instructions(custom: &str, agent: &str) -> String {
-    let mut expected = instructions(custom, Some(agent));
-    expected.push_str(CHILD_ROLE);
-    expected
+
+pub(crate) fn worker_instructions(blocks: &[&str]) -> String {
+    format!("{}{CHILD_ROLE}", root_instructions(blocks))
 }
 
 pub(crate) struct Fixture {
@@ -123,6 +119,13 @@ impl Fixture {
             .clean());
         self.peer.abort();
         let _ = self.peer.await;
+        self.resources
+            .store
+            .database
+            .sqlite_pool()
+            .unwrap()
+            .close()
+            .await;
         std::fs::remove_dir_all(self.root).unwrap();
     }
 }
@@ -179,7 +182,7 @@ pub(crate) async fn terminal(database: &crate::storage::db::Database, run: &str)
             loop {
                 match changes.recv().await {
                     Ok(change) => {
-                        if matches!(change.event, AppEvent::RunSettled { run_id } if run_id == run)
+                        if matches!(change.event, AppEvent::RunSettled { run_id, .. } if run_id == run)
                         {
                             break;
                         }
@@ -306,7 +309,8 @@ pub(super) async fn at_with_descriptor(
         .unwrap();
     // These fixtures drive direct tool calls; the default codemode is Only. Pin Off in
     // its own save, so the budget change below is the only one this test compares.
-    value.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
+    value.preferences.model_rules.all.codemode =
+        Some(kanto_contracts::configuration::Codemode::Off);
     let value = crate::configuration::service::save_verified(&resources, &caller, value)
         .await
         .unwrap();

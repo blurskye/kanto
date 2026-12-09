@@ -1,162 +1,176 @@
-//! Device chat choices use the existing preference consumers.
-use super::{appearance::AppearanceSaveError, catalog::SettingsTab, general::DeviceSaveFeedback};
+//! App › Chat on the wide layout, and the phone's chat rows: General's Chat
+//! card and Appearance's Tool calls. Device choices use the preference consumers.
+use super::general::{DeviceLoadFeedback, DeviceSaveFeedback};
 use crate::features::conversations::state::{ToolCallDisplay, ToolStatus};
 use crate::{
     features::{
-        appearance::{Appearance, SaveFeedback, Setting},
+        appearance::{Appearance, Setting},
         device_preferences::{Change, DeviceConsumers, DeviceExperience, DeviceSetting},
     },
-    models::{AppPlatform, AppState},
-    primitives::controls::{Button, Div, Input, Section},
+    models::AppState,
+    primitives::controls::Section,
 };
 use dioxus::prelude::*;
 use kanto_contracts::device_preferences::{
-    CodemodeCallView, SendShortcut, ThinkingView, ToolCallView,
+    ChatPreferences, CodemodeCallView, SendShortcut, ThinkingView, ToolCallView,
 };
 use kanto_contracts::tools::{ToolPresentation, ToolPresentationKind};
-use kanto_frontend_shared::commands::shortcuts::ShortcutAction;
 
+const SENDS: [SendShortcut; 2] = [SendShortcut::Enter, SendShortcut::ControlEnter];
+/// The views in the order the segments name them: Compact, Minimal, Full.
+const TOOLS: [ToolCallView; 3] = [
+    ToolCallView::Compressed,
+    ToolCallView::Minimal,
+    ToolCallView::Full,
+];
+const THINKING: [ThinkingView; 3] = [
+    ThinkingView::Compressed,
+    ThinkingView::Compact,
+    ThinkingView::Full,
+];
+const VIEWS: [&str; 3] = ["Compact", "Minimal", "Full"];
+const SCRIPTS: [CodemodeCallView; 2] = [CodemodeCallView::Script, CodemodeCallView::Tools];
+
+fn save_chat(app: Signal<AppState>, device: DeviceExperience, edit: &dyn Fn(&mut ChatPreferences)) {
+    let mut next = device.value.peek().chat;
+    edit(&mut next);
+    device.change(app, device.value.peek().revision, Change::Chat(next));
+}
+
+/// App › Chat: the composer, then how tool calls read on this device.
 #[component]
-pub(super) fn ChatInputPanel(
-    app: Signal<AppState>,
-    on_navigate: EventHandler<SettingsTab>,
-    #[props(default)] compact: bool,
-) -> Element {
+pub(crate) fn DesktopChatPanel(app: Signal<AppState>) -> Element {
+    use super::kit::{SkCard, SkPage, SkRow, SkSection, SkSeg, SkSwitch};
+    let device = try_consume_context::<DeviceExperience>();
+    let consumers = try_consume_context::<DeviceConsumers>().unwrap_or_default();
     let appearance = try_consume_context::<Appearance>();
-    let feedback: SaveFeedback = use_signal(|| None);
-    let platform = try_consume_context::<AppPlatform>().unwrap_or(AppPlatform::Web);
-    let consumed = platform != AppPlatform::Mobile;
-    let state = app.read();
-    let motion = appearance
-        .and_then(|a| a.value().composer_motion)
-        .unwrap_or(state.chat.composer_motion);
+    let feedback = crate::features::notice::use_notices();
+    let composer = appearance.is_some();
     let bottom = appearance
         .and_then(|a| a.value().composer_bottom)
-        .unwrap_or(state.chat.composer_stick_to_bottom);
-    let busy = appearance.is_none_or(|a| !(a.ready)() || (a.saving)());
+        .unwrap_or_else(|| app.read().chat.composer_stick_to_bottom);
+    let look_busy = appearance.is_none_or(|a| !(a.ready)() || (a.saving)());
+    let chat = device.map(|d| d.value().chat);
+    let busy = device.is_none_or(|d| !(d.ready)() || (d.saving)());
+    let save = move |edit: &dyn Fn(&mut ChatPreferences)| {
+        if let Some(device) = device {
+            save_chat(app, device, edit);
+        }
+    };
+    let has_composer =
+        composer || chat.is_some() && (consumers.send_shortcut || consumers.paste_attachments);
     rsx! {
-        if consumed {
-            details { class: "settings-release-more settings-composer-more", open: compact,
-                summary { "Composer" }
-            Section { class: "settings-release-section", aria_label: "Composer",
-                h2 { "Composer" }
-                div { class: "settings-card",
-                    label { class: "settings-release-switch-row",
-                        span { "Animate the composer" }
-                        Input { r#type: "checkbox", role: "switch", aria_label: "Animate the composer", checked: motion, aria_checked: motion, disabled: busy,
-                            onchange: move |e: FormEvent| if let Some(owner) = appearance { let mut next = owner.value(); next.composer_motion = Some(e.checked()); owner.change(next, feedback, Setting::ComposerMotion); } }
+        SkPage { label: "Chat",
+            if let Some(device) = device { DeviceLoadFeedback { app, device } }
+            if has_composer {
+                SkSection { title: "Composer",
+                    SkCard {
+                        if let Some(chat) = chat.filter(|_| consumers.send_shortcut) {
+                            SkRow { title: "Send with",
+                                end: rsx! { SkSeg { label: "Send with", labels: vec!["Enter", "Ctrl+Enter"], disabled: busy,
+                                    selected: SENDS.iter().position(|send| *send == chat.send_shortcut),
+                                    on_change: move |index: usize| save(&|next| next.send_shortcut = SENDS[index]) } }
+                            }
+                            if let Some(device) = device { DeviceSaveFeedback { app, device, setting: DeviceSetting::SendShortcut } }
+                        }
+                        if let Some(chat) = chat.filter(|_| consumers.paste_attachments) {
+                            SkRow { title: "Paste files as attachments",
+                                end: rsx! { SkSwitch { label: "Paste files as attachments", value: chat.paste_attachments, disabled: busy,
+                                    on_change: move |value: bool| save(&|next| next.paste_attachments = value) } }
+                            }
+                            if let Some(device) = device { DeviceSaveFeedback { app, device, setting: DeviceSetting::PasteAttachments } }
+                        }
+                        if composer {
+                            SkRow { title: "Composer at the bottom",
+                                end: rsx! { SkSwitch { label: "Composer at the bottom", value: bottom, disabled: look_busy,
+                                    on_change: move |value: bool| if let Some(owner) = appearance {
+                                        let mut next = owner.value();
+                                        next.composer_bottom = Some(value);
+                                        owner.change(next, feedback, Setting::ComposerBottom);
+                                    } } }
+                            }
+                        }
                     }
-                    AppearanceSaveError { failed: feedback() == Some(Setting::ComposerMotion), compact: true }
-                    label { class: "settings-release-switch-row",
-                        span { "Keep composer at bottom" }
-                        Input { r#type: "checkbox", role: "switch", aria_label: "Keep composer at bottom", checked: bottom, aria_checked: bottom, disabled: busy,
-                            onchange: move |e: FormEvent| if let Some(owner) = appearance { let mut next = owner.value(); next.composer_bottom = Some(e.checked()); owner.change(next, feedback, Setting::ComposerBottom); } }
-                    }
-                    AppearanceSaveError { failed: feedback() == Some(Setting::ComposerBottom), compact: true }
+                }
+            }
+            if let Some(device) = device {
+                if consumers.tool_calls || consumers.thinking || consumers.codemode_calls {
+                    ToolViews { app, device, tool_calls: consumers.tool_calls, thinking: consumers.thinking, codemode_calls: consumers.codemode_calls }
                 }
             }
         }
-        }
-        // Compact settings keep their existing navigation row.
-        if compact { super::panels::NavigateRow { title: "New chats start with", target: SettingsTab::PoolsModels, on_navigate } }
     }
 }
 
-/// How tool calls, thinking and codemode calls show; each row appears only when something reads it.
+/// Show tool calls, thinking and scripts, over a live preview of the choice.
 #[component]
-fn ViewRows(
+fn ToolViews(
     app: Signal<AppState>,
     device: DeviceExperience,
     tool_calls: bool,
     thinking: bool,
     codemode_calls: bool,
 ) -> Element {
+    use super::kit::{SkRow, SkSection, SkSeg};
     let chat = device.value().chat;
     let busy = !(device.ready)() || (device.saving)();
-    let save =
-        move |edit: Box<dyn Fn(&mut kanto_contracts::device_preferences::ChatPreferences)>| {
-            let mut next = device.value.peek().chat;
-            edit(&mut next);
-            device.change(app, device.value.peek().revision, Change::Chat(next));
-        };
     rsx! {
-        if tool_calls {
-            div { class: "settings-release-fact",
-                strong { "Tool calls" }
-                div { class: "settings-release-choice-group", role: "group", aria_label: "Tool calls",
-                    for (view, label) in [(ToolCallView::Full, "Full"), (ToolCallView::Minimal, "Minimal"), (ToolCallView::Compressed, "Compressed")] {
-                        Button { class: "settings-release-action", aria_pressed: chat.tool_calls == view, disabled: busy,
-                            onclick: move |_| save(Box::new(move |c| c.tool_calls = view)), "{label}" }
+        SkSection { title: "Tool calls",
+            div { class: "sk-card",
+                if tool_calls {
+                    SkRow { title: "Show tool calls",
+                        end: rsx! { SkSeg { label: "Tool calls", labels: VIEWS.to_vec(), disabled: busy,
+                            selected: TOOLS.iter().position(|view| *view == chat.tool_calls),
+                            on_change: move |index: usize| save_chat(app, device, &|next| next.tool_calls = TOOLS[index]) } }
+                    }
+                    DeviceSaveFeedback { app, device, setting: DeviceSetting::ToolCalls }
+                }
+                if thinking {
+                    SkRow { title: "Show thinking",
+                        end: rsx! { SkSeg { label: "Thinking", labels: VIEWS.to_vec(), disabled: busy,
+                            selected: THINKING.iter().position(|view| *view == chat.thinking),
+                            on_change: move |index: usize| save_chat(app, device, &|next| next.thinking = THINKING[index]) } }
+                    }
+                    DeviceSaveFeedback { app, device, setting: DeviceSetting::Thinking }
+                }
+                if codemode_calls {
+                    SkRow { title: "Show scripts as",
+                        end: rsx! { SkSeg { label: "Show scripts as", labels: vec!["Script", "Tools"], disabled: busy,
+                            selected: SCRIPTS.iter().position(|view| *view == chat.codemode_calls),
+                            on_change: move |index: usize| save_chat(app, device, &|next| next.codemode_calls = SCRIPTS[index]) } }
+                    }
+                    DeviceSaveFeedback { app, device, setting: DeviceSetting::CodemodeCalls }
+                }
+                if tool_calls {
+                    div { class: "sk-tool-preview settings-tool-preview", aria_label: "Tool calls preview", inert: "true",
+                        crate::features::conversations::transcript::ToolViewPreview { app, calls: preview_calls(), script: preview_script() }
                     }
                 }
             }
-            DeviceSaveFeedback { app, device, setting: DeviceSetting::ToolCalls, compact: true }
-        }
-        if thinking {
-            div { class: "settings-release-fact",
-                strong { "Thinking" }
-                div { class: "settings-release-choice-group", role: "group", aria_label: "Thinking",
-                    for (view, label) in [(ThinkingView::Compressed, "Compressed"), (ThinkingView::Compact, "Compact"), (ThinkingView::Full, "Full")] {
-                        Button { class: "settings-release-action", aria_pressed: chat.thinking == view, disabled: busy,
-                            onclick: move |_| save(Box::new(move |c| c.thinking = view)), "{label}" }
-                    }
-                }
-            }
-            DeviceSaveFeedback { app, device, setting: DeviceSetting::Thinking, compact: true }
-        }
-        if codemode_calls {
-            div { class: "settings-release-fact",
-                strong { "Codemode calls" }
-                div { class: "settings-release-choice-group", role: "group", aria_label: "Codemode calls",
-                    for (view, label) in [(CodemodeCallView::Tools, "Tools"), (CodemodeCallView::Script, "Script")] {
-                        Button { class: "settings-release-action", aria_pressed: chat.codemode_calls == view, disabled: busy,
-                            onclick: move |_| save(Box::new(move |c| c.codemode_calls = view)), "{label}" }
-                    }
-                }
-            }
-            DeviceSaveFeedback { app, device, setting: DeviceSetting::CodemodeCalls, compact: true }
         }
     }
 }
 
+/// Phone › General › Chat: pasting files and what the transcript shows.
+/// A touch keyboard's Enter adds a line, so the send shortcut is wide only.
 #[component]
-fn PhoneChatPreferences(
-    app: Signal<AppState>,
-    device: DeviceExperience,
-    send_shortcut: bool,
-    thinking: bool,
-) -> Element {
-    use super::kit::{SkRow, SkSeg, SkSwitch};
-    let value = device.value();
-    let busy = !(device.ready)() || (device.saving)();
+pub(super) fn PhoneChatCard(app: Signal<AppState>) -> Element {
+    use super::kit::{SkRow, SkSwitch};
+    let device = try_consume_context::<DeviceExperience>();
+    let consumers = try_consume_context::<DeviceConsumers>().unwrap_or_default();
+    let chat = device.map(|d| d.value().chat);
+    let busy = device.is_none_or(|d| !(d.ready)() || (d.saving)());
     rsx! {
         Section { class: "phone-settings-section phone-general-controls", aria_label: "Chat",
             h2 { "Chat" }
-            Div { class: "phone-settings-card phone-settings-chat-card",
-                if send_shortcut {
-                    SkRow { title: "Send with",
-                        end: rsx! { SkSeg { label: "Send shortcut", labels: vec!["Enter", "Ctrl+Enter"], disabled: busy,
-                            selected: Some(usize::from(value.chat.send_shortcut == SendShortcut::ControlEnter)),
-                            on_change: move |index: usize| {
-                                let mut next = device.value.peek().chat;
-                                next.send_shortcut = if index == 0 { SendShortcut::Enter } else { SendShortcut::ControlEnter };
-                                device.change(app, device.value.peek().revision, Change::Chat(next));
-                            }
-                        } }
+            if let Some(device) = device { DeviceLoadFeedback { app, device, compact: true } }
+            div { class: "phone-settings-card",
+                if let (Some(device), Some(chat)) = (device, chat.filter(|_| consumers.paste_attachments)) {
+                    SkRow { title: "Paste files as attachments", icon: "attach",
+                        end: rsx! { SkSwitch { label: "Paste files as attachments", value: chat.paste_attachments, disabled: busy,
+                            on_change: move |value: bool| save_chat(app, device, &|next| next.paste_attachments = value) } }
                     }
-                    DeviceSaveFeedback { app, device, setting: DeviceSetting::SendShortcut, compact: true }
-                }
-                if thinking {
-                    SkRow { title: "Expand reasoning",
-                        end: rsx! { SkSwitch { label: "Expand received reasoning", value: value.chat.thinking == ThinkingView::Full, disabled: busy,
-                            on_change: move |expanded: bool| {
-                                let mut next = device.value.peek().chat;
-                                next.thinking = if expanded { ThinkingView::Full } else { ThinkingView::Compressed };
-                                device.change(app, device.value.peek().revision, Change::PhoneReasoning(next));
-                            }
-                        } }
-                    }
-                    DeviceSaveFeedback { app, device, setting: DeviceSetting::PhoneReasoning, compact: true }
+                    DeviceSaveFeedback { app, device, setting: DeviceSetting::PasteAttachments, compact: true }
                 }
                 crate::features::developer::PhoneVisibilityRows {}
             }
@@ -164,107 +178,120 @@ fn PhoneChatPreferences(
     }
 }
 
-/// Extra transcript and clipboard choices stay reachable without crowding Chat.
+/// Phone › Appearance › Tool calls: the same three choices and preview.
 #[component]
-pub(super) fn PhoneChatExtras(app: Signal<AppState>) -> Element {
+pub(super) fn PhoneToolViews(app: Signal<AppState>) -> Element {
+    use super::kit::{SkRow, SkSeg};
     let Some(device) = try_consume_context::<DeviceExperience>() else {
         return rsx! {};
     };
     let consumers = try_consume_context::<DeviceConsumers>().unwrap_or_default();
-    let value = device.value();
+    if !(consumers.tool_calls || consumers.thinking || consumers.codemode_calls) {
+        return rsx! {};
+    }
+    let chat = device.value().chat;
     let busy = !(device.ready)() || (device.saving)();
     rsx! {
-        ViewRows { app, device, tool_calls: false, thinking: consumers.thinking, codemode_calls: false }
-        if consumers.paste_attachments {
-            label { class: "settings-release-switch-row", span { "Paste files as attachments" }
-                Input { r#type: "checkbox", role: "switch", aria_label: "Accept pasted attachments", checked: value.chat.paste_attachments, disabled: busy,
-                    onchange: move |event: FormEvent| {
-                        let mut next = device.value.peek().chat;
-                        next.paste_attachments = event.checked();
-                        device.change(app, device.value.peek().revision, Change::Chat(next));
+        Section { class: "phone-settings-section phone-general-controls", aria_label: "Tool calls",
+            h2 { "Tool calls" }
+            div { class: "phone-settings-card",
+                if consumers.tool_calls {
+                    SkRow { title: "Show tool calls",
+                        end: rsx! { SkSeg { label: "Tool calls", labels: VIEWS.to_vec(), disabled: busy,
+                            selected: TOOLS.iter().position(|view| *view == chat.tool_calls),
+                            on_change: move |index: usize| save_chat(app, device, &|next| next.tool_calls = TOOLS[index]) } }
+                    }
+                    DeviceSaveFeedback { app, device, setting: DeviceSetting::ToolCalls, compact: true }
+                }
+                if consumers.thinking {
+                    SkRow { title: "Show thinking",
+                        end: rsx! { SkSeg { label: "Thinking", labels: VIEWS.to_vec(), disabled: busy,
+                            selected: THINKING.iter().position(|view| *view == chat.thinking),
+                            on_change: move |index: usize| save_chat(app, device, &|next| next.thinking = THINKING[index]) } }
+                    }
+                    DeviceSaveFeedback { app, device, setting: DeviceSetting::Thinking, compact: true }
+                }
+                if consumers.codemode_calls {
+                    SkRow { title: "Show scripts as",
+                        end: rsx! { SkSeg { label: "Show scripts as", labels: vec!["Script", "Tools"], disabled: busy,
+                            selected: SCRIPTS.iter().position(|view| *view == chat.codemode_calls),
+                            on_change: move |index: usize| save_chat(app, device, &|next| next.codemode_calls = SCRIPTS[index]) } }
+                    }
+                    DeviceSaveFeedback { app, device, setting: DeviceSetting::CodemodeCalls, compact: true }
+                }
+                if consumers.tool_calls {
+                    div { class: "sk-tool-preview", aria_label: "Tool calls preview", inert: "true",
+                        crate::features::conversations::transcript::ToolViewPreview { app, calls: preview_calls(), script: preview_script() }
                     }
                 }
             }
-            DeviceSaveFeedback { app, device, setting: DeviceSetting::PasteAttachments, compact: true }
-        }
-        if consumers.clipboard_copy {
-            label { class: "settings-release-switch-row", span { "Allow app copy actions" }
-                Input { r#type: "checkbox", role: "switch", aria_label: "Allow app copy actions", checked: value.chat.clipboard_copy, disabled: busy,
-                    onchange: move |event: FormEvent| {
-                        let mut next = device.value.peek().chat;
-                        next.clipboard_copy = event.checked();
-                        device.change(app, device.value.peek().revision, Change::Chat(next));
-                    }
-                }
-            }
-            DeviceSaveFeedback { app, device, setting: DeviceSetting::ClipboardCopy, compact: true }
         }
     }
 }
 
 #[cfg(test)]
-mod phone_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn phone_chat_settings_share_a_card_and_only_offer_connected_consumers() {
-        fn scene(consumed: bool) -> Element {
-            let app = use_signal(AppState::default);
-            let device = crate::features::device_preferences::provide(app);
-            use_context_provider(|| DeviceConsumers {
-                thinking: consumed,
-                clipboard_copy: consumed,
-                paste_attachments: consumed,
-                ..Default::default()
-            });
-            rsx! {
-                PhoneChatPreferences { app, device, send_shortcut: consumed, thinking: consumed }
-                details { PhoneChatExtras { app } }
-            }
-        }
-        for consumed in [true, false] {
-            let mut dom = VirtualDom::new_with_props(scene, consumed);
-            dom.rebuild_in_place();
-            let html = dioxus::ssr::render(&dom);
-            assert_eq!(html.matches("phone-settings-chat-card").count(), 1);
-            assert!(!html.contains("Transcript defaults"));
-            for label in [
-                "Send with",
-                "Expand reasoning",
-                "Thinking",
-                "Allow app copy actions",
-                "Paste files as attachments",
-            ] {
-                assert_eq!(html.contains(label), consumed, "{label}: {html}");
-            }
-            if consumed {
-                assert!(html.find("Send with").unwrap() < html.find("Expand reasoning").unwrap());
-            }
-        }
-    }
-
-    #[test]
-    fn only_the_changed_chat_setting_shows_save_feedback() {
+    fn phone_chat_card_lists_the_mock_rows_only() {
         fn scene() -> Element {
             let app = use_signal(AppState::default);
-            let mut device = crate::features::device_preferences::provide(app);
-            device.failed_setting.set(Some(DeviceSetting::Thinking));
-            rsx! {
-                ViewRows { app, device, tool_calls: true, thinking: true, codemode_calls: true }
-            }
+            crate::features::device_preferences::provide(app);
+            use_context_provider(|| DeviceConsumers {
+                paste_attachments: true,
+                ..Default::default()
+            });
+            rsx! { PhoneChatCard { app } }
         }
         let mut dom = VirtualDom::new(scene);
         dom.rebuild_in_place();
         let html = dioxus::ssr::render(&dom);
-        assert_eq!(html.matches("role=\"alert\"").count(), 1);
-        let alert = html.find("role=\"alert\"").unwrap();
+        let order = [
+            "Paste files as attachments",
+            "Response stats",
+            "Context sent to the model",
+        ];
+        let at: Vec<_> = order
+            .iter()
+            .map(|label| {
+                html.find(label)
+                    .unwrap_or_else(|| panic!("{label}: {html}"))
+            })
+            .collect();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{html}");
+        for gone in [
+            "Send with",
+            "Expand reasoning",
+            "Allow app copy actions",
+            "Developer mode",
+        ] {
+            assert!(!html.contains(gone), "{gone}: {html}");
+        }
+    }
+
+    #[test]
+    fn only_the_changed_view_offers_to_check_an_unconfirmed_save() {
+        fn scene() -> Element {
+            let app = use_signal(AppState::default);
+            let mut device = crate::features::device_preferences::provide(app);
+            device.failed_setting.set(Some(DeviceSetting::Thinking));
+            rsx! { ToolViews { app, device, tool_calls: false, thinking: true, codemode_calls: true } }
+        }
+        let mut dom = VirtualDom::new(scene);
+        dom.rebuild_in_place();
+        let html = dioxus::ssr::render(&dom);
+        assert!(!html.contains("role=\"alert\""), "{html}");
+        assert_eq!(html.matches("Check again").count(), 1, "{html}");
+        let check = html.find("Check again").unwrap();
         assert!(
-            html.find("Thinking").unwrap() < alert && alert < html.find("Codemode calls").unwrap()
+            html.find("Show thinking").unwrap() < check
+                && check < html.find("Show scripts as").unwrap()
         );
     }
 
     #[test]
-    fn wide_transcript_rows_sit_over_a_live_preview_of_the_chosen_views() {
+    fn wide_tool_views_sit_over_a_live_preview_of_the_chosen_views() {
         fn scene(view: (ToolCallView, CodemodeCallView)) -> Element {
             let app = use_signal(move || {
                 let mut state = AppState::default();
@@ -289,18 +316,28 @@ mod phone_tests {
             dioxus::ssr::render(&dom)
         };
         let full = render((ToolCallView::Full, CodemodeCallView::Tools));
-        assert!(full.contains(">Transcript</h2>"), "{full}");
+        assert!(full.contains(">Tool calls</h2>"), "{full}");
         assert_eq!(full.matches("class=\"sk-seg\"").count(), 3, "{full}");
         // Nothing reads the composer choices in this scene, so that section stays out.
         assert!(!full.contains(">Composer</h2>"), "{full}");
         for label in [
-            "Tool calls",
-            "Thinking",
-            "Codemode calls",
+            "Show tool calls",
+            "Show thinking",
+            "Show scripts as",
             "Tool calls preview",
         ] {
             assert!(full.contains(label), "{label}: {full}");
         }
+        let (compact, minimal, wide) = (
+            full.find(">Compact<").unwrap(),
+            full.find(">Minimal<").unwrap(),
+            full.find(">Full<").unwrap(),
+        );
+        assert!(compact < minimal && minimal < wide, "{full}");
+        assert!(
+            full.find(">Script<").unwrap() < full.find(">Tools<").unwrap(),
+            "{full}"
+        );
         assert!(
             full.contains("research/pipeline.py") && full.contains("bun test"),
             "{full}"
@@ -322,195 +359,13 @@ mod phone_tests {
         );
         let script = render((ToolCallView::Full, CodemodeCallView::Script));
         assert!(
-            script.contains("Ran a script") && script.contains("· 3 tools"),
+            script.contains("Ran a script") && script.contains("3 calls"),
             "{script}"
         );
         assert!(
             script.contains("4 pass, 0 fail") && script.contains("command_run"),
             "{script}"
         );
-    }
-}
-
-/// The phone's chat card. The phone transcript keeps its own fold and has no Script view yet.
-#[component]
-pub(super) fn TranscriptInputPreferences(app: Signal<AppState>) -> Element {
-    let Some(device) = try_consume_context::<DeviceExperience>() else {
-        return rsx! {};
-    };
-    let consumers = try_consume_context::<DeviceConsumers>().unwrap_or_default();
-    rsx! { PhoneChatPreferences { app, device,
-        send_shortcut: consumers.send_shortcut,
-        thinking: consumers.thinking,
-    } }
-}
-
-/// App › Chat: the composer, then how a transcript reads on this device.
-#[component]
-pub(crate) fn DesktopChatPanel(app: Signal<AppState>) -> Element {
-    use super::kit::{SkCard, SkPage, SkRow, SkSection, SkSeg, SkSwitch};
-    const SENDS: [SendShortcut; 2] = [SendShortcut::Enter, SendShortcut::ControlEnter];
-    let device = try_consume_context::<DeviceExperience>();
-    let consumers = try_consume_context::<DeviceConsumers>().unwrap_or_default();
-    let appearance = try_consume_context::<Appearance>();
-    let feedback: SaveFeedback = use_signal(|| None);
-    // The phone build draws its own composer and reads neither choice.
-    let composer = appearance.is_some()
-        && try_consume_context::<AppPlatform>().unwrap_or(AppPlatform::Web) != AppPlatform::Mobile;
-    let (motion, bottom) = {
-        let state = app.read();
-        let look = appearance.map(|a| a.value());
-        (
-            look.as_ref()
-                .and_then(|v| v.composer_motion)
-                .unwrap_or(state.chat.composer_motion),
-            look.as_ref()
-                .and_then(|v| v.composer_bottom)
-                .unwrap_or(state.chat.composer_stick_to_bottom),
-        )
-    };
-    let look_busy = appearance.is_none_or(|a| !(a.ready)() || (a.saving)());
-    let chat = device.map(|d| d.value().chat);
-    let busy = device.is_none_or(|d| !(d.ready)() || (d.saving)());
-    let save = move |edit: &dyn Fn(&mut kanto_contracts::device_preferences::ChatPreferences)| {
-        if let Some(device) = device {
-            let mut next = device.value.peek().chat;
-            edit(&mut next);
-            device.change(app, device.value.peek().revision, Change::Chat(next));
-        }
-    };
-    let look = move |setting, edit: &dyn Fn(&mut crate::features::appearance::DeviceAppearance)| {
-        if let Some(owner) = appearance {
-            let mut next = owner.value();
-            edit(&mut next);
-            owner.change(next, feedback, setting);
-        }
-    };
-    let has_composer = composer
-        || chat.is_some()
-            && (consumers.send_shortcut || consumers.paste_attachments || consumers.clipboard_copy);
-    rsx! {
-        SkPage { label: "Chat",
-            if has_composer {
-                SkSection { title: "Composer",
-                    SkCard {
-                        if let Some(chat) = chat.filter(|_| consumers.send_shortcut) {
-                            SkRow { title: "Send with",
-                                end: rsx! { SkSeg { label: "Send with", labels: vec!["Enter", "Ctrl+Enter"], disabled: busy,
-                                    selected: SENDS.iter().position(|send| *send == chat.send_shortcut),
-                                    on_change: move |index: usize| save(&|next| next.send_shortcut = SENDS[index]) } }
-                            }
-                            if let Some(device) = device { DeviceSaveFeedback { app, device, setting: DeviceSetting::SendShortcut } }
-                        }
-                        if let Some(chat) = chat.filter(|_| consumers.paste_attachments) {
-                            SkRow { title: "Paste files as attachments",
-                                end: rsx! { SkSwitch { label: "Paste files as attachments", value: chat.paste_attachments, disabled: busy,
-                                    on_change: move |value: bool| save(&|next| next.paste_attachments = value) } }
-                            }
-                            if let Some(device) = device { DeviceSaveFeedback { app, device, setting: DeviceSetting::PasteAttachments } }
-                        }
-                        if composer {
-                            SkRow { title: "Composer at the bottom", meta: "Also in empty chats",
-                                end: rsx! { SkSwitch { label: "Composer at the bottom", value: bottom, disabled: look_busy,
-                                    on_change: move |value: bool| look(Setting::ComposerBottom, &|next| next.composer_bottom = Some(value)) } }
-                            }
-                            AppearanceSaveError { failed: feedback() == Some(Setting::ComposerBottom) }
-                            SkRow { title: "Composer motion",
-                                end: rsx! { SkSwitch { label: "Composer motion", value: motion, disabled: look_busy,
-                                    on_change: move |value: bool| look(Setting::ComposerMotion, &|next| next.composer_motion = Some(value)) } }
-                            }
-                            AppearanceSaveError { failed: feedback() == Some(Setting::ComposerMotion) }
-                        }
-                        if let Some(chat) = chat.filter(|_| consumers.clipboard_copy) {
-                            SkRow { title: "Copy buttons",
-                                end: rsx! { SkSwitch { label: "Copy buttons", value: chat.clipboard_copy, disabled: busy,
-                                    on_change: move |value: bool| save(&|next| next.clipboard_copy = value) } }
-                            }
-                            if let Some(device) = device { DeviceSaveFeedback { app, device, setting: DeviceSetting::ClipboardCopy } }
-                        }
-                    }
-                }
-            }
-            if let Some(device) = device {
-                if consumers.tool_calls || consumers.thinking || consumers.codemode_calls {
-                    TranscriptViews { app, device, tool_calls: consumers.tool_calls, thinking: consumers.thinking, codemode_calls: consumers.codemode_calls }
-                }
-            }
-        }
-    }
-}
-
-/// Tool calls, thinking and codemode calls over a live preview of the choice.
-#[component]
-fn TranscriptViews(
-    app: Signal<AppState>,
-    device: DeviceExperience,
-    tool_calls: bool,
-    thinking: bool,
-    codemode_calls: bool,
-) -> Element {
-    use super::kit::{SkRow, SkSection, SkSeg};
-    const TOOLS: [ToolCallView; 3] = [
-        ToolCallView::Full,
-        ToolCallView::Minimal,
-        ToolCallView::Compressed,
-    ];
-    const THINKING: [ThinkingView; 3] = [
-        ThinkingView::Compressed,
-        ThinkingView::Compact,
-        ThinkingView::Full,
-    ];
-    const CODEMODE: [CodemodeCallView; 2] = [CodemodeCallView::Tools, CodemodeCallView::Script];
-    let chat = device.value().chat;
-    let busy = !(device.ready)() || (device.saving)();
-    let save = move |edit: &dyn Fn(&mut kanto_contracts::device_preferences::ChatPreferences)| {
-        let mut next = device.value.peek().chat;
-        edit(&mut next);
-        device.change(app, device.value.peek().revision, Change::Chat(next));
-    };
-    let note = tool_calls
-        .then(|| {
-            crate::features::shortcuts::effective().label(
-                ShortcutAction::ToggleTools,
-                crate::platform::input::shortcut_platform(),
-            )
-        })
-        .flatten()
-        .map(|keys| format!("Shortcut {keys}"));
-    rsx! {
-        SkSection { title: "Transcript", note,
-            div { class: "sk-card",
-                if tool_calls {
-                    SkRow { title: "Tool calls",
-                        end: rsx! { SkSeg { label: "Tool calls", labels: vec!["Full", "Minimal", "Compressed"], disabled: busy,
-                            selected: TOOLS.iter().position(|view| *view == chat.tool_calls),
-                            on_change: move |index: usize| save(&|next| next.tool_calls = TOOLS[index]) } }
-                    }
-                    DeviceSaveFeedback { app, device, setting: DeviceSetting::ToolCalls }
-                }
-                if thinking {
-                    SkRow { title: "Thinking",
-                        end: rsx! { SkSeg { label: "Thinking", labels: vec!["Compressed", "Compact", "Full"], disabled: busy,
-                            selected: THINKING.iter().position(|view| *view == chat.thinking),
-                            on_change: move |index: usize| save(&|next| next.thinking = THINKING[index]) } }
-                    }
-                    DeviceSaveFeedback { app, device, setting: DeviceSetting::Thinking }
-                }
-                if codemode_calls {
-                    SkRow { title: "Codemode calls",
-                        end: rsx! { SkSeg { label: "Codemode calls", labels: vec!["Tools", "Script"], disabled: busy,
-                            selected: CODEMODE.iter().position(|view| *view == chat.codemode_calls),
-                            on_change: move |index: usize| save(&|next| next.codemode_calls = CODEMODE[index]) } }
-                    }
-                    DeviceSaveFeedback { app, device, setting: DeviceSetting::CodemodeCalls }
-                }
-                if tool_calls {
-                    div { class: "sk-tool-preview settings-tool-preview", aria_label: "Tool calls preview", inert: "true",
-                        crate::features::conversations::transcript::ToolViewPreview { app, calls: preview_calls(), script: preview_script() }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -540,7 +395,6 @@ fn preview_call(
         .ok(),
         arguments_json: "{}".into(),
         details: details.into(),
-        success: true,
         status: ToolStatus::Succeeded,
         duration_ms: Some(duration_ms),
     }

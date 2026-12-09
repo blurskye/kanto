@@ -232,6 +232,17 @@ pub(crate) async fn save_grant(
     };
     Ok(revision)
 }
+/// The grant no longer matches the revision submitted for revocation.
+#[derive(Debug)]
+pub struct SenderGrantRevisionConflict;
+
+impl std::fmt::Display for SenderGrantRevisionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Connector sender grant changed; revoke was not applied.")
+    }
+}
+impl std::error::Error for SenderGrantRevisionConflict {}
+
 pub(crate) async fn revoke(
     tx: &mut Transaction<'_>,
     owner: &str,
@@ -250,10 +261,9 @@ pub(crate) async fn revoke(
     }
     let changed = sqlx::query("update connector_sender_grants set enabled=0,revision=revision+1 where id=$1 and principal_id=$2 and revision=$3 and revision<9223372036854775806")
         .bind(id).bind(owner).bind(expected).execute(&mut **tx.transaction_mut()).await?.rows_affected();
-    anyhow::ensure!(
-        changed == 1,
-        "Connector sender grant changed; revoke was not applied."
-    );
+    if changed != 1 {
+        return Err(SenderGrantRevisionConflict.into());
+    }
     Ok(())
 }
 pub(crate) struct VerifiedInbound {

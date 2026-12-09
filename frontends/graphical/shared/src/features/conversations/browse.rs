@@ -4,10 +4,10 @@ use crate::{
     models::AppState,
 };
 use dioxus::prelude::*;
-use kanto_client::conversations::ConversationConnection;
+use kanto_client::{connection::ClientError, conversations::ConversationConnection};
 use kanto_contracts::conversations::browse::*;
 use kanto_contracts::conversations::sessions::StoredChatSummary;
-use std::rc::Rc;
+use std::{collections::HashSet, rc::Rc};
 
 /// What a sidebar row shows beside a chat's title: when it last moved, and
 /// the bots in it (more than one makes it a group chat).
@@ -37,40 +37,48 @@ pub(crate) fn record_activity(state: &mut AppState, chat: &StoredChatSummary) {
 pub(crate) struct PageState {
     pub rows: Vec<SidebarChat>,
     pub next: Option<ChatCursor>,
+    pub project_count: Option<u64>,
     pub revision: i64,
     pub loading: bool,
     pub started: bool,
     pub has_loaded: bool,
-    // A stop marker only; transport errors never reach the view.
+    // A stop marker only; raw transport errors never reach the view.
     pub error: Option<()>,
     generation: Edit,
     refresh_len: usize,
     refreshing: Vec<SidebarChat>,
+    seen: HashSet<usize>,
 }
 impl PageState {
+    pub(crate) fn refresh_failed(&self) -> bool {
+        self.refresh_len > 0 && self.error.is_some()
+    }
+
     fn publish(&mut self, rows: &[SidebarChat], first: bool) {
-        if self.refresh_len > 0 {
-            // Keep the loaded extent mounted until its refreshed prefix is complete.
-            for row in rows {
-                if !self.refreshing.iter().any(|c| c.id == row.id) {
-                    self.refreshing.push(row.clone());
-                }
-            }
-            if self.refreshing.len() >= self.refresh_len || self.next.is_none() {
-                self.rows = std::mem::take(&mut self.refreshing);
-                self.refresh_len = 0;
-            }
-        } else {
-            if first {
+        if first {
+            self.seen.clear();
+            if self.refresh_len == 0 {
                 self.rows.clear();
             }
-            for row in rows {
-                if !self.rows.iter().any(|c| c.id == row.id) {
-                    self.rows.push(row.clone());
-                }
-            }
+        }
+        let target = if self.refresh_len > 0 {
+            &mut self.refreshing
+        } else {
+            &mut self.rows
+        };
+        let before = target.len();
+        let seen = &mut self.seen;
+        target.extend(rows.iter().filter(|row| seen.insert(row.id)).cloned());
+        if !first && target.len() == before && self.next.is_some() {
+            self.error = Some(());
+            return;
+        }
+        if self.refresh_len > 0 && (target.len() >= self.refresh_len || self.next.is_none()) {
+            self.rows = std::mem::take(&mut self.refreshing);
+            self.refresh_len = 0;
         }
     }
+
     fn can_load(&self, single_page: bool) -> bool {
         !self.loading
             && self.error.is_none()
@@ -101,17 +109,20 @@ pub(crate) fn use_pages(group: ChatGroup, query: String, first_page_limit: Optio
         app,
     };
     let epoch = app.read().projects.chat_list_epoch.clone();
-    let binding = app.read().auth.binding.clone();
-    let mut authority = use_signal(|| (epoch.clone(), binding.clone()));
+    let binding = app.read().auth.owner_identity();
+    let root_epoch = try_use_context::<crate::features::authority_retirement::RootAuthority>()
+        .map(|root| root.epoch());
+    let mut authority = use_signal(|| (epoch.clone(), binding.clone(), root_epoch.clone()));
     use_effect(use_reactive!(|(
         group,
         query,
         first_page_limit,
         epoch,
         binding,
+        root_epoch,
     )| {
         let next = (group, query, first_page_limit);
-        let identity = (epoch, binding);
+        let identity = (epoch, binding, root_epoch);
         // onmounted may already have started page one. The initial effect is
         // not an invalidation: resetting here discards it and fetches it again.
         if *config.peek() != next || *authority.peek() != identity {
@@ -141,13 +152,17 @@ impl Pager {
             PageState::default()
         }
     }
-    pub fn reset(mut self) {
+    pub fn reset(self) {
+        self.reset_prefix(None);
+    }
+
+    fn reset_prefix(mut self, limit: Option<usize>) {
         // The action cache is not an ordered page (startup and other groups
         // populate it independently). Keep this page until its own refresh;
         // sorting it by that cache introduces a spurious first-drop order.
         let rows = self.state.peek().rows.clone();
         let revision = self.state.peek().revision;
-        let refresh_len = rows.len();
+        let refresh_len = rows.len().min(limit.unwrap_or(usize::MAX));
         let has_loaded = self.state.peek().has_loaded;
         self.state.set(PageState {
             rows,
@@ -158,6 +173,20 @@ impl Pager {
         });
         self.check();
     }
+    pub fn retry(self) {
+        if self.state.peek().error.is_some() {
+            self.reset();
+        }
+    }
+
+    fn release_loading(mut self, generation: &Edit) {
+        if let Ok(mut state) = self.state.try_write() {
+            if &state.generation == generation {
+                state.loading = false;
+            }
+        }
+    }
+
     pub fn mount(mut self, event: MountedEvent) {
         self.root.set(Some(event.data()));
         self.check();
@@ -204,11 +233,7 @@ impl Pager {
                 false
             };
             if near_end {
-                let row_height = if view.width() < 400.0 && cfg!(target_os = "android") {
-                    44.0
-                } else {
-                    28.0
-                };
+                let row_height = 28.0;
                 self.load(
                     first_page_limit.unwrap_or_else(|| {
                         (view.height() / row_height).ceil().clamp(8.0, 100.0) as u16
@@ -227,18 +252,14 @@ impl Pager {
         drop(current);
         let (group, query, _) = self.config.peek().clone();
         let source = run_view::capture(self.app);
+        if source.owner_endpoint().is_err() {
+            return;
+        }
         let epoch = self.app.peek().projects.chat_list_epoch.clone();
         self.state.write().loading = true;
         spawn(async move {
             if !query.is_empty() {
                 futures_timer::Delay::new(std::time::Duration::from_millis(180)).await;
-                if !self
-                    .state
-                    .try_peek()
-                    .is_ok_and(|s| s.generation == generation)
-                {
-                    return;
-                }
             }
             let current = || {
                 source.root_current()
@@ -258,47 +279,46 @@ impl Pager {
                 after: after.clone(),
                 limit,
             };
-            let read = || async {
-                source
-                    .connection
-                    .endpoint
-                    .as_ref()
-                    .map_err(Clone::clone)?
-                    .chat_page(request.clone())
-                    .await
-            };
+            let read = || async { source.owner_endpoint()?.chat_page(request.clone()).await };
             if !current() {
+                self.release_loading(&generation);
                 return;
             }
             let mut result = read().await;
             // Bounded retries belong to this captured read, never a reset or poll.
             // Keep its cursor, generation and loaded drag viewport intact.
             for delay in [250, 500, 1000] {
-                let stalled =
-                    matches!(&result, Ok(page) if page.next.is_some() && page.next == after);
-                if !stalled && !matches!(&result, Err(error) if !error.definitely_rejected()) {
+                if !matches!(
+                    result,
+                    Err(ClientError::Offline | ClientError::Rejected(408 | 429 | 500..=599))
+                ) {
                     break;
                 }
                 futures_timer::Delay::new(std::time::Duration::from_millis(delay)).await;
                 if !current() {
+                    self.release_loading(&generation);
                     return;
                 }
                 result = read().await;
             }
             if !current() {
+                self.release_loading(&generation);
+                return;
+            }
+            if matches!(result, Err(ClientError::Conflict)) && after.is_some() {
+                // Replace the stale prefix with page one before paging again.
+                self.reset_prefix(Some(1));
                 return;
             }
             let mut state = self.state.write();
             state.loading = false;
             match result {
-                Ok(page) if page.next.is_some() && page.next == after => {
-                    state.error = Some(());
-                }
                 Ok(page) => {
                     state.started = true;
                     state.has_loaded = true;
                     state.revision = page.revision;
                     state.next = page.next;
+                    state.project_count = page.project_count;
                     let chats = page.chats;
                     let rows = chats
                         .iter()
@@ -439,6 +459,7 @@ mod tests {
             "the first effect must not cancel page one and schedule another fetch"
         );
     }
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn quiet_retry_preserves_generation_cursor_and_retained_rows() {
         use crate::features::session::{fixtures, verify_paired_owner, VerifiedPairedOwner};
@@ -473,6 +494,7 @@ mod tests {
                         id: 7,
                         revision: 1,
                     });
+                    s.seen.insert(7);
                 });
                 *output.borrow_mut() = Some(pager);
             });
@@ -507,10 +529,20 @@ mod tests {
                     gate.await.unwrap();
                     Ok(InProcessBody::from_bytes(
                         serde_json::to_vec(&ChatPage {
+                            project_count: None,
+                            solo_threads: Vec::new(),
                             chats: vec![StoredChatSummary {
+                                started_by: None,
+                                running_since: None,
+                                queued: false,
+                                unread: 0,
                                 id: 8,
                                 title: "Next".into(),
                                 updated_at: String::new(),
+                                order: Some(kanto_contracts::conversations::browse::ChatOrder {
+                                    bucket: 1,
+                                    position: 0,
+                                }),
                                 project_id: None,
                                 bot_ids: vec![],
                                 limited: false,

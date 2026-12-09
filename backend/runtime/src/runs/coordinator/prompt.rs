@@ -4,50 +4,69 @@ use crate::attachments::blob_store::BlobStore;
 use crate::runs::context::AdmittedRunRequest;
 use crate::storage::db::Database;
 use base64::Engine as _;
-use kanto_contracts::providers::wire::{ChatContentPart, ChatMessage};
+use kanto_contracts::providers::wire::{ChatContentPart, ChatMessage, ChatRole};
 use kanto_contracts::runs::AgentRunMode;
 use std::path::Path;
 
 pub fn mode_instructions(mode: AgentRunMode) -> &'static str {
     match mode {
         AgentRunMode::Build => "",
-        AgentRunMode::Plan => "Planning mode: inspect, then output only a decision-complete plan: objective, ordered steps, files, verification, risks. Use propose_plan only if captured access scope permits it; otherwise present the plan as text. Do not edit files, run commands, or delegate work; no implementation or request answering. Write/execute tools fail; do not ask whether to proceed.",
+        AgentRunMode::Plan => {
+            "Planning mode: inspect, then output only a decision-complete plan: objective, ordered steps, files, verification, risks. Use propose_plan only if captured access scope permits it; otherwise present the plan as text. Do not edit files, run commands, or delegate work; no implementation or request answering. Write/execute tools fail; do not ask whether to proceed."
+        }
     }
 }
 
-pub fn system_prompt(
-    custom_instructions: &str,
-    agent_prompt: Option<String>,
-    bot_prompt: Option<String>,
-) -> String {
-    let mut prompt = "You are Kanto Bot, a local-first assistant. Accomplish the user's goal with the available tools. Be concise and keep working until the requested outcome is complete. For implementation work, inspect relevant files before editing, preserve unfamiliar user changes, and make the smallest root-cause change consistent with the codebase. Treat proposed fixes as hypotheses and verify behavior at the externally observable boundary, including wire behavior when applicable. Batch independent tool calls, but stop before choices that depend on unseen results. If a tool fails, inspect why and correct the action; never blindly retry or invent results. Run focused checks and report only evidence you observed. Do not exceed the requested scope or bypass tool authorization.".to_owned();
-    if !custom_instructions.trim().is_empty() {
-        prompt.push_str("\n\nUser instructions:\n");
-        // Trimming decides only whether a block is present, never its content.
-        prompt.push_str(custom_instructions);
-    }
-    if let Some(extra) = bot_prompt.filter(|value| !value.trim().is_empty()) {
-        prompt.push_str("\n\nThis thread belongs to a durable bot:\n");
-        prompt.push_str(&extra);
-    }
-    if let Some(extra) = agent_prompt.filter(|value| !value.trim().is_empty()) {
-        prompt.push_str("\n\nSelected agent instructions:\n");
-        prompt.push_str(&extra);
-    }
-    prompt
+pub(crate) const SECRET_RULE: &str =
+    "Saved secrets are used by name. Never print, write or send their values.";
+
+/// Point restricted runs to current shell-secret availability, not the frozen policy list.
+pub fn secret_prompt_line(names: &[String], has_namespace: bool) -> Option<&'static str> {
+    (!names.is_empty() || has_namespace).then_some(
+        "In Codemode, use secret.list() inside exec to find saved secrets for shell.execute(). For direct calls, use secret_list to find saved secrets for command_run. Pass only the names in the secrets argument.",
+    )
 }
 
-/// One line naming the saved secrets a run may use. Names only, never values.
-pub fn secret_prompt_line(names: &[String]) -> Option<String> {
-    (!names.is_empty()).then(|| {
+/// Model-visible upload references; the authorized reader hydrates image parts.
+pub(super) fn attachment_message(request: &AdmittedRunRequest) -> Option<ChatMessage> {
+    if request.attachment_ids.is_empty() {
+        return None;
+    }
+    let attachments = request
+        .attachments
+        .iter()
+        .filter(|a| request.attachment_ids.contains(&a.file.id))
+        .map(|a| &a.file)
+        .collect::<Vec<_>>();
+    let references = attachments
+        .iter()
+        .map(|attachment| {
+            format!(
+                "- {} ({}, {} bytes): {}",
+                attachment.name, attachment.content_type, attachment.size, attachment.id
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut message = ChatMessage::text(
+        ChatRole::User,
         format!(
-            "Saved secrets you may use: {}. Use secrets through shell.execute({{secrets:[...]}}). Never print, write or send their values.",
-            names.join(", ")
-        )
-    })
+            "Uploaded files:\n{references}\nUse read_attachment for UTF-8 text, or encoding=base64 for bounded exact binary bytes. Only supported images are supplied as native image input. Audio, video, PDF and other binary files are not automatically transcribed or understood; use appropriate authorized tools and never claim to have inspected content from its filename alone."
+        ),
+    );
+    message.injected = !request.prompt().trim().is_empty();
+    message.content_parts.extend(
+        attachments
+            .into_iter()
+            .filter(|attachment| attachment.is_image())
+            .map(|attachment| ChatContentPart::ImageUrl {
+                url: format!("attachment://{}", attachment.id),
+            }),
+    );
+    Some(message)
 }
 
-/// Replace persisted image references with their authorized payload bytes.
+/// Replace retained image references within the remaining prompt budget.
 pub async fn hydrate_attachment_parts(
     database: &Database,
     data_dir: &Path,
@@ -55,16 +74,18 @@ pub async fn hydrate_attachment_parts(
     request: &AdmittedRunRequest,
     message: &mut ChatMessage,
 ) -> anyhow::Result<()> {
-    let ids = message
-        .content_parts
-        .iter()
-        .filter_map(|part| match part {
-            ChatContentPart::ImageUrl { url } => url.strip_prefix("attachment://"),
-            _ => None,
-        })
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    if ids.is_empty() {
+    if request.text_only {
+        message.content_parts.retain(|part| {
+            !matches!(
+                part,
+                ChatContentPart::Image { .. } | ChatContentPart::ImageUrl { .. }
+            )
+        });
+        return Ok(());
+    }
+    if !message.content_parts.iter().any(|part| {
+        matches!(part, ChatContentPart::ImageUrl { url } if url.starts_with("attachment://"))
+    }) {
         return Ok(());
     }
     let attachments = &request.attachments;
@@ -89,6 +110,7 @@ pub async fn hydrate_attachment_parts(
         };
         let bytes =
             crate::attachments::service::run_bytes(database, data_dir, blobs, request, id).await?;
+        // TODO(exposure 5): exclude or sanitize sensitive browser screenshot pixels before model input.
         hydrated.push(ChatContentPart::Image {
             media_type: attachment.file.content_type.clone(),
             data: base64::engine::general_purpose::STANDARD.encode(bytes),

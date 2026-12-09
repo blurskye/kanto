@@ -35,13 +35,13 @@ pub async fn preview_skills(source: SkillSource) -> Result<Vec<SkillPreview>, Se
         unreachable!("generated transport")
     }
 }
-#[post("/api/settings/skills/install", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/skills/install", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn install_skill(request: InstallSkill) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
         owner()
             .await?
-            .install(&principal, request)
+            .install(&caller, request)
             .await
             .map_err(error)
     }
@@ -51,15 +51,11 @@ pub async fn install_skill(request: InstallSkill) -> Result<(), ServerFnError> {
         unreachable!("generated transport")
     }
 }
-#[post("/api/settings/skills/update", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/skills/update", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn update_skill(target: SkillTarget) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
-        owner()
-            .await?
-            .update(&principal, target)
-            .await
-            .map_err(error)
+        owner().await?.update(&caller, target).await.map_err(error)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -67,15 +63,11 @@ pub async fn update_skill(target: SkillTarget) -> Result<(), ServerFnError> {
         unreachable!("generated transport")
     }
 }
-#[post("/api/settings/skills/remove", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/skills/remove", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn remove_skill(target: SkillTarget) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
-        owner()
-            .await?
-            .remove(&principal, target)
-            .await
-            .map_err(error)
+        owner().await?.remove(&caller, target).await.map_err(error)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -83,13 +75,13 @@ pub async fn remove_skill(target: SkillTarget) -> Result<(), ServerFnError> {
         unreachable!("generated transport")
     }
 }
-#[post("/api/settings/skills/transfer", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/skills/transfer", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn transfer_skill(request: TransferSkill) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
         owner()
             .await?
-            .transfer(&principal, request)
+            .transfer(&caller, request)
             .await
             .map_err(error)
     }
@@ -99,13 +91,13 @@ pub async fn transfer_skill(request: TransferSkill) -> Result<(), ServerFnError>
         unreachable!("generated transport")
     }
 }
-#[post("/api/settings/skills/enable", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/skills/enable", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn set_skill_enabled(request: SetSkillEnabled) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
         owner()
             .await?
-            .set_enabled(&principal, request)
+            .set_enabled(&caller, request)
             .await
             .map_err(error)
     }

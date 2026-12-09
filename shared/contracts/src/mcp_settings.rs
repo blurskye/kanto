@@ -1,5 +1,21 @@
 //! Credential-free MCP configuration. Discovery is a real external effect, not a grant.
-use crate::{mcp::McpToolSummary, secrets::SecretRef};
+use crate::{
+    mcp::McpToolSummary,
+    secrets::{SecretInput, SecretRef},
+};
+
+/// The settings JSON picker accepts at most 4 MiB of source configuration.
+pub const MAX_MCP_IMPORT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Standard MCP config containing write-only environment values, never a settings view.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMcpServers {
+    pub json: SecretInput,
+    /// Optional project for imported stdio servers, otherwise owned by this machine.
+    pub project_id: Option<String>,
+}
+
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,12 +77,24 @@ pub struct McpRef {
     pub id: String,
     pub revision: i64,
 }
+impl McpRef {
+    /// Stable policy key for a tool from this installation, independent of revision.
+    pub fn tool_policy_key(&self, tool: &str) -> String {
+        format!("mcp:{}:{tool}", self.id)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigureMcpServer {
     pub reference: McpRef,
+    /// Discovery can change without advancing the server revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_discovery: Option<DiscoveryState>,
     pub enabled: bool,
-    pub granted_tools: Vec<String>,
+    /// The tool policy revision used to read or change the on/off selection.
+    pub policy_revision: i64,
+    /// Selected tools; the authoritative three-way choices are in tool policy.
+    pub allowed_tools: Vec<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,7 +123,10 @@ pub struct McpServerView {
     pub reference: McpRef,
     pub definition: McpDefinition,
     pub enabled: bool,
-    pub granted_tools: Vec<String>,
+    /// The tool policy revision used to read or change the on/off selection.
+    pub policy_revision: i64,
+    /// Selected tools; the authoritative three-way choices are in tool policy.
+    pub allowed_tools: Vec<String>,
     pub tools: Vec<McpToolSummary>,
     pub discovery: DiscoveryState,
 }

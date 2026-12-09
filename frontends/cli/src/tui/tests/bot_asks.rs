@@ -21,6 +21,7 @@ fn waiting_chat(app: &mut TuiApp) -> (RequestOwner, BotAsk) {
         scope: BotScope::Commands,
         action: "push to Research lab".into(),
         command: Some("git push origin sources-refresh".into()),
+        command_truncated: Some(false),
         created_at: 2,
         answer: None,
     };
@@ -47,7 +48,7 @@ fn dump_scenes_bot_ask_waits_on_one_row_and_uses_the_answer_from_the_run() {
     let daemon = Loopback::new(|path, _| match path {
         "/api/conversations/page" => json(serde_json::json!({
             "chats": [{"id": 7, "title": "Weekly sources refresh", "updated_at": "0",
-                       "bot_ids": ["research-companion"]}],
+                       "bot_ids": ["research-companion"], "order":{"bucket":0,"position":0}}],
             "next": null, "revision": 1
         })),
         "/api/attention/list" => json(serde_json::json!({
@@ -97,8 +98,15 @@ fn dump_scenes_bot_ask_waits_on_one_row_and_uses_the_answer_from_the_run() {
     update(&mut app, &owner, 2, &ask);
     let allowed = screen(&mut app, 80, 24);
     assert!(allowed.contains("You allowed") && !allowed.contains("Alt+A Allow"));
-    ask.answer = Some(BotAskAnswer::DeniedByYou);
-    update(&mut app, &owner, 3, &ask);
+    let mut other = BotAsk {
+        id: "publish".into(),
+        call_id: Some("publish-call".into()),
+        answer: None,
+        ..ask
+    };
+    update(&mut app, &owner, 3, &other);
+    other.answer = Some(BotAskAnswer::DeniedByYou);
+    update(&mut app, &owner, 4, &other);
     let denied = screen(&mut app, 80, 24);
     assert!(
         denied.contains("You denied")
@@ -170,10 +178,17 @@ fn alt_keys_answer_the_oldest_wait_and_a_refused_send_replaces_the_hints_once() 
         ..ask.clone()
     };
     update(&mut app, &owner, 1, &ask);
+    older.command = Some("older command".into());
     update(&mut app, &owner, 2, &older);
+    let actionable = screen_rows(&mut app, 120, 40)
+        .into_iter()
+        .filter(|row| row.contains("Alt+A Allow · Alt+D Deny"))
+        .collect::<Vec<_>>();
+    assert_eq!(actionable.len(), 1);
+    assert!(actionable[0].contains("older command"));
 
     key(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
-    sidebar::await_text(&mut app, "Couldn't answer the request. Try again.");
+    sidebar::await_text(&mut app, "Couldn't answer the request.");
     assert!(screen(&mut app, 80, 24).contains("Alt+A Allow · Alt+D Deny"));
     key(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
     pump(&mut app, |_| daemon.count("/api/bots/asks/older") == 2);

@@ -1,9 +1,14 @@
 //! Formats files after an agent edit when "Format files after agent edits" is on in Editor &
-//! terminal settings. The formatter reads the file on stdin and prints the result, so it never
-//! writes the file itself. Running a project-selected formatter requires workspace write access;
-//! the result replaces the file only if the file still holds the agent's
-//! edit. A missing, slow or failing formatter leaves the edit as it is and says so in the result.
+//! terminal settings. The formatter reads source on stdin and returns formatted text on stdout.
+//! It runs under the run's engine and access policy. The result replaces the file only if it
+//! still holds the agent's edit. If formatting cannot run, the tool result says so.
 use super::*;
+use crate::execution::{command, engine};
+use kanto_contracts::{
+    bots::EngineConfig,
+    runs::access::AccessScope,
+    tools::project::{CommandStatus, RunCommand},
+};
 use std::{sync::Arc, time::Duration};
 
 const PRETTIER: &[&str] = &[
@@ -104,9 +109,12 @@ fn switched_on(request: &AdmittedRunRequest) -> bool {
 }
 
 /// Formats every file the edit changed and adds one line per file that was formatted or not.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn after_edit(
     database: &Database,
+    data_dir: &Path,
     handles: &RuntimeHandles,
+    credentials: &crate::credentials::CredentialCustody,
     request: &AdmittedRunRequest,
     chat_id: i64,
     run_id: &str,
@@ -116,23 +124,46 @@ pub(super) async fn after_edit(
     if !switched_on(request) {
         return result;
     }
-    let can_format = request
+    let Some(scope) = request
         .access_scope()
-        .is_some_and(|scope| scope != kanto_contracts::runs::access::AccessScope::ReadOnly);
+        .filter(|scope| *scope != AccessScope::ReadOnly)
+    else {
+        return result;
+    };
+    // Formatters can load project plugins. Workspace write needs confinement,
+    // even if the bot's command engine is configured to use the host.
+    let engine = if matches!(request.engine(), Some(EngineConfig::Container { .. })) {
+        None
+    } else {
+        engine::for_request(request, data_dir, None)
+            .ok()
+            .filter(|engine| {
+                scope != AccessScope::WorkspaceWrite || !engine.unsandboxed_helpers_allowed()
+            })
+    };
     let mut notes = Vec::new();
     // Use the published text, including files too large for a diff preview.
     for (path, expected) in files {
         let Some(program) = formatter(&path) else {
             continue;
         };
-        if !can_format {
+        let Some(engine) = &engine else {
             notes.push(format!(
-                "Not formatted {path}: formatting requires workspace write access."
+                "Not formatted {path}: no safe formatter is available here."
             ));
             continue;
-        }
+        };
         match format_file(
-            database, handles, request, chat_id, run_id, &path, expected, program,
+            database,
+            handles,
+            credentials,
+            request,
+            chat_id,
+            run_id,
+            &path,
+            expected,
+            program,
+            engine.clone(),
         )
         .await
         {
@@ -160,16 +191,19 @@ pub(super) async fn after_edit(
 async fn format_file(
     database: &Database,
     handles: &RuntimeHandles,
+    credentials: &crate::credentials::CredentialCustody,
     request: &AdmittedRunRequest,
     chat_id: i64,
     run_id: &str,
     path: &str,
     before: String,
     program: &str,
+    engine: Arc<dyn engine::Engine>,
 ) -> Result<Option<String>, String> {
     let read_path = path.to_owned();
     let expected = before.clone();
     let rust = program == "rustfmt";
+    let review = request.access_scope() == Some(AccessScope::AutoReview);
     let (root, edition) = file_operation(move |dir| {
         anyhow::ensure!(
             dir.read_optional(&read_path)?.as_deref() == Some(expected.as_str()),
@@ -180,10 +214,61 @@ async fn format_file(
         } else {
             None
         };
-        Ok((dir.mutation_lease()?, edition))
+        let root = if review {
+            dir.listing_directory(".")?
+        } else {
+            dir.mutation_lease()?
+        };
+        Ok((root, edition))
     })
     .await
     .map_err(|error| format!("{error:#}"))?;
+    let command = formatter_command(program, path, edition.as_deref());
+    let root = if review {
+        use crate::policy::review::{require_review, RiskKind};
+        use kanto_contracts::tools::project::ToolRefusal;
+
+        let place =
+            command::command_place(&root, &command.cwd).map_err(|error| format!("{error:#}"))?;
+        // A fixed formatter command can still load and execute project plugins.
+        Box::pin(require_review(Some(RiskKind::Other), |risk| {
+            crate::tools::reviewer::ask(
+                database,
+                credentials,
+                handles,
+                request,
+                run_id,
+                &command.command,
+                &place.cwd,
+                risk,
+            )
+        }))
+        .await
+        .map_err(|refusal| match refusal {
+            ToolRefusal::Reviewer { reason } => format!("review blocked the formatter: {reason}"),
+            _ => "the formatter could not be reviewed.".to_owned(),
+        })?;
+        // Do not hold the project mutation lock while waiting for review.
+        let read_path = path.to_owned();
+        let expected = before.clone();
+        let approved_cwd = place.cwd;
+        file_operation(move |dir| {
+            let root = dir.mutation_lease()?;
+            anyhow::ensure!(
+                command::command_place(&root, ".")?.cwd == approved_cwd,
+                "the project moved while formatting was in review."
+            );
+            anyhow::ensure!(
+                dir.read_optional(&read_path)?.as_deref() == Some(expected.as_str()),
+                "the file changed after the agent's edit."
+            );
+            Ok(root)
+        })
+        .await
+        .map_err(|error| format!("{error:#}"))?
+    } else {
+        root
+    };
     if let Some(gate) = crate::tools::dispatch::current_effect_authority() {
         gate().await.map_err(|error| format!("{error:#}"))?;
     }
@@ -210,16 +295,7 @@ async fn format_file(
             Ok(())
         })
     });
-    let formatted = run(
-        program,
-        path,
-        edition.as_deref(),
-        root,
-        &before,
-        handles,
-        authority,
-    )
-    .await?;
+    let formatted = run(program, &command, root, &before, handles, authority, engine).await?;
     if formatted == before {
         return Ok(None);
     }
@@ -249,32 +325,34 @@ async fn format_file(
     }
 }
 
-/// Runs one formatter in the project folder with the file on stdin. The error is a short plain
-/// reason: not installed, too slow, or the formatter's first error line.
-async fn run(
-    program: &str,
-    path: &str,
-    edition: Option<&str>,
-    root: std::fs::File,
-    content: &str,
-    handles: &RuntimeHandles,
-    authority: crate::projects::effect::LiveAuthority,
-) -> Result<String, String> {
-    use crate::execution::command;
-    use kanto_contracts::tools::project::{CommandStatus, RunCommand};
+fn formatter_command(program: &str, path: &str, edition: Option<&str>) -> RunCommand {
     // Program is selected above, and every literal argument is shell-quoted.
     let args = arguments(program, path, edition)
         .into_iter()
         .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
         .collect::<Vec<_>>()
         .join(" ");
-    let request = RunCommand {
+    RunCommand {
         command: format!("exec {program} {args}"),
         cwd: ".".into(),
         timeout_seconds: Some(15),
         background: false,
         notify: None,
-    };
+    }
+}
+
+/// Runs one formatter in the project folder with the file on stdin.
+async fn run(
+    program: &str,
+    request: &RunCommand,
+    root: std::fs::File,
+    content: &str,
+    handles: &RuntimeHandles,
+    authority: crate::projects::effect::LiveAuthority,
+    engine: Arc<dyn engine::Engine>,
+) -> Result<String, String> {
+    let request = command::CheckedCommand::new(request.clone())
+        .map_err(|error| format!("{program} failed: {error}"))?;
     let live = authority.clone();
     let lifecycle = handles.lifecycle.clone();
     let cancelled = async move {
@@ -293,7 +371,7 @@ async fn run(
         &request,
         Some(content.as_bytes().to_vec()),
         authority,
-        crate::execution::engine::host(),
+        engine,
         cancelled,
     )
     .await

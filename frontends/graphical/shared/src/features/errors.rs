@@ -49,8 +49,8 @@ impl Error {
             title: title.into(),
             message: match error {
                 ClientError::StaleContext => "Reload to continue.",
-                ClientError::Offline => "Couldn't reach Kanto. Try again.",
-                _ => client_message(error, "Couldn't finish the browser action. Try again."),
+                ClientError::Offline => "Couldn't reach Kanto.",
+                _ => client_message(error, "Couldn't finish the browser action."),
             }
             .into(),
             details: None,
@@ -68,7 +68,7 @@ impl Error {
         };
         Self {
             title: title.into(),
-            message: "Couldn't finish the browser action. Try again.".into(),
+            message: "Couldn't finish the browser action.".into(),
             details: None,
             action,
         }
@@ -89,11 +89,17 @@ struct SessionErrors {
     current: Option<Error>,
 }
 impl SessionErrors {
-    fn report(&mut self, error: &ClientError) {
-        if !self.shown && matches!(error, ClientError::Unauthorized | ClientError::StaleContext) {
-            self.shown = true;
-            self.current = Some(Error::client(error));
+    fn report(&mut self, error: &ClientError) -> bool {
+        if !matches!(error, ClientError::Unauthorized | ClientError::StaleContext) {
+            return false;
         }
+        let error = Error::client(error);
+        if self.shown {
+            return self.current.as_ref() == Some(&error);
+        }
+        self.shown = true;
+        self.current = Some(error);
+        true
     }
 }
 
@@ -109,33 +115,12 @@ pub(crate) fn session(error: &ClientError) -> bool {
     let Some(mut errors) = try_consume_context::<Signal<SessionErrors>>() else {
         return false;
     };
-    errors.write().report(error);
-    true
-}
-
-// Older feature notices store formatted sentences rather than typed errors.
-// Recognize only our two exact session sentences, not arbitrary server output.
-fn session_message(message: &str) -> Option<ClientError> {
-    [ClientError::StaleContext, ClientError::Unauthorized]
-        .into_iter()
-        .find(|error| {
-            message == error.to_string()
-                || (*error == ClientError::Unauthorized && message == "Sign in to continue")
-        })
+    let owned = errors.write().report(error);
+    owned
 }
 
 #[component]
 pub(crate) fn InlineError(message: String) -> Element {
-    let error = session_message(&message);
-    let session_error = error.is_some() && try_consume_context::<Signal<SessionErrors>>().is_some();
-    use_effect(use_reactive!(|error| {
-        if let Some(error) = error {
-            session(&error);
-        }
-    }));
-    if session_error {
-        return VNode::empty();
-    }
     rsx! { "{message}" }
 }
 
@@ -188,18 +173,20 @@ mod tests {
     #[test]
     fn session_errors_show_once_with_the_right_action() {
         let mut errors = SessionErrors::default();
-        errors.report(&ClientError::Offline);
+        assert!(!errors.report(&ClientError::Offline));
         assert!(errors.current.is_none());
         assert!(!errors.shown);
-        errors.report(&ClientError::StaleContext);
+        assert!(errors.report(&ClientError::StaleContext));
+        assert!(errors.report(&ClientError::StaleContext));
         assert_eq!(errors.current.as_ref().unwrap().action, Action::Reload);
-        errors.report(&ClientError::Unauthorized);
+        assert!(!errors.report(&ClientError::Unauthorized));
         assert_eq!(errors.current.as_ref().unwrap().action, Action::Reload);
         errors.current = None;
-        errors.report(&ClientError::StaleContext);
+        assert!(!errors.report(&ClientError::StaleContext));
+        assert!(!errors.report(&ClientError::Unauthorized));
         assert!(errors.current.is_none());
         let mut errors = SessionErrors::default();
-        errors.report(&ClientError::Unauthorized);
+        assert!(errors.report(&ClientError::Unauthorized));
         assert_eq!(errors.current.unwrap().action, Action::SignIn);
     }
     #[test]
@@ -221,13 +208,13 @@ mod tests {
         dom.rebuild_in_place();
         let html = dioxus::ssr::render(&dom);
         assert!(
-            html.contains("Couldn&#39;t finish the browser action. Try again."),
+            html.contains("Couldn&#39;t finish the browser action."),
             "{html}"
         );
         assert!(!html.contains("reach Kanto"));
         assert_eq!(
             Error::client(&ClientError::Offline).message,
-            "Couldn't reach Kanto. Try again."
+            "Couldn't reach Kanto."
         );
         assert!(!html.contains("PRIVATE_SENTINEL") && !html.contains("Rejected(500)"));
         assert!(!html.contains("<details") && !html.contains("Copy details"));

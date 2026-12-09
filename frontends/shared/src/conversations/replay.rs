@@ -19,11 +19,14 @@ use std::collections::HashSet;
 /// windows can be released without clipping an unfinished received message.
 #[derive(Default)]
 pub struct ReplayWindow {
-    frames: Vec<SequencedAgentEvent>,
+    frames: Vec<(SequencedAgentEvent, usize)>,
     bytes: usize,
 }
 #[derive(Debug)]
-pub struct ReplayLimit;
+pub enum ReplayLimit {
+    Reasoning,
+    Window,
+}
 impl std::fmt::Display for ReplayLimit {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("The live replay window exceeds its safety bound. Durable history was not changed; inspect canonical history before reconnecting.")
@@ -32,22 +35,49 @@ impl std::fmt::Display for ReplayLimit {
 impl std::error::Error for ReplayLimit {}
 impl ReplayWindow {
     pub fn push(&mut self, frame: SequencedAgentEvent) -> Result<(), ReplayLimit> {
-        if matches!(&frame.event, AgentEvent::AssistantMessageCompleted) {
-            self.frames.clear();
-            self.bytes = 0;
-            return Ok(());
+        match &frame.event {
+            AgentEvent::AssistantMessageCompleted => {
+                *self = Self::default();
+                return Ok(());
+            }
+            AgentEvent::ThinkingCompleted => {
+                self.clear_reasoning();
+                return Ok(());
+            }
+            _ => {}
         }
-        let bytes = serde_json::to_vec(&frame).map_err(|_| ReplayLimit)?.len();
+        let bytes = serde_json::to_vec(&frame)
+            .map_err(|_| ReplayLimit::Window)?
+            .len();
         if self.frames.len() >= 16_384 || bytes > (32 * 1024 * 1024usize).saturating_sub(self.bytes)
         {
-            return Err(ReplayLimit);
+            if matches!(&frame.event, AgentEvent::ThinkingDelta { .. }) {
+                // A reader that can recover must skip the rest of this segment,
+                // not display an incomplete prefix or suffix as a whole thought.
+                self.clear_reasoning();
+                return Err(ReplayLimit::Reasoning);
+            }
+            return Err(ReplayLimit::Window);
         }
         self.bytes += bytes;
-        self.frames.push(frame);
+        self.frames.push((frame, bytes));
         Ok(())
     }
+
+    fn clear_reasoning(&mut self) {
+        let bytes = &mut self.bytes;
+        self.frames.retain(|(frame, size)| {
+            if matches!(&frame.event, AgentEvent::ThinkingDelta { .. }) {
+                *bytes -= *size;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub fn into_frames(self) -> Vec<SequencedAgentEvent> {
-        self.frames
+        self.frames.into_iter().map(|(frame, _)| frame).collect()
     }
 }
 
@@ -132,42 +162,44 @@ fn retain_reasoning(index: usize, event: &AgentEvent, end: Option<usize>) -> boo
     ) || end.is_none_or(|end| index > end)
 }
 
-/// Streaming snapshot replay used by native clients. Completed reasoning before
-/// `through` is already stored; live and unfinished segments pass unchanged.
+/// Bounded snapshot catch-up followed by the original live events.
 #[derive(Default)]
 pub struct Replay {
-    held: Vec<AgentEvent>,
-    through: i64,
+    window: ReplayWindow,
+    through: Option<i64>,
 }
+
 impl Replay {
     pub fn new(through: i64) -> Self {
         Self {
-            held: Vec::new(),
-            through,
+            window: ReplayWindow::default(),
+            through: Some(through),
         }
     }
-    pub fn push(&mut self, sequence: i64, event: AgentEvent) -> Vec<AgentEvent> {
-        if sequence > self.through {
-            let mut events = self.finish();
-            events.push(event);
-            return events;
-        }
-        if matches!(event, AgentEvent::ThinkingCompleted) {
-            return self
-                .finish()
-                .into_iter()
-                .filter(|event| !matches!(event, AgentEvent::ThinkingDelta { .. }))
-                .collect();
-        }
-        if !self.held.is_empty() || matches!(event, AgentEvent::ThinkingDelta { .. }) {
-            self.held.push(event);
-            Vec::new()
+
+    pub fn push(&mut self, frame: SequencedAgentEvent) -> Result<Vec<AgentEvent>, ReplayLimit> {
+        let Some(through) = self.through else {
+            return Ok(vec![frame.event]);
+        };
+        let sequence = frame.sequence;
+        let live = if sequence <= through {
+            self.window.push(frame)?;
+            None
         } else {
-            vec![event]
+            Some(frame.event)
+        };
+        if sequence < through {
+            return Ok(Vec::new());
         }
-    }
-    pub fn finish(&mut self) -> Vec<AgentEvent> {
-        std::mem::take(&mut self.held)
+        self.through = None;
+        let events: Vec<_> = std::mem::take(&mut self.window)
+            .into_frames()
+            .into_iter()
+            .map(|frame| frame.event)
+            .collect();
+        let mut projected = unsettled_replay(&events);
+        projected.extend(live);
+        Ok(projected)
     }
 }
 
@@ -234,28 +266,33 @@ mod tests {
 
     #[test]
     fn streaming_snapshot_replay_uses_completion_not_text_matching() {
-        let mut replay = Replay::new(10);
         let thinking = AgentEvent::ThinkingDelta {
             text: "same".into(),
         };
         let answer = AgentEvent::AssistantDelta {
             text: "answer".into(),
         };
-        assert!(replay.push(1, thinking.clone()).is_empty());
-        assert!(replay.push(2, answer.clone()).is_empty());
-        assert_eq!(replay.push(3, AgentEvent::ThinkingCompleted), vec![answer]);
-        assert!(replay.push(4, thinking.clone()).is_empty());
-        assert!(replay.push(5, AgentEvent::ThinkingCompleted).is_empty());
-        assert!(replay.push(10, thinking.clone()).is_empty());
+        let mut replay = Replay::new(7);
+        let mut push = |sequence, event| {
+            replay
+                .push(SequencedAgentEvent { sequence, event })
+                .unwrap()
+        };
+        assert!(push(1, thinking.clone()).is_empty());
+        assert!(push(2, answer.clone()).is_empty());
+        assert!(push(3, AgentEvent::ThinkingCompleted).is_empty());
+        assert!(push(4, thinking.clone()).is_empty());
+        assert!(push(5, AgentEvent::ThinkingCompleted).is_empty());
+        assert!(push(6, thinking.clone()).is_empty());
         assert_eq!(
-            replay.push(11, thinking.clone()),
-            vec![thinking.clone(), thinking.clone()]
+            push(7, answer.clone()),
+            vec![answer.clone(), thinking.clone(), answer]
         );
+        assert_eq!(push(8, thinking.clone()), vec![thinking]);
         assert_eq!(
-            replay.push(12, AgentEvent::ThinkingCompleted),
+            push(9, AgentEvent::ThinkingCompleted),
             vec![AgentEvent::ThinkingCompleted]
         );
-        assert!(replay.finish().is_empty());
     }
 
     #[test]
@@ -350,6 +387,10 @@ mod tests {
             tool_result("settled", "file_read", true),
             tool_started("pending", "file_read"),
             AgentEvent::ThinkingDelta {
+                text: "saved reasoning".into(),
+            },
+            AgentEvent::ThinkingCompleted,
+            AgentEvent::ThinkingDelta {
                 text: "中文 café🙂".into(),
             },
             AgentEvent::RunCompleted,
@@ -375,7 +416,7 @@ mod tests {
                 .iter()
                 .map(|frame| frame.sequence)
                 .collect::<Vec<_>>(),
-            vec![14, 15, 16, 17]
+            vec![14, 15, 18, 19]
         );
     }
 

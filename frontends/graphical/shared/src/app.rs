@@ -14,44 +14,28 @@ use crate::features::bootstrap::AppBootstrap;
 use crate::features::conversations::state::{
     chat_message_from_store, stored_tool_status, MessageRole,
 };
-use crate::models::AppPlatform;
 use crate::models::AppState;
 #[cfg(test)]
-use kanto_contracts::conversations::sessions::StoredMessage;
+use kanto_contracts::conversations::transcript::TranscriptMessage;
 
 #[component]
 fn AppStylesheet() -> Element {
-    #[cfg(all(target_os = "android", feature = "remote-client"))]
-    {
-        // The Android WebView does not resolve the `asset!` protocol, and the
-        // `document::Style` path renders dynamic text empty on this renderer.
-        // A plain style element in the document body always applies.
-        return rsx! { style { dangerous_inner_html: crate::mobile::ANDROID_CSS } };
-    }
-    #[cfg(not(all(target_os = "android", feature = "remote-client")))]
     rsx! {
         document::Stylesheet { href: asset!("/assets/tailwind.css") }
         document::Stylesheet { href: asset!("/assets/settings-release.css") }
         crate::features::appearance::FontFaces {}
         // One look for every wide-layout menu, popover and picker.
         style { id: "kanto-desktop-surfaces", dangerous_inner_html: include_str!("components/desktop/surfaces.css") }
+        // The one spinner, for rows and loading placeholders alike.
+        style { id: "kanto-loading", dangerous_inner_html: crate::components::shared::loading::LOADING_STYLE }
     }
 }
 
 #[component]
-pub fn KantoBotApp(#[props(default = AppPlatform::Web)] platform: AppPlatform) -> Element {
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    crate::platform::android::window::provide();
+pub fn KantoBotApp() -> Element {
     crate::features::authority_retirement::provide();
-    crate::features::identity::maintain();
     let appearance = crate::features::appearance::provide();
-    // Android's back gesture is answered by whatever surface is on top.
-    let back = crate::features::back::provide();
-    crate::features::back::listen(back);
+    crate::features::back::provide();
     crate::features::shortcuts::provide();
     crate::platform::viewport::provide_viewport(appearance.scale);
     crate::platform::clipboard::provide();
@@ -59,66 +43,38 @@ pub fn KantoBotApp(#[props(default = AppPlatform::Web)] platform: AppPlatform) -
     let focus = crate::primitives::focus::provide();
     let pointer_focus = focus.clone();
     let initial_focus = focus.clone();
-    // Focus rings show while moving with Tab and hide again after a click.
-    let mut keyboard_nav = use_signal(|| false);
+    let rings = focus.rings();
     // The phone layout keeps its own palette and type; every wide-layout rule
     // is scoped to `.kanto-app[data-phone=false]`.
     let layout = crate::routes::use_adaptive_layout();
-    let phone =
-        platform == AppPlatform::Mobile || layout() == crate::routes::AdaptiveLayout::Mobile;
+    let phone = layout() == crate::routes::AdaptiveLayout::Mobile;
     rsx! {
         document::Meta {
             name: "viewport",
             content: "width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content",
         }
         // The app ships both palettes and picks one itself; declaring them keeps
-        // WebView from algorithmic darkening and lets `prefers-color-scheme`
-        // reach the boot script on Android.
+        // the browser from algorithmic darkening.
         document::Meta { name: "color-scheme", content: "dark light" }
         AppStylesheet {}
         crate::features::appearance::AppearanceStyle {}
         Div { class: "kanto-app h-full w-full",
             id: "kanto-focus-root", tabindex: "-1", "data-phone": phone.to_string(),
-            "data-focus-rings": if keyboard_nav() { "on" } else { "off" },
+            "data-focus-rings": if rings { "on" } else { "off" },
             onmounted: move |_| initial_focus.initial_focus(),
             onkeydown: move |event: KeyboardEvent| {
-                if event.key() == Key::Tab && !keyboard_nav() {
-                    keyboard_nav.set(true);
+                if event.key() == Key::Tab {
+                    focus.show_rings(true);
                 }
                 focus.dispatch(event)
             },
             onmousedown: move |_| {
-                if keyboard_nav() {
-                    keyboard_nav.set(false);
-                }
+                pointer_focus.show_rings(false);
                 pointer_focus.invalidate()
             },
-            AppEntry { platform }
+            WebEntry {}
             crate::features::errors::Host {}
         }
-    }
-}
-
-#[component]
-fn AppEntry(platform: AppPlatform) -> Element {
-    let relay = use_context::<crate::features::authority_retirement::Relay>();
-    let authority = use_hook(|| relay.capture());
-    #[cfg(all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    ))]
-    if platform == AppPlatform::Desktop {
-        return rsx! { crate::native::NativeEntry {} };
-    }
-    #[cfg(all(target_os = "android", feature = "remote-client"))]
-    if platform == AppPlatform::Mobile {
-        return rsx! { crate::mobile::MobileEntry {} };
-    }
-    if platform == AppPlatform::Web {
-        rsx! { WebEntry {} }
-    } else {
-        rsx! { AuthenticatedApp { platform, authority } }
     }
 }
 
@@ -152,7 +108,7 @@ fn WebEntry() -> Element {
             rsx! { WebIdentity { status, authority } }
         }
         Some(Ok(_)) => {
-            rsx! { Div { role: "alert", "Sign-in check was cancelled. Try again." } }
+            rsx! { Div { role: "alert", "Sign-in check was cancelled." } }
         }
         Some(Err(_)) => rsx! {
             Div { role: "alert",
@@ -160,13 +116,14 @@ fn WebEntry() -> Element {
                 Button { r#type: "button", onclick: move |_| status.restart(), "Try again" }
             }
         },
-        None => rsx! { p { role: "status", "Checking the machine…" } },
+        None => {
+            rsx! { crate::components::shared::loading::Loading { label: "Checking the machine", class: "h-full" } }
+        }
     }
 }
 
 #[component]
 fn AuthenticatedApp(
-    platform: AppPlatform,
     authority: crate::features::authority_retirement::Epoch,
     #[props(default)] binding: Option<kanto_contracts::identity::SessionBinding>,
 ) -> Element {
@@ -194,26 +151,24 @@ fn AuthenticatedApp(
     initial_state.ui.project_load_error = project_load_error;
     initial_state.chat.loading_chat = false;
     let app = use_signal(move || initial_state);
-    rsx! { ApplicationRoot { app, platform, authority } }
+    rsx! { ApplicationRoot { app, authority } }
 }
 
 #[component]
 pub(crate) fn ApplicationRoot(
     app: Signal<AppState>,
-    platform: AppPlatform,
     authority: crate::features::authority_retirement::Epoch,
 ) -> Element {
     // Refuse a late initial mount BEFORE installing feature effects. Once
     // admitted, a retired root remains mounted so its custody can be resolved.
     let admitted = use_hook(|| authority.current());
     if !admitted {
-        return rsx! { Div { role: "alert", "The connection ended. Try again." } };
+        return rsx! { Div { role: "alert", "The connection ended." } };
     }
     crate::features::authority_retirement::provide_root_authority(&authority);
     let focus = crate::primitives::focus::current();
     use_drop(move || focus.invalidate());
     use_context_provider(|| app);
-    use_context_provider(|| platform);
     crate::features::session::provide();
     crate::features::browser::provide_recent();
     // One mounted original invocation owner for retained root operations.
@@ -233,14 +188,13 @@ pub(crate) fn ApplicationRoot(
         tool_calls: true,
         thinking: true,
         codemode_calls: true,
-        // SSR and hydration must render the same rows. Web owns clipboard
-        // paste even though only the hydrated client handles the events.
-        paste_attachments: platform == AppPlatform::Web,
+        // SSR and hydration must render the same rows: paste stays on even
+        // though only the hydrated client handles the events.
+        paste_attachments: true,
         clipboard_copy: true,
     });
     let notifications = crate::features::notifications::provide();
     crate::features::update_metadata::provide_packaged(app);
-    use_context_provider(crate::features::settings::release_panels);
     crate::features::developer::provide(app);
     #[cfg(target_arch = "wasm32")]
     {
@@ -251,29 +205,7 @@ pub(crate) fn ApplicationRoot(
             .unwrap_or_default();
         crate::features::goal::provide(endpoint, origin);
     }
-    #[cfg(all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    ))]
-    {
-        let session = use_context::<crate::native::NativeSession>();
-        crate::features::goal::provide_native(session.0.as_ref());
-    }
-    #[cfg(all(target_os = "android", feature = "remote-client"))]
-    {
-        let session = use_context::<crate::mobile::MobileSession>();
-        crate::features::goal::provide_native(session.0.as_ref());
-    }
-    #[cfg(all(
-        not(target_arch = "wasm32"),
-        not(all(
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        )),
-        not(all(target_os = "android", feature = "remote-client"))
-    ))]
+    #[cfg(not(target_arch = "wasm32"))]
     {
         let connection = consume_context::<crate::features::session::Connection>();
         crate::features::goal::provide(connection.endpoint, String::new());
@@ -287,9 +219,10 @@ pub(crate) fn ApplicationRoot(
     crate::features::identity::provide(app);
     crate::features::conversations::menu::provide(app);
     crate::features::conversations::composer::access::provide();
+    crate::features::projects::use_remembered_access(app);
     crate::features::conversations::run::provide_access(app);
-    crate::features::model_settings::provide();
     crate::features::workspace::provide(app);
+    crate::features::setup::provide(app);
     // Entry scopes cannot look down into these contexts. Publish the exact
     // physical owners and custody guard synchronously from their mounted root.
     let registration = crate::features::authority_retirement::register(
@@ -329,10 +262,10 @@ pub(crate) fn ApplicationRoot(
     rsx! {
         if let Err(refusal) = registration { Div { role: "alert", "{refusal.message()}" } }
         Router::<AppRoute> {}
+        crate::features::setup::Host { app }
         crate::components::shared::dropdown::mobile::Host {}
         crate::features::identity::Host { app }
         crate::features::conversations::menu::Host {}
-        crate::features::model_settings::ModelSettingsHost { app }
         crate::features::attachments::SavedFilesHost { app }
         crate::features::attachments::ImagePreviewHost { app }
     }
@@ -357,21 +290,26 @@ mod tests {
 
     #[test]
     fn durable_plan_requests_keep_their_ui_identity() {
-        let message = chat_message_from_store(StoredMessage {
-            steered: false,
-            bot_id: None,
-            attachments: Vec::new(),
-            id: 7,
-            chat_id: 3,
-            role: "user".into(),
-            content: "Inspect the project".into(),
-            tool_name: None,
-            tool_title: Some("Plan request".into()),
-            tool_target: None,
-            tool_success: None,
-            provider_payload_json: None,
-            tool_presentation_json: None,
-        });
+        let message = chat_message_from_store(
+            TranscriptMessage {
+                created_at: None,
+                reminder_prompt_names: Vec::new(),
+                sender: None,
+                steered: false,
+                bot_id: None,
+                attachments: Vec::new(),
+                id: 7,
+                chat_id: 3,
+                role: "user".into(),
+                content: "Inspect the project".into(),
+                tool_name: None,
+                tool_title: Some("Plan request".into()),
+                tool_target: None,
+                tool_success: None,
+                tool_presentation_json: None,
+            },
+            None,
+        );
         assert_eq!(message.content, "Inspect the project");
         assert!(message.plan_request);
         assert!(message.role == MessageRole::User);
@@ -390,7 +328,7 @@ mod tests {
             },
         ] {
             let message = sign_in_error(error);
-            assert_eq!(message, "Couldn't sign in. Try again.");
+            assert_eq!(message, "Couldn't sign in.");
         }
         assert_eq!(
             sign_in_error(ClientError::Unauthorized),
@@ -436,44 +374,9 @@ pub(crate) fn EnterScreen(
         error.set(None);
         let username_value = username();
         let password_value = password();
-        #[cfg(all(
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        ))]
-        let operation = crate::native::authenticate(username_value, password_value);
         #[cfg(target_arch = "wasm32")]
         let operation = crate::features::browser_identity::login(username_value, password_value);
-        #[cfg(all(
-            target_os = "android",
-            feature = "remote-client",
-            not(feature = "server")
-        ))]
-        let operation = async move {
-            // A paired Android device authenticates every request with the
-            // device credential saved by `machines_client`; the shared password
-            // screen is not part of that flow and must not adopt an unusable
-            // cookie binding. The mobile shell verifies the device session via
-            // `IrohConnection::verify_paired_device` before mounting features.
-            let _ = (username_value, password_value);
-            Err::<(), String>(
-                "This device signs in by pairing with a machine; reopen the machine picker."
-                    .to_owned(),
-            )
-        };
-        #[cfg(all(
-            not(target_arch = "wasm32"),
-            not(all(
-                target_os = "linux",
-                feature = "desktop-client",
-                not(feature = "server")
-            )),
-            not(all(
-                target_os = "android",
-                feature = "remote-client",
-                not(feature = "server")
-            ))
-        ))]
+        #[cfg(not(target_arch = "wasm32"))]
         let operation = async move {
             let connection = crate::features::session::current_endpoint().map_err(sign_in_error)?;
             use kanto_client::identity::CookieIdentityConnection;
@@ -561,7 +464,6 @@ pub(crate) fn WebIdentity(
     status: kanto_contracts::identity::AuthStatus,
     authority: crate::features::authority_retirement::Epoch,
 ) -> Element {
-    let setup_app = use_signal(AppState::default);
     let authenticated = use_signal(|| status.binding.clone());
     let mut setup = use_signal(|| status.setup_required);
     let identity_pending = use_signal(|| false);
@@ -578,8 +480,6 @@ pub(crate) fn WebIdentity(
     if setup() {
         return rsx! {
             FirstRunOnboarding {
-                app: setup_app,
-                platform: AppPlatform::Web,
                 on_complete: move |_| setup.set(false),
             }
         };
@@ -594,16 +494,14 @@ pub(crate) fn WebIdentity(
         .unwrap_or_default();
     let authority = authority();
     let key = format!("{key}:{}", authority.key());
-    rsx! { AuthenticatedApp { key: "{key}", platform: AppPlatform::Web, binding, authority } }
+    rsx! { AuthenticatedApp { key: "{key}", binding, authority } }
 }
-// Used by platform sign-in branches and the login tests.
-#[allow(dead_code)]
 pub(crate) fn sign_in_error(error: kanto_client::connection::ClientError) -> String {
     match error {
         kanto_client::connection::ClientError::Unauthorized => {
             "Username or password is incorrect.".into()
         }
-        _ => "Couldn't sign in. Try again.".into(),
+        _ => "Couldn't sign in.".into(),
     }
 }
 

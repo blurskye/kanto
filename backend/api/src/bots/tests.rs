@@ -12,15 +12,14 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 struct Fixture {
-    root: std::path::PathBuf,
     app: Router,
     owner: String,
     other: String,
+    _root: crate::test_directory::TestDirectory,
 }
 impl Fixture {
     async fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("kanto-bot-ingress-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
+        let root = crate::test_directory::TestDirectory::new("kanto-bot-ingress");
         let store = DurableStore::connect_at("sqlite::memory:", &root)
             .await
             .unwrap();
@@ -45,13 +44,14 @@ impl Fixture {
             .unwrap()
             .token;
         let resources = RuntimeResources::from_store(store, &root).unwrap();
-        let security = HttpState::new(&resources.store, root.clone(), "http://localhost").unwrap();
+        let security =
+            HttpState::new(&resources.store, root.to_path_buf(), "http://localhost").unwrap();
         let app = crate::host::router(crate::host::headless_frontend(), resources, security);
         Self {
-            root,
             app,
             owner,
             other,
+            _root: root,
         }
     }
     async fn post(&self, token: &str, path: &str, body: Value) -> Response {
@@ -66,15 +66,102 @@ impl Fixture {
         self.app.clone().oneshot(request).await.unwrap()
     }
     async fn bots(&self, token: &str) -> Vec<Bot> {
-        let response = self.post(token, "/api/bots/list", json!({})).await;
+        let response = self
+            .post(token, "/api/bots/list", json!({"after":null}))
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
-        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
+        let page: BotPage =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert!(page.next.is_none());
+        page.bots
     }
     async fn update(&self, token: &str, request: &UpdateBotRequest) -> Response {
         self.post(token, "/api/bots/update", json!({"request":request}))
             .await
     }
 }
+#[tokio::test]
+async fn namespaces_are_private_rename_keeps_the_id_and_delete_removes_values() {
+    let f = Fixture::new().await;
+    let save = "/api/settings/secrets/spaces/save";
+    let created = f.post(&f.owner, save, json!({"name":"  Acme  "})).await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let space: kanto_contracts::secrets::SecretSpace =
+        serde_json::from_slice(&to_bytes(created.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(space.name, "Acme");
+    for name in ["acME", "YOURS"] {
+        assert_eq!(
+            f.post(&f.owner, save, json!({"name":name})).await.status(),
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(
+        f.post(&f.other, save, json!({"id":space.id,"name":"Other"}))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let renamed = f
+        .post(&f.owner, save, json!({"id":space.id,"name":"Acme Ops"}))
+        .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+    let renamed: Value =
+        serde_json::from_slice(&to_bytes(renamed.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(renamed, json!({"id":space.id,"name":"Acme Ops"}));
+    let secret = json!({
+        "id":"fixture-secret", "definition":{
+            "name":"OPS_TOKEN", "owner":{"kind":"space","id":space.id},
+            "consumers":[{"kind":"tool_environment","id":"command_run","slot":"ENVIRONMENT"}],
+        }, "replacement":"fictional-credential-value"
+    });
+    let response = f
+        .post(
+            &f.owner,
+            "/api/settings/secrets/save",
+            json!({"request":secret}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = f
+        .post(
+            &f.owner,
+            "/api/settings/secrets/spaces/secrets",
+            json!({"id":space.id}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let view: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        view["items"][0]["definition"]["owner"],
+        secret["definition"]["owner"]
+    );
+    assert!(!String::from_utf8_lossy(&body).contains("fictional-credential-value"));
+    assert_eq!(
+        f.post(
+            &f.owner,
+            "/api/settings/secrets/spaces/delete",
+            json!({"id":space.id})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let load = f
+        .post(
+            &f.owner,
+            "/api/settings/secrets/load",
+            json!({"id":"fixture-secret"}),
+        )
+        .await;
+    assert_eq!(load.status(), StatusCode::OK);
+    assert_eq!(
+        &to_bytes(load.into_body(), 1024).await.unwrap()[..],
+        b"null"
+    );
+}
+
 #[tokio::test]
 async fn answering_a_missing_bot_ask_returns_the_retry_message() {
     let fixture = Fixture::new().await;
@@ -90,11 +177,6 @@ async fn answering_a_missing_bot_ask_returns_the_retry_message() {
     assert_eq!(&body[..], b"Couldn't answer the request. Try again.");
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
 async fn saved(response: Response) -> Bot {
     assert_eq!(response.status(), StatusCode::OK);
     serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
@@ -108,7 +190,8 @@ async fn registered_bot_updates_conflict_for_stale_editors_and_hide_foreign_bots
         name: "Teammate".into(),
         instructions: "Original instructions".into(),
         agent_id: "agent".into(),
-        secrets: vec!["KEY".into()],
+        tag: None,
+        browser: false,
         ask_first: vec![
             BotScope::Commands,
             BotScope::Secret("KEY".into()),
@@ -122,10 +205,7 @@ async fn registered_bot_updates_conflict_for_stale_editors_and_hide_foreign_bots
     )
     .await;
     assert_eq!(created.revision, 1);
-    assert_eq!(
-        created.ask_first,
-        [BotScope::Commands, BotScope::Secret("KEY".into())]
-    );
+    assert_eq!(created.ask_first, [BotScope::Commands]);
     let opened = f.bots(&f.owner).await.remove(0);
     let stale = f.bots(&f.owner).await.remove(0);
     let mut newer = initial.clone();
@@ -202,10 +282,20 @@ async fn registered_bot_change_routes_list_nothing_and_refuse_unknown_bots() {
     let target = json!({"target": {"bot_id": "bot_missing", "project_id": "none"}});
     for route in ["/api/bots/changes/discard", "/api/bots/changes/merge"] {
         let response = f.post(&f.owner, route, target.clone()).await;
-        assert_ne!(response.status(), StatusCode::OK, "{route}");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route}");
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         assert!(String::from_utf8_lossy(&body).contains("not available"));
     }
+    let response = f
+        .post(
+            &f.owner,
+            "/api/bots/changes/discard-reviewed",
+            json!({"target": target["target"], "expected_revision": "reviewed"}),
+        )
+        .await;
+    assert_ne!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("not available"));
     assert_eq!(
         f.post(&f.other, "/api/bots/changes/list", json!({}))
             .await
@@ -266,12 +356,18 @@ async fn registered_group_chat_routes_add_and_remove_bots_and_list_them_in_the_c
         ids(add(f.owner.clone(), grace.id.clone()).await).await,
         [ada.id.clone(), grace.id.clone()]
     );
-    let listed = f.post(&f.owner, "/api/app/chats", json!({})).await;
+    let listed = f
+        .post(
+            &f.owner,
+            "/api/conversations/page",
+            json!({"request":{"group":"All","query":"","after":null,"limit":100}}),
+        )
+        .await;
     assert_eq!(listed.status(), StatusCode::OK);
-    let chats: Vec<kanto_contracts::conversations::sessions::StoredChatSummary> =
+    let page: kanto_contracts::conversations::browse::ChatPage =
         serde_json::from_slice(&to_bytes(listed.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(
-        chats.iter().find(|c| c.id == chat).unwrap().bot_ids,
+        page.chats.iter().find(|c| c.id == chat).unwrap().bot_ids,
         [ada.id.clone(), grace.id.clone()]
     );
     // Another administrator can neither join nor change this chat, and says nothing of it.
@@ -305,4 +401,28 @@ async fn registered_group_chat_routes_add_and_remove_bots_and_list_them_in_the_c
         remove(f.owner.clone(), grace.id.clone()).await.status(),
         StatusCode::BAD_REQUEST
     );
+}
+
+#[tokio::test]
+async fn creates_a_bot_with_a_client_id_no_agent_and_independent_memory() {
+    let f = Fixture::new().await;
+    let id = "bot_dee90a5a813d4de1b9dfc90fc5292855";
+    let created = saved(
+        f.post(
+            &f.owner,
+            "/api/bots/create",
+            json!({"draft":{
+                "id": id, "name":"Own prompts", "memory":{"file":false,"agent":true}
+            }}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(created.id, id);
+    assert!(created.agent_id.is_empty());
+    assert_eq!(
+        created.memory,
+        kanto_contracts::memory::MemoryLayers::LEARNER
+    );
+    assert_eq!(f.bots(&f.owner).await[0], created);
 }

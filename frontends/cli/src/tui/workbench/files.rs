@@ -4,14 +4,13 @@ use super::editor::{self, LanguageState};
 use crate::tui::theme;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use kanto_client::{
-    connection::ClientError,
-    project_editor::EditorConnection,
-    project_files::{validate_listing, ProjectFilesConnection},
+    connection::ClientError, project_editor::EditorConnection,
+    project_files::ProjectFilesConnection,
 };
 use kanto_contracts::projects::{
-    editor::{FileSnapshot, FileTarget, SaveOutcome},
+    editor::{FileSnapshot, FileTarget, SaveOutcome, FILE_UNAVAILABLE_STATUS},
     file_tree::*,
-    language::LanguageScope,
+    language::{DocumentVersion, LanguageScope},
 };
 use kanto_frontend_shared::editor::{Buffer, BufferError, SaveTicket};
 use ratatui::{
@@ -20,6 +19,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
+};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -37,7 +40,8 @@ pub(super) struct Files {
     next_id: u64,
     opens: Vec<(u64, FileTarget)>,
     latest_open: Option<u64>,
-    retired_language: Vec<kanto_contracts::projects::language::DocumentVersion>,
+    retired_language: Vec<DocumentVersion>,
+    close_retries: Vec<(Instant, DocumentVersion, u8)>,
     path_form: Option<String>,
     discard: Option<(u64, u64)>,
     pub message: String,
@@ -124,16 +128,17 @@ pub(super) enum FileReply {
         result: Result<FileSnapshot, ClientError>,
     },
 }
-const OPEN_FILE: &str = "Couldn't open the file. Try again.";
-const SAVE_FILE: &str = "Couldn't save the file. Try again.";
+const OPEN_FILE: &str = "Couldn't open the file.";
+const SAVE_FILE: &str = "Couldn't save the file.";
 const CHECK_FILE: &str = "The file may not have saved.";
 const CHANGED_FILE: &str = "The file changed. Review it before saving.";
+const UNAVAILABLE_FILE: &str = "File unavailable. Copy your edits or discard them.";
 
 fn edit_message(error: BufferError) -> &'static str {
     if error == BufferError::Composing {
         "Finish typing, then try again."
     } else {
-        "Couldn't change the file. Try again."
+        "Couldn't change the file."
     }
 }
 
@@ -312,6 +317,9 @@ impl Files {
                         tab.conflict = true;
                         tab.save_notice = Some(CHANGED_FILE);
                     }
+                    Err(ClientError::Rejected(FILE_UNAVAILABLE_STATUS)) => {
+                        tab.file_unavailable();
+                    }
                     Err(error)
                         if error.definitely_rejected() && error != ClientError::StaleContext =>
                     {
@@ -396,6 +404,9 @@ impl Files {
                             tab.save_notice = Some(CHECK_FILE);
                         }
                     }
+                    Err(ClientError::Rejected(FILE_UNAVAILABLE_STATUS)) => {
+                        tab.file_unavailable();
+                    }
                     result => {
                         if matches!(
                             result,
@@ -434,13 +445,28 @@ impl Files {
         self.selected = self.selected.min(self.tabs.len().saturating_sub(1));
         Ok(())
     }
+    pub fn retire_language(&mut self) -> Vec<editor::LanguageRequest> {
+        for tab in &mut self.tabs {
+            self.retired_language.extend(tab.language.retire());
+        }
+        self.retired_language
+            .drain(..)
+            .map(|document| editor::LanguageRequest::close(document, 0))
+            .collect()
+    }
+
     pub fn poll_language_cleanup(&mut self) -> Option<editor::LanguageRequest> {
         for tab in &mut self.tabs {
             self.retired_language.extend(tab.language.take_retired());
         }
+        let now = Instant::now();
+        if let Some(index) = self.close_retries.iter().position(|(at, _, _)| now >= *at) {
+            let (_, document, retries) = self.close_retries.swap_remove(index);
+            return Some(editor::LanguageRequest::close(document, retries));
+        }
         self.retired_language
             .pop()
-            .map(editor::LanguageRequest::close)
+            .map(|document| editor::LanguageRequest::close(document, 0))
     }
     pub fn poll_language(
         &mut self,
@@ -450,21 +476,47 @@ impl Files {
         if let Some(request) = self.poll_language_cleanup() {
             return Some(request);
         }
-        let viewport = editor_area(viewport, &self.browser);
-        let notice_height = message_height(viewport, self.notice());
+        if self.discard.is_some() || self.path_form.is_some() {
+            return None;
+        }
+        let viewport = source_area(
+            editor_area(files_body(viewport), &self.browser),
+            self.notice(),
+        );
+        if viewport.is_empty() {
+            return None;
+        }
         let tab = self.tabs.get_mut(self.selected)?;
-        tab.buffer.view.visible_lines =
-            usize::from(viewport.height.saturating_sub(4 + notice_height)).max(1);
-        tab.modal.reveal(&mut tab.buffer);
+        let height = viewport.height;
+        let search = tab
+            .search
+            .as_ref()
+            .map_or(0, |_| editor::search_height(height));
+        tab.buffer.view.visible_lines = usize::from(height.saturating_sub(search)).max(1);
+        if tab.search.is_some() {
+            tab.buffer.reveal_primary();
+        } else {
+            tab.modal.reveal(&mut tab.buffer);
+        }
         tab.language
             .poll(tab.id, scope, &tab.buffer, tab.modal.caret(&tab.buffer))
     }
     pub fn apply_language(&mut self, reply: editor::LanguageReply) -> Result<(), ClientError> {
-        if let Some((document, result)) = reply.closed() {
-            if let Err(error) = result {
-                if !error.definitely_rejected() {
-                    self.retired_language.push(document.clone());
-                }
+        if let Some((document, retries, result)) = reply.closed() {
+            if retries < 2
+                && matches!(
+                    result,
+                    Err(ClientError::Offline
+                        | ClientError::Rejected(502..=504)
+                        | ClientError::Refused {
+                            status: 502..=504,
+                            ..
+                        })
+                )
+            {
+                let delay = Duration::from_millis(200 * (1 << retries));
+                self.close_retries
+                    .push((Instant::now() + delay, document.clone(), retries + 1));
             }
             return Ok(());
         }
@@ -557,17 +609,15 @@ impl Files {
             &tab.buffer,
         ) {
             Ok(outcome) => outcome,
+            Err(editor::HandoffError::Unknown { stopped }) => {
+                tab.external_unknown = true;
+                tab.external_stopped = stopped;
+                tab.save_notice = None;
+                tab.inspect = true;
+                return Ok(());
+            }
             Err(error) => {
-                if let Some(unknown) = error.downcast_ref::<editor::HandoffUnknown>() {
-                    tab.external_unknown = true;
-                    tab.external_stopped = unknown.stopped;
-                    tab.save_notice = None;
-                    tab.inspect = true;
-                } else {
-                    self.message = "Couldn't open the external editor. Try again.".into();
-                }
-                // The file pane owns this instruction; don't forward another
-                // one to chat after resuming the terminal.
+                self.message = error.notice().into();
                 return Ok(());
             }
         };
@@ -708,7 +758,11 @@ impl Files {
                         return None;
                     }
                 }
-                if tab.language.handle_input(event, &mut tab.buffer) {
+                let (handled, notice) = tab.language.handle_input(event, &mut tab.buffer);
+                if let Some(notice) = notice {
+                    self.message = notice.into();
+                }
+                if handled {
                     return None;
                 }
             }
@@ -770,13 +824,15 @@ impl Files {
                         self.browser.parent()
                     }
                     KeyCode::Char('r') | KeyCode::F(5) => {
-                        return self.begin_list(project, self.browser.selected_directory(), false);
+                        let path = self.browser.selected_directory().to_owned();
+                        return self.begin_list(project, path, false);
                     }
                     KeyCode::Char('m') => {
-                        return self.begin_list(project, self.browser.selected_directory(), true)
+                        let path = self.browser.selected_directory().to_owned();
+                        return self.begin_list(project, path, true);
                     }
                     KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
-                        let Some(row) = self.browser.selected_row() else {
+                        let Some(row) = self.browser.selected_row().cloned() else {
                             return None;
                         };
                         match row.kind {
@@ -947,16 +1003,27 @@ impl Files {
             return None;
         }
         let tab = self.tabs.get(self.selected)?;
-        if tab.search.is_some() || tab.language.is_modal() {
+        if tab.search.is_some() {
+            return Some(crossterm::cursor::SetCursorStyle::SteadyBar);
+        }
+        if tab.language.is_modal() {
             return None;
         }
         Some(tab.modal.cursor_style())
     }
 }
 impl FileTab {
+    fn file_unavailable(&mut self) {
+        self.pending = None;
+        self.inspect = false;
+        self.inspection = None;
+        self.conflict = true;
+        self.save_notice = Some(UNAVAILABLE_FILE);
+    }
+
     fn blocked_save_notice(&self) -> Option<&'static str> {
         if self.conflict {
-            Some(CHANGED_FILE)
+            self.save_notice.or(Some(CHANGED_FILE))
         } else if self.external_unknown
             || self
                 .pending
@@ -1061,6 +1128,18 @@ pub(super) async fn execute<C: EditorConnection + ProjectFilesConnection>(
         },
     }
 }
+fn files_body(area: Rect) -> Rect {
+    Rect::new(area.x, area.y, area.width, area.height.saturating_sub(2))
+}
+fn source_area(editor: Rect, notice: &str) -> Rect {
+    let chrome = 2 + message_height(editor, notice);
+    Rect::new(
+        editor.x,
+        editor.y.saturating_add(chrome),
+        editor.width,
+        editor.height.saturating_sub(chrome),
+    )
+}
 fn message_height(area: Rect, message: &str) -> u16 {
     let width = usize::from(area.width.saturating_sub(1));
     if message.is_empty() || width == 0 || area.height < 3 {
@@ -1072,24 +1151,41 @@ fn message_height(area: Rect, message: &str) -> u16 {
     }
 }
 fn tab_label(path: &str, width: usize) -> String {
-    let text = super::safe_text(path);
-    if unicode_width::UnicodeWidthStr::width(text.as_str()) <= width {
-        return text;
-    }
-    let mut out = String::new();
-    let mut cells = 0;
-    for grapheme in text.graphemes(true) {
-        let size = unicode_width::UnicodeWidthStr::width(grapheme);
-        if cells + size + 1 > width {
-            break;
+    crate::tui::widgets::fit_text(&crate::render::display_text(path), width)
+}
+fn parent_suffix<'a>(path: &'a str, name: &str, tabs: &[FileTab]) -> Option<(&'a str, &'a str)> {
+    let (parent, _) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut common: Option<usize> = None;
+    for tab in tabs {
+        let other = tab.buffer.target.path.as_str();
+        let (other_parent, other_name) = other.rsplit_once('/').unwrap_or(("", other));
+        if other != path && other_name == name {
+            let shared = parent
+                .graphemes(true)
+                .rev()
+                .zip(other_parent.graphemes(true).rev())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a.len())
+                .sum::<usize>();
+            common = Some(common.unwrap_or(0).max(shared));
         }
-        cells += size;
-        out.push_str(grapheme);
     }
-    if width > 0 {
-        out.push('…');
-    }
-    out
+    let distinct_end = parent.len() - common?;
+    let Some((distinct, _)) = parent
+        .grapheme_indices(true)
+        .rev()
+        .find(|(offset, _)| *offset < distinct_end)
+    else {
+        // A complete parent that is also a suffix of another path.
+        let parent = if parent.is_empty() {
+            "/"
+        } else {
+            &path[..path.len() - name.len()]
+        };
+        return Some((parent, "/"));
+    };
+    let start = parent[..distinct].rfind('/').map_or(0, |slash| slash + 1);
+    Some((&parent[start..], &parent[distinct..]))
 }
 pub(super) fn draw(
     frame: &mut Frame<'_>,
@@ -1105,7 +1201,7 @@ pub(super) fn draw(
         Paragraph::new("").style(theme::style(no_color, theme::TEXT, theme::PANEL)),
         area,
     );
-    let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(2));
+    let body = files_body(area);
     let editor = editor_area(body, &files.browser);
     let tree = if editor.x > body.x {
         Rect::new(
@@ -1121,7 +1217,18 @@ pub(super) fn draw(
     };
     let modal = files.discard.is_some() || files.path_form.is_some();
     if !modal {
-        draw_browser(frame, tree, &files.browser, no_color, focused);
+        draw_browser(
+            frame,
+            tree,
+            &files.browser,
+            if editor.is_empty() {
+                files.notice()
+            } else {
+                ""
+            },
+            no_color,
+            focused,
+        );
         if !tree.is_empty() && !editor.is_empty() {
             let border = super::pane_border_style(no_color, focused);
             let divider = editor.x.saturating_sub(1);
@@ -1132,6 +1239,7 @@ pub(super) fn draw(
         }
     }
     let editor = if modal { body } else { editor };
+    let mut search_no_match = false;
     if !editor.is_empty() {
         let start = if editor.width >= 40 {
             files.selected.saturating_sub(1)
@@ -1143,36 +1251,77 @@ pub(super) fn draw(
         } else {
             editor.width
         };
-        let labels: Vec<_> = files
-            .tabs
+        let mut remaining = usize::from(editor.width);
+        let mut labels = Vec::new();
+        for tab in files.tabs.iter().skip(start) {
+            if remaining == 0 || (!labels.is_empty() && remaining < 3) {
+                break;
+            }
+            let path = &tab.buffer.target.path;
+            let name = path.rsplit('/').next().unwrap_or("");
+            let marker = if tab.conflict {
+                " !"
+            } else if tab.pending.is_some() {
+                " ?"
+            } else if tab.buffer.dirty() {
+                " •"
+            } else {
+                ""
+            };
+            let chrome = 2 + unicode_width::UnicodeWidthStr::width(marker);
+            let width = remaining.min(usize::from(tab_width)).saturating_sub(chrome);
+            let parents = if width >= 6 {
+                parent_suffix(path, name, &files.tabs)
+            } else {
+                None
+            };
+            let label = if let Some((parent, distinct)) = parents {
+                let name_width = unicode_width::UnicodeWidthStr::width(name).min((width - 3) / 2);
+                let name = tab_label(name, name_width);
+                let parent_width = width - 3 - name_width;
+                let parent = if unicode_width::UnicodeWidthStr::width(parent) <= parent_width {
+                    tab_label(parent, parent_width)
+                } else {
+                    // Drop the common prefix before clipping shared trailing
+                    // context, so the differing grapheme remains visible.
+                    tab_label(distinct, parent_width)
+                };
+                format!("{name} · {parent}")
+            } else {
+                tab_label(name, width)
+            };
+            let cells = unicode_width::UnicodeWidthStr::width(label.as_str()) + chrome;
+            remaining = remaining.saturating_sub(cells);
+            labels.push((label, marker));
+        }
+        let mut seen = HashSet::new();
+        let duplicates: HashSet<_> = labels
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .filter(|&label| !label.is_empty() && !seen.insert(label))
+            .collect();
+        let spans: Vec<_> = labels
             .iter()
             .enumerate()
-            .skip(start)
-            .map(|(index, tab)| {
-                let name = tab.buffer.target.path.rsplit('/').next().unwrap_or("");
-                let duplicate = files
-                    .tabs
-                    .iter()
-                    .filter(|other| other.buffer.target.path.rsplit('/').next() == Some(name))
-                    .count()
-                    > 1;
-                let marker = if tab.conflict {
-                    " !"
-                } else if tab.pending.is_some() {
-                    " ?"
-                } else if tab.buffer.dirty() {
-                    " •"
-                } else {
-                    ""
-                };
-                let label = tab_label(
-                    if duplicate {
-                        &tab.buffer.target.path
+            .map(|(slot, (label, marker))| {
+                let index = start + slot;
+                let mut label = label.as_str();
+                let disambiguated;
+                if duplicates.contains(label) {
+                    // Distinct parent suffixes can still clip to the same label.
+                    // Only spend cells on a tab number for a visible collision.
+                    let width = unicode_width::UnicodeWidthStr::width(label);
+                    let number = (slot + 1).to_string();
+                    let base = tab_label(label, width.saturating_sub(number.len() + 2));
+                    disambiguated = if !base.is_empty() {
+                        format!("{base} #{number}")
+                    } else if number.len() < width {
+                        format!("#{number}")
                     } else {
-                        name
-                    },
-                    usize::from(tab_width.saturating_sub(4)),
-                );
+                        tab_label(&number, width)
+                    };
+                    label = &disambiguated;
+                }
                 Span::styled(
                     format!(" {label}{marker} "),
                     if index == files.selected {
@@ -1184,7 +1333,7 @@ pub(super) fn draw(
             })
             .collect();
         frame.render_widget(
-            Paragraph::new(Line::from(labels)),
+            Paragraph::new(Line::from(spans)),
             Rect::new(editor.x, editor.y, editor.width, 1),
         );
         if editor.height > 1 {
@@ -1202,18 +1351,13 @@ pub(super) fn draw(
         if notice_height > 0 {
             let tone = theme::action_notice_color(notice, theme::ORANGE);
             frame.render_widget(
-                Paragraph::new(super::safe_text(notice))
+                Paragraph::new(crate::render::display_text(notice))
                     .wrap(ratatui::widgets::Wrap { trim: true })
                     .style(theme::style(no_color, tone, theme::PANEL)),
                 Rect::new(editor.x + 1, editor.y + 2, editor.width - 1, notice_height),
             );
         }
-        let source = Rect::new(
-            editor.x,
-            editor.y.saturating_add(2 + notice_height),
-            editor.width,
-            editor.height.saturating_sub(2 + notice_height),
-        );
+        let source = source_area(editor, notice);
         if files.discard.is_some() {
             frame.render_widget(
                 Paragraph::new(
@@ -1222,18 +1366,41 @@ pub(super) fn draw(
                 source,
             );
         } else if let Some(path) = &files.path_form {
+            let (value, column) =
+                crate::tui::widgets::field_view(path, path.len(), usize::from(source.width));
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::raw("Go to file…"),
                     Line::raw(""),
-                    Line::raw(super::safe_text(path)),
+                    Line::raw(value),
                     Line::raw("Enter Open · Esc Cancel"),
                 ]),
                 source,
             );
+            if focused && source.width > 0 && source.height > 2 {
+                frame.set_cursor_position((source.x + column as u16, source.y + 2));
+            }
         } else if let Some(tab) = files.tabs.get(files.selected) {
             if let Some(form) = &tab.search {
-                editor::draw_search(frame, source, form);
+                let height = editor::search_height(source.height);
+                search_no_match = height == 1 && form.no_match();
+                let bar = Rect::new(source.x, source.y, source.width, height);
+                editor::draw_search(
+                    frame,
+                    bar,
+                    form,
+                    no_color,
+                    focused && !files.browser.focused,
+                );
+                editor::draw(
+                    frame,
+                    Rect::new(source.x, bar.bottom(), source.width, source.height - height),
+                    &tab.buffer,
+                    &tab.language,
+                    &tab.modal,
+                    no_color,
+                    false,
+                );
             } else {
                 editor::draw(
                     frame,
@@ -1298,7 +1465,7 @@ pub(super) fn draw(
         };
         let mode = format!(" {label} ");
         let position = format!("{}:{}", line + 1, column + 1);
-        let path = super::safe_text(&tab.buffer.target.path);
+        let path = crate::render::display_text(&tab.buffer.target.path);
         let language = editor::language_id(&tab.buffer.target.path);
         let fields = [
             (state, 0),
@@ -1308,15 +1475,22 @@ pub(super) fn draw(
             (language, 3),
             ("UTF-8", 4),
         ];
-        let footer = crate::tui::widgets::hint_footer(
-            &fields,
-            status_area.width.saturating_sub(mode.len() as u16 + 1),
-            no_color,
-        );
-        let mut spans = vec![Span::styled(mode, mode_style), Span::raw(" ")];
+        let mut spans = Vec::new();
+        let mut width = status_area.width.saturating_sub(mode.len() as u16 + 1);
+        if search_no_match {
+            let notice = "No matches";
+            spans.push(Span::styled(
+                notice,
+                theme::style(no_color, theme::ORANGE, theme::PANEL),
+            ));
+            spans.push(Span::raw(" · "));
+            width = width.saturating_sub(notice.len() as u16 + 3);
+        }
+        let footer = crate::tui::widgets::hint_footer(&fields, width, no_color);
+        spans.extend([Span::styled(mode, mode_style), Span::raw(" ")]);
         spans.extend(footer.spans);
         if let Some(command) = &tab.modal.command {
-            let command = super::safe_text(command);
+            let command = crate::render::display_text(command);
             let cells = unicode_width::UnicodeWidthStr::width(command.as_str());
             let left = cells.saturating_sub(usize::from(status_area.width.saturating_sub(2)));
             let mut offset = 0;

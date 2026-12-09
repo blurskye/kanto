@@ -58,7 +58,7 @@ pub(super) async fn setup(endpoint: &str) -> (SessionFixture, ChatRequest) {
         provider_id: "openai".into(),
         account_id: Some(account.id),
         model_id: "fixture".into(),
-        model_settings: Default::default(),
+        operation_output_budget: None,
         api_key: String::new(),
         cache_key: None,
         realtime_call: None,
@@ -142,9 +142,9 @@ async fn run(
         ),
         async move {
             let mut events = vec![];
-            while let Some(event) = rx.recv().await {
+            while let Some(mut event) = rx.recv().await {
                 if !matches!(event, ChatStreamEvent::NativeReplay { .. }) {
-                    accepted.record(&event).await?;
+                    accepted.record(&mut event).await?;
                 }
                 events.push(event);
             }
@@ -184,8 +184,7 @@ async fn get404_then_one_original_post_keeps_one_accepted_identity_and_debit() {
     let (accepted, _slot) = admission::accept(
         &fixture.resources,
         &fixture.caller,
-        "one-post",
-        120,
+        admission::IntentBounds::new("one-post", 120).unwrap(),
         &request,
     )
     .await
@@ -228,12 +227,14 @@ async fn get404_then_one_original_post_keeps_one_accepted_identity_and_debit() {
         ),
         (1, 1, 0, 101000, "completed")
     );
-    assert!(row.events > 0);
+    assert_eq!(
+        row.events, 0,
+        "text and finish frames are not stored as usage"
+    );
     assert!(admission::accept(
         &fixture.resources,
         &fixture.caller,
-        "one-post",
-        120,
+        admission::IntentBounds::new("one-post", 120).unwrap(),
         &request
     )
     .await
@@ -266,8 +267,7 @@ async fn a_response_longer_than_the_reader_queue_is_read_while_it_streams() {
     let (accepted, _slot) = admission::accept(
         &fixture.resources,
         &fixture.caller,
-        "long-response",
-        120,
+        admission::IntentBounds::new("long-response", 120).unwrap(),
         &request,
     )
     .await
@@ -301,7 +301,10 @@ async fn a_response_longer_than_the_reader_queue_is_read_while_it_streams() {
 }
 #[tokio::test]
 async fn cancelling_with_a_full_reader_queue_still_delivers_the_event_already_received() {
-    const SENT: usize = 8;
+    const PUBLIC_CAPACITY: usize = 2;
+    // The scrub relay and the socket reader can each hold one in-flight delta.
+    const RECEIVED: usize = PUBLIC_CAPACITY + client::PRIVATE_STREAM_CAPACITY + 2;
+    const SENT: usize = RECEIVED + 3;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
     let (sent, all_sent) = tokio::sync::oneshot::channel();
@@ -310,9 +313,9 @@ async fn cancelling_with_a_full_reader_queue_still_delivers_the_event_already_re
         let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
         assert_eq!(receive(&mut socket).await["type"], "response.create");
         for n in 0..SENT {
-            if n == 2 {
-                // The client answers it when it reads on past it, that is, when
-                // the third event is the next thing it takes off the socket.
+            if n == RECEIVED - 1 {
+                // The client answers while taking the final in-flight delta off
+                // the socket, after the public and private queues have filled.
                 socket
                     .send(Message::Ping(Default::default()))
                     .await
@@ -342,15 +345,14 @@ async fn cancelling_with_a_full_reader_queue_still_delivers_the_event_already_re
     let (accepted, _slot) = admission::accept(
         &fixture.resources,
         &fixture.caller,
-        "cancelled-full-queue",
-        120,
+        admission::IntentBounds::new("cancelled-full-queue", 120).unwrap(),
         &request,
     )
     .await
     .unwrap();
     let mut transport_request = request;
     transport_request.cache_key = Some("owned-loopback-conversation".into());
-    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(PUBLIC_CAPACITY);
     let probe = tx.clone();
     let control = client::OperationControl::new();
     let pool = Pool::default();
@@ -367,14 +369,17 @@ async fn cancelling_with_a_full_reader_queue_still_delivers_the_event_already_re
         Arc::new(accepted.clone()),
     );
     let reader = async {
-        // The queue fills with two events; the transport then reads the third
-        // and waits for room to forward it. Nothing reads the queue until the
-        // attempt is cancelled.
-        let _ = tokio::time::timeout(Duration::from_secs(5), all_sent).await;
-        while probe.capacity() > 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Nothing drains the public queue until the transport has read through
+        // the ping and the attempt is cancelled.
+        tokio::time::timeout(Duration::from_secs(5), all_sent)
+            .await
+            .expect("the transport did not read through the ping after filling the queue")
+            .expect("the peer closed before seeing a pong");
+        assert_eq!(
+            probe.capacity(),
+            0,
+            "the first two deltas must fill the queue"
+        );
         drop(probe);
         control.cancel();
         let mut text = String::new();
@@ -385,14 +390,19 @@ async fn cancelling_with_a_full_reader_queue_still_delivers_the_event_already_re
         }
         text
     };
-    let (outcome, text) = tokio::join!(streaming, reader);
+    let (outcome, text) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(streaming, reader)
+    })
+    .await
+    .expect("a cancelled transport must flush its received event and close the queue");
     assert!(outcome
         .unwrap_err()
         .downcast_ref::<AttemptCancelled>()
         .is_some());
     assert_eq!(
-        text, "d0;d1;d2;",
-        "the two queued events and the one the transport already held, and nothing it had not read"
+        text,
+        (0..RECEIVED).map(|n| format!("d{n};")).collect::<String>(),
+        "all queued and in-flight events, and nothing the socket reader had not taken"
     );
     accepted.settle(false).await.unwrap();
     peer.await.unwrap();
@@ -418,12 +428,11 @@ async fn explicit_saved_output_bound_reaches_original_body_without_catalog_or_de
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
     });
     let (fixture, mut request) = setup(&endpoint).await;
-    request.model_settings.max_output_tokens = Some(37);
+    request.operation_output_budget = Some(37);
     let (accepted, _slot) = admission::accept(
         &fixture.resources,
         &fixture.caller,
-        "saved-bound",
-        120,
+        admission::IntentBounds::new("saved-bound", 120).unwrap(),
         &request,
     )
     .await
@@ -510,12 +519,11 @@ async fn unknown_context_and_output_limits_route_and_send_explicit_wire_cap() {
     )
     .await
     .unwrap();
-    request.model_settings.max_output_tokens = Some(37);
+    request.operation_output_budget = Some(37);
     let (accepted, _slot) = admission::accept(
         &fixture.resources,
         &fixture.caller,
-        "unknown-limits",
-        120,
+        admission::IntentBounds::new("unknown-limits", 120).unwrap(),
         &request,
     )
     .await
@@ -579,8 +587,7 @@ async fn every_original_guard_is_current_after_probe_and_before_http_fallback() 
         let (accepted, _slot) = admission::accept(
             &fixture.resources,
             &fixture.caller,
-            "revoked-fallback",
-            120,
+            admission::IntentBounds::new("revoked-fallback", 120).unwrap(),
             &request,
         )
         .await
@@ -632,13 +639,12 @@ async fn every_original_guard_is_current_after_probe_and_before_http_fallback() 
                 );
                 owner
                     .save(
-                        fixture.caller.principal(),
+                        &fixture.caller,
                         kanto_contracts::network_settings::SaveNetworkSettingsRequest {
                             expected_revision: 1,
                             configuration:
                                 kanto_contracts::network_settings::NetworkConfiguration::default(),
                         },
-                        crate::storage::unix_timestamp().unwrap() as i64,
                     )
                     .await
                     .unwrap();
@@ -681,8 +687,7 @@ async fn actual_create_frame_close_is_unknown_without_http_replay() {
     let (accepted, _slot) = admission::accept(
         &fixture.resources,
         &fixture.caller,
-        "ambiguous-create",
-        120,
+        admission::IntentBounds::new("ambiguous-create", 120).unwrap(),
         &request,
     )
     .await
@@ -719,8 +724,7 @@ async fn actual_create_frame_close_is_unknown_without_http_replay() {
     let (retry, _retry_slot) = admission::accept(
         &fixture.resources,
         &fixture.caller,
-        "new-paid-retry",
-        120,
+        admission::IntentBounds::new("new-paid-retry", 120).unwrap(),
         &request,
     )
     .await

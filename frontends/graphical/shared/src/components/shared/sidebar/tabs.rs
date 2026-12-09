@@ -8,7 +8,7 @@ use dioxus::prelude::*;
 
 /// Fill for `SidebarTrack`: the same transition the tab indicator uses, so the
 /// pill and the panels move as one gesture.
-pub(crate) const TRACK_CLASS: &str = "sidebar-track flex h-full w-[300%] [transition:transform_0.34s_cubic-bezier(0.22,1,0.36,1)] [will-change:transform]";
+pub(crate) const TRACK_CLASS: &str = "sidebar-track flex h-full w-[300%] [transition:transform_160ms_cubic-bezier(0.22,1,0.36,1)] [will-change:transform]";
 
 /// One panel of the track. Scrolls on its own so each view keeps its position.
 pub(crate) const PANEL_CLASS: &str =
@@ -27,16 +27,24 @@ pub(crate) fn track_style(mode: SidebarMode) -> String {
     )
 }
 
-/// The switcher both sidebars share. `desktop` no longer changes anything: the
-/// phone uses the same tabs, sized by its own CSS.
+/// The switcher both sidebars share. The wide sidebar's tabs lead with an
+/// icon (bot, folder, chat); the phone's are words only.
 #[component]
 pub(crate) fn SidebarTabs(
     mode: SidebarMode,
     on_select: EventHandler<SidebarMode>,
     #[props(default)] desktop: bool,
 ) -> Element {
-    let _ = desktop;
-    rsx! { WideTabs { mode, on_select } }
+    rsx! { WideTabs { mode, on_select, icons: desktop } }
+}
+
+/// The icon a wide tab leads with.
+fn tab_icon(tab: SidebarMode) -> &'static str {
+    match tab {
+        SidebarMode::Bots => "bot",
+        SidebarMode::Projects => "folder",
+        SidebarMode::Chats => "chat",
+    }
 }
 
 fn tab_index(index: usize, key: Key) -> Option<usize> {
@@ -50,10 +58,10 @@ fn tab_index(index: usize, key: Key) -> Option<usize> {
     }
 }
 
-/// The switcher: a filled track with a raised tab that slides,
-/// text labels only. Arrow keys, Home and End move between tabs.
+/// The switcher: a bordered track with a raised card that slides under the
+/// open tab. Arrow keys, Home and End move between tabs.
 #[component]
-fn WideTabs(mode: SidebarMode, on_select: EventHandler<SidebarMode>) -> Element {
+fn WideTabs(mode: SidebarMode, on_select: EventHandler<SidebarMode>, icons: bool) -> Element {
     rsx! {
         Div { class: "sidebar-segments", role: "tablist", aria_label: "Sidebar views",
             span { class: "sidebar-tab-indicator", aria_hidden: "true", style: "transform:translateX({mode.index() * 100}%)" }
@@ -79,7 +87,12 @@ fn WideTabs(mode: SidebarMode, on_select: EventHandler<SidebarMode>) -> Element 
                         on_select.call(tab);
                         crate::primitives::focus::request(&format!("sidebar-tab-{}", tab.label()));
                     },
-                    "{tab.label()}"
+                    if icons {
+                        crate::components::desktop::sidebar::icons::Icon { name: tab_icon(tab) }
+                        span { class: "nav-label", "{tab.label()}" }
+                    } else {
+                        "{tab.label()}"
+                    }
                 }
             }
         }

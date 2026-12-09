@@ -1,6 +1,10 @@
 //! SAME root/pair and actual maintenance reducers; no physical/backend proof.
 use super::*;
 use crate::features::settings_services::paired_tests::{mount, pump, Transport, EXACT};
+
+const NOW: i64 = 1_800_000_000;
+const PREVIEW_ID: &str = "84dfe5da-7d73-4924-84ca-340e7e037901";
+
 fn usage() -> StorageUsageView {
     let unknown = ByteMeasurement {
         bytes: None,
@@ -27,16 +31,38 @@ fn usage() -> StorageUsageView {
 }
 fn preview() -> CleanupPreview {
     CleanupPreview {
-        id: "original-preview".into(),
-        revision: 3,
+        id: PREVIEW_ID.into(),
+        revision: 1,
         retention_revision: 2,
-        expires_at: 100,
+        expires_at: NOW + 300,
         candidate_rows: 1,
+        usage_snapshot_rows: 1,
+        response_event_rows: 0,
         candidate_bytes: 12,
         more_available: false,
         preservation: vec![],
     }
 }
+fn apply_request() -> ApplyCleanupRequest {
+    let preview = preview();
+    ApplyCleanupRequest {
+        preview_id: preview.id,
+        expected_revision: preview.revision,
+    }
+}
+
+fn checked_cleanup_request(
+    body: serde_json::Value,
+    at: i64,
+) -> Result<ApplyCleanupRequest, ClientError> {
+    let request: ApplyCleanupRequest = serde_json::from_value(body["request"].clone()).unwrap();
+    assert_eq!(request, apply_request());
+    if preview().expires_at <= at {
+        return Err(ClientError::Rejected(410));
+    }
+    Ok(request)
+}
+
 fn transport() -> Transport {
     Transport::new(|path, body| match path {
         "/api/data-maintenance/usage" => Ok(serde_json::to_vec(&usage()).unwrap()),
@@ -49,11 +75,20 @@ fn transport() -> Transport {
             })
             .unwrap())
         }
-        "/api/data-maintenance/cleanup/preview" => Ok(serde_json::to_vec(&preview()).unwrap()),
+        "/api/data-maintenance/cleanup/preview" => {
+            let request: CleanupPreviewRequest =
+                serde_json::from_value(body["request"].clone()).unwrap();
+            assert_eq!(
+                request.expected_retention_revision,
+                usage().retention.revision
+            );
+            assert_eq!(request.max_rows, MAX_CLEANUP_ROWS);
+            Ok(serde_json::to_vec(&preview()).unwrap())
+        }
         "/api/data-maintenance/cleanup/apply" | "/api/data-maintenance/cleanup/cancel" => {
-            assert_eq!(body["request"]["preview_id"], "original-preview");
+            let request = checked_cleanup_request(body, NOW)?;
             Ok(serde_json::to_vec(&CleanupResult {
-                preview_id: "original-preview".into(),
+                preview_id: request.preview_id,
                 outcome: if path.ends_with("apply") {
                     MaintenanceOutcome::Applied
                 } else {
@@ -70,14 +105,22 @@ fn transport() -> Transport {
 fn editor(dom: &VirtualDom) -> Signal<MaintenanceEditor> {
     dom.in_scope(ScopeId::APP, || Signal::new(MaintenanceEditor::default()))
 }
+
+fn assert_bookends(t: &Transport, path: &str) {
+    let calls = std::mem::take(&mut *t.calls.borrow_mut());
+    assert_eq!(calls, ["/api/auth/status", path, "/api/auth/status"]);
+}
+
 #[tokio::test]
 async fn positive_usage_retention_preview_and_apply_match_original_revisions_and_current_pair() {
     let t = transport();
     let (mut dom, probe) = mount(t.owner().await);
     let owner = RequestOwner::runtime(probe.borrow().source.clone().unwrap());
     let mut e = editor(&dom);
+    t.calls.borrow_mut().clear();
     dom.in_scope(ScopeId::APP, || refresh(e, owner.clone()));
     pump(&mut dom);
+    assert_bookends(&t, "/api/data-maintenance/usage");
     assert_eq!(e.peek().usage.as_ref().unwrap().retention.revision, 2);
     assert!(measured(&e.peek().usage.as_ref().unwrap().sqlite).starts_with("Not measured"));
     dom.in_scope(ScopeId::APP, || {
@@ -91,19 +134,23 @@ async fn positive_usage_retention_preview_and_apply_match_original_revisions_and
         )
     });
     pump(&mut dom);
+    assert_bookends(&t, "/api/data-maintenance/cleanup/preview");
     assert!(e.peek().flight.is_none());
-    assert_eq!(e.peek().preview.as_ref().unwrap().id, "original-preview");
+    let pending = e.peek().preview.clone().unwrap();
+    assert_eq!(pending, preview());
+    assert!(pending.expires_at > NOW);
     dom.in_scope(ScopeId::APP, || {
         submit(
             e,
             owner.clone(),
             Intent::Apply(ApplyCleanupRequest {
-                preview_id: "original-preview".into(),
-                expected_revision: 3,
+                preview_id: pending.id,
+                expected_revision: pending.revision,
             }),
         )
     });
     pump(&mut dom);
+    assert_bookends(&t, "/api/data-maintenance/cleanup/apply");
     assert_eq!(
         e.peek().result.as_ref().unwrap().outcome,
         MaintenanceOutcome::Applied
@@ -133,15 +180,7 @@ async fn positive_usage_retention_preview_and_apply_match_original_revisions_and
         }
     );
     assert!(!e.peek().dirty && e.peek().flight.is_none());
-    for call in t
-        .calls
-        .borrow()
-        .windows(3)
-        .filter(|w| w[1] != "/api/auth/status")
-    {
-        assert_eq!(call[0], "/api/auth/status");
-        assert_eq!(call[2], "/api/auth/status");
-    }
+    assert_bookends(&t, "/api/data-maintenance/retention/save");
 }
 #[tokio::test]
 async fn unknown_apply_cancel_or_retention_retains_original_preview_and_exact_edit_aba() {
@@ -163,17 +202,11 @@ async fn unknown_apply_cancel_or_retention_retains_original_preview_and_exact_ed
             let (path, intent) = match action {
                 0 => (
                     "/api/data-maintenance/cleanup/apply",
-                    Intent::Apply(ApplyCleanupRequest {
-                        preview_id: "original-preview".into(),
-                        expected_revision: 3,
-                    }),
+                    Intent::Apply(apply_request()),
                 ),
                 1 => (
                     "/api/data-maintenance/cleanup/cancel",
-                    Intent::Cancel(ApplyCleanupRequest {
-                        preview_id: "original-preview".into(),
-                        expected_revision: 3,
-                    }),
+                    Intent::Cancel(apply_request()),
                 ),
                 _ => (
                     "/api/data-maintenance/retention/save",
@@ -205,7 +238,7 @@ async fn unknown_apply_cancel_or_retention_retains_original_preview_and_exact_ed
             release.send(()).unwrap();
             pump(&mut dom);
             assert!(e.peek().owns(&original));
-            assert_eq!(e.peek().preview.as_ref().unwrap().id, "original-preview");
+            assert_eq!(e.peek().preview.as_ref().unwrap().id, PREVIEW_ID);
             assert!(e.peek().result.is_none());
             assert_eq!(e.peek().days.as_bytes(), EXACT.as_bytes());
             assert_eq!(e.peek().usage.as_ref().unwrap().retention.revision, 2);
@@ -257,10 +290,12 @@ async fn retention_completion_preserves_newer_input_and_releases_the_request() {
 
 #[tokio::test]
 async fn expired_or_busy_preview_refusals_release_the_request() {
-    for status in [410, 429] {
-        let t = Transport::new(move |path, _| {
+    for expired in [true, false] {
+        let at = if expired { preview().expires_at } else { NOW };
+        let t = Transport::new(move |path, body| {
             assert_eq!(path, "/api/data-maintenance/cleanup/apply");
-            Err(ClientError::Rejected(status))
+            checked_cleanup_request(body, at)?;
+            Err(ClientError::Rejected(429))
         });
         let (mut dom, probe) = mount(t.owner().await);
         let owner = RequestOwner::runtime(probe.borrow().source.clone().unwrap());
@@ -272,19 +307,21 @@ async fn expired_or_busy_preview_refusals_release_the_request() {
             e.dirty = true;
         });
         dom.in_scope(ScopeId::APP, || {
-            submit(
-                e,
-                owner,
-                Intent::Apply(ApplyCleanupRequest {
-                    preview_id: "original-preview".into(),
-                    expected_revision: 3,
-                }),
-            )
+            submit(e, owner, Intent::Apply(apply_request()))
         });
         pump(&mut dom);
         assert!(e.peek().flight.is_none());
         assert!(e.peek().dirty);
         assert_eq!(e.peek().days, EXACT);
+        if expired {
+            assert!(e.peek().preview.is_none());
+            assert_eq!(
+                probe.borrow().app.unwrap().peek().ui.notice.text(),
+                Some("This cleanup preview expired. Create a fresh preview.")
+            );
+        } else {
+            assert_eq!(e.peek().preview.as_ref(), Some(&preview()));
+        }
     }
 }
 

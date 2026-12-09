@@ -1,9 +1,12 @@
 //! Script admission and observation over ordinary tasks and child runs.
 use super::{Failure, PAGE_SIZE};
 use crate::{
-    identity::Principal,
+    identity::{caller::AuthenticatedCaller, Principal},
     runs::{context::AdmittedRunRequest, coordinator::RunContext},
-    storage::db::{Database, Transaction},
+    storage::db::{
+        queries::{runs::observation, workflows as queries},
+        Database, Transaction,
+    },
 };
 use kanto_contracts::{
     runs::AgentChatIntent,
@@ -11,13 +14,14 @@ use kanto_contracts::{
     tasks::{SubmitTask, TaskHandle},
     workflows::{
         Definition, Reference, StartWorkflow, WorkflowRunCursor, WorkflowRunPage, WorkflowRunView,
+        WorkflowView,
     },
 };
 use serde::{Deserialize, Serialize};
 
 /// Private immutable capture inside the canonical admitted run snapshot. Its
 /// containing snapshot carries context, exact default pins and original authority.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub(crate) struct Capture {
     pub(crate) reference: Reference,
     pub(crate) definition: Definition,
@@ -25,11 +29,79 @@ pub(crate) struct Capture {
     pub(crate) worker_limit: Option<i64>,
 }
 
-pub(super) fn validate_args(args: &serde_json::Value) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        args.is_object() && serde_json::to_vec(args)?.len() <= 64 * 1024,
-        "Workflow args must be a JSON object up to 64 KiB."
-    );
+/// A malformed capture still identifies a workflow for cancellation and cleanup,
+/// but cannot be written back or used for execution.
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum StoredCapture {
+    Valid(Capture),
+    #[serde(skip_serializing)]
+    Invalid,
+}
+
+impl StoredCapture {
+    const INVALID: &'static str =
+        "The saved workflow is invalid. Save it again before starting a new run.";
+
+    pub(crate) fn invalid_reason(&self) -> Option<&'static str> {
+        matches!(self, Self::Invalid).then_some(Self::INVALID)
+    }
+
+    pub(crate) fn get(&self) -> Result<&Capture, Failure> {
+        match self {
+            Self::Valid(capture) => Ok(capture),
+            Self::Invalid => Err(Failure::Invalid(Self::INVALID)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredCapture {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde_json::value::RawValue;
+
+        #[derive(Deserialize)]
+        struct Fields<'a> {
+            reference: Reference,
+            #[serde(borrow)]
+            definition: &'a RawValue,
+            #[serde(borrow)]
+            args: &'a RawValue,
+            worker_limit: Option<i64>,
+        }
+
+        fn decode(raw: &RawValue) -> Option<Capture> {
+            let fields: Fields<'_> = serde_json::from_str(raw.get()).ok()?;
+            if !super::valid_id(&fields.reference.id)
+                || fields.reference.revision < 1
+                || fields.worker_limit.is_some_and(|limit| limit < 0)
+                || fields.definition.get().len() > super::MAX_DEFINITION_BYTES
+                || fields.args.get().len() > MAX_ARGS_BYTES
+            {
+                return None;
+            }
+            let definition = serde_json::from_str(fields.definition.get()).ok()?;
+            super::validate_fields(&definition).ok()?;
+            let args: serde_json::Value = serde_json::from_str(fields.args.get()).ok()?;
+            args.is_object().then_some(Capture {
+                reference: fields.reference,
+                definition,
+                args,
+                worker_limit: fields.worker_limit,
+            })
+        }
+
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Ok(decode(&raw).map_or(Self::Invalid, Self::Valid))
+    }
+}
+
+const MAX_ARGS_BYTES: usize = 64 * 1024;
+
+fn validate_args(args: &serde_json::Value) -> Result<(), Failure> {
+    const INVALID: Failure = Failure::Invalid("Workflow args must be a JSON object up to 64 KiB.");
+    if !args.is_object() || serde_json::to_vec(args).map_err(|_| INVALID)?.len() > MAX_ARGS_BYTES {
+        return Err(INVALID);
+    }
     Ok(())
 }
 
@@ -39,10 +111,10 @@ pub async fn start(
     input: StartWorkflow,
 ) -> anyhow::Result<TaskHandle> {
     validate_args(&input.args)?;
-    crate::tasks::validate(&input.task)?;
-    let _admission = crate::runs::admission::original_authority::begin(context, principal).await?;
+    crate::tasks::validate(&input.task).map_err(|e| Failure::InvalidTask(e.to_string()))?;
     let hash =
         crate::tasks::intent_hash_for_workflow(&input.task, Some((&input.reference, &input.args)))?;
+    let _admission = crate::runs::admission::original_authority::begin(context, principal).await?;
     if let Some(handle) = crate::tasks::reconcile_submission(
         context.database,
         principal,
@@ -62,7 +134,7 @@ pub async fn start(
         Some(i64::from(input.task.limits.parallel_workers)),
     )
     .await?;
-    crate::tasks::admit(context, principal, &input.task, prepared).await
+    crate::tasks::admit(context, principal, &input.task, &hash, prepared).await
 }
 
 /// A scheduled occurrence pins one saved version. The task writer rechecks it
@@ -73,6 +145,8 @@ pub(crate) async fn prepare_scheduled(
     intent: &SubmitTask,
     pin: &ScheduledWorkflow,
 ) -> anyhow::Result<AdmittedRunRequest> {
+    crate::runs::admission::validate_intent(&intent.request).map_err(crate::tasks::InvalidInput)?;
+    validate_args(&pin.args)?;
     prepare_capture(
         context,
         principal,
@@ -92,13 +166,21 @@ pub(crate) async fn validate_pin(
     pin: &ScheduledWorkflow,
 ) -> anyhow::Result<()> {
     validate_args(&pin.args)?;
-    let saved = super::load(database, principal, pin.reference.clone()).await?;
+    load_runnable(database, principal, pin.reference.clone()).await?;
+    Ok(())
+}
+
+async fn load_runnable(
+    database: &Database,
+    principal: &Principal,
+    reference: Reference,
+) -> anyhow::Result<WorkflowView> {
+    let saved = super::load(database, principal, reference).await?;
     anyhow::ensure!(
         !saved.retired,
-        "This workflow is retired. Choose a current saved workflow for the schedule."
+        "This workflow is retired. Choose a current saved workflow."
     );
-    super::validate(&saved.definition)?;
-    Ok(())
+    Ok(saved)
 }
 
 async fn prepare_capture(
@@ -109,21 +191,20 @@ async fn prepare_capture(
     args: serde_json::Value,
     worker_limit: Option<i64>,
 ) -> anyhow::Result<AdmittedRunRequest> {
-    let saved = super::load(context.database, principal, reference).await?;
-    anyhow::ensure!(
-        !saved.retired,
-        "This workflow is retired. Save a new workflow before starting it."
-    );
+    let saved = super::find_version(context.database, principal, reference)
+        .await?
+        .filter(|saved| !saved.retired)
+        .ok_or(Failure::Conflict)?;
     super::validate(&saved.definition)?;
     let mut prepared = crate::runs::admission::prepare_workflow(context, principal, request)
         .await?
         .request;
-    prepared.workflow = Some(Capture {
+    prepared.workflow = Some(StoredCapture::Valid(Capture {
         reference: saved.reference,
         definition: saved.definition,
         args,
         worker_limit,
-    });
+    }));
     Ok(prepared)
 }
 
@@ -138,10 +219,10 @@ pub(crate) async fn require_capture_in(
     let saved =
         crate::storage::db::queries::workflows::load(tx, principal.user_id(), &capture.reference)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Workflow version is unavailable."))?;
+            .ok_or(Failure::Conflict)?;
     anyhow::ensure!(
         !saved.retired && saved.definition == capture.definition,
-        "Workflow version changed or was retired before acceptance."
+        Failure::Conflict
     );
     Ok(())
 }
@@ -151,13 +232,23 @@ pub async fn inspect(
     principal: &Principal,
     run: &str,
 ) -> anyhow::Result<WorkflowRunView> {
-    crate::tasks::authorize_run(database, principal, run).await?;
+    crate::tasks::authorize_run(database, principal, run)
+        .await
+        .map_err(|error| {
+            if error.is::<crate::tasks::RunNotVisible>() {
+                Failure::NotFound.into()
+            } else {
+                error
+            }
+        })?;
     let (status, request, _, _, _) = crate::runs::service::load_execution(database, run)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("Workflow run is unavailable."))?;
-    let capture = request
-        .workflow
-        .ok_or_else(|| anyhow::anyhow!("This is not a workflow run."))?;
+        .ok_or(Failure::NotFound)?;
+    let capture = match request.workflow {
+        Some(StoredCapture::Valid(capture)) => capture,
+        Some(StoredCapture::Invalid) => return Err(Failure::Invalid(StoredCapture::INVALID).into()),
+        None => anyhow::bail!("This is not a workflow run."),
+    };
     let error = crate::storage::db::queries::workflows::run_error(database, run).await?;
     // A pause only means something while the run is active; a finished run never reports it.
     let paused = status.is_active()
@@ -217,19 +308,38 @@ pub async fn list_runs(
     Ok(WorkflowRunPage { runs, next_before })
 }
 
+async fn require_workflow_in(
+    tx: &mut Transaction<'_>,
+    principal: &Principal,
+    run: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(principal.is_admin(), "Workflow run is unavailable.");
+    anyhow::ensure!(
+        observation::scoped_workflow_state_in(tx, principal.user_id(), run)
+            .await?
+            .is_some(),
+        "Workflow run is unavailable."
+    );
+    Ok(())
+}
+
 /// Pause blocks only new host calls. Running children finish under their own
 /// owners, the deadline keeps running and resume clears the persisted flag.
 pub async fn set_paused(
-    database: &Database,
-    principal: &Principal,
+    caller: &crate::identity::caller::AuthenticatedCaller,
     run: &str,
     paused: bool,
 ) -> anyhow::Result<WorkflowRunView> {
-    inspect(database, principal, run).await?;
+    let principal = caller.principal();
+    let database = &caller.resources().store.database;
+    let mut tx = database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    require_workflow_in(&mut tx, principal, run).await?;
     anyhow::ensure!(
-        crate::storage::db::queries::workflows::set_run_paused(database, run, paused).await?,
+        queries::set_run_paused_in(&mut tx, run, paused).await?,
         "Only an active workflow run can be paused."
     );
+    tx.commit().await?;
     super::CHANGED.notify_waiters();
     inspect(database, principal, run).await
 }
@@ -237,22 +347,21 @@ pub async fn set_paused(
 /// Returns terminal state only after every owned descendant released its physical
 /// claim. On timeout the stop remains requested and the caller sees an error.
 pub async fn stop(
-    context: &RunContext<'_>,
-    principal: &Principal,
+    caller: &crate::identity::caller::AuthenticatedCaller,
     run: &str,
 ) -> anyhow::Result<WorkflowRunView> {
-    inspect(context.database, principal, run).await?;
-    crate::runs::cancellation::request_cancellation(context.database, run).await?;
+    let principal = caller.principal();
+    let context = caller.resources().run_context();
+    let mut tx = context.database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    require_workflow_in(&mut tx, principal, run).await?;
+    crate::runs::cancellation::request_cancellation_in(&mut tx, run).await?;
+    tx.commit().await?;
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            crate::execution::command::jobs::settle_subtree(
-                context.database,
-                &context.handles,
-                run,
-                true,
-            )
-            .await?;
-            if workers_finished(context, run, true).await? {
+            crate::execution::settle_command_jobs(context.database, &context.handles, run, true)
+                .await?;
+            if workers_finished(&context, run, true).await? {
                 return anyhow::Ok(());
             }
             tokio::time::sleep(std::time::Duration::from_millis(75)).await;
@@ -290,9 +399,7 @@ pub(crate) async fn launch_from_tool(
         .ok_or_else(|| anyhow::anyhow!("Workflow authority unavailable."))?;
     let principal =
         Principal::verified(parent.execution_principal.clone().unwrap_or_default(), role);
-    let saved = super::load(context.database, &principal, reference).await?;
-    anyhow::ensure!(!saved.retired, "Workflow is retired.");
-    super::validate(&saved.definition)?;
+    let saved = load_runnable(context.database, &principal, reference).await?;
     let capture = Capture {
         reference: saved.reference,
         definition: saved.definition,
@@ -311,6 +418,7 @@ pub(crate) async fn launch_from_tool(
         None,
     )
     .await
+    .map(|delegated| delegated.output)
 }
 
 pub(crate) async fn prepare_child(
@@ -319,7 +427,7 @@ pub(crate) async fn prepare_child(
     capture: &Capture,
 ) -> anyhow::Result<AdmittedRunRequest> {
     let mut request = parent.clone();
-    request.workflow = Some(capture.clone());
+    request.workflow = Some(StoredCapture::Valid(capture.clone()));
     request.allowed_tools = Some(
         crate::tools::registry::grantable_names(
             context.database,
@@ -349,7 +457,7 @@ pub(crate) async fn cleanup(context: &RunContext<'_>, run: &str, chat: i64) -> a
             }
             crate::runs::cancellation::interrupt_descendants(context.database, &context.data_dir, run, chat,
                 "Workflow stopped; completed results are retained and uncertain actions were not replayed.").await?;
-            crate::execution::command::jobs::settle_subtree(context.database, &context.handles, run, true).await?;
+            crate::execution::settle_command_jobs(context.database, &context.handles, run, true).await?;
             if workers_finished(context, run, false).await? { return anyhow::Ok(()); }
             tokio::time::sleep(std::time::Duration::from_millis(75)).await;
         }
@@ -400,7 +508,7 @@ pub(crate) async fn settle_owned(context: &RunContext<'_>, run: &str) -> anyhow:
                 .max(0) as u64;
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(remaining)) => anyhow::bail!("Workflow deadline expired while settling background commands."),
-                result = crate::execution::command::jobs::settle_subtree(context.database, &context.handles, run, false) => result?,
+                result = crate::execution::settle_command_jobs(context.database, &context.handles, run, false) => result?,
                 result = crate::runs::cancellation::wait_for_cancellation(context.database, run, &context.handles.lifecycle) => { result?; }
             }
             return Ok(());

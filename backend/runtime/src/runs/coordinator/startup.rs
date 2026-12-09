@@ -7,6 +7,7 @@ use super::recovery_hooks;
 use super::{close_out, notify_committed, persist_message, run, RunContext};
 use crate::runs::cancellation::RunCancelled;
 use crate::runs::context::AdmittedRunRequest;
+use crate::storage::db::queries::runs::provider_sessions;
 use kanto_contracts::runs::{AgentEvent, RunLifecycleState};
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -35,25 +36,6 @@ async fn ensure_run_started_inner<'run, 'db: 'run>(
     context: &'run RunContext<'db>,
     run_id: &'run str,
 ) -> anyhow::Result<()> {
-    // Protected recovery: revalidate the stored principal and its applicable
-    // task/project/bot grants before any provider or tool effect. Cleanup paths
-    // (terminal, cancellation, parent loss, ambiguous restart) run first so a
-    // revoked principal can still be settled or cancelled, never executed.
-    let recovered =
-        crate::runs::service::load_recovered_execution(context.database, run_id).await?;
-    let Some(recovered) = recovered else {
-        anyhow::bail!("Agent run was not found.");
-    };
-    if crate::runs::lifecycle::is_terminal(recovered.execution.0) {
-        return Ok(());
-    }
-    // Stop is a refusal to start, not a crash-recovery outcome for work that
-    // has not begun. Preserve its original queued intent without a claim or
-    // synthetic segment receipt; non-queued cleanup below remains available.
-    if recovered.execution.0 == RunLifecycleState::Queued && context.handles.lifecycle.is_stopping()
-    {
-        return Ok(());
-    }
     {
         let running = context
             .handles
@@ -63,6 +45,27 @@ async fn ensure_run_started_inner<'run, 'db: 'run>(
         if running.contains(run_id) {
             return Ok(());
         }
+    }
+    // Protected recovery: revalidate the stored principal and its applicable
+    // task/project/bot grants before any provider or tool effect. Cleanup paths
+    // (terminal, cancellation, parent loss, ambiguous restart) run first so a
+    // revoked principal can still be settled or cancelled, never executed.
+    let recovered =
+        crate::runs::service::load_recovered_execution(context.database, run_id).await?;
+    let Some(recovered) = recovered else {
+        anyhow::bail!("Agent run was not found.");
+    };
+    if crate::runs::lifecycle::is_terminal(recovered.execution.0)
+        && !provider_sessions::has_active_binding(context.database, run_id).await?
+    {
+        return Ok(());
+    }
+    // Stop is a refusal to start, not a crash-recovery outcome for work that
+    // has not begun. Preserve its original queued intent without a claim or
+    // synthetic segment receipt; non-queued cleanup below remains available.
+    if recovered.execution.0 == RunLifecycleState::Queued && context.handles.lifecycle.is_stopping()
+    {
+        return Ok(());
     }
     // Test-only scheduling boundary: pause after the cheap fast-path reads and
     // before the owner claim so a fixture can prove a recovery caller that
@@ -84,8 +87,11 @@ async fn ensure_run_started_inner<'run, 'db: 'run>(
     let Some(recovered) = recovered else {
         anyhow::bail!("Agent run was not found.");
     };
-    let (status, request, parent_run_id, _, depth) = recovered.execution;
+    let (status, mut request, parent_run_id, _, depth) = recovered.execution;
     let denial = recovered.denial;
+    if status != RunLifecycleState::Queued {
+        provider_sessions::interrupt_abandoned(context.database, run_id).await?;
+    }
     if crate::runs::lifecycle::is_terminal(status) {
         return Ok(());
     }
@@ -98,18 +104,7 @@ async fn ensure_run_started_inner<'run, 'db: 'run>(
     // transcript before any terminal settlement or replayed turn. A failed
     // materialization propagates so the run stays active and the next recovery
     // retries it; terminalizing first would permanently lose the retry.
-    crate::storage::db::queries::runs::engine_observation::materialize_pending(
-        context.database,
-        run_id,
-    )
-    .await?;
-    crate::runs::events::materialize_received_text(context.database, run_id, true).await?;
-    crate::storage::db::queries::providers::pools::end_run_abandoned(
-        context.database,
-        run_id,
-        crate::storage::unix_timestamp()? as i64,
-    )
-    .await?;
+    super::recover_received(context.database, run_id).await?;
     // Durable cancellation outranks parent-loss interruption and restart
     // ambiguity: a cancelling run settles cancelled even when its parent
     // worker is gone. The precedence itself lives in `lifecycle::settle`.
@@ -130,7 +125,9 @@ async fn ensure_run_started_inner<'run, 'db: 'run>(
                 format!(
                     "Run cancelled.{}",
                     crate::runs::children::worktree::interrupted_checkout(
-                        context, &request, run_id
+                        context.database,
+                        &request,
+                        run_id
                     )
                     .await?
                 )
@@ -152,7 +149,7 @@ async fn ensure_run_started_inner<'run, 'db: 'run>(
             return Ok(());
         }
         let message = format!("Child run interrupted because its parent backend worker is no longer active; ambiguous work was not replayed.{}",
-            crate::runs::children::worktree::interrupted_checkout(context, &request, run_id).await?);
+            crate::runs::children::worktree::interrupted_checkout(context.database, &request, run_id).await?);
         if request.workflow.is_some() {
             crate::workflows::cleanup(context, run_id, request.chat_id).await?;
         }
@@ -184,6 +181,10 @@ async fn ensure_run_started_inner<'run, 'db: 'run>(
         return Ok(());
     }
 
+    let denial = denial.or_else(|| {
+        (request.connector_delegation.is_none() && request.project_context.missing_skill_capture())
+            .then_some("This run has no saved skill list. Send a new message or submit a new task.")
+    });
     if let Some(reason) = denial {
         // Denied recovered work reaches durable terminal settlement/outbox with
         // no RunStarted, provider call or tool effect. Root transcript errors
@@ -209,6 +210,7 @@ async fn ensure_run_started_inner<'run, 'db: 'run>(
             context.accepted_connector.is_none(),
             "Connector custody cannot start an unrelated ordinary run."
         );
+        request.project_context.reopen_skills().await?;
     }
 
     // The admission gate covers owner acquisition and task registration: once
@@ -341,15 +343,12 @@ async fn ensure_run_started_inner<'run, 'db: 'run>(
                     }
                     // Output projection must finish before terminal settlement.
                     // Recovery retries durable text without repeating inference.
-                    let materialized = async {
-                        crate::storage::db::queries::runs::engine_observation::materialize_pending(context.database, &run_id).await?;
-                        crate::runs::events::materialize_received_text(
-                            context.database,
-                            &run_id,
-                            status != crate::runs::lifecycle::TerminalStatus::Failed,
-                        ).await?;
-                        anyhow::Ok(())
-                    }.await;
+                    let materialized = crate::runs::events::materialize_received_text(
+                        context.database,
+                        &run_id,
+                        status != crate::runs::lifecycle::TerminalStatus::Failed,
+                    )
+                    .await;
                     if let Err(materialize_error) = materialized {
                         tracing::error!(%materialize_error, "Received output needs recovery; leaving run active");
                         drop(claim);
@@ -373,7 +372,7 @@ async fn ensure_run_started_inner<'run, 'db: 'run>(
                         close_out(context.database, &context.data_dir, &run_id, chat_id, status, &message).await
                     } else {
                         async {
-                            crate::runs::events::persist_unfinished_tools(context.database, chat_id, &run_id, &message).await?;
+                            crate::runs::events::persist_unfinished_tools(context.database, chat_id, &run_id, status, &message).await?;
                             crate::runs::lifecycle::settle_with_stop(context.database, &run_id, status, Some(&message), None, stop).await
                         }
                         .await
@@ -450,6 +449,7 @@ fn terminal_for_run_error_message(
 }
 
 /// Freeze the run's project directory for the duration of the loop.
+#[cfg(unix)]
 pub(in crate::runs) fn run_in_project_scope<'run, 'db: 'run, T: Send + 'run>(
     context: &'run RunContext<'db>,
     request: &'run AdmittedRunRequest,
@@ -477,15 +477,27 @@ pub(in crate::runs) fn run_in_project_scope<'run, 'db: 'run, T: Send + 'run>(
                         .await?,
                     ),
                 )),
+                #[cfg(target_os = "linux")]
+                (Some(_), None)
+                    if matches!(
+                        request.engine(),
+                        Some(kanto_contracts::bots::EngineConfig::Container { .. })
+                    ) =>
+                {
+                    use crate::execution::engine::podman::{home_directory, HOME_PROJECT};
+                    Some((
+                        HOME_PROJECT.to_owned(),
+                        std::sync::Arc::new(home_directory(&context.data_dir, request)?),
+                    ))
+                }
                 (_, None) => None,
                 _ => anyhow::bail!("This run has no project."),
             }
         };
         let directory = match (directory, request.worktree.as_ref()) {
-            (Some((id, directory)), Some(tree)) => Some((
-                id,
-                std::sync::Arc::new(directory.subdirectory(&tree.path, false)?),
-            )),
+            (Some((id, directory)), Some(tree)) => {
+                Some((id, std::sync::Arc::new(tree.open_in(&directory)?)))
+            }
             (directory, None) => directory,
             (None, Some(_)) => anyhow::bail!("Isolated worker lost its project binding."),
         };
@@ -494,5 +506,27 @@ pub(in crate::runs) fn run_in_project_scope<'run, 'db: 'run, T: Send + 'run>(
             crate::projects::lease::scope(directory, future),
         )
         .await
+    })
+}
+
+/// No project folder opens here, so only runs without one start.
+#[cfg(not(unix))]
+pub(in crate::runs) fn run_in_project_scope<'run, 'db: 'run, T: Send + 'run>(
+    context: &'run RunContext<'db>,
+    request: &'run AdmittedRunRequest,
+    future: impl Future<Output = anyhow::Result<T>> + Send + 'run,
+) -> Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'run>> {
+    Box::pin(async move {
+        if request.connector_delegation.is_some() {
+            let accepted = context.accepted_connector.as_ref().ok_or_else(|| anyhow::anyhow!(
+            "Connector project scope requires its accepted protected Directory; no ordinary reopen is permitted."
+        ))?;
+            accepted.require_context(context, request, accepted.run_id())?;
+        }
+        anyhow::ensure!(
+            request.project_directory_id.is_none() && request.worktree.is_none(),
+            crate::projects::FILES_UNAVAILABLE
+        );
+        future.await
     })
 }

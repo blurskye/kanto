@@ -28,12 +28,20 @@ fn secret(name: &str, id: &str, revision: i64) -> SecretView {
             revision,
         },
         definition: kanto_contracts::secrets::SecretDefinition {
+            metadata: None,
             name: name.into(),
-            project_id: None,
-            consumers: vec![],
+            owner: SecretOwner::You,
+            consumers: vec![kanto_contracts::secrets::SecretConsumer {
+                kind: SecretConsumerKind::McpEnvironment,
+                id: "local".into(),
+                slot: if id == "bearer" {
+                    "BEARER_TOKEN".into()
+                } else {
+                    "API_KEY".into()
+                },
+            }],
             expires_at: None,
         },
-        source: kanto_contracts::secrets::SecretSource::Stored,
         state: SecretState::Configured,
         updated_at: 0,
     }
@@ -65,6 +73,27 @@ fn edited() -> Owner {
     }
     owner
 }
+#[test]
+fn named_secret_prefers_the_project_without_using_bot_or_space_secrets() {
+    let mut owner = edited();
+    let mut project = secret("Server key", "project", 1);
+    project.definition.owner = SecretOwner::Project { id: "lab".into() };
+    let mut bot = secret("Server key", "bot", 1);
+    bot.definition.owner = SecretOwner::Bot { id: "scout".into() };
+    let mut space = secret("Server key", "space", 1);
+    space.definition.owner = SecretOwner::Space { id: "team".into() };
+    owner.secrets.extend([project.clone(), bot, space]);
+
+    assert_eq!(
+        owner.named_secret("Server key", "lab", "API_KEY"),
+        Some(project.reference)
+    );
+    assert_eq!(
+        owner.named_secret("Server key", "other", "API_KEY"),
+        Some(owner.secrets[0].reference.clone())
+    );
+}
+
 fn saved(owner: &Owner) -> McpServerView {
     McpServerView {
         reference: McpRef {
@@ -73,7 +102,8 @@ fn saved(owner: &Owner) -> McpServerView {
         },
         definition: owner.save().unwrap().definition,
         enabled: false,
-        granted_tools: vec![],
+        policy_revision: 0,
+        allowed_tools: vec![],
         tools: vec![],
         discovery: DiscoveryState::Never,
     }
@@ -126,7 +156,10 @@ fn retained_editor_hides_without_losing_draft_or_undo_and_read_does_not_replace_
                 items: vec![],
                 next_after: None,
             },
-            vec![],
+            Some(SecretCatalog {
+                items: vec![],
+                projects: vec![None],
+            }),
         )),
     });
     assert_eq!(owner.raw(), raw);
@@ -144,14 +177,43 @@ fn enable_discovery_and_remove_require_explicit_confirmation_and_save_stays_disa
         assert!(owner.confirm.is_none());
     }
     key(&mut owner, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert!(key(&mut owner, KeyCode::Char('y'), KeyModifiers::CONTROL).is_none());
+    assert!(owner.confirm.is_some());
     let Some(Action::Request(Operation::Configure(request))) =
         key(&mut owner, KeyCode::Char('y'), KeyModifiers::NONE)
     else {
         panic!()
     };
     assert!(request.enabled);
-    assert!(request.granted_tools.is_empty());
+    assert!(request.allowed_tools.is_empty());
     assert_eq!(owner.save().unwrap().expected_revision, Some(1));
+}
+
+#[test]
+fn enabling_waits_for_pending_changes_to_allowed_tools() {
+    let mut owner = edited();
+    let mut view = saved(&owner);
+    view.allowed_tools = vec!["read".into(), "write".into()];
+    owner.install(Some(view), true);
+    owner.fields[7].set("read");
+
+    assert!(key(&mut owner, KeyCode::Char('e'), KeyModifiers::CONTROL).is_none());
+    assert!(owner.confirm.is_none());
+    assert_eq!(
+        owner.selected, 7,
+        "enable focuses the unsaved allowed tools"
+    );
+    assert!(key(&mut owner, KeyCode::Char('y'), KeyModifiers::NONE).is_none());
+    owner.fields[7].undo(); // With no confirmation armed, y edited the field.
+
+    key(&mut owner, KeyCode::Char('g'), KeyModifiers::CONTROL);
+    let Some(Action::Request(Operation::Configure(change))) =
+        key(&mut owner, KeyCode::Char('y'), KeyModifiers::NONE)
+    else {
+        panic!("expected an allowed-tools update");
+    };
+    assert!(!change.enabled);
+    assert_eq!(change.allowed_tools, ["read"]);
 }
 
 #[test]
@@ -300,9 +362,14 @@ fn remove_modal_names_the_server_and_cancel_keeps_it() {
     assert!(text.contains("Remove Local server? Its tools stop working."));
     assert!(text.contains("Remove / Cancel"));
     assert!(!text.contains("Discovery runs"));
-    key(&mut owner, KeyCode::Tab, KeyModifiers::NONE);
-    assert!(key(&mut owner, KeyCode::Enter, KeyModifiers::NONE).is_none());
-    assert!(owner.view.is_some() && owner.confirm.is_none());
+    for choice in [KeyCode::Enter, KeyCode::Char('y')] {
+        if owner.confirm.is_none() {
+            key(&mut owner, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        }
+        key(&mut owner, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(key(&mut owner, choice, KeyModifiers::NONE).is_none());
+        assert!(owner.view.is_some() && owner.confirm.is_none());
+    }
 }
 
 #[test]
@@ -354,6 +421,7 @@ pub(in crate::tui::settings) fn dump_scene(dir: &std::path::Path, app: &mut crat
     owner.fields[1].set("Remote server");
     owner.fields[2].set("https://example.test/mcp");
     owner.fields[6].set("Remote sign-in");
+    owner.secrets[1].definition.consumers[0].id = "remote".into();
     let mut remote = saved(&owner);
     remote.reference.id = remote.definition.id.clone();
     owner.page = vec![view.clone(), remote.clone()];
@@ -394,14 +462,15 @@ fn mcp_failure_retains_edits_and_only_requests_a_saved_read() {
         owner: job.owner,
         result: Err(ClientError::Offline)
     }));
-    assert!(owner.status.is_empty() && owner.raw() == fields);
+    assert_eq!(owner.read_error, Operation::Load(None).failure());
+    assert_eq!(owner.raw(), fields);
     let save = Operation::Save(owner.save().unwrap());
     let job = owner.begin(ticket(2), save.clone()).unwrap();
     assert!(owner.accept(Outcome {
         owner: job.owner,
         result: Err(ClientError::Offline)
     }));
-    assert_eq!(owner.status, "Couldn't save. Try again.");
+    assert_eq!(owner.status, "Couldn't save.");
     assert!(owner.begin(ticket(3), save).is_err());
     let job = owner.begin(ticket(4), Operation::Load(None)).unwrap();
     owner.accept(Outcome {
@@ -411,8 +480,12 @@ fn mcp_failure_retains_edits_and_only_requests_a_saved_read() {
                 items: vec![],
                 next_after: None,
             },
-            vec![],
+            Some(SecretCatalog {
+                items: vec![],
+                projects: vec![None],
+            }),
         )),
     });
     assert!(owner.raw() == fields && !owner.reread_before_change);
+    assert!(owner.read_error.is_empty());
 }

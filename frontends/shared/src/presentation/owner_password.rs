@@ -1,10 +1,7 @@
 //! The owner password's rules and the words for its refusals. The graphical
 //! settings page and the phone bridge both use these, so they say the same thing.
 
-use std::ops::RangeInclusive;
-
-/// The length a new owner password must have, in bytes.
-pub const NEW_PASSWORD_LENGTH: RangeInclusive<usize> = 10..=1024;
+use kanto_contracts::identity::{valid_password_length, PASSWORD_LENGTH_MESSAGE};
 
 /// Shown when the owner's password status cannot be read.
 pub const UNREADABLE: &str = "Couldn't check the password. Open this page again to retry.";
@@ -14,8 +11,8 @@ pub fn check_new_password(next: &str, repeat: &str) -> Result<(), &'static str> 
     if next != repeat {
         return Err("The new passwords don't match.");
     }
-    if !NEW_PASSWORD_LENGTH.contains(&next.len()) {
-        return Err("Use 10 to 1024 characters.");
+    if !valid_password_length(next) {
+        return Err(PASSWORD_LENGTH_MESSAGE);
     }
     Ok(())
 }
@@ -53,12 +50,12 @@ mod tests {
         );
         assert_eq!(
             check_new_password("short", "short"),
-            Err("Use 10 to 1024 characters.")
+            Err(PASSWORD_LENGTH_MESSAGE)
         );
-        let long = "a".repeat(1025);
+        let long = "é".repeat(513);
         assert_eq!(
             check_new_password(&long, &long),
-            Err("Use 10 to 1024 characters.")
+            Err(PASSWORD_LENGTH_MESSAGE)
         );
         let ten = "a".repeat(10);
         assert_eq!(check_new_password(&ten, &ten), Ok(()));

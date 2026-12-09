@@ -101,17 +101,22 @@ impl TokenSink for Sink<'_> {
                     }
                     "code" if !text.pre => text.output.push('`'),
                     "meta" if start && text.charset.is_none() => {
-                        text.charset = tag
-                            .attrs
-                            .iter()
-                            .find(|a| a.name.local.as_ref() == "charset")
-                            .map(|a| a.value.to_string())
+                        let attr = |name: &str| -> Option<&str> {
+                            tag.attrs
+                                .iter()
+                                .find(|attr| attr.name.local.as_ref() == name)
+                                .map(|attr| attr.value.as_ref())
+                        };
+                        text.charset = attr("charset")
                             .or_else(|| {
-                                tag.attrs
-                                    .iter()
-                                    .find(|a| a.name.local.as_ref() == "content")
-                                    .and_then(|a| super::charset(&a.value).map(str::to_owned))
-                            });
+                                let pragma = attr("http-equiv")?;
+                                if pragma.trim().eq_ignore_ascii_case("content-type") {
+                                    attr("content").and_then(super::charset)
+                                } else {
+                                    None
+                                }
+                            })
+                            .map(str::to_owned);
                     }
                     "base" if start && text.document_base.is_none() => {
                         text.document_base = tag
@@ -150,9 +155,12 @@ impl TokenSink for Sink<'_> {
     }
 }
 
-pub(super) fn text(html: &str, base: &Url) -> anyhow::Result<String> {
+pub(super) fn text(
+    mut html: &str,
+    base: &Url,
+    checkpoint: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<(String, Option<String>)> {
     let input = BufferQueue::default();
-    input.push_back(html.into());
     let tokenizer = Tokenizer::new(
         Sink {
             base,
@@ -168,15 +176,25 @@ pub(super) fn text(html: &str, base: &Url) -> anyhow::Result<String> {
         },
         Default::default(),
     );
-    let _ = tokenizer.feed(&input);
-    tokenizer.end();
-    let text = tokenizer.sink.text.into_inner();
-    if let Some(charset) = &text.charset {
-        super::require_encoding(charset)?;
+    // Check between input chunks even if the page contains one huge token.
+    while !html.is_empty() {
+        checkpoint()?;
+        let mut end = html.len().min(8 * 1024);
+        while !html.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (chunk, rest) = html.split_at(end);
+        input.push_back(chunk.into());
+        let _ = tokenizer.feed(&input);
+        html = rest;
     }
+    checkpoint()?;
+    tokenizer.end();
+    checkpoint()?;
+    let text = tokenizer.sink.text.into_inner();
     anyhow::ensure!(
         !text.overflow && text.output.len() <= OUTPUT_LIMIT,
         "Converted page text exceeds 10 MiB; no partial page returned."
     );
-    Ok(text.output.trim().to_owned())
+    Ok((text.output.trim().to_owned(), text.charset))
 }

@@ -42,11 +42,7 @@ fn measure(values: impl Iterator<Item = Option<u64>>, attempts: u64) -> Measurem
     }
     result
 }
-fn percentile(mut values: Vec<u64>, percentile: usize) -> Option<u64> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_unstable();
+fn percentile(values: &[u64], percentile: usize) -> Option<u64> {
     let index = (values.len() * percentile).div_ceil(100).saturating_sub(1);
     values.get(index).copied()
 }
@@ -81,6 +77,36 @@ pub fn statistics(rows: &[&AttemptView]) -> Statistics {
     result.cache_write = measure(rows.iter().map(|r| r.tokens.cache_write), n);
     result.reasoning = measure(rows.iter().map(|r| r.tokens.reasoning), n);
     result.total_tokens = measure(rows.iter().map(|r| total(&r.tokens)), n);
+    result.costs = cost_totals(rows);
+    let part = |project: fn(&CostParts) -> Option<u64>| {
+        measure(
+            rows.iter()
+                .map(|row| row.cost_parts.as_ref().and_then(project)),
+            n,
+        )
+    };
+    result.cost_parts = CostPartTotals {
+        input: part(|cost| cost.input),
+        cache_read: part(|cost| cost.cache_read),
+        cache_write: part(|cost| cost.cache_write),
+        output: part(|cost| cost.output),
+        saved: part(|cost| cost.saved),
+    };
+    let mut durations: Vec<u64> = rows.iter().filter_map(|r| r.duration_ms).collect();
+    durations.sort_unstable();
+    result.duration_reported = durations.len() as u64;
+    result.duration_p50_ms = percentile(&durations, 50);
+    result.duration_p95_ms = percentile(&durations, 95);
+    let mut first: Vec<u64> = rows.iter().filter_map(|r| r.first_token_ms).collect();
+    first.sort_unstable();
+    result.first_token_reported = first.len() as u64;
+    result.first_token_p50_ms = percentile(&first, 50);
+    result.first_token_p95_ms = percentile(&first, 95);
+    result
+}
+
+fn cost_totals(rows: &[&AttemptView]) -> Vec<CostTotal> {
+    let n = rows.len() as u64;
     let mut costs: BTreeMap<(String, CostBasis), (u64, u64)> = BTreeMap::new();
     for row in rows {
         for c in &row.costs {
@@ -94,7 +120,7 @@ pub fn statistics(rows: &[&AttemptView]) -> Statistics {
             entry.1 += 1;
         }
     }
-    result.costs = costs
+    costs
         .into_iter()
         .map(|((currency, basis), (millionths, reported))| CostTotal {
             currency,
@@ -103,16 +129,52 @@ pub fn statistics(rows: &[&AttemptView]) -> Statistics {
             reported,
             attempts: n,
         })
-        .collect();
-    let durations: Vec<u64> = rows.iter().filter_map(|r| r.duration_ms).collect();
-    result.duration_reported = durations.len() as u64;
-    result.duration_p50_ms = percentile(durations.clone(), 50);
-    result.duration_p95_ms = percentile(durations, 95);
-    let first: Vec<u64> = rows.iter().filter_map(|r| r.first_token_ms).collect();
-    result.first_token_reported = first.len() as u64;
-    result.first_token_p50_ms = percentile(first.clone(), 50);
-    result.first_token_p95_ms = percentile(first, 95);
-    result
+        .collect()
+}
+
+pub(super) fn daily_provider_costs(
+    query: DailyProviderCostQuery,
+    rows: &[AttemptView],
+    observed_at: i64,
+    collection_started_at: Option<i64>,
+    truncated: bool,
+) -> DailyProviderCosts {
+    const MAX_GROUPS: usize = 1024;
+    const MAX_TOTALS: usize = 4096;
+    let offset = i64::from(query.utc_offset_minutes) * 60;
+    let seconds = Granularity::Day.seconds();
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for row in rows {
+        let day = (row.logical_started_at + offset).div_euclid(seconds) * seconds - offset;
+        groups
+            .entry((day, row.route.provider_id.as_str()))
+            .or_default()
+            .push(row);
+    }
+    let mut truncated = truncated || groups.len() > MAX_GROUPS;
+    let mut totals_left = MAX_TOTALS;
+    let mut rows = Vec::new();
+    for ((starts_at, provider_id), attempts) in groups.into_iter().take(MAX_GROUPS) {
+        let costs = cost_totals(&attempts);
+        if costs.len() > totals_left {
+            truncated = true;
+            break;
+        }
+        totals_left -= costs.len();
+        rows.push(DailyProviderCost {
+            starts_at,
+            provider_id: provider_id.into(),
+            observed_attempts: attempts.len() as u64,
+            costs,
+        });
+    }
+    DailyProviderCosts {
+        query,
+        rows,
+        observed_at,
+        collection_started_at,
+        truncated,
+    }
 }
 
 pub fn report(

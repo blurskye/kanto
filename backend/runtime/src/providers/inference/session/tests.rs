@@ -66,7 +66,7 @@ fn entry() -> Arc<TestSession> {
 }
 impl SessionFixture {
     async fn open(endpoint: &str) -> Self {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let root = std::env::temp_dir().join(format!("kanto-session-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let store = crate::storage::installed::DurableStore::connect_at("sqlite::memory:", &root)
@@ -94,7 +94,7 @@ impl SessionFixture {
         );
         owner
             .save(
-                caller.principal(),
+                &caller,
                 kanto_contracts::network_settings::SaveNetworkSettingsRequest {
                     expected_revision: 0,
                     configuration: kanto_contracts::network_settings::NetworkConfiguration {
@@ -102,7 +102,6 @@ impl SessionFixture {
                         ..Default::default()
                     },
                 },
-                now,
             )
             .await
             .unwrap();
@@ -113,11 +112,8 @@ impl SessionFixture {
                 .await
                 .unwrap()
                 .unwrap();
-            let mut request = vec![0; 8192];
-            let n = socket.read(&mut request).await.unwrap();
-            assert!(std::str::from_utf8(&request[..n])
-                .unwrap()
-                .starts_with("GET /models HTTP/1.1"));
+            let head = super::super::read_fixture_http_head(&mut socket).await;
+            assert_eq!(head.lines().next(), Some("GET /models HTTP/1.1"));
             let body = json!({"data":[{"id":"fixture","display_name":"Fixture","limit":{"context":100000,"output":1000},"modalities":{"input":["text"],"output":["text"]},"reasoning":false}]}).to_string();
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         });
@@ -154,7 +150,7 @@ async fn exchange(
         .get_or_init(|| SessionFixture::open(&authenticated.endpoint))
         .await;
     let intent = kanto_contracts::providers::wire::ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: None,
         realtime_text_only: false,
@@ -177,8 +173,7 @@ async fn exchange(
             super::super::admission::accept(
                 &fixture.resources,
                 &fixture.caller,
-                &uuid::Uuid::new_v4().to_string(),
-                120,
+                super::super::admission::IntentBounds::new(&uuid::Uuid::new_v4().to_string(), 120)?,
                 &intent,
             )
             .await?,
@@ -203,6 +198,7 @@ async fn exchange(
         tx,
         &mut VecDeque::new(),
         body,
+        &Default::default(),
         &network,
         Arc::new(accepted.clone()),
     )
@@ -450,26 +446,40 @@ async fn cancellation_drops_inflight_socket_and_checkpoint() {
         let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
         receive(&mut socket).await;
         started.send(()).unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        let end = tokio::time::timeout(Duration::from_secs(5), socket.next())
             .await
-            .unwrap();
+            .expect("cancelled session kept the socket open");
+        assert!(
+            !matches!(end, Some(Ok(message)) if !message.is_close()),
+            "the peer must see the socket close after cancellation"
+        );
     });
     let session = entry();
     let owned = session.clone();
     let request = request(&endpoint);
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    let worker = tokio::spawn(async move {
+    let mut worker = tokio::spawn(async move {
         let selected_model = model(&endpoint);
         tokio::select! {
             _ = closed(&tx) => {},
-            _ = exchange(owned,&request,crate::providers::adapters::find_adapter("openai", "").unwrap(),&selected_model,&[],&tx,wire_body(&request.body).unwrap()) => panic!("inference should remain pending"),
+            result = exchange(owned,&request,crate::providers::adapters::find_adapter("openai", "").unwrap(),&selected_model,&[],&tx,wire_body(&request.body).unwrap()) =>
+                panic!("inference should remain pending, got {result:?}"),
         }
     });
-    ready.await.unwrap();
-    drop(rx);
-    worker.await.unwrap();
-    assert!(session.lock().await.connection.is_none());
-    peer.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // Fixture setup or admission may fail before the peer accepts. Surface
+        // that failure instead of waiting for a readiness signal it cannot send.
+        tokio::select! {
+            result = &mut worker => panic!("inference ended before the socket was ready: {result:?}"),
+            result = ready => result.expect("the peer ended before receiving response.create"),
+        }
+        drop(rx);
+        worker.await.unwrap();
+        assert!(session.lock().await.connection.is_none());
+        peer.await.unwrap();
+    })
+    .await
+    .expect("socket readiness and cancellation must finish");
 }
 
 #[tokio::test]
@@ -489,14 +499,21 @@ async fn forwarding_loses_no_event_when_the_wait_for_room_is_dropped() {
     assert_eq!(parsed.len(), 2, "only the queued event left `parsed`");
     let reader = async {
         let mut text = String::new();
-        while text.len() < 3 {
-            if let Some(ChatStreamEvent::Delta { text: delta }) = rx.recv().await {
-                text.push_str(&delta);
-            }
+        while let Some(event) = rx.recv().await {
+            let ChatStreamEvent::Delta { text: delta } = event else {
+                panic!("expected forwarded text, got {event:?}");
+            };
+            text.push_str(&delta);
         }
         text
     };
-    let (forwarded, text) = tokio::join!(forward(&tx, &mut parsed), reader);
+    let queue = &mut parsed;
+    let forwarding = async move { forward(&tx, queue).await };
+    let (forwarded, text) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(forwarding, reader)
+    })
+    .await
+    .expect("forwarding should drain and close the channel");
     assert!(forwarded);
     assert_eq!(text, "abc", "every event arrives once, in order");
     assert!(parsed.is_empty());
@@ -582,9 +599,15 @@ async fn tls_uses_an_explicit_provider_and_rejects_invalid_peers_without_panicki
 
 #[test]
 fn a_session_timeout_cannot_be_retried_by_the_outer_runtime() {
-    let timeout =
-        anyhow::anyhow!("provider produced no model output within the 2-minute TTFT timeout");
-    assert!(super::super::provider_error_retryable(&timeout));
+    let timeout: anyhow::Error = ProviderTimeout::FirstOutput.into();
+    assert_eq!(
+        timeout.to_string(),
+        format!(
+            "provider produced no model output within {} seconds",
+            PROVIDER_TTFT_TIMEOUT.as_secs()
+        ),
+    );
+    assert!(!super::super::provider_error_retryable(&timeout));
     assert!(!super::super::provider_error_retryable(
         &SessionFailure(timeout).into()
     ));

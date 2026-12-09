@@ -1,9 +1,10 @@
-//! Translation from desktop input to browser commands and live CDP input.
+//! Translation from desktop input to browser commands and live input events.
 use dioxus::{
     html::{geometry::WheelDelta, input_data::MouseButton, Code},
     prelude::{Key, Modifiers},
 };
-use kanto_contracts::browser::{BrowserCommand, MAX_KEY, MAX_SCROLL};
+use kanto_contracts::browser::{BrowserCommand, BrowserInputEvent, MAX_SCROLL};
+use kanto_live::input::{self as live_input, Fit};
 
 pub(super) fn viewport_size(width: f64, height: f64) -> Option<(u32, u32)> {
     use kanto_contracts::browser::{
@@ -106,7 +107,7 @@ pub(super) fn wheel_command(delta: WheelDelta) -> BrowserCommand {
 }
 
 /// Wheel movement in pixels, bounded.
-pub(super) fn wheel_pixels(delta: WheelDelta) -> (f64, f64) {
+fn wheel_pixels(delta: WheelDelta) -> (f64, f64) {
     let (x, y, scale) = match delta {
         WheelDelta::Pixels(v) => (v.x, v.y, 1.0),
         WheelDelta::Lines(v) => (v.x, v.y, PIXELS_PER_LINE),
@@ -123,6 +124,17 @@ pub(super) fn wheel_pixels(delta: WheelDelta) -> (f64, f64) {
     (bounded(x), bounded(y))
 }
 
+/// The live wheel event for a DOM wheel at `at`, a point on the picture; see
+/// [`live_input::wheel`].
+pub(super) fn live_wheel(at: (f64, f64), delta: WheelDelta) -> BrowserInputEvent {
+    let delta = match delta {
+        WheelDelta::Pixels(v) => live_input::WheelDelta::Pixels { x: v.x, y: v.y },
+        WheelDelta::Lines(v) => live_input::WheelDelta::Lines { x: v.x, y: v.y },
+        WheelDelta::Pages(v) => live_input::WheelDelta::Pages { x: v.x, y: v.y },
+    };
+    live_input::wheel(at, delta)
+}
+
 /// The DOM button number of a pointer button.
 pub(super) fn pointer_button(button: Option<MouseButton>) -> Option<u8> {
     match button? {
@@ -135,23 +147,33 @@ pub(super) fn pointer_button(button: Option<MouseButton>) -> Option<u8> {
     }
 }
 
-/// The physical key event to send over live video, as DOM code and key. None leaves
-/// the key to the hidden field: input methods, dead keys and paste become text there.
-pub(super) fn live_key(key: &Key, code: &Code, modifiers: Modifiers) -> Option<(String, String)> {
-    if matches!(
-        key,
-        Key::Process | Key::Dead | Key::Unidentified | Key::Compose
-    ) || matches!(code, Code::Unidentified)
-    {
-        return None;
-    }
-    let paste = matches!(key, Key::Character(text) if text.eq_ignore_ascii_case("v"))
-        && modifiers.intersects(Modifiers::CONTROL | Modifiers::META);
-    if paste {
-        return None;
-    }
-    let (code, key) = (code.to_string(), key.to_string());
-    (!key.is_empty() && key.len() <= MAX_KEY && code.len() <= MAX_KEY).then_some((code, key))
+/// The live input event a key down sends: the physical key, or the text of a character the
+/// display's US keyboard does not type from that key (see [`live_input::typed_key`]). None
+/// leaves the key to the page's text input: input methods, dead keys and paste type there.
+/// `mac`: Option chooses characters, as on macOS.
+pub(super) fn live_key(
+    key: &Key,
+    code: &Code,
+    modifiers: Modifiers,
+    mac: bool,
+) -> Option<BrowserInputEvent> {
+    let control = modifiers.contains(Modifiers::CONTROL);
+    let alt = modifiers.contains(Modifiers::ALT);
+    let meta = modifiers.contains(Modifiers::META);
+    // Windows reports AltGr as Ctrl and Alt.
+    let altgr = if mac {
+        alt && !control && !meta
+    } else {
+        control && alt && !meta
+    };
+    let held = live_input::Held {
+        shift: modifiers.contains(Modifiers::SHIFT),
+        control,
+        alt,
+        meta,
+        altgr: altgr || modifiers.contains(Modifiers::ALT_GRAPH),
+    };
+    live_input::typed_key(&code.to_string(), &key.to_string(), true, held)
 }
 
 fn scroll_amount(pixels: f64) -> i64 {
@@ -159,30 +181,16 @@ fn scroll_amount(pixels: f64) -> i64 {
     pixels.round().clamp(-limit, limit) as i64
 }
 
-/// Maps a point inside the picture surface to viewport pixels of the live frame.
-/// The frame is letterboxed (`contain`), so the offset and scale come from the
-/// surface and frame sizes. Points in the letterbox return None.
+/// Maps a point inside the picture surface to viewport pixels of the still frame, which
+/// is letterboxed (`contain`). Points in the letterbox return None.
 pub(super) fn frame_point(
     point: (f64, f64),
     surface: (f64, f64),
     frame: (f64, f64),
 ) -> Option<(f64, f64)> {
-    let (surface_w, surface_h) = surface;
-    let (frame_w, frame_h) = frame;
-    if [surface_w, surface_h, frame_w, frame_h]
-        .iter()
-        .any(|value| !value.is_finite() || *value <= 0.0)
-    {
-        return None;
-    }
-    let scale = (surface_w / frame_w).min(surface_h / frame_h);
-    let (drawn_w, drawn_h) = (frame_w * scale, frame_h * scale);
-    let x = point.0 - (surface_w - drawn_w) / 2.0;
-    let y = point.1 - (surface_h - drawn_h) / 2.0;
-    if x < 0.0 || y < 0.0 || x > drawn_w || y > drawn_h {
-        return None;
-    }
-    Some((x / scale, y / scale))
+    let surface = (0.0, 0.0, surface.0, surface.1);
+    live_input::picture_point(point, surface, frame, Fit::Contain, false)
+        .map(|(x, y)| (x * frame.0, y * frame.1))
 }
 
 #[cfg(test)]
@@ -253,26 +261,63 @@ mod tests {
         );
     }
 
+    /// Dioxus's wheel and key types reach the shared live input rules as the DOM gives
+    /// them; the rules themselves are pinned in kanto-live.
     #[test]
-    fn live_keys_are_physical_except_input_methods_and_paste() {
+    fn dom_wheels_and_keys_go_through_the_shared_live_rules() {
+        let lines = WheelDelta::Lines(dioxus::html::geometry::LinesVector::new(0.0, 3.0, 0.0));
         assert_eq!(
-            live_key(&Key::Character("a".into()), &Code::KeyA, Modifiers::empty()),
-            Some(("KeyA".into(), "a".into()))
+            live_wheel((0.5, 0.25), lines),
+            BrowserInputEvent::Wheel {
+                x: 0.5,
+                y: 0.25,
+                dx: 0.0,
+                dy: 57.0,
+                notch: true
+            }
+        );
+        let pages = WheelDelta::Pages(dioxus::html::geometry::PagesVector::new(0.0, 1.0, 0.0));
+        assert_eq!(
+            live_wheel((0.0, 0.0), pages),
+            BrowserInputEvent::Wheel {
+                x: 0.0,
+                y: 0.0,
+                dx: 0.0,
+                dy: 800.0,
+                notch: true
+            }
+        );
+        let pressed = |code: &str, key: &str| {
+            Some(BrowserInputEvent::Key {
+                code: code.into(),
+                key: key.into(),
+                down: true,
+            })
+        };
+        assert_eq!(
+            live_key(
+                &Key::Character("a".into()),
+                &Code::KeyA,
+                Modifiers::empty(),
+                false
+            ),
+            pressed("KeyA", "a")
         );
         assert_eq!(
-            live_key(&Key::Enter, &Code::Enter, Modifiers::empty()),
-            Some(("Enter".into(), "Enter".into()))
+            live_key(&Key::Control, &Code::ControlLeft, Modifiers::CONTROL, false),
+            pressed("ControlLeft", "Control")
         );
         assert_eq!(
-            live_key(&Key::Control, &Code::ControlLeft, Modifiers::CONTROL),
-            Some(("ControlLeft".into(), "Control".into()))
-        );
-        assert_eq!(
-            live_key(&Key::Character("v".into()), &Code::KeyV, Modifiers::CONTROL),
+            live_key(
+                &Key::Character("V".into()),
+                &Code::KeyV,
+                Modifiers::META,
+                true
+            ),
             None
         );
         assert_eq!(
-            live_key(&Key::Process, &Code::KeyA, Modifiers::empty()),
+            live_key(&Key::Process, &Code::KeyA, Modifiers::empty(), false),
             None
         );
         assert_eq!(pointer_button(Some(MouseButton::Secondary)), Some(2));
@@ -280,9 +325,52 @@ mod tests {
     }
 
     #[test]
+    fn live_keys_another_layout_types_go_as_text() {
+        let text = |text: &str| Some(BrowserInputEvent::Text { text: text.into() });
+        let character = |text: &str| Key::Character(text.into());
+        let plain = Modifiers::empty();
+        // French é on the 2 key; Russian ж on the ; key.
+        assert_eq!(
+            live_key(&character("é"), &Code::Digit2, plain, false),
+            text("é")
+        );
+        assert_eq!(
+            live_key(&character("ж"), &Code::Semicolon, plain, false),
+            text("ж")
+        );
+        // AltGr: Windows reports Ctrl and Alt; a browser may say AltGraph.
+        let windows_altgr = Modifiers::CONTROL | Modifiers::ALT;
+        assert_eq!(
+            live_key(&character("€"), &Code::KeyE, windows_altgr, false),
+            text("€")
+        );
+        assert_eq!(
+            live_key(&character("€"), &Code::KeyE, Modifiers::ALT_GRAPH, false),
+            text("€")
+        );
+        // Option chooses a character on macOS.
+        assert_eq!(
+            live_key(&character("œ"), &Code::KeyQ, Modifiers::ALT, true),
+            text("œ")
+        );
+        // Ctrl+C on a Russian keyboard is still Ctrl+C.
+        assert_eq!(
+            live_key(&character("с"), &Code::KeyC, Modifiers::CONTROL, false),
+            Some(BrowserInputEvent::Key {
+                code: "KeyC".into(),
+                key: "с".into(),
+                down: true
+            })
+        );
+        // A dead key composes in the page's text input.
+        assert_eq!(live_key(&Key::Dead, &Code::BracketLeft, plain, false), None);
+    }
+
+    #[test]
     fn navigation_actions_start_loading_but_typing_and_resize_do_not() {
         assert!(navigates(&BrowserCommand::Navigate {
-            url: "https://example.com".into()
+            url: "https://example.com".into(),
+            target: None,
         }));
         for key in ["F5", "Alt+ArrowLeft", "Alt+ArrowRight"] {
             assert!(navigates(&BrowserCommand::Press { key: key.into() }));
@@ -303,11 +391,10 @@ mod tests {
         assert_eq!(viewport_size(100.0, 10_000.0), Some((320, 1600)));
         assert_eq!(viewport_size(f64::NAN, 600.0), None);
         assert_eq!(viewport_size(0.0, 600.0), None);
+        // A picture shown at its own size maps 1:1, to within rounding.
         for size in [(1280.0, 800.0), (812.0, 600.0), (390.0, 844.0)] {
-            assert_eq!(
-                frame_point((120.0, 200.0), size, size),
-                Some((120.0, 200.0))
-            );
+            let (x, y) = frame_point((120.0, 200.0), size, size).unwrap();
+            assert!((x - 120.0).abs() < 1e-9 && (y - 200.0).abs() < 1e-9);
         }
         assert_eq!(
             frame_point((200.0, 300.0), (400.0, 600.0), (800.0, 1200.0)),

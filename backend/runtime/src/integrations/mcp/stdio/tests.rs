@@ -1,6 +1,8 @@
 use super::*;
+#[cfg(target_os = "linux")]
 mod shutdown;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokio::sync::Notify;
 
 struct Allowed(AtomicBool);
 impl DispatchGuard for Allowed {
@@ -69,23 +71,44 @@ async fn core_server_requests_are_answered_during_initialize_and_tool_calls() {
 #[test]
 fn pool_bounds_idle_slots_without_evicting_active_handles() {
     let pool = Pool::default();
-    let (active, _) = pool.slot("owner", "active", Path::new("/active")).unwrap();
+    let (active, _) = pool
+        .slot("owner", "active", 1, Path::new("/active"))
+        .unwrap();
     for n in 0..MAX_SESSIONS * 3 {
-        pool.slot("owner", "server", Path::new(&format!("/project-{n}")))
+        pool.slot("owner", "server", 1, Path::new(&format!("/project-{n}")))
             .unwrap();
     }
     assert_eq!(pool.state.lock().unwrap().slots.len(), MAX_SESSIONS);
     assert!(Arc::ptr_eq(
         &active,
         &pool
-            .slot("owner", "active", Path::new("/active"))
+            .slot("owner", "active", 1, Path::new("/active"))
             .unwrap()
             .0
     ));
     let busy: Vec<_> = (0..MAX_SESSIONS)
-        .map(|n| pool.slot("owner", "busy", Path::new(&format!("/busy-{n}"))))
+        .map(|n| pool.slot("owner", "busy", 1, Path::new(&format!("/busy-{n}"))))
         .collect();
     assert!(busy.last().unwrap().is_err());
+}
+
+#[derive(Default)]
+struct ObserveWriter {
+    checks: AtomicUsize,
+    writer_entered: Notify,
+}
+
+impl DispatchGuard for ObserveWriter {
+    fn before_dispatch(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>> {
+        Box::pin(async {
+            if self.checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.writer_entered.notify_one();
+            }
+            Ok(())
+        })
+    }
 }
 
 #[tokio::test]
@@ -135,9 +158,10 @@ async fn queued_call_rechecks_grant_after_real_stdin_backpressure() {
     })
     .await
     .unwrap();
+    let writer = Arc::new(ObserveWriter::default());
     let large = {
         let session = session.clone();
-        let guard = allowed.clone();
+        let guard = writer.clone();
         tokio::spawn(async move {
             session
                 .call_tool(
@@ -148,7 +172,11 @@ async fn queued_call_rechecks_grant_after_real_stdin_backpressure() {
                 .await
         })
     };
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(5), writer.writer_entered.notified())
+        .await
+        .expect("writer did not enter the large request");
+    let capacity = session.requests.max_capacity();
+    assert_eq!(session.requests.capacity(), capacity);
     let queued = {
         let session = session.clone();
         let guard = revoked.clone();
@@ -159,7 +187,9 @@ async fn queued_call_rechecks_grant_after_real_stdin_backpressure() {
         })
     };
     tokio::time::timeout(Duration::from_secs(5), async {
-        while session.requests.capacity() == 32 {
+        // The writer has already dequeued the large call. Only the revoked
+        // request can now occupy the queue, and enqueue is after its ingress check.
+        while session.requests.capacity() == capacity {
             tokio::task::yield_now().await;
         }
     })

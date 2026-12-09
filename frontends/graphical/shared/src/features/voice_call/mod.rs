@@ -9,7 +9,7 @@ mod state;
 mod tests;
 mod view;
 
-pub(crate) use actions::{blocks_retirement, open_from_drawer, revoke_physical};
+pub(crate) use actions::{blocks_retirement, revoke_physical, start_call};
 pub(crate) use view::CallControls;
 
 use super::media_interaction::ForegroundMedia;

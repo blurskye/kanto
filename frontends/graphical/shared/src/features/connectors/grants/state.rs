@@ -48,13 +48,13 @@ impl GrantDraft {
         let mut restrictions = self.restrictions.clone();
         restrictions.limits.model_attempts = self.limits[0]
             .parse()
-            .map_err(|_| "Enter a positive bounded model limit.")?;
+            .map_err(|_| "Enter how many model calls it may make.")?;
         restrictions.limits.tool_calls = self.limits[1]
             .parse()
-            .map_err(|_| "Enter a bounded tool limit.")?;
+            .map_err(|_| "Enter how many tool calls it may make.")?;
         restrictions.limits.elapsed_seconds = self.limits[2]
             .parse()
-            .map_err(|_| "Enter a positive bounded time limit.")?;
+            .map_err(|_| "Enter a time limit in seconds.")?;
         restrictions.validate().map_err(|e| e.to_string())?;
         Ok(SaveSenderGrant {
             connection,

@@ -2,14 +2,10 @@
 //! `router` registers model-listing and generation routes, which dispatch through
 //! `provider_client::send_chat` using the authenticated caller's accounts.
 //! Requests lower into the shared chat request with their tool calls, tool results,
-//! images and explicit model controls. Replies raise the shared result back into
+//! images and effort. Replies raise the shared result back into
 //! each protocol's own shape and stream events.
 //! It does not implement another inference client or execute returned tool calls;
 //! runtime provider adapters handle inference.
-use crate::providers::{
-    ChatContentPart, ChatMessage, ChatRequest, ChatResponse, ChatRole, ToolCall, ToolChoice,
-    ToolDefinition,
-};
 use dioxus::server::axum::{
     body::Body,
     extract::{Extension, Path, State},
@@ -18,7 +14,13 @@ use dioxus::server::axum::{
     routing::{get, post},
     Json, Router,
 };
-use kanto_contracts::providers::model_settings::ModelSettings;
+use kanto_contracts::providers::catalog::ModelProtocol;
+use kanto_contracts::providers::metadata::Model;
+use kanto_contracts::providers::wire::{
+    ChatContentPart, ChatMessage, ChatRequest, ChatResponse, ChatRole, ToolCall, ToolChoice,
+    ToolDefinition,
+};
+use kanto_runtime::providers::inference::admission::IntentBounds;
 use serde_json::{json, Map, Value};
 
 mod anthropic;
@@ -92,13 +94,12 @@ struct Lowered {
     messages: Vec<ChatMessage>,
     tools: Vec<ToolDefinition>,
     tool_choice: ToolChoice,
-    thinking_variant: Option<crate::ThinkingVariant>,
-    settings: ModelSettings,
+    thinking_variant: Option<kanto_contracts::providers::ThinkingVariant>,
 }
 
 fn chat_request(provider_id: &str, model_id: &str, lowered: Lowered) -> ChatRequest {
     ChatRequest {
-        model_settings: lowered.settings,
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: None,
         realtime_text_only: false,
@@ -121,35 +122,75 @@ fn required_model(raw: &Value) -> Result<String, ApiError> {
         .ok_or_else(|| bad_request("model is required"))
 }
 
-fn wants_stream(raw: &Value) -> bool {
-    raw.get("stream").and_then(Value::as_bool) == Some(true)
+fn wants_stream(raw: &Value) -> Result<bool, ApiError> {
+    match raw.get("stream") {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| bad_request("stream must be a boolean")),
+    }
 }
 
-fn account_id(raw: &Value) -> Option<String> {
+fn account_id(raw: &Value) -> Result<Option<String>, ApiError> {
     raw.get("account_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| bad_request("account_id must be text"))
+        })
+        .transpose()
 }
 
-fn thinking(value: Option<&Value>) -> Option<crate::ThinkingVariant> {
+fn thinking(
+    value: Option<&Value>,
+) -> Result<Option<kanto_contracts::providers::ThinkingVariant>, ApiError> {
     value
-        .and_then(Value::as_str)
-        .and_then(crate::ThinkingVariant::from_wire)
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(kanto_contracts::providers::ThinkingVariant::from_wire)
+                .ok_or_else(|| bad_request("unsupported reasoning effort"))
+        })
+        .transpose()
 }
 
 /// Only one choice exists in the shared reply, so asking for more is refused.
 fn reject_multiple_choices(raw: &Value) -> Result<(), ApiError> {
-    if raw.get("n").and_then(Value::as_u64).is_some_and(|n| n != 1) {
-        return Err(bad_request("only one choice is supported"));
+    if raw.get("n").is_some_and(|value| value.as_u64() != Some(1)) {
+        return Err(bad_request(
+            "n must be the integer 1; only one choice is supported",
+        ));
     }
     Ok(())
 }
 
-fn items<'a>(value: Option<&'a Value>) -> &'a [Value] {
+fn array_field<'a>(value: &'a Value, key: &str) -> Result<Option<&'a [Value]>, ApiError> {
     value
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+        .get(key)
+        .map(|value| {
+            value
+                .as_array()
+                .map(Vec::as_slice)
+                .ok_or_else(|| bad_request(&format!("{key} must be a list")))
+        })
+        .transpose()
+}
+
+fn required_array<'a>(value: &'a Value, key: &str) -> Result<&'a [Value], ApiError> {
+    match array_field(value, key)? {
+        None => Err(bad_request(&format!("{key} is required"))),
+        Some([]) => Err(bad_request(&format!("{key} must not be empty"))),
+        Some(items) => Ok(items),
+    }
+}
+
+fn object_field<'a>(value: &'a Value, key: &str) -> Result<Option<&'a Value>, ApiError> {
+    match value.get(key) {
+        None => Ok(None),
+        Some(value) if value.is_object() => Ok(Some(value)),
+        Some(_) => Err(bad_request(&format!("{key} must be an object"))),
+    }
 }
 
 fn string_field(value: &Value, key: &str) -> Result<String, ApiError> {
@@ -300,8 +341,8 @@ fn called_tool_name(messages: &[ChatMessage], call_id: &str) -> Result<String, A
 /// Whether the model's wire encoder sends a required or named tool choice as written.
 /// OpenAI-shaped encoders send it only when the model says it can enforce it; the
 /// Anthropic encoder always sends it.
-fn forced_choice_enforceable(protocol: &crate::providers::ModelProtocol, flag: bool) -> bool {
-    matches!(protocol, crate::providers::ModelProtocol::AnthropicMessages) || flag
+fn forced_choice_enforceable(protocol: &ModelProtocol, flag: bool) -> bool {
+    matches!(protocol, ModelProtocol::AnthropicMessages) || flag
 }
 
 /// OpenAI sends call arguments as a JSON string; the shared call holds the parsed value.
@@ -323,32 +364,59 @@ fn split_call_id(id: &str) -> (&str, String) {
     }
 }
 
-fn normalize_tools(input: &[Value]) -> Vec<ToolDefinition> {
-    input
-        .iter()
-        .filter_map(|raw| {
-            let f = raw.get("function").unwrap_or(raw);
-            Some(ToolDefinition {
-                name: f.get("name")?.as_str()?.into(),
-                description: f
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .into(),
-                parameters: f
-                    .get("parameters")
-                    .or_else(|| f.get("input_schema"))
-                    .cloned()
-                    .unwrap_or_else(|| json!({"type":"object"})),
-            })
-        })
-        .collect()
+fn function_definition(
+    raw: &Value,
+    schema_key: &str,
+    nullable: bool,
+) -> Result<ToolDefinition, ApiError> {
+    let name = string_field(raw, "name")?;
+    kanto_runtime::providers::validate_tool_name(&name)
+        .map_err(|_| bad_request("tool name is invalid"))?;
+    let field = |key| raw.get(key).filter(|value| !nullable || !value.is_null());
+    let description = match field("description") {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| bad_request("tool description must be text"))?,
+        None => "",
+    };
+    let parameters = match field(schema_key) {
+        Some(value) if value.is_object() => value.clone(),
+        Some(_) => return Err(bad_request(&format!("{schema_key} must be an object"))),
+        None => json!({"type":"object"}),
+    };
+    Ok(ToolDefinition {
+        name,
+        description: description.into(),
+        parameters,
+    })
+}
+
+fn offered_tools(
+    mut tools: Vec<ToolDefinition>,
+    choice: &ToolChoice,
+    offer: bool,
+) -> Result<Vec<ToolDefinition>, ApiError> {
+    match choice {
+        ToolChoice::Required if tools.is_empty() => {
+            return Err(bad_request(
+                "a required tool choice needs at least one tool",
+            ));
+        }
+        ToolChoice::Tool(name) if !tools.iter().any(|tool| &tool.name == name) => {
+            return Err(bad_request("the chosen tool must be in tools"));
+        }
+        _ => {}
+    }
+    if !offer {
+        tools.clear();
+    }
+    Ok(tools)
 }
 
 /// OpenAI-style choice: `none` means the model may not call tools, so none are offered.
-fn openai_tool_choice(value: Option<&Value>) -> Result<(ToolChoice, bool), ApiError> {
+fn openai_tool_choice(value: Option<&Value>, nested: bool) -> Result<(ToolChoice, bool), ApiError> {
     Ok(match value {
-        None | Some(Value::Null) => (ToolChoice::Auto, true),
+        None => (ToolChoice::Auto, true),
         Some(Value::String(mode)) => match mode.as_str() {
             "auto" => (ToolChoice::Auto, true),
             "none" => (ToolChoice::Auto, false),
@@ -356,38 +424,18 @@ fn openai_tool_choice(value: Option<&Value>) -> Result<(ToolChoice, bool), ApiEr
             _ => return Err(bad_request("unsupported tool_choice")),
         },
         // Chat nests the name under `function`; Responses keeps it at the top level.
-        Some(choice) => {
-            let name = choice
-                .pointer("/function/name")
-                .or_else(|| choice.get("name"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad_request("tool_choice needs a function name"))?;
+        Some(choice) if choice.get("type").and_then(Value::as_str) == Some("function") => {
+            let name = if nested {
+                choice.pointer("/function/name")
+            } else {
+                choice.get("name")
+            }
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad_request("tool_choice needs a function name"))?;
             (ToolChoice::Tool(name.into()), true)
         }
+        Some(_) => return Err(bad_request("unsupported tool_choice")),
     })
-}
-
-/// Puts a control into the settings only when the client sent it, so absent
-/// controls keep the account default.
-fn put(fields: &mut Map<String, Value>, key: &str, value: Option<&Value>) {
-    if let Some(value) = value.filter(|value| !value.is_null()) {
-        fields.insert(key.into(), value.clone());
-    }
-}
-
-/// Serde rejects wrong types, so an invalid control fails before dispatch.
-fn settings_from(fields: Map<String, Value>) -> Result<ModelSettings, ApiError> {
-    serde_json::from_value(Value::Object(fields))
-        .map_err(|_| bad_request("model settings are invalid"))
-}
-
-fn stop_list(value: Option<&Value>) -> Option<Value> {
-    value
-        .filter(|value| !value.is_null())
-        .map(|value| match value {
-            Value::String(_) => json!([value]),
-            other => other.clone(),
-        })
 }
 
 /// Tool-call arguments as the text that OpenAI and Responses clients expect.
@@ -412,7 +460,7 @@ fn sse_data(out: &mut String, event: Option<&str>, data: &Value) {
 async fn dispatch_compat(
     resources: &crate::resources::RuntimeResources,
     caller: &kanto_runtime::identity::caller::AuthenticatedCaller,
-    headers: &HeaderMap,
+    bounds: IntentBounds,
     provider_id: &str,
     model_id: &str,
     request: ChatRequest,
@@ -421,7 +469,6 @@ async fn dispatch_compat(
         .verify()
         .await
         .map_err(|_| bad_request("provider caller is no longer authenticated"))?;
-    let (operation, elapsed) = provider_intent_headers(headers)?;
     let principal = caller.principal().user_id();
     let adapter = kanto_runtime::providers::adapters::account_adapter(
         &resources.store.database,
@@ -466,9 +513,14 @@ async fn dispatch_compat(
             "this model cannot enforce a required or named tool choice",
         ));
     }
-    crate::provider_client::send_chat(resources, caller, &operation, elapsed, request)
+    crate::provider_client::send_chat(resources, caller, bounds, request)
         .await
-        .map_err(|_| {
+        .map_err(|error| {
+            if let Some(conflict) =
+                error.downcast_ref::<kanto_runtime::providers::protocols::ThinkingWithForcedTools>()
+            {
+                return bad_request(&conflict.to_string());
+            }
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"error":"provider request failed"})),
@@ -501,90 +553,58 @@ async fn account_forced_choice(
 
 /// Stable user intent only. An uncertain response retains these SAME headers;
 /// a fresh ID is a new explicit operation, never an automatic compatibility retry.
-fn provider_intent_headers(headers: &HeaderMap) -> Result<(String, u32), ApiError> {
+fn provider_intent_headers(headers: &HeaderMap) -> Result<IntentBounds, ApiError> {
     let operation = headers
         .get("x-kanto-operation-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| {
-            !v.is_empty()
-                && v.len() <= 128
-                && v.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        })
-        .ok_or_else(|| {
-            bad_request(
-                "supply a stable x-kanto-operation-id; accepted identities are never replayed",
-            )
-        })?;
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| bad_request("x-kanto-operation-id is required"))?;
     let elapsed = headers
         .get("x-kanto-elapsed-seconds")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u32>().ok())
-        .filter(|v| (1..=3600).contains(v))
-        .ok_or_else(|| bad_request("supply explicit x-kanto-elapsed-seconds from 1 to 3600"))?;
-    Ok((operation.into(), elapsed))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(|| bad_request("x-kanto-elapsed-seconds must be an integer"))?;
+    IntentBounds::new(operation, elapsed).map_err(|error| bad_request(&error.to_string()))
 }
 
 async fn owned_models(
     store: &kanto_runtime::storage::installed::DurableStore,
     principal: &str,
-) -> Result<Vec<(String, crate::providers::Model)>, ApiError> {
-    let mut models = Vec::new();
-    for provider in crate::providers::all_providers() {
-        for account in kanto_runtime::providers::accounts::scoped::owned_accounts(
-            &store.database,
-            principal,
-            provider.id,
-        )
-        .await
-        .map_err(|_| internal("Provider catalog is unavailable"))?
-        {
-            if !account.enabled {
-                continue;
-            }
-            if let Ok((_, observation)) =
-                kanto_runtime::providers::accounts::scoped::account_observation(
-                    &store.database,
-                    principal,
-                    provider.id,
-                    &account.id,
-                )
-                .await
-            {
-                models.extend(
-                    observation
-                        .models
-                        .into_iter()
-                        .map(|m| (provider.id.to_owned(), m)),
-                );
-            }
-        }
-    }
-    Ok(models)
+) -> Result<Vec<(String, Model)>, ApiError> {
+    kanto_runtime::providers::accounts::scoped::conversation_models(
+        &store.database,
+        principal,
+        None,
+        None,
+        None,
+    )
+    .await
+    .map_err(|_| internal("Provider catalog is unavailable"))
 }
 
 async fn resolve_compat_model(
     store: &kanto_runtime::storage::installed::DurableStore,
     principal: &str,
     value: &str,
+    account: Option<&str>,
 ) -> Result<(String, String), ApiError> {
-    let models = owned_models(store, principal).await?;
-    let candidates = models
-        .into_iter()
-        .filter_map(|(provider, model)| {
-            (value == model.id || value == format!("{provider}/{}", model.id))
-                .then_some((provider, model.id))
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    if candidates.len() != 1 {
-        return Err(bad_request(
+    let qualified = value.split_once('/').filter(|(provider, _)| {
+        kanto_contracts::providers::inventory::find_provider(provider).is_some()
+    });
+    let models = kanto_runtime::providers::accounts::scoped::conversation_models(
+        &store.database,
+        principal,
+        account,
+        Some(value),
+        qualified,
+    )
+    .await
+    .map_err(|_| internal("Provider catalog is unavailable"))?;
+    match models.as_slice() {
+        [(provider, model)] => Ok((provider.clone(), model.id.clone())),
+        _ => Err(bad_request(
             "model is unavailable or ambiguous; refresh an owned account and use provider/model",
-        ));
+        )),
     }
-    candidates
-        .into_iter()
-        .next()
-        .ok_or_else(|| bad_request("model is unavailable"))
 }
 
 fn json_response(value: Value) -> Result<Response, ApiError> {

@@ -16,9 +16,13 @@ pub(super) fn capture(intent: MemoryOperationIntent) -> Result<OriginalOperation
         return Err(ClientError::StaleContext);
     }
     let reference = reference(identity.runtime_id.clone(), &intent)?;
+    let project_edit = intent
+        .chat_id()
+        .map(|_| app.peek().ui.project_selection_view.clone());
     Ok(OriginalOperation {
         source,
         submitted: SubmitMemoryOperation { reference, intent },
+        project_edit,
     })
 }
 pub(super) fn operation_id() -> Result<String, ClientError> {
@@ -92,8 +96,12 @@ impl Read {
         {
             self.source.revalidate_retained().await?;
             if !self.current()
-                || !original.source.runtime_current()
+                || !original.source.root_current()
                 || !original.source.authority_current()
+                || original.project_edit.as_ref().is_some_and(|edit| {
+                    !original.source.retained_view_current()
+                        || self.source.app.peek().ui.project_selection_view != *edit
+                })
             {
                 return Err(ClientError::StaleContext);
             }
@@ -134,7 +142,10 @@ pub(super) fn settle_settings(
         // Custody may settle while newer text/composition stays exact. Saved base
         // projection still requires original scope and revision; never equality.
         if let MemoryOperationOutcome::ConfirmedSettings(saved) = &status.outcome {
-            if flight.owner.current() && d.base.revision == flight.request.revision {
+            if original.source.root_current()
+                && original.source.authority_current()
+                && d.base.revision == flight.request.revision
+            {
                 d.accept(saved.clone());
             }
         }
@@ -211,10 +222,12 @@ pub(super) fn settle_record(
             return false;
         }
         if let MemoryOperationOutcome::ConfirmedMemory(saved) = &status.outcome {
+            // A correction records its own source; deletion keeps the old sources.
             if e.base.version == flight.request.version()
                 && (saved.scope != e.base.scope
                     || saved.scope_id != e.base.scope_id
-                    || saved.sources != e.base.sources)
+                    || (matches!(flight.request, RecordRequest::Delete { .. })
+                        && saved.sources != e.base.sources))
             {
                 return false;
             }

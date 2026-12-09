@@ -1,16 +1,14 @@
 //! Deliver background results once, waking an idle root only when allowed.
 use super::coordinator::{ensure_run_started, RunContext};
-use crate::credentials::named::SecretEnvironment;
+use crate::conversations::StoredMessage;
+use crate::credentials::scrub::Scrubber;
 use crate::credentials::CredentialCustody;
 use crate::storage::db::queries::{conversations::save_message_in, runs::root_reports as queries};
 use crate::storage::db::Database;
 use kanto_contracts::{
-    conversations::sessions::StoredMessage,
     providers::wire::{ChatMessage, ChatRole},
-    runs::access::AccessScope,
     tools::ToolPresentation,
 };
-use std::collections::HashMap;
 
 #[cfg(test)]
 mod background_tests;
@@ -24,11 +22,7 @@ const WORKERS: i64 = 256;
 /// Plain text for a report whose saved values cannot be read.
 const WITHHELD_REPORT: &str = "Saved-secret check failed, so this report was withheld.";
 
-/// Append reports and mark them read in one transaction. Each report is cleaned with
-/// the saved values of the run that produced it, before it is stored or sent to the
-/// model. The values are read before the writer opens, because custody is never
-/// awaited while the writer is held; a report that arrives in between waits for the
-/// next delivery.
+/// Append reports and mark them read in one transaction.
 pub(crate) async fn apply(
     database: &Database,
     credentials: Option<&CredentialCustody>,
@@ -37,30 +31,39 @@ pub(crate) async fn apply(
     apply_for_run(database, credentials, chat, None).await
 }
 
+/// Append reports and mark them read in one transaction. Each report is cleaned with
+/// the saved values of the run that produced it, before it is stored or sent to the
+/// model. The values are read before the writer opens, because custody is never
+/// awaited while the writer is held; a report that arrives in between waits for the
+/// next delivery.
 pub(crate) async fn apply_for_run(
     database: &Database,
     credentials: Option<&CredentialCustody>,
     chat: i64,
     new_root: Option<&str>,
 ) -> anyhow::Result<Vec<ChatMessage>> {
-    if !queries::has_pending(database, chat).await? {
-        return Ok(Vec::new());
-    }
-    let mut masks = HashMap::new();
-    for (id, child, job, _, _, _) in
+    let reports = prepare_for_run(database, credentials, chat, new_root).await?;
+    record_delivery(database, reports).await
+}
+
+pub(super) struct PreparedReport {
+    id: i64,
+    pub(super) message: ChatMessage,
+    stored: StoredMessage,
+}
+
+/// Build the model input without taking reports out of the queue.
+pub(super) async fn prepare_for_run(
+    database: &Database,
+    credentials: Option<&CredentialCustody>,
+    chat: i64,
+    new_root: Option<&str>,
+) -> anyhow::Result<Vec<PreparedReport>> {
+    let mut reports = Vec::new();
+    for (id, child, job, agent, outcome, content) in
         queries::pending_scoped(database, chat, BATCH, new_root).await?
     {
         let values = report_values(database, credentials, job.as_deref(), child.as_deref()).await;
-        masks.insert(id, values);
-    }
-    let mut tx = database.write_transaction().await?;
-    let mut messages = Vec::new();
-    for (id, child, job, agent, outcome, content) in
-        queries::pending_scoped_in(&mut tx, chat, BATCH, new_root).await?
-    {
-        let Some(values) = masks.remove(&id) else {
-            continue;
-        };
         let content = match values {
             Ok(values) => values.redact_named_output(&content),
             Err(_) => WITHHELD_REPORT.to_owned(),
@@ -88,6 +91,34 @@ pub(crate) async fn apply_for_run(
             let stored = transcript_row(chat, &child, &agent, &outcome, content, &message)?;
             (message, stored)
         };
+        reports.push(PreparedReport {
+            id,
+            message,
+            stored,
+        });
+    }
+    Ok(reports)
+}
+
+/// Store each delivered report and mark it consumed atomically, at most once.
+pub(super) async fn record_delivery(
+    database: &Database,
+    reports: Vec<PreparedReport>,
+) -> anyhow::Result<Vec<ChatMessage>> {
+    if reports.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tx = database.write_transaction().await?;
+    let mut messages = Vec::new();
+    for PreparedReport {
+        id,
+        message,
+        stored,
+    } in reports
+    {
+        if !queries::still_pending_in(&mut tx, stored.chat_id, id).await? {
+            continue;
+        }
         let anchor = save_message_in(&mut tx, &stored).await?;
         anyhow::ensure!(
             queries::mark_consumed_in(&mut tx, id, anchor).await?,
@@ -114,15 +145,13 @@ pub(crate) async fn redact_report(
     }
 }
 
-/// The saved values a report may contain: those of the run that produced it. Only the
-/// frozen redaction fields are read, so unrelated snapshot drift cannot block delivery;
-/// a malformed redaction field withholds the report instead.
+/// The saved values a report may contain: those of the run that produced it.
 async fn report_values(
     database: &Database,
     credentials: Option<&CredentialCustody>,
     job: Option<&str>,
     child: Option<&str>,
-) -> anyhow::Result<SecretEnvironment> {
+) -> anyhow::Result<Scrubber> {
     let source = match job {
         Some(job) => {
             crate::storage::db::queries::background_jobs::starter_run(database, job).await?
@@ -131,45 +160,7 @@ async fn report_values(
             .ok_or_else(|| anyhow::anyhow!("Report has no source"))?
             .to_owned(),
     };
-    let (_, request_json, _, _, _) =
-        crate::storage::db::queries::runs::agent_run_execution(database, &source)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Report source is unavailable."))?;
-    let frozen: serde_json::Value = serde_json::from_str(&request_json)?;
-    anyhow::ensure!(frozen.is_object(), "Report source snapshot is malformed.");
-    let names: Vec<String> = match frozen.get("secret_names") {
-        Some(names) => serde_json::from_value(names.clone())?,
-        None => Vec::new(),
-    };
-    let unrestricted = match frozen.get("access_scope") {
-        Some(scope) => serde_json::from_value::<Option<AccessScope>>(scope.clone())?
-            .is_some_and(AccessScope::permits_unconfined_tools),
-        None => false,
-    };
-    if !unrestricted && names.is_empty() {
-        return Ok(SecretEnvironment::none());
-    }
-    let principal: Option<String> = match frozen.get("execution_principal") {
-        Some(principal) => serde_json::from_value(principal.clone())?,
-        None => None,
-    };
-    let project: Option<String> = match frozen.get("workspace_id") {
-        Some(project) => serde_json::from_value(project.clone())?,
-        None => None,
-    };
-    let credentials = credentials
-        .ok_or_else(|| anyhow::anyhow!("Saved secrets need credential custody to be read."))?;
-    crate::tools::invocation::secret_redaction_for(
-        database,
-        credentials,
-        principal
-            .as_deref()
-            .filter(|principal| !principal.is_empty()),
-        project.as_deref(),
-        unrestricted,
-        &names,
-    )
-    .await
+    Scrubber::load(database).await
 }
 
 /// Worker output is data, not a new human instruction.
@@ -224,8 +215,8 @@ fn transcript_row(
 }
 
 /// Recover lost workers and wake roots with waiting reports.
-pub(crate) async fn reconcile(context: &RunContext<'_>) {
-    if let Err(error) = settle_lost_workers(context).await {
+pub(crate) async fn reconcile(context: &RunContext<'_>, worker_after: &mut i64) {
+    if let Err(error) = settle_lost_workers(context, worker_after).await {
         tracing::warn!(%error, "Background worker recovery failed");
     }
     match queries::idle_chats(context.database, PASS).await {
@@ -245,18 +236,10 @@ pub(crate) async fn reconcile(context: &RunContext<'_>) {
         }
         Err(error) => tracing::warn!(%error, "Idle-root discovery failed"),
     }
-    match queries::queued_unstarted_roots(context.database, PASS).await {
-        Ok(runs) => {
-            for run in runs {
-                start(context, &run).await;
-            }
-        }
-        Err(error) => tracing::warn!(%error, "Queued continuation/voice-root discovery failed"),
-    }
 }
 
 /// A registered worker is live; an abandoned one must report failure even if its parent is busy.
-async fn settle_lost_workers(context: &RunContext<'_>) -> anyhow::Result<()> {
+async fn settle_lost_workers(context: &RunContext<'_>, after: &mut i64) -> anyhow::Result<()> {
     let live = context
         .handles
         .running_runs
@@ -265,24 +248,34 @@ async fn settle_lost_workers(context: &RunContext<'_>) -> anyhow::Result<()> {
         .iter()
         .cloned()
         .collect::<Vec<_>>();
-    for worker in queries::unfinished_workers(context.database, WORKERS, &live).await? {
+    let workers = queries::unfinished_workers(context.database, WORKERS, &live, *after).await?;
+    *after = workers.last().map_or(0, |(row, _)| *row);
+    for (_, worker) in workers {
         let live = context
             .handles
             .running_runs
             .lock()
             .map_or(true, |running| running.contains(&worker));
-        if !live {
-            let execution = super::service::load_execution(context.database, &worker).await?;
-            if execution.is_some_and(|(_, _, parent, _, _)| parent.is_some()) {
+        if live {
+            continue;
+        }
+        let result = match super::service::load_execution(context.database, &worker).await {
+            Ok(Some((_, _, Some(_), _, _))) => {
                 super::children::recover_child(
                     context,
                     &worker,
                     "Worker task stopped unexpectedly; work was not replayed.",
                 )
-                .await?;
-            } else {
-                start(context, &worker).await;
+                .await
             }
+            Ok(_) => {
+                start(context, &worker).await;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            tracing::warn!(run = %worker, %error, "Background worker could not be recovered");
         }
     }
     Ok(())

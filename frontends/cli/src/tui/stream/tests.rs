@@ -1,5 +1,5 @@
 use super::*;
-use kanto_contracts::runs::AgentEvent;
+use kanto_contracts::conversations::transcript::{TranscriptRequest, PAGE_SIZE};
 use std::collections::VecDeque;
 use std::sync::mpsc;
 
@@ -153,7 +153,6 @@ async fn actual_loopback_exact_snapshot_canonical_before_events_including_termin
         for route in [
             kanto_contracts::daemon::observation::RUN_SNAPSHOT,
             "/api/conversations/transcript",
-            "/api/conversations/todos",
             kanto_contracts::daemon::observation::RUN_EVENTS,
         ] {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -228,16 +227,10 @@ async fn actual_loopback_exact_snapshot_canonical_before_events_including_termin
                     )
                     .unwrap(),
                 )
-            } else if route == "/api/conversations/todos" {
-                assert_eq!(body["chat_id"], 8);
-                ("application/json", b"[]".to_vec())
             } else {
                 assert_eq!(body["run_id"], "original-run");
                 assert_eq!(body["after_sequence"], 0);
-                let json = serde_json::to_vec(&seq(1, AgentEvent::RunCompleted)).unwrap();
-                assert!(json.len() < 126);
-                let mut frame = vec![0x82, json.len() as u8];
-                frame.extend(json);
+                let mut frame = crate::app::tests::stream_frame(seq(1, AgentEvent::RunCompleted));
                 frame.extend([0, 0]); // invalid next binary frame, if read
                 ("application/stream+json", frame)
             };
@@ -269,7 +262,10 @@ async fn actual_loopback_exact_snapshot_canonical_before_events_including_termin
                     panic!("events before canonical installation");
                 };
                 assert_eq!(generation, 9);
-                assert!(snapshot.valid());
+                assert_eq!(snapshot.ticket, ticket(0));
+                assert_eq!(snapshot.applied_cursor(), 0);
+                assert!(snapshot.history.entries.is_empty());
+                assert!(snapshot.validate().is_ok());
                 assert_eq!(
                     snapshot.run.status,
                     kanto_contracts::runs::RunLifecycleState::Completed
@@ -342,7 +338,7 @@ async fn replay_starts_at_exact_nonzero_cursor_and_terminal_before_cosmetic_high
 }
 
 #[tokio::test]
-async fn replay_limit_gap_eof_and_i64_cursor_overflow_are_observation_errors_not_terminal_events() {
+async fn gap_eof_and_i64_cursor_overflow_are_observation_errors_not_terminal_events() {
     for (floor, after, frames) in [
         (12, 10, vec![seq(12, AgentEvent::RunCompleted)]),
         (
@@ -360,16 +356,6 @@ async fn replay_limit_gap_eof_and_i64_cursor_overflow_are_observation_errors_not
             i64::MAX,
             vec![seq(i64::MAX, AgentEvent::RunCompleted)],
         ),
-        (
-            2,
-            0,
-            vec![seq(
-                1,
-                AgentEvent::ThinkingDelta {
-                    text: "界".repeat(12 * 1024 * 1024),
-                },
-            )],
-        ),
     ] {
         let (sender, receiver) = mpsc::sync_channel(256);
         assert!(
@@ -379,6 +365,117 @@ async fn replay_limit_gap_eof_and_i64_cursor_overflow_are_observation_errors_not
         );
         assert!(received(&receiver).is_empty());
     }
+}
+
+#[tokio::test]
+async fn oversized_replay_of_wire_legal_frames_still_forwards_the_exact_terminal() {
+    let suffix = seq(
+        12,
+        AgentEvent::ThinkingDelta {
+            text: "suffix".into(),
+        },
+    );
+    let completed = seq(13, AgentEvent::ThinkingCompleted);
+    let next_thought = seq(
+        14,
+        AgentEvent::ThinkingDelta {
+            text: "next thought".into(),
+        },
+    );
+    let terminal = seq(15, AgentEvent::RunCompleted);
+    let frames = (1..12)
+        .map(|sequence| {
+            seq(
+                sequence,
+                AgentEvent::ThinkingDelta {
+                    text: "x".repeat(3 * 1024 * 1024),
+                },
+            )
+        })
+        .chain([
+            suffix,
+            completed.clone(),
+            next_thought.clone(),
+            terminal.clone(),
+        ])
+        .collect();
+    let (sender, receiver) = mpsc::sync_channel(256);
+    assert_eq!(
+        forward_events(trace(frames), &sender, 9, ticket(11), 0)
+            .await
+            .unwrap(),
+        Some(RunEnding::Completed)
+    );
+    assert_eq!(
+        received(&receiver),
+        [
+            seq(
+                12,
+                AgentEvent::ThinkingDelta {
+                    text: String::new(),
+                },
+            ),
+            completed,
+            next_thought,
+            terminal,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn replay_overflow_keeps_the_unanswered_question_and_exact_ending() {
+    use kanto_contracts::runs::questions::{PendingQuestion, Question, QuestionKind};
+
+    let mut frames = (1..=16_385)
+        .map(|sequence| seq(sequence, AgentEvent::AssistantDelta { text: "x".into() }))
+        .collect::<Vec<_>>();
+    let mut question = PendingQuestion {
+        id: "answered".into(),
+        chat_id: 8,
+        run_id: "original-run".into(),
+        tool_call_id: "call-1".into(),
+        handoff: None,
+        questions: vec![Question {
+            question: "What should I call this?".into(),
+            header: None,
+            kind: QuestionKind::Text,
+            options: Vec::new(),
+            multi_select: false,
+            allow_other: true,
+        }],
+        created_at: 0,
+        answers: None,
+        answered_at: None,
+        status: QuestionStatus::Pending,
+    };
+    frames.push(seq(
+        16_386,
+        AgentEvent::QuestionUpdated {
+            question: question.clone(),
+        },
+    ));
+    let mut answered = question.clone();
+    answered.status = QuestionStatus::Answered;
+    answered.answers = Some(vec![vec!["Example".into()]]);
+    answered.answered_at = Some(1);
+    frames.push(seq(
+        16_387,
+        AgentEvent::QuestionUpdated { question: answered },
+    ));
+    question.id = "unanswered".into();
+    question.tool_call_id = "call-2".into();
+    let pending = seq(16_388, AgentEvent::QuestionUpdated { question });
+    let terminal = seq(16_389, AgentEvent::RunCompleted);
+    frames.extend([pending.clone(), terminal.clone()]);
+
+    let (sender, receiver) = mpsc::sync_channel(8);
+    assert_eq!(
+        forward_events(trace(frames), &sender, 9, ticket(16_388), 0)
+            .await
+            .unwrap(),
+        Some(RunEnding::Completed),
+    );
+    assert_eq!(received(&receiver), [pending, terminal]);
 }
 
 #[tokio::test]

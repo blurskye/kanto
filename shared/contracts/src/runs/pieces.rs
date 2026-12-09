@@ -1,9 +1,7 @@
 //! Small pieces of UI the agent puts in the chat with the `show` tool. Tables,
 //! cards, progress bars and charts are display-only. Choices and forms wait for
 //! the person's answer and are answered like `ask_user` questions.
-use super::questions::{
-    AskUser, Question, QuestionKind, QuestionOption, MAX_OPTIONS, MAX_QUESTIONS,
-};
+use super::questions::{AskUser, Question, QuestionKind, QuestionOption};
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub const MAX_ROWS: usize = 100;
@@ -52,8 +50,9 @@ pub enum Piece {
     },
     Progress {
         label: String,
+        #[serde(deserialize_with = "crate::decimal::required")]
         value: f64,
-        #[serde(default = "default_max")]
+        #[serde(default = "default_max", deserialize_with = "crate::decimal::required")]
         max: f64,
     },
     Chart {
@@ -95,10 +94,25 @@ pub struct Link {
 }
 
 impl Link {
-    /// Only web addresses are drawn as links.
+    /// Only absolute web addresses with a nonempty host are drawn as links.
     pub fn is_web(&self) -> bool {
-        (self.url.starts_with("https://") || self.url.starts_with("http://"))
-            && !self.url.chars().any(char::is_whitespace)
+        let Some(rest) = self
+            .url
+            .strip_prefix("https://")
+            .or_else(|| self.url.strip_prefix("http://"))
+        else {
+            return false;
+        };
+        // The URL parser can recover a missing authority from a path segment.
+        let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+        let host_and_port = authority.rsplit('@').next().unwrap_or_default();
+        !host_and_port.is_empty()
+            && !host_and_port.starts_with(':')
+            && !self
+                .url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            && url::Url::parse(&self.url).is_ok_and(|url| url.has_host())
     }
 }
 
@@ -113,6 +127,7 @@ pub enum ChartKind {
 #[serde(deny_unknown_fields)]
 pub struct Series {
     pub name: String,
+    #[serde(deserialize_with = "crate::decimal::list")]
     pub values: Vec<f64>,
 }
 
@@ -217,28 +232,14 @@ impl Piece {
                     return Err(format!("A table cell holds at most {MAX_CELL} characters."));
                 }
             }
-            Piece::Choices {
-                question, options, ..
-            } => {
+            Piece::Choices { question, .. } => {
                 check_line(question, "The question")?;
-                if question.trim().is_empty() {
-                    return Err("Choices need a question.".into());
-                }
-                check_options(options.iter().map(|o| o.label.as_str()))?;
             }
             Piece::Form { title, fields } => {
                 check_line(title.as_deref().unwrap_or_default(), "A form title")?;
-                if !(1..=MAX_QUESTIONS).contains(&fields.len()) {
-                    return Err(format!("A form needs 1 to {MAX_QUESTIONS} fields."));
-                }
                 for field in fields {
                     check_line(&field.label, "A field label")?;
-                    if field.label.trim().is_empty() {
-                        return Err("Every form field needs a label.".into());
-                    }
-                    if field.field == FieldType::Select {
-                        check_options(field.options.iter().map(String::as_str))?;
-                    } else if !field.options.is_empty() {
+                    if field.field != FieldType::Select && !field.options.is_empty() {
                         return Err(format!(
                             "Only a select field takes options; \"{}\" does not.",
                             field.label
@@ -256,7 +257,9 @@ impl Piece {
                 }
                 if let Some(link) = link {
                     if !link.is_web() {
-                        return Err("A card link must be an http or https address.".into());
+                        return Err(
+                            "A card link must be an http or https address with a host.".into()
+                        );
                     }
                     check_line(link.label.as_deref().unwrap_or_default(), "A link label")?;
                     check_line(&link.url, "A link")?;
@@ -309,6 +312,9 @@ impl Piece {
                     .iter()
                     .try_for_each(|l| check_line(l, "A chart label"))?;
             }
+        }
+        if let Some(questions) = self.questions() {
+            questions.validate().map_err(str::to_owned)?;
         }
         let size = serde_json::to_string(self).map_or(0, |json| json.chars().count());
         let limit = if self.is_interactive() {
@@ -375,13 +381,6 @@ fn check_line(text: &str, what: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
-}
-
-fn check_options<'a>(options: impl ExactSizeIterator<Item = &'a str>) -> Result<(), String> {
-    if !(2..=MAX_OPTIONS).contains(&options.len()) {
-        return Err(format!("Offer 2 to {MAX_OPTIONS} options."));
-    }
-    super::questions::validate_options(options).map_err(str::to_owned)
 }
 
 #[cfg(test)]

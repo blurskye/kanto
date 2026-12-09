@@ -22,6 +22,27 @@ pub enum Target {
     Paired { machine: String },
 }
 
+impl Target {
+    /// An example command for this captured machine, never its editable label.
+    pub(crate) fn command(&self, args: &str) -> String {
+        match self {
+            Self::ThisComputer { .. } => format!("kanto {args}"),
+            Self::Paired { machine } => {
+                let id = if machine.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && machine
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                {
+                    machine.as_str()
+                } else {
+                    "MACHINE_ID"
+                };
+                format!("kanto --machine {id} {args}")
+            }
+        }
+    }
+}
+
 /// A verified session with the label a frontend shows for its runtime.
 pub struct Opened {
     pub session: Session,
@@ -97,10 +118,14 @@ pub async fn paired(choice: &str) -> anyhow::Result<Opened> {
     let label = saved.profile.label;
     let connection = machines_client::saved_connection(&machine)?;
     let principal = machines_client::paired_principal(&machine)?;
-    let verified = connection
-        .verify_paired_device(&principal)
-        .await
-        .map_err(|error| machine_error(&label, error))?;
+    let verified =
+        connection
+            .verify_paired_device(&principal)
+            .await
+            .map_err(|error| match error {
+                ClientError::Forbidden => machine_error(&label, ClientError::Unauthorized),
+                error => machine_error(&label, error),
+            })?;
     let connection = NativeConnection::from(connection);
     let project_directory_id = connection
         .selected_project()
@@ -247,22 +272,6 @@ pub(crate) fn read_password(error: &mut impl Write) -> anyhow::Result<String> {
             }
         }
     }
-}
-
-/// The daemon refused the request before admitting it, so nothing started and the
-/// user can correct the choice and send again. Transport loss and timeouts are not
-/// refusals: the daemon may already have accepted the request.
-pub(crate) fn definitely_refused(error: &kanto_client::connection::ClientError) -> bool {
-    use kanto_client::connection::ClientError;
-    matches!(
-        error,
-        ClientError::Unauthorized
-            | ClientError::Forbidden
-            | ClientError::InvalidRequest
-            | ClientError::Refused { .. }
-            | ClientError::Incompatible
-            | ClientError::Rejected(400 | 401 | 403 | 404 | 405 | 422 | 428)
-    )
 }
 
 #[cfg(test)]

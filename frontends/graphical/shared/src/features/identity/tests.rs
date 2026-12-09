@@ -1,29 +1,22 @@
 use super::*;
 #[test]
-fn desktop_forms_do_not_turn_into_phone_sheets_at_narrow_widths() {
-    use crate::models::AppPlatform;
-    assert!(!profile_uses_sheet(AppPlatform::Desktop, true));
-    assert!(!profile_uses_sheet(AppPlatform::Desktop, false));
-    assert!(profile_uses_sheet(AppPlatform::Mobile, false));
-    assert!(profile_uses_sheet(AppPlatform::Web, true));
-    assert!(!profile_uses_sheet(AppPlatform::Web, false));
-}
-
-#[test]
-fn initials_and_names_are_not_machine_or_account_identity() {
-    assert_eq!(initials("My phone"), "MP");
-    assert_eq!(initials("  猫 手机  "), "猫手");
-    assert!(kanto_contracts::machines::valid_device_name("My phone"));
-    assert!(!kanto_contracts::machines::valid_device_name("\nowner"));
+fn device_names_are_not_machine_or_account_identity() {
+    assert_eq!(
+        kanto_contracts::machines::parse_device_name("\nMy phone "),
+        Some("My phone")
+    );
+    assert!(kanto_contracts::machines::parse_device_name("My\nphone").is_none());
 }
 fn fixture() -> Element {
     let app = use_signal(AppState::default);
     use_context_provider(|| Signal::new(Device::default()));
     provide(app);
-    rsx! { DeviceProfile { active: true } Editor { app, target: Target::Device, active: true, reduced: false } }
+    rsx! { ThisDeviceRow {} Editor { app, target: Target::Device, active: true, reduced: false } }
 }
 #[test]
-fn saved_profile_updates_account_and_settings_without_rebinding_the_principal() {
+fn saved_profile_updates_machine_dialog_and_settings_without_rebinding_the_principal() {
+    use crate::components::shared::sidebar::{OpenMachineDialog, CAN_RENDER_MACHINE_DIALOG};
+
     type Output = std::rc::Rc<std::cell::RefCell<Option<(Signal<AppState>, Signal<Device>)>>>;
     fn view(output: Output) -> Element {
         let app = use_signal(|| {
@@ -32,7 +25,6 @@ fn saved_profile_updates_account_and_settings_without_rebinding_the_principal() 
             app
         });
         use_context_provider(|| app);
-        use_context_provider(|| crate::models::AppPlatform::Desktop);
         use_context_provider(|| Signal::new(Device::default()));
         provide(app);
         let mut device = use_context::<Editors>().device;
@@ -41,29 +33,40 @@ fn saved_profile_updates_account_and_settings_without_rebinding_the_principal() 
             device.write().avatar = Some(crate::platform::avatar::svg(br#"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><rect width="128" height="128" fill="red"/></svg>"#).unwrap());
             *output.borrow_mut() = Some((app, device));
         });
-        rsx! { DeviceProfile { active: true } crate::components::shared::sidebar::AccountMenu { on_settings: |_| {} } }
+        rsx! {
+            ThisDeviceRow {}
+            OpenMachineDialog { app }
+        }
     }
     let output = Output::default();
     let mut dom = VirtualDom::new_with_props(view, output.clone());
     dom.rebuild_in_place();
     let html = dioxus::ssr::render(&dom);
-    assert!(html.contains("Account: My computer"));
+    assert!(html.contains("sk-row-meta\">My computer"), "{html}");
+    if CAN_RENDER_MACHINE_DIALOG {
+        assert!(html.contains("aria-label=\"Choose a machine\""));
+        assert!(html.contains("title=\"My computer\">My computer"));
+    }
     let (app, mut device) = output.borrow().unwrap();
     let image = device.peek().avatar.clone().unwrap();
     assert_eq!(
         html.matches(&format!("src=\"{image}\"")).count(),
-        2,
-        "Settings and account use the same saved pixels"
+        if CAN_RENDER_MACHINE_DIALOG { 2 } else { 1 },
+        "every open profile surface uses the same saved avatar"
     );
     device.write().name = Some("猫 手机".into());
     device.write().avatar = None;
     dom.render_immediate_to_vec();
     let html = dioxus::ssr::render(&dom);
-    assert!(html.contains("Account: 猫 手机"));
-    assert!(html.contains("settings-machine-name\">猫 手机"));
+    assert!(html.contains("sk-row-meta\">猫 手机"));
+    if CAN_RENDER_MACHINE_DIALOG {
+        assert!(html.contains("title=\"猫 手机\">猫 手机"));
+    }
     assert!(!html.contains("account-id-not-a-label"));
     assert!(!html.contains(&format!("src=\"{image}\"")));
-    assert!(html.contains("猫手"));
+    // Without a picture the device shows a laptop, never initials.
+    assert!(!html.contains("猫手"));
+    assert!(html.contains("M20.054 15.987H3.946"), "{html}");
     assert_eq!(
         app.peek().auth.username.as_deref(),
         Some("account-id-not-a-label")
@@ -100,9 +103,9 @@ fn cancel_reopen_and_stale_selection_never_mutate_the_saved_device() {
 }
 
 #[test]
-fn device_preview_rejects_non_raster_sources_and_uses_saved_name_initials() {
+fn device_preview_rejects_non_raster_sources_and_shows_a_laptop() {
     fn fixture(value: Option<String>) -> Element {
-        rsx! { DeviceImage { name: "猫 手机", avatar: value } }
+        rsx! { DeviceImage { avatar: value } }
     }
     for value in [
         None,
@@ -112,9 +115,11 @@ fn device_preview_rejects_non_raster_sources_and_uses_saved_name_initials() {
         let mut dom = VirtualDom::new_with_props(fixture, value);
         dom.rebuild_in_place();
         let html = dioxus::ssr::render(&dom);
-        assert!(html.contains("猫手"));
+        assert!(
+            html.contains("M20.054 15.987H3.946"),
+            "a laptop, not initials: {html}"
+        );
         assert!(!html.contains("<img"));
-        assert!(!html.contains("<svg"));
     }
 }
 
@@ -135,7 +140,7 @@ fn profile_uses_a_dialog_not_an_expanding_machine_editor() {
 #[derive(Clone)]
 struct EditorFixture {
     target: Target,
-    platform: crate::models::AppPlatform,
+    phone: bool,
     name: String,
     pending: bool,
     loaded: bool,
@@ -147,7 +152,7 @@ impl Default for EditorFixture {
     fn default() -> Self {
         Self {
             target: Target::Machine,
-            platform: crate::models::AppPlatform::Desktop,
+            phone: false,
             name: "Remote workstation".into(),
             pending: false,
             loaded: true,
@@ -160,7 +165,7 @@ impl Default for EditorFixture {
 fn editor_fixture(fixture: EditorFixture) -> Element {
     let EditorFixture {
         target,
-        platform,
+        phone,
         name,
         pending,
         loaded,
@@ -168,7 +173,16 @@ fn editor_fixture(fixture: EditorFixture) -> Element {
         active,
         avatar,
     } = fixture;
-    use_context_provider(|| platform);
+    use_context_provider(|| {
+        crate::Viewport(
+            Signal::new(if phone {
+                (390.0, 844.0)
+            } else {
+                (1200.0, 800.0)
+            })
+            .into(),
+        )
+    });
     let app = use_signal(|| {
         let mut state = AppState::default();
         state.machine_name = name;
@@ -186,19 +200,6 @@ fn editor_fixture(fixture: EditorFixture) -> Element {
     use_hook(move || {
         if active {
             editors.target.set(Some(target));
-        }
-        if target == Target::Device {
-            assert_eq!(
-                device_profile_available(),
-                cfg!(any(
-                    all(target_os = "android", feature = "remote-client"),
-                    all(
-                        target_os = "linux",
-                        feature = "desktop-client",
-                        not(feature = "server")
-                    )
-                ))
-            );
         }
     });
     rsx! { Editor { app, target, active, reduced: true } }
@@ -321,39 +322,28 @@ fn rename_remains_disabled_for_unchanged_pending_composition_invalid_or_inactive
 
 #[test]
 fn native_device_editor_retains_real_image_picker_camera_and_local_only_copy() {
-    use crate::models::AppPlatform;
     let image = crate::platform::avatar::svg(br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#).unwrap();
-    for platform in [AppPlatform::Desktop, AppPlatform::Mobile] {
+    for phone in [false, true] {
         let html = editor_html(EditorFixture {
             target: Target::Device,
-            platform,
+            phone,
             avatar: Some(image.clone()),
             ..Default::default()
         });
         assert!(html.contains("data-target=\"device\""));
-        assert!(html.contains(&format!(
-            "data-phone=\"{}\"",
-            platform == AppPlatform::Mobile
-        )));
+        assert!(html.contains(&format!("data-phone=\"{phone}\"")));
         assert!(html.contains("Device picture"));
         assert!(html.contains("Change avatar"));
         assert!(html.contains("avatar-camera"));
         assert!(html.contains(&format!("src=\"{image}\"")));
         assert!(html.contains("Remove avatar"));
-        assert!(html.contains("photo or SVG with the camera button"));
-        assert!(html.contains("Saved only on this device"));
+        assert!(html.contains("Choose a picture with the camera button."));
         assert!(html.contains("Save profile"));
         assert!(html.contains("Profile actions"));
         assert!(html.contains("Device name"));
         assert!(!html.contains("Rename machine"));
         assert!(!html.contains("Remote workstation"));
-        if !cfg!(all(
-            target_os = "android",
-            feature = "remote-client",
-            not(feature = "server")
-        )) {
-            assert!(html.contains("accept=\"image/*,.svg\""));
-        }
+        assert!(html.contains("accept=\"image/*,.svg\""));
         assert!(button_tag(&html, "identity-cancel").contains("autofocus"));
     }
 }
@@ -392,4 +382,49 @@ fn identity_css_keeps_desktop_compact_and_phone_actions_touch_sized() {
     assert!(base.contains(".identity-save { min-height:48px;"));
     assert!(base.contains(".identity-cancel { min-height:44px;"));
     assert!(base.contains("background:var(--kanto-scrim); opacity:.5;"));
+}
+
+#[test]
+fn a_read_profile_names_this_browser_and_keeps_the_revision_to_save_with() {
+    use kanto_contracts::device_profile::BrowserDeviceProfile;
+    let unsaved = Device::from_view(BrowserDeviceProfile::default(), "a".repeat(32));
+    assert!(unsaved.loaded && unsaved.name.is_none() && unsaved.avatar.is_none());
+    assert_eq!(
+        (unsaved.revision, unsaved.key.as_deref()),
+        (0, Some("a".repeat(32).as_str()))
+    );
+    let saved = Device::from_view(
+        BrowserDeviceProfile {
+            revision: 4,
+            name: "Work laptop".into(),
+            picture: None,
+        },
+        "b".repeat(32),
+    );
+    assert_eq!(saved.name.as_deref(), Some("Work laptop"));
+    assert_eq!(saved.revision, 4);
+    // The sheet starts from what is saved.
+    let draft = DeviceDraft::new(saved);
+    assert_eq!(draft.name, "Work laptop");
+    assert!(draft.valid_edit(Target::Device));
+}
+
+#[test]
+fn general_and_the_phone_index_lead_with_this_device() {
+    fn scene() -> Element {
+        let app = use_signal(AppState::default);
+        use_context_provider(|| Signal::new(Device::default()));
+        provide(app);
+        rsx! { ThisDeviceRow {} PhoneDeviceCard {} }
+    }
+    let mut dom = VirtualDom::new(scene);
+    dom.rebuild_in_place();
+    let html = dioxus::ssr::render(&dom);
+    assert!(html.contains("This device"), "{html}");
+    assert!(html.contains("aria-label=\"Edit device profile\""));
+    assert!(html.contains("Name this device"));
+    assert!(
+        html.contains("M20.054 15.987H3.946"),
+        "a laptop until a picture is saved: {html}"
+    );
 }

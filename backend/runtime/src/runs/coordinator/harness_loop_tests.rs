@@ -14,8 +14,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
-#[path = "../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
+use crate::accepted_fixture;
 
 const RUN: &str = "parallel-run";
 const HTML: &str = "<h1>Hello 世界</h1><p>Read <a href='/link'>docs</a>.</p><ul><li>One</li><li>Two</li></ul><pre>let x = 1;\n  x + 2</pre><script>hidden()</script>";
@@ -71,7 +70,19 @@ async fn connection(mut socket: tokio::net::TcpStream, script: Arc<Script>) {
                     return;
                 }
             }
-            let body = answer(&task);
+            let body = if let Some(path) = task.strip_prefix("/hold/read-skill ") {
+                match input["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|message| message["role"] == "tool")
+                {
+                    Some(result) => answer(result["content"].as_str().unwrap()),
+                    None => tool_calls(&[call(0, "file_read", json!({"path":path}))]),
+                }
+            } else {
+                answer(&task)
+            };
             let _ = super::http_fixture::response(
                 &mut socket,
                 "200 OK",
@@ -95,11 +106,7 @@ async fn connection(mut socket: tokio::net::TcpStream, script: Arc<Script>) {
             let mut requests = script.requests.lock().unwrap();
             requests.push(input);
             if requests.len() == 1 {
-                format!(
-                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-                    json!({"choices":[{"index":0,"delta":{"tool_calls":*script.calls.lock().unwrap()},"finish_reason":null}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})
-                )
+                tool_calls(&script.calls.lock().unwrap())
             } else {
                 answer("Finished")
             }
@@ -152,6 +159,14 @@ async fn connection(mut socket: tokio::net::TcpStream, script: Arc<Script>) {
     let _ = super::http_fixture::response(&mut socket, status, kind, &extra, &body).await;
 }
 
+fn tool_calls(calls: &[Value]) -> String {
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})
+    )
+}
+
 struct Harness {
     fixture: Fixture,
     resources: RuntimeResources,
@@ -172,7 +187,8 @@ impl Harness {
             crate::configuration::service::load(&fixture.database, caller.principal())
                 .await
                 .unwrap();
-        configuration.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
+        configuration.preferences.model_rules.all.codemode =
+            Some(kanto_contracts::configuration::Codemode::Off);
         crate::configuration::service::save_verified(&resources, &caller, configuration)
             .await
             .unwrap();
@@ -224,21 +240,23 @@ impl Harness {
         .await
         .unwrap();
         let now = i64::try_from(crate::storage::unix_timestamp().unwrap()).unwrap();
-        crate::providers::pools::publish_capacity(
+        crate::providers::pools::seed_capacity(
             &fixture.database,
-            "owner",
-            "custom",
             "loop-account",
             crate::providers::pools::CapacityFacts {
                 key: String::new(),
                 revision: 0,
                 max_concurrent: 8,
                 quota_blocked: None,
+                quota_observed_at: None,
                 comparison_group: None,
                 remaining_ppm: None,
                 next_reset_at: None,
+                recovery_at: None,
+                quota_account: None,
+                quota_revision: None,
                 cooldown_until: None,
-                observed_at: now,
+                observed_at: now as f64,
                 valid_until: now + 3600,
             },
             None,
@@ -386,10 +404,22 @@ impl Harness {
         .unwrap()
     }
     async fn arrived(&mut self) -> String {
-        tokio::time::timeout(Duration::from_secs(10), self.arrived.recv())
-            .await
-            .unwrap()
-            .unwrap()
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                tokio::select! {
+                    arrival = self.arrived.recv() => {
+                        return arrival.expect("fixture provider closed before the worker arrived");
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        let status = lifecycle::status(&self.fixture.database, RUN).await.unwrap();
+                        assert!(!status.is_some_and(lifecycle::is_terminal),
+                            "run became {status:?} before the worker arrived");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("fixture worker did not arrive")
     }
     fn results(&self) -> Vec<Value> {
         self.script.requests.lock().unwrap().last().unwrap()["messages"]
@@ -422,6 +452,84 @@ fn worker(index: usize) -> Value {
 fn call(index: usize, name: &str, arguments: Value) -> Value {
     json!({"index":index,"id":format!("call-{index}"),"type":"function",
         "function":{"name":name,"arguments":arguments.to_string()}})
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn required_quality_gate_prevents_success_settlement() {
+    use kanto_contracts::hooks::*;
+
+    let h = Harness::new().await;
+    let db = &h.fixture.database;
+    let owner = h.caller.principal();
+    let path = h.fixture.root.join("quality-project");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("file"), "ready").unwrap();
+    let project = crate::projects::Projects::new(db.clone())
+        .register(owner, path.to_str().unwrap())
+        .await
+        .unwrap();
+    let mut draft = crate::hooks::tests::draft(HookEventKind::BeforeSuccess);
+    draft.action = HookAction::Check {
+        check: HookCheck::FileExists {
+            directory_id: project.id.clone(),
+            path: "missing-quality-evidence".into(),
+        },
+    };
+    let hook = crate::hooks::save(
+        &h.caller,
+        HookSaveRequest {
+            id: "quality".into(),
+            expected_revision: 0,
+            mutation_id: "save-quality".into(),
+            draft,
+        },
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    crate::hooks::enable(
+        &h.caller,
+        HookEnableRequest {
+            id: hook.id,
+            expected_revision: hook.revision,
+            mutation_id: "enable-quality".into(),
+            enabled: true,
+        },
+        &crate::hooks_effects::command_installation(h.resources.clone()),
+    )
+    .await
+    .unwrap();
+
+    h.start(
+        vec![call(0, "file_read", json!({"path":"file"}))],
+        AccessScope::WorkspaceWrite,
+        Some(project.id),
+    )
+    .await;
+    assert_eq!(h.terminal().await, RunLifecycleState::Failed);
+    assert!(h
+        .results()
+        .iter()
+        .any(|tool| tool["tool_call_id"] == "call-0"));
+    let events = events::events_after(db, RUN, 0).await.unwrap();
+    assert!(!events
+        .iter()
+        .any(|(_, event)| matches!(event, AgentEvent::RunCompleted)));
+    let activity = crate::hooks::activity(
+        db,
+        owner,
+        HookActivityRequest {
+            hook_id: Some("quality".into()),
+            before_sequence: None,
+            limit: 10,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(activity.invocations.len(), 1);
+    assert_eq!(activity.invocations[0].state, HookInvocationState::Blocked);
+    h.close().await;
 }
 
 #[tokio::test]
@@ -614,15 +722,9 @@ async fn web_fetch_converts_pages_and_uses_saved_user_agent() {
             value: "Kanto-fetch-fixture".into(),
         },
     );
-    crate::configuration::network::user_agent::save(
-        &h.fixture.database,
-        h.caller.principal(),
-        0,
-        settings,
-        2,
-    )
-    .await
-    .unwrap();
+    crate::configuration::network::user_agent::save(&h.caller, 0, settings, 2)
+        .await
+        .unwrap();
     let request = h.prepare(AccessScope::FullAccess, None).await;
     let mut pages: Vec<Value> = Vec::new();
     for call in [
@@ -746,6 +848,7 @@ fn parallel_batches_hold_only_reads_and_foreground_delegation() {
         ("read_attachment", json!({}), true),
         ("web_fetch", json!({}), true),
         ("command_output", json!({}), false),
+        ("tool_search", json!({"query": ""}), false),
         ("subagent_start", json!({}), true),
         ("subagent_start", json!({"background":false}), true),
         ("subagent_start", json!({"background":true}), false),
@@ -898,11 +1001,7 @@ async fn harness_loop_code_tools_answer_and_report_errors_to_the_next_request() 
         .await
         .unwrap();
     let root = &h.fixture.root;
-    crate::projects::language::fixture_server::register(
-        root,
-        h.caller.principal(),
-        &["--pull", "--definitions"],
-    );
+    crate::projects::language::fixture_server::register(root, &["--pull", "--definitions"]);
     let service = crate::projects::language::LanguageService::new(
         "loop-runtime".into(),
         h.fixture.database.clone(),
@@ -1007,21 +1106,20 @@ impl Harness {
 
 #[tokio::test]
 async fn a_saved_rule_that_disables_read_file_also_stops_skill_reads() {
-    use kanto_contracts::tools::policy::{RuleChoice, SaveToolPolicy, ToolPolicy, ToolRule};
+    use kanto_contracts::tools::policy::{SaveToolPolicy, ToolApproval, ToolPolicy, ToolRule};
     let h = Harness::new().await;
     let skill = skill_file(&h.fixture.root.join("skills"), "own-notes", "Keep notes.");
     crate::policy::settings::ToolPolicies::new(h.fixture.database.clone())
         .save(
-            h.caller.principal(),
+            &h.caller,
             SaveToolPolicy {
                 expected_revision: 0,
                 policy: ToolPolicy {
                     internet: true,
                     rules: vec![ToolRule {
                         tool: "file_read".into(),
-                        enabled: false,
-                        granted: true,
-                        rule: RuleChoice::Allow,
+                        approval: ToolApproval::Off,
+                        previous_approval: None,
                         projects: None,
                         paths: None,
                         programs: None,
@@ -1054,29 +1152,28 @@ async fn saved_tool_rule_allows_a_read_or_records_a_typed_refusal() {
     use kanto_contracts::{
         runs::ToolOutcome,
         tools::{
-            policy::{RuleChoice, SaveToolPolicy, ToolPolicy, ToolRule},
+            policy::{SaveToolPolicy, ToolApproval, ToolPolicy, ToolRule},
             project::ProjectToolDetails,
             ToolPresentation,
         },
     };
     for (choice, expected) in [
-        (RuleChoice::Allow, ToolOutcome::Success),
-        (RuleChoice::Block, ToolOutcome::BlockedByRule),
+        (ToolApproval::Default, ToolOutcome::Success),
+        (ToolApproval::Off, ToolOutcome::BlockedByRule),
     ] {
         let h = Harness::new().await;
         let skill = skill_file(&h.fixture.root.join("skills"), "own-notes", "Keep notes.");
         crate::policy::settings::ToolPolicies::new(h.fixture.database.clone())
             .save(
-                h.caller.principal(),
+                &h.caller,
                 SaveToolPolicy {
                     expected_revision: 0,
                     policy: ToolPolicy {
                         internet: true,
                         rules: vec![ToolRule {
                             tool: "file_read".into(),
-                            enabled: true,
-                            granted: true,
-                            rule: choice,
+                            approval: choice,
+                            previous_approval: None,
                             projects: None,
                             paths: None,
                             programs: None,
@@ -1115,9 +1212,9 @@ async fn saved_tool_rule_allows_a_read_or_records_a_typed_refusal() {
         assert_eq!(outcome, Some(expected));
         assert_eq!(
             output.contains("Follow the own-notes steps."),
-            choice == RuleChoice::Allow
+            choice == ToolApproval::Default
         );
-        if choice == RuleChoice::Block {
+        if choice == ToolApproval::Off {
             let presentation: ToolPresentation = serde_json::from_str(presentation).unwrap();
             assert_eq!(
                 presentation.project_details,
@@ -1226,16 +1323,15 @@ async fn skill_instruction_and_supporting_reads_pass_saved_target_restrictions()
         );
         crate::policy::settings::ToolPolicies::new(h.fixture.database.clone())
             .save(
-                h.caller.principal(),
+                &h.caller,
                 SaveToolPolicy {
                     expected_revision: 0,
                     policy: ToolPolicy {
                         internet: true,
                         rules: vec![ToolRule {
                             tool: "file_read".into(),
-                            enabled: true,
-                            granted: true,
-                            rule: RuleChoice::Allow,
+                            approval: ToolApproval::Default,
+                            previous_approval: None,
                             projects: (!deny_paths).then(Vec::new),
                             paths: deny_paths.then(Vec::new),
                             programs: None,
@@ -1282,9 +1378,11 @@ async fn skills_work_without_a_project_and_a_disabled_skill_is_not_listed() {
     let h = Harness::new().await;
     let kept = skill_file(&h.fixture.root.join("skills"), "kept", "Stays listed.");
     skill_file(&h.fixture.root.join("skills"), "muted", "Switched off.");
-    crate::storage::db::queries::skills::set_skill_enabled(&h.fixture.database, "muted", false)
+    let mut tx = h.fixture.database.write_transaction().await.unwrap();
+    crate::storage::db::queries::skills::set_skill_enabled(&mut tx, "muted", false)
         .await
         .unwrap();
+    tx.commit().await.unwrap();
     h.start(
         vec![call(
             0,
@@ -1366,25 +1464,29 @@ async fn an_unavailable_file_agent_model_is_rejected_before_worker_dispatch() {
 }
 
 #[tokio::test]
-async fn a_delegated_worker_gets_the_project_instructions() {
+async fn a_delegated_worker_gets_project_instructions_and_can_read_a_personal_skill() {
     let mut h = Harness::new().await;
     let directory = h.fixture.root.join("repo");
     let project = select_project(&h, &directory).await;
     std::fs::write(directory.join("AGENTS.md"), "Use tabs, never spaces.").unwrap();
+    let skill = skill_file(&h.fixture.root.join("skills"), "own-notes", "Keep notes.");
+    let task = format!("/hold/read-skill {}", skill.join("SKILL.md").display());
     h.start(
         vec![call(
             0,
             "subagent_start",
-            json!({"agent_id":"worker","task":"/hold/0"}),
+            json!({"agent_id":"worker","task":task}),
         )],
-        AccessScope::FullAccess,
+        AccessScope::ReadOnly,
         Some(project),
     )
     .await;
-    assert_eq!(h.arrived().await, "/hold/0");
+    assert_eq!(h.arrived().await, task);
     h.script.gate.send_replace(true);
     assert_eq!(h.terminal().await, RunLifecycleState::Completed);
     let worker = h.script.held.lock().unwrap()[0].to_string();
     assert!(worker.contains("Use tabs, never spaces."), "{worker}");
+    let result = h.results()[0]["content"].as_str().unwrap().to_owned();
+    assert!(result.contains("Follow the own-notes steps."), "{result}");
     h.close().await;
 }

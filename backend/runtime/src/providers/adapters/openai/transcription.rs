@@ -54,29 +54,27 @@ pub(crate) fn transcribe<'a>(
             )
             .body(body);
         let raw = json_response(request, 1024 * 1024).await?;
-        Ok((parse(&raw, options.timestamps)?, transcription_usage(&raw)?))
+        Ok((parse(&raw, options.timestamps)?, transcription_usage(&raw)))
     })
 }
 
-fn transcription_usage(raw: &Value) -> Result<MediaUsage, Failure> {
-    let mut usage = reported_usage(raw.get("usage"), MediaKind::Transcription)?;
-    let duration = raw.get("duration").or_else(|| {
-        (raw.pointer("/usage/type").and_then(Value::as_str) == Some("duration"))
-            .then(|| raw.pointer("/usage/seconds"))
-            .flatten()
+fn transcription_usage(raw: &Value) -> MediaUsage {
+    let mut usage = reported_usage(raw.get("usage"), MediaKind::Transcription);
+    usage.audio_duration_ms = milliseconds(raw.get("duration")).or_else(|| {
+        if raw.pointer("/usage/type").and_then(Value::as_str) == Some("duration") {
+            milliseconds(raw.pointer("/usage/seconds"))
+        } else {
+            None
+        }
     });
-    usage.audio_duration_ms = duration
-        .map(|value| milliseconds(Some(value)))
-        .transpose()?;
-    Ok(usage)
+    usage
 }
 
-fn milliseconds(value: Option<&Value>) -> Result<u64, Failure> {
+fn milliseconds(value: Option<&Value>) -> Option<u64> {
     let seconds = value
         .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 86400.0)
-        .ok_or(Failure::Unknown)?;
-    Ok((seconds * 1000.0).round() as u64)
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 86400.0)?;
+    Some((seconds * 1000.0).round() as u64)
 }
 
 fn parse(raw: &Value, timestamps: bool) -> Result<TranscriptionResult, Failure> {
@@ -94,8 +92,8 @@ fn parse(raw: &Value, timestamps: bool) -> Result<TranscriptionResult, Failure> 
             .filter(|s| s.len() <= 10000)
             .ok_or(Failure::Unknown)?;
         for row in rows {
-            let start_ms = milliseconds(row.get("start"))?;
-            let end_ms = milliseconds(row.get("end"))?;
+            let start_ms = milliseconds(row.get("start")).ok_or(Failure::Unknown)?;
+            let end_ms = milliseconds(row.get("end")).ok_or(Failure::Unknown)?;
             if end_ms < start_ms
                 || segments
                     .last()
@@ -140,17 +138,14 @@ mod tests {
     fn duration_metered_usage_survives_serialization_without_inventing_tokens() {
         let usage = transcription_usage(
             &serde_json::json!({"text":"hello","usage":{"type":"duration","seconds":12}}),
-        )
-        .unwrap();
+        );
         let restored: MediaUsage =
             serde_json::from_str(&serde_json::to_string(&usage).unwrap()).unwrap();
         assert_eq!(restored.audio_duration_ms, Some(12000));
         assert_eq!(restored.input_tokens, None);
         assert_eq!(restored.output_tokens, None);
         assert_eq!(
-            transcription_usage(&serde_json::json!({"text":"hello"}))
-                .unwrap()
-                .audio_duration_ms,
+            transcription_usage(&serde_json::json!({"text":"hello"})).audio_duration_ms,
             None
         );
     }

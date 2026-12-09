@@ -9,40 +9,43 @@ pub(super) async fn compat_messages(
     Json(raw): Json<Value>,
 ) -> Result<Response, ApiError> {
     let model = required_model(&raw)?;
-    let (provider_id, model_id) = resolve_compat_model(&state, principal.user_id(), &model).await?;
+    let stream = wants_stream(&raw)?;
     let lowered = lower_anthropic(&raw)?;
+    let bounds = provider_intent_headers(&headers)?;
+    let (provider_id, model_id) = resolve_compat_model(
+        &state,
+        principal.user_id(),
+        &model,
+        lowered.account_id.as_deref(),
+    )
+    .await?;
     let request = chat_request(&provider_id, &model_id, lowered);
     let result = dispatch_compat(
         &resources,
         &caller,
-        &headers,
+        bounds,
         &provider_id,
         &model_id,
         request,
     )
     .await?;
-    if wants_stream(&raw) {
+    if stream {
         return sse_response(anthropic_stream(&model, &result));
     }
     json_response(anthropic_body(&model, &result))
 }
 
 pub(super) fn anthropic_tool_choice(value: Option<&Value>) -> Result<(ToolChoice, bool), ApiError> {
-    Ok(
-        match value.and_then(|v| v.get("type")).and_then(Value::as_str) {
-            None | Some("auto") => (ToolChoice::Auto, true),
-            Some("any") => (ToolChoice::Required, true),
-            Some("none") => (ToolChoice::Auto, false),
-            Some("tool") => {
-                let name = value
-                    .and_then(|v| v.get("name"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| bad_request("tool_choice needs a name"))?;
-                (ToolChoice::Tool(name.into()), true)
-            }
-            _ => return Err(bad_request("unsupported tool_choice")),
-        },
-    )
+    let Some(choice) = value else {
+        return Ok((ToolChoice::Auto, true));
+    };
+    match choice.get("type").and_then(Value::as_str) {
+        Some("auto") => Ok((ToolChoice::Auto, true)),
+        Some("any") => Ok((ToolChoice::Required, true)),
+        Some("none") => Ok((ToolChoice::Auto, false)),
+        Some("tool") => Ok((ToolChoice::Tool(string_field(choice, "name")?), true)),
+        _ => Err(bad_request("unsupported tool_choice")),
+    }
 }
 
 pub(super) fn lower_anthropic(raw: &Value) -> Result<Lowered, ApiError> {
@@ -54,24 +57,30 @@ pub(super) fn lower_anthropic(raw: &Value) -> Result<Lowered, ApiError> {
             text_only(Some(system))?,
         ));
     }
-    messages.extend(lower_anthropic_messages(items(raw.get("messages")))?);
-    let mut fields = Map::new();
-    put(&mut fields, "max_output_tokens", raw.get("max_tokens"));
-    put(&mut fields, "temperature", raw.get("temperature"));
-    put(&mut fields, "top_p", raw.get("top_p"));
-    let stop = stop_list(raw.get("stop_sequences"));
-    put(&mut fields, "stop", stop.as_ref());
+    messages.extend(lower_anthropic_messages(required_array(raw, "messages")?)?);
+    let tools = array_field(raw, "tools")?
+        .unwrap_or_default()
+        .iter()
+        .map(|tool| {
+            if tool
+                .get("type")
+                .is_some_and(|value| value.as_str() != Some("custom"))
+            {
+                return Err(bad_request("only custom tools are supported"));
+            }
+            if tool.get("input_schema").is_none() {
+                return Err(bad_request("tool input_schema is required"));
+            }
+            function_definition(tool, "input_schema", false)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let effort = object_field(raw, "output_config")?.and_then(|config| config.get("effort"));
     Ok(Lowered {
-        account_id: account_id(raw),
+        account_id: account_id(raw)?,
         messages,
-        tools: if offer_tools {
-            normalize_tools(items(raw.get("tools")))
-        } else {
-            Vec::new()
-        },
+        tools: offered_tools(tools, &tool_choice, offer_tools)?,
         tool_choice,
-        thinking_variant: thinking(raw.pointer("/output_config/effort")),
-        settings: settings_from(fields)?,
+        thinking_variant: thinking(effort)?,
     })
 }
 
@@ -101,11 +110,17 @@ pub(super) fn lower_anthropic_messages(input: &[Value]) -> Result<Vec<ChatMessag
                     arguments: block.get("input").cloned().unwrap_or_else(|| json!({})),
                 }),
                 Some("tool_result") => {
+                    let tool_result_is_error = match block.get("is_error") {
+                        None => None,
+                        Some(Value::Bool(value)) => Some(*value),
+                        _ => return Err(bad_request("tool_result is_error must be a boolean")),
+                    };
                     let id = string_field(&block, "tool_use_id")?;
                     let name = called_tool_name(&messages, &id)?;
                     results.push(ChatMessage {
                         tool_call_id: Some(id),
                         tool_name: Some(name),
+                        tool_result_is_error,
                         ..message_with(ChatRole::Tool, content_of(block.get("content"))?)
                     });
                 }

@@ -32,19 +32,22 @@ struct AbortCounts {
 }
 
 impl RuntimeLifecycle {
-    /// Bounded owned shutdown: close admission, let execution/effect/provider
-    /// tasks stop cooperatively within `grace`, then deliver abort to whatever
-    /// remains and wait a further fixed bound for that abort to be observed.
+    /// Close admission and give owned work `grace` to stop cooperatively,
+    /// then abort ordinary tasks and wait briefly for them to drop. Dispatched
+    /// Git merges have a separate bound; received account rotations must drain.
     /// Registrations are removed only after the owned future or blocking
     /// closure drops, so `unjoined` always names cleanup that was not confirmed,
     /// never a claimed join.
     pub async fn shutdown(&self, grace: Duration) -> ShutdownReport {
         const ABORT_JOIN_BOUND: Duration = Duration::from_secs(2);
+        // Covers the Git operation, its abort and verification, and child reaping.
+        const GIT_MERGE_BOUND: Duration = Duration::from_secs(26);
+        let started = tokio::time::Instant::now();
         // The accounting boundary is the first stop, not this call: a caller
         // (such as the daemon) may close the gate before invoking shutdown.
-        // Closing the gate first freezes the registry: after this returns no
-        // new task can register, so the abort pass below sees every task this
-        // runtime owns.
+        // The closed gate freezes ordinary admission. Forced PTY cleanup and
+        // handoffs of received provider credentials can still register while
+        // their owning tasks are retiring.
         let first_shutdown = !self.shutdown_reported.swap(true, Ordering::SeqCst);
         self.request_stop();
         let cooperatively_completed_before = if first_shutdown {
@@ -65,6 +68,7 @@ impl RuntimeLifecycle {
         self.wait_tasks_empty(deadline).await;
 
         let aborted = self.abort_registered();
+        let abort_deadline = tokio::time::Instant::now() + ABORT_JOIN_BOUND;
         let mut report = ShutdownReport {
             admission_quiesced,
             forced_stop: aborted.total > 0,
@@ -74,10 +78,11 @@ impl RuntimeLifecycle {
             interrupted_runs: aborted.interrupted_runs,
             ..ShutdownReport::default()
         };
-        // Wait for the abort to be observed. Entries that remain past this
-        // bound are explicit unjoined cleanup, never a claimed join.
-        let abort_deadline = tokio::time::Instant::now() + ABORT_JOIN_BOUND;
+        // Don't abort a dispatched merge during cleanup. An owner that still
+        // hasn't joined by the deadline remains visible in the report.
         self.wait_tasks_empty(abort_deadline).await;
+        self.wait_git_merges(started + GIT_MERGE_BOUND).await;
+        self.wait_account_rotations().await;
 
         report.unjoined = self.outstanding();
         let total_completed = self.lock_registry().cooperatively_completed;
@@ -108,17 +113,46 @@ impl RuntimeLifecycle {
 
     async fn wait_tasks_empty(&self, deadline: tokio::time::Instant) -> bool {
         loop {
+            let idle = self.tasks_idle.notified();
             if self.outstanding() == 0 {
                 return true;
             }
             tokio::select! {
-                _ = self.tasks_idle.notified() => {}
+                _ = idle => {}
                 _ = tokio::time::sleep_until(deadline) => return self.outstanding() == 0,
             }
         }
     }
 
-    /// Deliver abort to every still-registered task exactly once. Entries stay
+    async fn wait_git_merges(&self, deadline: tokio::time::Instant) {
+        loop {
+            let idle = self.tasks_idle.notified();
+            if !self
+                .lock_registry()
+                .tasks
+                .values()
+                .any(|task| task.work == OwnedWork::GitMerge)
+            {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, idle).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn wait_account_rotations(&self) {
+        while self
+            .lock_registry()
+            .tasks
+            .values()
+            .any(|task| task.work == OwnedWork::AccountRotation)
+        {
+            self.tasks_idle.notified().await;
+        }
+    }
+
+    /// Deliver abort to every still-registered abortable task exactly once. Entries stay
     /// registered until the task future is dropped, so an aborted task that has
     /// not observed cancellation keeps its registration and is later reported
     /// as unjoined instead of vanishing from the registry.
@@ -126,16 +160,18 @@ impl RuntimeLifecycle {
         let mut counts = AbortCounts::default();
         let mut registry = self.lock_registry();
         for task in registry.tasks.values_mut() {
-            if task.aborted {
+            if task.work == OwnedWork::GitMerge || task.aborted {
                 continue;
             }
-            task.aborted = true;
-            counts.total += 1;
             match task.work {
                 OwnedWork::Execution => counts.executions += 1,
                 OwnedWork::ProviderStream | OwnedWork::RealtimeSession => counts.providers += 1,
                 OwnedWork::Effect => counts.effects += 1,
+                OwnedWork::GitMerge => unreachable!("Git merge tasks are not aborted"),
+                OwnedWork::AccountRotation => continue,
             }
+            task.aborted = true;
+            counts.total += 1;
             if task.work == OwnedWork::Execution {
                 if let Some(run_id) = task.run_id.as_ref() {
                     counts.interrupted_runs.push(run_id.clone());

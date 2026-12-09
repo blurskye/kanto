@@ -1,6 +1,12 @@
 //! Discord API/Gateway v10, JSON/uncompressed. Mention/DM text works without
 //! privileged MESSAGE_CONTENT. Permission overwrites follow Discord's order.
 use super::*;
+use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
+
+const MAX_PENDING_DISPATCHES: usize = 64;
+const RESUME_GAP: &str =
+    "Discord could not resume. Messages since the last saved position may be missing.";
 const API: &str = "https://discord.com/api/v10";
 fn get(http: &ConnectorTransport, credentials: &Credentials, path: &str) -> ConnectorRequest {
     http.get(format!("{API}{path}"))
@@ -149,8 +155,17 @@ pub(crate) async fn permit(
         ),
     )
     .await?;
+    let timed_out = match &member["communication_disabled_until"] {
+        Value::Null => false,
+        Value::String(until) => {
+            let until = chrono::DateTime::parse_from_rfc3339(until)
+                .map_err(|_| anyhow::anyhow!("Discord membership timeout is invalid."))?;
+            until.to_utc() > chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+        }
+        _ => anyhow::bail!("Discord membership timeout is invalid."),
+    };
     anyhow::ensure!(
-        member["pending"] != true && member["communication_disabled_until"].is_null(),
+        member["pending"] != true && !timed_out,
         "Discord bot membership is pending or timed out."
     );
     let permission = permissions(
@@ -171,19 +186,24 @@ pub(crate) async fn permit(
     );
     Ok(())
 }
+pub(crate) fn nonce(operation: DeliveryId<'_>) -> &str {
+    let id = operation.as_str();
+    &id[id.len() - 24..]
+}
+
 pub(crate) async fn send(
     http: &ConnectorTransport,
     credentials: &Credentials,
     destination: &ExternalDestination,
     text: &str,
-    operation: &str,
+    operation: DeliveryId<'_>,
 ) -> SendOutcome {
     let target = destination
         .thread_id
         .as_ref()
         .unwrap_or(&destination.conversation_id);
     // nonce uniqueness is only a few minutes; it does NOT justify crash retries.
-    let nonce = &operation[operation.len().saturating_sub(24)..];
+    let nonce = nonce(operation);
     send_request(http.post(format!("{API}/channels/{target}/messages")).header("Authorization", format!("Bot {}", credentials.bot))
         .json(&json!({"content":text,"allowed_mentions":{"parse":[]},"nonce":nonce,"enforce_nonce":true})), ConnectorService::Discord).await
 }
@@ -196,7 +216,10 @@ pub(crate) fn parse(
         return None;
     }
     let channel = id(value, "channel_id").ok()?;
-    let guild = value["guild_id"].as_str().map(str::to_owned);
+    let guild = match value.get("guild_id") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(id(value, "guild_id").ok()?),
+    };
     let direct = guild.is_none();
     let destination = ExternalDestination {
         source_id: guild.unwrap_or_else(|| metadata.user_id.clone()),
@@ -216,22 +239,114 @@ pub(crate) fn parse(
         mentioned,
     })
 }
+// The Gateway decides which messages the bot can see. Keep only the parent
+// bindings verified by its thread events and named in this connector's grants.
+fn update_threads<'a>(
+    threads: &mut HashMap<&'a str, &'a ExternalDestination>,
+    destinations: &'a [ExternalDestination],
+    event: &str,
+    data: &Value,
+) {
+    let guild = match event {
+        "GUILD_CREATE" | "GUILD_DELETE" => data["id"].as_str(),
+        "THREAD_CREATE" | "THREAD_UPDATE" | "THREAD_DELETE" | "THREAD_LIST_SYNC" => {
+            data["guild_id"].as_str()
+        }
+        _ => return,
+    };
+    let Some(guild) = guild else {
+        return;
+    };
+    let channels = match event {
+        "GUILD_CREATE" | "THREAD_LIST_SYNC" => {
+            let Some(channels) = data["threads"].as_array() else {
+                return;
+            };
+            let parents = data["channel_ids"].as_array();
+            threads.retain(|_, destination| {
+                destination.source_id != guild
+                    || parents.is_some_and(|ids| {
+                        !ids.iter()
+                            .any(|id| id.as_str() == Some(destination.conversation_id.as_str()))
+                    })
+            });
+            channels.as_slice()
+        }
+        "GUILD_DELETE" => {
+            threads.retain(|_, destination| destination.source_id != guild);
+            return;
+        }
+        "THREAD_DELETE" => {
+            if let Some(id) = data["id"]
+                .as_str()
+                .filter(|id| threads.get(*id).is_some_and(|d| d.source_id == guild))
+            {
+                threads.remove(id);
+            }
+            return;
+        }
+        _ => std::slice::from_ref(data),
+    };
+    for channel in channels {
+        let Some(id) = channel["id"].as_str() else {
+            continue;
+        };
+        if !matches!(channel["type"].as_i64(), Some(10 | 11 | 12))
+            || channel
+                .get("guild_id")
+                .is_some_and(|id| id.as_str() != Some(guild))
+        {
+            continue;
+        }
+        if let Some((thread, destination)) = destinations.iter().find_map(|destination| {
+            let thread = destination.thread_id.as_deref()?;
+            (thread == id
+                && !destination.direct
+                && destination.source_id == guild
+                && channel["parent_id"] == destination.conversation_id)
+                .then_some((thread, destination))
+        }) {
+            threads.insert(thread, destination);
+        }
+    }
+}
+
 pub(crate) async fn listen(
     runtime: &ConnectorRuntime,
     http: &ConnectorTransport,
     record: &db::ConnectionRecord,
     binding: i64,
+    listener: &super::super::network::CurrentConnector,
     credentials: &Credentials,
     metadata: &Metadata,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    let destinations = &record.definition.draft.access.destinations;
+    let has_threads = destinations.iter().any(|d| d.thread_id.is_some());
     let gateway = read(http, credentials, "/gateway/bot").await?;
     anyhow::ensure!(
         gateway["shards"].as_i64() == Some(1),
         "Discord required sharding is unsupported by this connector."
     );
     let mut cursor: Value = serde_json::from_str(&record.cursor)?;
-    let resume = cursor["session_id"].as_str().is_some() && cursor["seq"].as_i64().is_some();
+    let saved_threads = cursor
+        .get("threads")
+        .and_then(|saved| serde_json::from_value::<Vec<ExternalDestination>>(saved.clone()).ok());
+    // Resume only replays missed dispatches, so it needs the thread map from
+    // the committed sequence. Otherwise Identify gets a new guild snapshot.
+    let resume = cursor["session_id"].as_str().is_some()
+        && cursor["seq"].as_i64().is_some()
+        && (!has_threads || saved_threads.is_some());
+    let mut threads = HashMap::new();
+    if let Some(saved_threads) = saved_threads.filter(|_| resume) {
+        for destination in destinations {
+            if let Some(thread) = destination.thread_id.as_deref() {
+                if saved_threads.contains(destination) {
+                    threads.insert(thread, destination);
+                }
+            }
+        }
+    }
     anyhow::ensure!(resume || gateway["session_start_limit"]["remaining"].as_i64().is_some_and(|s| s>0),"Discord Identify session-start capacity is exhausted; reconnect after the platform reset. Resume does not consume an Identify.");
     let base = if resume {
         cursor["resume_url"].as_str()
@@ -252,6 +367,7 @@ pub(crate) async fn listen(
     .await
     .map_err(|_| anyhow::anyhow!("Discord Hello timed out."))??
     .ok_or_else(|| anyhow::anyhow!("Discord Gateway closed before Hello."))?;
+    http.socket_effect().await?;
     let hello = wire(hello)?.ok_or_else(|| anyhow::anyhow!("Discord omitted Hello."))?;
     let interval = hello["d"]["heartbeat_interval"]
         .as_u64()
@@ -270,31 +386,53 @@ pub(crate) async fn listen(
     );
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ack = true;
+    // Heartbeats use the latest received sequence; Resume uses the durable cursor.
+    let mut last_received = cursor["seq"].as_i64();
+    let mut pending: VecDeque<(Value, Option<VerifiedMessage>)> = VecDeque::new();
+    let mut retry = tokio::time::interval(Duration::from_secs(1));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
             _ = stop.changed() => { let _ = socket.close(None).await; return Ok(()); },
             _ = heartbeat.tick() => {
                 anyhow::ensure!(ack, "Discord heartbeat was not acknowledged; reconnect/resume required.");
-                socket_json(http, &mut socket, json!({"op":1,"d":cursor["seq"]})).await?; ack = false;
+                socket_json(http, &mut socket, json!({"op":1,"d":last_received})).await?; ack = false;
+            },
+            _ = retry.tick(), if !pending.is_empty() => {
+                if let Some((saved_cursor, message)) = pending.front() {
+                    match runtime.receive(listener, message.clone(), &saved_cursor.to_string()).await {
+                        Ok(()) => {
+                            let _ = pending.pop_front();
+                            retry.reset_immediately();
+                        }
+                        Err(error) if error.is::<db::InboundQueueFull>() => retry.reset(),
+                        Err(error) => return Err(error),
+                    }
+                }
             },
             frame = socket_next(http, &mut socket) => {
                 let frame = frame?.ok_or_else(|| anyhow::anyhow!("Discord Gateway disconnected."))?;
-                // 4007 (invalid sequence) and 4009 (session timed out) cannot be resumed.
-                // Forget the saved session and sequence so the next start identifies again.
+                http.socket_effect().await?;
                 if let Message::Close(Some(close)) = &frame {
-                    if matches!(u16::from(close.code), 4007 | 4009) {
-                        cursor = json!({});
-                        runtime.receive(record, binding, None, &cursor.to_string()).await?;
+                    // Invalid sequence and expired sessions require a fresh Identify.
+                    if matches!(u16::from(close.code), 4007 | 4009)
+                        && cursor["session_id"].is_string()
+                    {
+                        runtime.record_inbound_gap(record, binding, RESUME_GAP, true).await?;
+                        anyhow::bail!(RESUME_GAP);
                     }
                 }
                 let Some(value) = wire(frame)? else { continue; };
                 match value["op"].as_i64() {
                     Some(11) => ack = true,
-                    Some(1) => { socket_json(http, &mut socket, json!({"op":1,"d":cursor["seq"]})).await?; },
+                    Some(1) => { socket_json(http, &mut socket, json!({"op":1,"d":last_received})).await?; },
                     Some(7) => anyhow::bail!("Discord requested reconnect/resume."),
                     Some(9) => {
-                        if value["d"] == false { cursor = json!({}); runtime.receive(record, binding, None, &cursor.to_string()).await?; }
+                        if value["d"] == false && cursor["session_id"].is_string() {
+                            runtime.record_inbound_gap(record, binding, RESUME_GAP, true).await?;
+                            anyhow::bail!(RESUME_GAP);
+                        }
                         anyhow::bail!("Discord Gateway session is invalid; bounded reconnect required.");
                     },
                     Some(0) => {
@@ -305,10 +443,20 @@ pub(crate) async fn listen(
                             db::listener_status(&runtime.database, &record.definition.id, record.definition.revision, binding, ConnectorStatus::Connected, "Discord Gateway READY; mention/DM text only, no unrelated history.").await?;
                         }
                         if value["t"] == "RESUMED" { db::listener_status(&runtime.database, &record.definition.id, record.definition.revision, binding, ConnectorStatus::Connected, "Discord Gateway resumed from committed cursor.").await?; }
-                        cursor["seq"] = json!(value["s"].as_i64().ok_or_else(|| anyhow::anyhow!("Discord omitted dispatch sequence."))?);
-                        let message = if value["t"] == "MESSAGE_CREATE" {
-                            let channel = id(&value["d"], "channel_id")?;
-                            let parent = record.definition.draft.access.destinations.iter().find(|d| d.thread_id.as_ref() == Some(&channel)).map(|d| d.conversation_id.as_str());
+                        let seq = value["s"].as_i64().ok_or_else(|| anyhow::anyhow!("Discord omitted dispatch sequence."))?;
+                        last_received = Some(seq);
+                        let event = value["t"].as_str().unwrap_or_default();
+                        if has_threads {
+                            update_threads(&mut threads, destinations, event, &value["d"]);
+                            cursor["threads"] = json!(threads.values().collect::<Vec<_>>());
+                        }
+                        let message = if let ("MESSAGE_CREATE", Ok(channel)) = (event, id(&value["d"], "channel_id")) {
+                            let parent = threads.get(channel.as_str())
+                                .filter(|thread| value["d"]["guild_id"] == thread.source_id)
+                                .map(|thread| thread.conversation_id.as_str());
+                            if parent.is_none() && destinations.iter().any(|d| d.thread_id.as_deref() == Some(channel.as_str())) {
+                                None
+                            } else {
                             if value["d"]["author"]["id"] == metadata.user_id && value["d"]["author"]["bot"] == true {
                                 if let (Some(nonce), Some(external), Some(text)) = (value["d"]["nonce"].as_str(),value["d"]["id"].as_str(),value["d"]["content"].as_str()) {
                                     let direct = value["d"]["guild_id"].is_null();
@@ -316,13 +464,30 @@ pub(crate) async fn listen(
                                     runtime.observe_delivery(record,binding,&destination,nonce,external,text).await?;
                                 }
                             }
-                            let valid_thread = if let Some(parent) = parent {
-                                let thread = read(http,credentials,&format!("/channels/{channel}")).await?;
-                                thread["parent_id"] == parent && thread["guild_id"] == value["d"]["guild_id"]
-                            } else { true };
-                            if valid_thread { parse(&value["d"], metadata, parent) } else { None }
+                                parse(&value["d"], metadata, parent)
+                            }
                         } else { None };
-                        runtime.receive(record, binding, message, &cursor.to_string()).await?;
+                        cursor["seq"] = json!(seq);
+                        if pending.is_empty() {
+                            match runtime.receive(listener, message.clone(), &cursor.to_string()).await {
+                                Ok(()) => continue,
+                                Err(error) if error.is::<db::InboundQueueFull>() => retry.reset(),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        // Cursor-only dispatches can commit with the preceding message,
+                        // but must never advance the cursor past an unaccepted one.
+                        if message.is_none() {
+                            if let Some((tail_cursor, _)) = pending.back_mut() {
+                                *tail_cursor = cursor.clone();
+                                continue;
+                            }
+                        }
+                        anyhow::ensure!(
+                            pending.len() < MAX_PENDING_DISPATCHES,
+                            "Discord message buffer is full; reconnecting from the last saved cursor."
+                        );
+                        pending.push_back((cursor.clone(), message));
                     },
                     _ => {},
                 }

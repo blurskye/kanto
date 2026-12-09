@@ -13,7 +13,7 @@ pub struct MemoryOperationReference {
 }
 impl MemoryOperationReference {
     pub fn valid(&self) -> bool {
-        hex(&self.runtime_id, 32)
+        crate::identity::valid_runtime_id(&self.runtime_id)
             && hex(&self.fingerprint, 64)
             && !self.operation_id.is_empty()
             && self.operation_id.len() <= 200
@@ -37,6 +37,7 @@ pub struct SaveMemorySettings {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteMemory {
+    /// Zero selects only user-owned memories without requiring a saved chat.
     pub chat_id: i64,
     pub id: String,
     pub expected_version: u64,
@@ -181,7 +182,16 @@ impl MemoryOperationStatus {
                     && v.content.is_empty()
             }
             (MemoryOperationIntent::Remember(r), MemoryOperationOutcome::ConfirmedMemory(v)) => {
-                v.title == r.title
+                r.scope.map_or(
+                    matches!(v.scope, MemoryScope::User | MemoryScope::Bot),
+                    |scope| scope == v.scope,
+                ) && match v.scope {
+                    MemoryScope::Session => v.scope_id == r.chat_id,
+                    MemoryScope::User | MemoryScope::Bot => {
+                        v.scope_id == 0 && !v.owner_id.is_empty()
+                    }
+                    MemoryScope::Project => true,
+                } && v.title == r.title
                     && v.folder == r.folder
                     && v.kind == r.kind
                     && v.when == r.when

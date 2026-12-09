@@ -1,4 +1,4 @@
-use crate::tui::{theme, views::shell::fit_text};
+use crate::tui::{theme, widgets::fit_text};
 use ratatui::{
     layout::Rect,
     text::{Line, Span},
@@ -66,6 +66,21 @@ pub(in crate::tui) fn setting_row(
         }
     }
     let content = width.saturating_sub(3);
+    let mut trailing = trailing;
+    if trailing.width() + 2 >= content && trailing.width() > 0 {
+        // Prefer the control on the right over optional badges that precede it.
+        let budget = content.saturating_sub(2) / 2;
+        while trailing.spans.len() > 1 && trailing.width() > budget {
+            trailing.spans.remove(0);
+        }
+        if let Some(span) = trailing
+            .spans
+            .last_mut()
+            .filter(|span| span.width() > budget)
+        {
+            span.content = fit_text(&span.content, budget).into();
+        }
+    }
     let right_width = trailing.width();
     let label_room = content.saturating_sub(right_width + 2 * usize::from(right_width > 0));
     let label = fit_text(label, label_room);

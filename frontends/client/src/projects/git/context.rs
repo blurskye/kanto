@@ -72,6 +72,7 @@ mod tests {
             head: GitHeadState::Unborn {
                 reference: "refs/heads/main".into(),
             },
+            local_branches: Some(vec![]),
             facts: Some(GitRepositoryFacts {
                 object_format: GitObjectFormat::Sha1,
                 shallow: false,

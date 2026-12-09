@@ -4,7 +4,7 @@ use crate::{
     models::AppState,
 };
 use dioxus::prelude::*;
-use kanto_client::conversations::ConversationConnection;
+use kanto_client::{conversations::ConversationConnection, projects::ProjectConnection};
 #[cfg(test)]
 use kanto_contracts::identity::SessionBinding;
 use kanto_contracts::{
@@ -22,7 +22,7 @@ struct Key {
 #[derive(Clone)]
 struct Preference {
     key: Key,
-    scope: AccessScope,
+    scope: Option<AccessScope>,
     revision: Edit,
     pending: Option<Edit>,
     error: Option<String>,
@@ -59,41 +59,54 @@ impl Store {
                 .all(|p| p.pending.is_none() && p.error.is_none())
         })
     }
-    pub fn ready(self, state: &AppState) -> bool {
-        key(state).is_some_and(|key| {
-            state.chat.selected_chat == 0 || self.0.read().iter().any(|p| p.key == key)
-        })
+    pub fn trigger_label(self, state: &AppState) -> Option<&'static str> {
+        if state.chat.runtime_unread {
+            return None;
+        }
+        let (scope, pending, _) = self.view(state);
+        // An explicit choice does not need to wait for the device default.
+        scope.map(label).or_else(|| (!pending).then_some("Access"))
     }
-    pub fn view(self, state: &AppState) -> (AccessScope, bool, Option<String>) {
+    pub fn view(self, state: &AppState) -> (Option<AccessScope>, bool, Option<String>) {
+        use crate::features::settings::general_preferences::default_access;
         let Some(key) = key(state) else {
-            return (AccessScope::WorkspaceWrite, true, None);
+            return (None, true, None);
         };
-        self.0
-            .read()
-            .iter()
-            .find(|p| p.key == key)
-            .map(|p| (p.scope, p.pending.is_some(), p.error.clone()))
-            .unwrap_or_else(|| {
+        let entries = self.0.read();
+        if let Some(p) = entries.iter().find(|p| p.key == key) {
+            // A new chat picked by hand keeps its pick; one only restored
+            // follows its project's remembered access, even when that arrives late.
+            let fallback = || {
                 if state.chat.selected_chat == 0 {
-                    // Reauth/root-store replacement may lose the ephemeral store,
-                    // not the same private owner's deliberate next-send intent.
-                    (
-                        crate::features::chat_sessions::retained_access_intent(state)
-                            .unwrap_or_else(
-                                crate::features::settings::general_preferences::default_access,
-                            ),
-                        false,
-                        None,
-                    )
+                    remembered_or_default(state)
                 } else {
-                    (AccessScope::WorkspaceWrite, true, None)
+                    default_access()
                 }
-            })
+            };
+            (
+                p.scope.or_else(fallback),
+                p.pending.is_some(),
+                p.error.clone(),
+            )
+        } else if state.chat.selected_chat == 0 {
+            // Reauth/root-store replacement can lose the ephemeral store,
+            // not the same private owner's deliberate next-send intent.
+            let scope = crate::features::chat_sessions::retained_access_intent(state);
+            (scope.or_else(|| remembered_or_default(state)), false, None)
+        } else {
+            (None, true, None)
+        }
+    }
+    /// Drops a chat's settled entry; one still saving stays.
+    fn forget(mut self, key: &Key) {
+        self.0
+            .write()
+            .retain(|p| &p.key != key || p.pending.is_some());
     }
     fn update(
         mut self,
         key: Key,
-        scope: AccessScope,
+        scope: Option<AccessScope>,
         pending: Option<Edit>,
         error: Option<String>,
     ) {
@@ -165,20 +178,13 @@ pub(crate) fn restore(
     // Missing preference defaults only NEW intent; never reinterpret a past run.
     let scope = saved
         .and_then(|view| view.access_scope)
-        .or_else(|| {
-            (source.chat_id == 0)
-                .then(|| crate::features::chat_sessions::retained_access_intent(&source.app.peek()))
-                .flatten()
-        })
-        .unwrap_or_else(|| {
-            if source.chat_id == 0 {
-                crate::features::settings::general_preferences::default_access()
-            } else {
-                AccessScope::WorkspaceWrite
-            }
-        });
-    let mut app = source.app;
-    app.with_mut(|state| crate::features::chat_sessions::remember_access_intent(state, scope));
+        .or_else(|| crate::features::chat_sessions::retained_access_intent(&source.app.peek()));
+    if let Some(scope) = scope {
+        let mut app = source.app;
+        app.with_mut(|state| crate::features::chat_sessions::remember_access_intent(state, scope));
+    }
+    // A confirmed absence follows the device default at send time, including
+    // when the device preference finishes loading after this read.
     store.update(token.key, scope, None, None);
 }
 
@@ -188,6 +194,9 @@ pub(crate) fn capture(app: Signal<AppState>) -> Result<AccessScope, String> {
     if state.auth.owner_identity().is_none() {
         return Err("Connect to the machine before sending.".into());
     }
+    if state.chat.runtime_unread {
+        return Err("Wait for this chat's access settings.".into());
+    }
     let (scope, pending, error) = store.view(&state);
     if let Some(error) = error {
         return Err(error);
@@ -195,7 +204,7 @@ pub(crate) fn capture(app: Signal<AppState>) -> Result<AccessScope, String> {
     if pending {
         return Err("Wait for access selection to be saved.".into());
     }
-    Ok(scope)
+    scope.ok_or_else(|| "Wait for your default access setting.".into())
 }
 
 pub(crate) fn bind_intent(
@@ -207,7 +216,7 @@ pub(crate) fn bind_intent(
     let key = key(&app.peek()).ok_or("Connect before sending.")?;
     let exists = store.0.peek().iter().any(|p| p.key == key);
     if !exists {
-        store.update(key, intent.access_scope, None, None);
+        store.update(key, Some(intent.access_scope), None, None);
     }
     Ok(())
 }
@@ -224,6 +233,7 @@ pub(crate) fn select(app: Signal<AppState>, scope: AccessScope) {
     };
     let state = app.peek();
     if state.chat.loading_chat
+        || state.chat.runtime_unread
         || state.chat.conversation_pending
         || state.chat.draft_activity.composing
         || state.chat.pending_submission.is_some()
@@ -238,16 +248,16 @@ pub(crate) fn select(app: Signal<AppState>, scope: AccessScope) {
         return;
     }
     let chat_id = state.chat.selected_chat as i64;
+    drop(state);
+    remember(app, scope);
     if chat_id <= 0 {
-        drop(state);
         let mut app = app;
         app.with_mut(|state| crate::features::chat_sessions::remember_access_intent(state, scope));
-        store.update(key, scope, None, None);
+        store.update(key, Some(scope), None, None);
         return;
     }
-    drop(state);
     let ticket = Edit::default();
-    store.update(key.clone(), scope, Some(ticket.clone()), None);
+    store.update(key.clone(), Some(scope), Some(ticket.clone()), None);
     let source = run_view::capture(app);
     source.clone().spawn(async move {
         let result = async {
@@ -256,8 +266,65 @@ pub(crate) fn select(app: Signal<AppState>, scope: AccessScope) {
         }
         .await;
         finish_selection(&source, store, key, &ticket, scope, result);
-        // Errors remain next to Access; no draft/attachment mutation or retry.
+        // A failure stays on the store to hold sends; no draft/attachment mutation or retry.
     });
+}
+
+/// What a new chat in the current project (none = Chat) starts with: the
+/// access last picked there, else the "New chats start with" default.
+/// Read live, so a new chat not picked by hand follows the list when it loads.
+/// None until the owner's list is read or its read failed: `capture` then
+/// holds the send ("Wait for your default access setting."), never wider.
+pub(crate) fn remembered_or_default(state: &AppState) -> Option<AccessScope> {
+    use crate::features::settings::general_preferences::default_access;
+    let owner = crate::features::projects::state::access_owner(state);
+    let remembered = &state.projects.remembered;
+    if !remembered.ready(owner.as_ref()) {
+        return None;
+    }
+    remembered
+        .get(owner.as_ref(), state.projects.selected_id.as_deref())
+        .or_else(default_access)
+}
+
+/// Remembers a pick for the chat's project (none = Chat): new chats there
+/// start with it. The local copy changes at once; a failed save stays quiet.
+fn remember(mut app: Signal<AppState>, scope: AccessScope) {
+    let (project, owner) = {
+        let state = app.peek();
+        let owner = crate::features::projects::state::access_owner(&state);
+        (state.projects.selected_id.clone(), owner)
+    };
+    let Some(owner) = owner else { return };
+    app.with_mut(|state| {
+        state
+            .projects
+            .remembered
+            .set(owner, project.as_deref(), scope)
+    });
+    let source = run_view::capture(app);
+    source.clone().spawn(async move {
+        if let Ok(endpoint) = source.owner_endpoint() {
+            let _ = endpoint.remember_access(project.as_deref(), scope).await;
+        }
+    });
+}
+
+/// An empty new chat moved into another project drops its pick and follows
+/// that project's remembered access (or the default), as a new chat there would.
+pub(crate) fn follow_project(app: Signal<AppState>, store: Option<Store>) {
+    let Some(store) = store else { return };
+    let key = {
+        let state = app.peek();
+        if state.chat.selected_chat != 0 {
+            return;
+        }
+        key(&state)
+    };
+    let Some(key) = key else { return };
+    let mut app = app;
+    app.with_mut(crate::features::chat_sessions::forget_access_intent);
+    store.forget(&key);
 }
 
 fn finish_selection(
@@ -281,14 +348,17 @@ fn finish_selection(
         let mut app = source.app;
         app.with_mut(|state| crate::features::chat_sessions::remember_access_intent(state, scope));
     }
-    store.update(key, scope, None, error);
+    if let Some(message) = &error {
+        crate::features::notice::show(source.app, message.clone());
+    }
+    store.update(key, Some(scope), None, error);
 }
 
 fn selection_error(
     current: bool,
     result: Result<(), kanto_client::connection::ClientError>,
 ) -> Option<String> {
-    (!current || result.is_err()).then(|| "Couldn't change access. Try again.".into())
+    (!current || result.is_err()).then(|| "Couldn't change access".into())
 }
 
 #[cfg(test)]
@@ -298,7 +368,7 @@ mod action_tests {
         use kanto_client::connection::ClientError;
         assert_eq!(
             super::selection_error(true, Err(ClientError::Offline)).as_deref(),
-            Some("Couldn't change access. Try again.")
+            Some("Couldn't change access")
         );
         assert!(super::selection_error(true, Ok(())).is_none());
         assert!(super::selection_error(false, Ok(())).is_some());

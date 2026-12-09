@@ -1,19 +1,102 @@
 //! Owner-private descriptor-relative blob I/O. Never follow symlinks in roots,
 //! hash directories, final objects or temporary files.
+use crate::attachments::Failure;
 use anyhow::{ensure, Context};
 use rustix::fs::{self, Mode, OFlags};
 use std::{
     fs::File,
-    io::{Read, Seek},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    io::{self, Read, Seek, Write},
+    os::unix::fs::MetadataExt,
     path::{Component, Path},
+    sync::Mutex,
 };
+
+const FREE_SPACE_RESERVE: u64 = 256 * 1024 * 1024;
+// Keep the free-space check and the write together across staging and blob copies.
+static SPACE_CHECK: Mutex<()> = Mutex::new(());
+
+pub(in crate::attachments) fn check_space(file: &File, additional: u64) -> io::Result<()> {
+    let stats = fs::fstatvfs(file).map_err(io::Error::from)?;
+    let block = u128::from(stats.f_frsize).max(1);
+    let available = u128::from(stats.f_bavail) * block;
+    let additional = u128::from(additional).div_ceil(block) * block;
+    if available < u128::from(FREE_SPACE_RESERVE) + additional {
+        return Err(io::Error::other(Failure::Invalid));
+    }
+    Ok(())
+}
+
+pub(in crate::attachments) fn write_all_with_reserve(
+    mut file: &File,
+    bytes: &[u8],
+    additional: u64,
+) -> io::Result<()> {
+    let _guard = SPACE_CHECK
+        .lock()
+        .map_err(|_| io::Error::other("Attachment storage lock unavailable."))?;
+    check_space(file, additional)?;
+    file.write_all(bytes)
+}
+
+pub(in crate::attachments) fn write_all_at_with_reserve(
+    file: &File,
+    bytes: &[u8],
+    offset: u64,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let _guard = SPACE_CHECK
+        .lock()
+        .map_err(|_| io::Error::other("Attachment storage lock unavailable."))?;
+    check_space(file, bytes.len() as u64)?;
+    file.write_all_at(bytes, offset)
+}
+
+pub(in crate::attachments) fn read_at(
+    file: &File,
+    bytes: &mut [u8],
+    offset: u64,
+) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, bytes, offset)
+}
+
+pub(in crate::attachments) fn read_exact_at(
+    file: &File,
+    bytes: &mut [u8],
+    offset: u64,
+) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, bytes, offset)
+}
+
+pub(in crate::attachments) fn storage_error(error: io::Error) -> anyhow::Error {
+    if error.get_ref().is_some_and(|err| err.is::<Failure>()) {
+        Failure::Invalid.into()
+    } else {
+        error.into()
+    }
+}
+
+pub(in crate::attachments) struct ReservedWriter<'a>(pub &'a File);
+
+impl Write for ReservedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        write_all_with_reserve(self.0, bytes, bytes.len() as u64)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn directory(parent: &File, name: &std::ffi::OsStr, create: bool) -> anyhow::Result<File> {
     if create {
         match fs::mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(e) => return Err(e.into()),
         }
+        // Sync even on EEXIST: a concurrent writer may have just created it.
+        parent.sync_all()?;
     }
     Ok(File::from(fs::openat(
         parent,
@@ -22,7 +105,14 @@ fn directory(parent: &File, name: &std::ffi::OsStr, create: bool) -> anyhow::Res
         Mode::empty(),
     )?))
 }
+/// The blob folder: an open directory descriptor here, a checked path on Windows.
+pub(super) type Root = File;
+
 pub(super) fn root(path: &Path) -> anyhow::Result<File> {
+    open_root(path, true)
+}
+
+fn open_root(path: &Path, sync_existing_parents: bool) -> anyhow::Result<File> {
     ensure!(path.is_absolute(), "Blob directory must be absolute.");
     let mut dir = File::from(fs::open(
         "/",
@@ -32,15 +122,33 @@ pub(super) fn root(path: &Path) -> anyhow::Result<File> {
     for p in path.components() {
         match p {
             Component::RootDir => {}
-            Component::Normal(name) => dir = directory(&dir, name, true)?,
+            Component::Normal(name) => {
+                dir = match directory(&dir, name, false) {
+                    Ok(child) => {
+                        // Another opener may have created this entry without syncing it yet.
+                        if sync_existing_parents {
+                            dir.sync_all()?;
+                        }
+                        child
+                    }
+                    Err(error)
+                        if error.downcast_ref::<rustix::io::Errno>()
+                            == Some(&rustix::io::Errno::NOENT) =>
+                    {
+                        directory(&dir, name, true)?
+                    }
+                    Err(error) => return Err(error),
+                };
+            }
             _ => anyhow::bail!("Invalid blob directory."),
         }
     }
+    let metadata = dir.metadata()?;
     ensure!(
-        dir.metadata()?.uid() == rustix::process::geteuid().as_raw(),
-        "Blob directory must be owned by this user."
+        metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o777 == 0o700,
+        "Blob directory must be owned by this user with permissions 0700. Choose a private directory for Kanto."
     );
-    dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
     Ok(dir)
 }
 fn parent(root: &File, key: &str, create: bool) -> anyhow::Result<(File, String)> {
@@ -81,9 +189,8 @@ pub(super) fn open(root: &File, key: &str) -> anyhow::Result<File> {
     let (dir, name) = parent(root, key, false)?;
     open_at(&dir, &name)
 }
-/// Anonymous, owner-private disk staging. Drop/restart removes partial data.
 pub(crate) fn temporary(path: &Path) -> anyhow::Result<File> {
-    let dir = root(path)?;
+    let dir = open_root(path, false)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     match fs::openat(
         &dir,
@@ -106,20 +213,22 @@ pub(crate) fn temporary(path: &Path) -> anyhow::Result<File> {
     fs::unlinkat(&dir, name.as_str(), fs::AtFlags::empty())?;
     Ok(file)
 }
-fn read_at(dir: &File, name: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
-    let f = open_at(dir, name)?;
-    ensure!(f.metadata()?.len() <= limit as u64, "Oversized blob.");
-    let mut bytes = Vec::new();
-    f.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= limit, "Oversized blob.");
-    Ok(bytes)
+fn lock_directory(dir: &File) -> anyhow::Result<File> {
+    // Open an independent descriptor: a clone would share the flock.
+    let lock = directory(dir, std::ffi::OsStr::new("."), false)?;
+    fs::flock(&lock, fs::FlockOperation::LockExclusive)?;
+    Ok(lock)
 }
-pub(super) fn read(root: &File, key: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
-    let (dir, name) = parent(root, key, false)?;
-    read_at(&dir, &name, limit)
+
+fn open_for_reuse(dir: &File, name: &str) -> anyhow::Result<File> {
+    let _lock = lock_directory(dir)?;
+    let file = open_at(dir, name)?;
+    // Only reuse an object whose directory entry is confirmed durable.
+    dir.sync_all()?;
+    Ok(file)
 }
-fn identical(dir: &File, name: &str, input: &mut (impl Read + Seek)) -> anyhow::Result<bool> {
-    let mut existing = open_at(dir, name)?;
+
+fn identical(mut existing: File, input: &mut (impl Read + Seek)) -> anyhow::Result<bool> {
     let length = input.seek(std::io::SeekFrom::End(0))?;
     input.rewind()?;
     if existing.metadata()?.len() != length {
@@ -130,6 +239,7 @@ fn identical(dir: &File, name: &str, input: &mut (impl Read + Seek)) -> anyhow::
     loop {
         let n = input.read(&mut expected)?;
         if n == 0 {
+            existing.sync_all()?;
             input.rewind()?;
             return Ok(true);
         }
@@ -140,76 +250,105 @@ fn identical(dir: &File, name: &str, input: &mut (impl Read + Seek)) -> anyhow::
         }
     }
 }
-pub(super) fn put(root: &File, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
-    put_reader(root, key, &mut std::io::Cursor::new(bytes))
+pub(in crate::attachments) struct StagedFile {
+    dir: File,
+    name: String,
+    temp: String,
 }
-pub(super) fn put_reader(
+
+impl StagedFile {
+    pub(super) fn publish(self) -> anyhow::Result<()> {
+        if let Some(staged) = self.try_publish()? {
+            staged.verify_existing()?;
+        }
+        Ok(())
+    }
+
+    /// Return the stage on collision, so callers can compare outside the writer.
+    pub(in crate::attachments) fn try_publish(self) -> anyhow::Result<Option<Self>> {
+        // A failed publisher owns the name until its directory sync or cleanup
+        // finishes. A concurrent publisher cannot adopt it in that window.
+        let _lock = lock_directory(&self.dir)?;
+        // No-replace publication keeps an existing object immutable.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let published = fs::renameat_with(
+            &self.dir,
+            self.temp.as_str(),
+            &self.dir,
+            self.name.as_str(),
+            fs::RenameFlags::NOREPLACE,
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let published = fs::linkat(
+            &self.dir,
+            self.temp.as_str(),
+            &self.dir,
+            self.name.as_str(),
+            fs::AtFlags::empty(),
+        );
+        match published {
+            Ok(()) => {}
+            Err(rustix::io::Errno::EXIST) => return Ok(Some(self)),
+            Err(e) => return Err(e.into()),
+        }
+        let synced = self
+            .unlink(&self.temp)
+            .and_then(|()| self.dir.sync_all().map_err(anyhow::Error::from));
+        if let Err(error) = synced {
+            // Still under the directory lock; no other writer can use this name yet.
+            self.unlink(&self.name)
+                .context("Couldn't remove an unpublished blob.")?;
+            let _ = self.dir.sync_all();
+            return Err(error);
+        }
+        Ok(None)
+    }
+
+    pub(in crate::attachments) fn verify_existing(self) -> anyhow::Result<()> {
+        let existing = open_for_reuse(&self.dir, &self.name)?;
+        let mut input = open_at(&self.dir, &self.temp)?;
+        ensure!(identical(existing, &mut input)?, "Immutable blob differs.");
+        Ok(())
+    }
+
+    fn unlink(&self, name: &str) -> anyhow::Result<()> {
+        match fs::unlinkat(&self.dir, name, fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = self.unlink(&self.temp);
+    }
+}
+
+pub(super) fn stage_reader(
     root: &File,
     key: &str,
     input: &mut (impl Read + Seek),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<StagedFile>> {
     let (dir, name) = parent(root, key, true)?;
-    match identical(&dir, &name, input) {
-        Ok(equal) => {
-            ensure!(equal, "Immutable blob differs.");
-            return Ok(());
+    match open_for_reuse(&dir, &name) {
+        Ok(existing) => {
+            ensure!(identical(existing, input)?, "Immutable blob differs.");
+            return Ok(None);
         }
         Err(e) if e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) => {}
         Err(e) => return Err(e),
     }
     let temp = format!(".write-{:032x}", rand::random::<u128>());
-    let result: anyhow::Result<()> = (|| {
-        let mut f = File::from(fs::openat(
-            &dir,
-            temp.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )?);
-        input.rewind()?;
-        std::io::copy(input, &mut f)?;
-        f.sync_all()?;
-        // Atomic no-replace publication; concurrent readers never see a partial
-        // object or the temporary file's second link on Linux/Android.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let published = fs::renameat_with(
-            &dir,
-            temp.as_str(),
-            &dir,
-            name.as_str(),
-            fs::RenameFlags::NOREPLACE,
-        );
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let published = fs::linkat(
-            &dir,
-            temp.as_str(),
-            &dir,
-            name.as_str(),
-            fs::AtFlags::empty(),
-        );
-        match published {
-            Ok(()) => {}
-            Err(rustix::io::Errno::EXIST) => {
-                ensure!(identical(&dir, &name, input)?, "Immutable blob differs.");
-            }
-            Err(e) => return Err(e.into()),
-        }
-        Ok(())
-    })();
-    let cleanup = fs::unlinkat(&dir, temp.as_str(), fs::AtFlags::empty());
-    result?;
-    match cleanup {
-        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-        Err(e) => return Err(e.into()),
-    };
-    dir.sync_all()?;
-    Ok(())
-}
-pub(super) fn delete(root: &File, key: &str) -> anyhow::Result<()> {
-    let (dir, name) = parent(root, key, false)?;
-    match fs::unlinkat(&dir, name.as_str(), fs::AtFlags::empty()) {
-        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-        Err(e) => return Err(e.into()),
-    };
-    dir.sync_all()?;
-    Ok(())
+    let file = File::from(fs::openat(
+        &dir,
+        temp.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?);
+    let staged = StagedFile { dir, name, temp };
+    input.rewind()?;
+    io::copy(input, &mut ReservedWriter(&file)).map_err(storage_error)?;
+    file.sync_all()?;
+    Ok(Some(staged))
 }

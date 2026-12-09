@@ -39,6 +39,8 @@ fn prepared(text: &str) -> PreparedChat {
     PreparedChat {
         request,
         project_record: None,
+        bot_members: None,
+        unbound_scratch: None,
     }
 }
 async fn submitted(database: &Database, text: &str) -> ComposerDraft {
@@ -159,7 +161,7 @@ async fn chat_budget_and_exact_composer_consumption_commit_together_without_reco
     assert!(stored
         .memory_settings
         .as_ref()
-        .is_none_or(|s| !s.settings.mode.enabled()));
+        .is_none_or(|s| !s.settings.layers.agent));
     let mut tx = database.write_transaction().await.unwrap();
     let error = budgets::accept_chat_budget(
         &mut tx,

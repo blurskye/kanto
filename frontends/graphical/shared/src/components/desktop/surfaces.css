@@ -50,7 +50,15 @@
 .kanto-app[data-phone=false] .composer-worktree-new .kanto-button { height: var(--row); min-height: var(--row); padding: 0 10px; border-radius: var(--radius); font-size: var(--text-base); }
 
 /* Access menu. */
-.kanto-app[data-phone=false] .composer-access-menu { width: 320px; max-width: calc(100vw - 24px); padding: 4px; border-radius: var(--menu-radius); }
+.kanto-app[data-phone=false] .composer-access-menu {
+  width: 280px; max-width: calc(100vw - 24px); padding: 6px; border-radius: 12px; bottom: calc(100% + 58px);
+}
+.kanto-app[data-phone=false] .composer-access-menu .composer-access-option {
+  height: auto; min-height: 36px; padding: 6px 8px; border-radius: 8px; line-height: 1.45; white-space: normal;
+}
+.kanto-app[data-phone=false] .composer-access-option[aria-pressed=true]:not(:hover) { background: var(--selected); }
+.kanto-app[data-phone=false] .composer-access-option .composer-access-labels { flex: 1; min-width: 0; }
+.kanto-app[data-phone=false] .composer-access-option .composer-access-labels small { font-size: 11px; line-height: 16px; }
 .kanto-app[data-phone=false] .composer-access-options { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; }
 
 /* Chat row options keep their measured popup; only the surface changes. */
@@ -66,5 +74,4 @@
 .kanto-app[data-phone=false] .machine-popup :is([role=alert]) { color: var(--red); }
 .kanto-app[data-phone=false] .machine-popup .account-signout > [role=alert] { color: var(--kanto-danger); }
 
-.kanto-app[data-phone=false] .kanto-workspace-new-menu { width: 200px; gap: 0; }
-.kanto-app[data-phone=false] .kanto-source-editor[data-desktop=true] .kanto-quick-open { border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel); box-shadow: var(--menu-shadow); }
+.kanto-app[data-phone=false] .kanto-source-editor .kanto-quick-open { border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel); box-shadow: var(--menu-shadow); }

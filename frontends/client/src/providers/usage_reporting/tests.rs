@@ -65,7 +65,12 @@ mod transport {
         let connection = ServiceConnection(Mock(trace.clone()));
         assert!(connection.usage_accounts().await.unwrap().is_empty());
         let calls = trace.lock().unwrap();
-        assert_eq!(calls[0].0, "/api/provider/usage/accounts");
-        assert_eq!(calls[0].1, serde_json::json!({}));
+        assert_eq!(
+            calls.as_slice(),
+            [(
+                "/api/provider/usage/accounts".to_owned(),
+                serde_json::json!({})
+            )]
+        );
     }
 }

@@ -1,13 +1,14 @@
 //! Registered-route acceptance over the extracted frontend transport. This
 //! fixture starts the real ingress/store/runtime, so it stays in the api crate
 //! and calls the client transport as an end-to-end consumer.
-#![cfg(all(test, feature = "server", feature = "native-client"))]
+#![cfg(all(test, feature = "server"))]
 use kanto_client::{
     connection::{ClientError, GoalConnection, RunEvents},
+    conversations::ConversationConnection,
     http::HttpConnection,
     service::FramedEvents,
 };
-use kanto_contracts::runs::SequencedAgentEvent;
+use kanto_contracts::{conversations::sessions::ChatProjectChange, runs::SequencedAgentEvent};
 use serde_json::json;
 
 // Server global-store migration is not complete. Execute registered-route acceptance
@@ -15,51 +16,26 @@ use serde_json::json;
 #[cfg(feature = "server")]
 #[test]
 fn registered_ingress_in_owned_process() {
-    if std::env::var_os("KANTO_CLIENT_INGRESS_FIXTURE").is_some() {
-        tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(registered_ingress());
-        return;
-    }
-    let root = std::env::temp_dir().join(format!(
-        "kanto-client-ingress-{}-{}",
-        std::process::id(),
-        kanto_runtime::storage::unix_timestamp().unwrap()
-    ));
-    std::fs::create_dir(&root).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "host::tests::client_ingress::registered_ingress_in_owned_process",
-            "--nocapture",
-        ])
-        .env("KANTO_CLIENT_INGRESS_FIXTURE", "1")
-        .env("HOME", &root)
-        .env("XDG_CONFIG_HOME", &root)
-        .env("XDG_DATA_HOME", &root)
-        .env("XDG_CACHE_HOME", &root)
-        .env("KANTO_DATA_DIR", &root)
-        .env_remove("KANTO_DATABASE_URL")
-        .output()
-        .unwrap();
-    std::fs::remove_dir_all(&root).unwrap();
-    assert!(
-        output.status.success(),
-        "fixture failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    crate::test_directory::run_in_child(
+        "KANTO_CLIENT_INGRESS_FIXTURE",
+        "host::tests::client_ingress::registered_ingress_in_owned_process",
+        &[],
+        |root| {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(registered_ingress(root))
+        },
     );
 }
 
 #[cfg(feature = "server")]
-async fn registered_ingress() {
+async fn registered_ingress(root: &std::path::Path) {
     use crate::{auth::http::HttpState, host};
     use kanto_client::connection::{ClientSession, ResourceContext};
     use kanto_contracts::runs::AgentEvent;
     use kanto_runtime::storage::installed::DurableStore;
     let store = DurableStore::connect("sqlite::memory:").await.unwrap();
-    let installation =
-        std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("installation");
+    let installation = root.join("installation");
     let resources =
         crate::resources::RuntimeResources::from_store(store.clone(), &installation).unwrap();
     let hash = store
@@ -86,7 +62,7 @@ async fn registered_ingress() {
     .unwrap();
     let chat = store.create_chat("Fixture chat").await.unwrap();
     let saved = kanto_runtime::conversations::goals::save_chat_goal(
-        &store.database,
+        &caller,
         chat,
         0,
         Some("Preserve the exact goal"),
@@ -104,14 +80,13 @@ async fn registered_ingress() {
             dioxus::server::axum::Json(json!({"data":[{"id":"ingress-model","limit":{"context":100000,"output":1000},
                 "modalities":{"input":["text"],"output":["text"]},"tool_call":true,"reasoning":false}]}))
         }))
-        .route("/infer", dioxus::server::axum::routing::post(move |dioxus::server::axum::Json(body): dioxus::server::axum::Json<serde_json::Value>| {
-            let title=body["messages"].as_array().is_some_and(|messages|messages.iter().any(|message|message["content"].as_str().is_some_and(|text|text.starts_with("Write a title of at most six words"))));
+        .route("/chat/completions", dioxus::server::axum::routing::post(move |dioxus::server::axum::Json(body): dioxus::server::axum::Json<serde_json::Value>| {
             received_requests.lock().unwrap().push(body);
             received.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async move { ([ ("content-type", "text/event-stream") ],
                 format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-                    json!({"choices":[{"index":0,"delta":{"content":if title{"Owned fixture title"}else{"Recorded fixture answer — 界"}},"finish_reason":null}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":if title{999}else{100},"completion_tokens":if title{7}else{20}}})) ) }
+                    json!({"choices":[{"index":0,"delta":{"content":"Recorded fixture answer — 界"},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20}})) ) }
         }));
     let provider = tokio::spawn(async move {
         dioxus::server::axum::serve(provider_listener, provider_app)
@@ -132,7 +107,7 @@ async fn registered_ingress() {
             label: "Disposable ingress account".into(),
             credential:
                 json!({"api_key":"fixture-only","models_url":format!("{provider_origin}/models"),
-                "inference_url":format!("{provider_origin}/infer"),"protocol":"openai_compatible"})
+                "inference_url":format!("{provider_origin}/chat/completions"),"protocol":"openai_compatible"})
                 .to_string(),
         },
         &caller,
@@ -206,7 +181,8 @@ async fn registered_ingress() {
     });
     // A cookie swap cannot give a captured operation another principal's authority.
     let before_mismatch = store.list_chats().await.unwrap().len();
-    let mismatch = reqwest::Client::new()
+    let raw = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mismatch = raw
         .post(format!("{origin}/api/conversations/goal/create"))
         .header("origin", &origin)
         .header("cookie", format!("kanto_session={}", token.token))
@@ -242,7 +218,7 @@ async fn registered_ingress() {
         (&returned.token, &runtime_id),
         (&token.token, &"0".repeat(32)),
     ] {
-        let response = reqwest::Client::new()
+        let response = raw
             .post(format!("{origin}/api/workspaces/register"))
             .header("origin", &origin)
             .header("cookie", format!("kanto_session={cookie}"))
@@ -255,7 +231,7 @@ async fn registered_ingress() {
             .unwrap();
         assert_eq!(response.status().as_u16(), 412);
     }
-    let missing = reqwest::Client::new()
+    let missing = raw
         .post(format!("{origin}/api/workspaces/register"))
         .header("origin", &origin)
         .header("cookie", format!("kanto_session={}", token.token))
@@ -265,12 +241,41 @@ async fn registered_ingress() {
         .unwrap();
     assert_eq!(missing.status().as_u16(), 428);
     let http = HttpConnection::new(&origin, &token.token).unwrap();
-    use kanto_client::projects::ProjectConnection;
+    use kanto_client::{projects::ProjectConnection, workflows::WorkflowsConnection};
+    use kanto_contracts::workflows::{Definition, Reference, SaveWorkflow};
+
+    let workflow = http
+        .save_workflow_definition(SaveWorkflow {
+            id: "review-project".into(),
+            expected_revision: 0,
+            definition: Definition {
+                title: "Review project".into(),
+                description: String::new(),
+                code: "args".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        http.load_workflow_definition(workflow.reference.clone())
+            .await
+            .unwrap(),
+        workflow
+    );
+    assert!(matches!(
+        http.load_workflow_definition(Reference {
+            id: workflow.reference.id,
+            revision: workflow.reference.revision + 1,
+        })
+        .await,
+        Err(ClientError::Rejected(404))
+    ));
+
     assert!(
         http.projects().await.unwrap().is_empty(),
         "rejected authority must not register a project"
     );
-    let accepted = reqwest::Client::new()
+    let accepted = raw
         .post(format!("{origin}/api/workspaces/register"))
         .header("origin", &origin)
         .header("cookie", format!("kanto_session={}", token.token))
@@ -293,8 +298,7 @@ async fn registered_ingress() {
                 "preferred_provider_id":"custom","preferred_model_id":model,
                 "preferred_account_id":"ingress-account"},
             "composer_draft":null}});
-        reqwest::Client::new()
-            .post(format!("{origin}/api/v3/agent/composer/submit"))
+        raw.post(format!("{origin}/api/v3/agent/composer/submit"))
             .header("origin", &origin)
             .header("cookie", format!("kanto_session={}", token.token))
             .header("x-kanto-runtime", &binding.runtime_id)
@@ -337,24 +341,17 @@ async fn registered_ingress() {
     );
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
-        3,
-        "two answers and one independently admitted title: {:?}",
+        2,
+        "one provider request per accepted answer: {:?}",
         wire_requests.lock().unwrap()
     );
     let title_query =
         kanto_runtime::providers::usage_reporting::UsageReporting::new(store.database.clone());
     let query=serde_json::from_value(json!({"from":now-60,"until":now+60,"granularity":"hour","utc_offset_minutes":0,"operation":"title","search":"","page_size":20})).unwrap();
     let titles = title_query.requests("fixture-owner", query).await.unwrap();
-    let attempts: Vec<_> = titles
-        .requests
-        .iter()
-        .flat_map(|request| &request.attempts)
-        .collect();
-    assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].run_id.as_deref(), Some(first_run));
-    assert_eq!(
-        (attempts[0].tokens.input, attempts[0].tokens.output),
-        (Some(999), Some(7))
+    assert!(
+        titles.requests.is_empty(),
+        "the backend must not dispatch a title attempt"
     );
     let first_chat = first["receipt"]["run"]["chat_id"].as_i64().unwrap();
     let usage = kanto_runtime::runs::usage::load_chat_context_usage(&store.database, first_chat)
@@ -364,16 +361,21 @@ async fn registered_ingress() {
     assert_eq!(
         (usage.input_tokens, usage.output_tokens),
         (100, 20),
-        "title tokens must not replace the conversation window"
+        "the conversation window reflects the answer token counts"
     );
-    assert!(
-        !kanto_runtime::conversations::service::load_chat(&store.database, first_chat)
-            .await
-            .unwrap()
-            .iter()
-            .any(|message| message.content == "Owned fixture title"),
-        "title output is not an assistant message"
+    let history = kanto_runtime::conversations::service::load_chat(&store.database, first_chat)
+        .await
+        .unwrap();
+    let answers: Vec<_> = history
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .collect();
+    assert_eq!(
+        answers.len(),
+        1,
+        "only the answered turn belongs in history"
     );
+    assert_eq!(answers[0].content, "Recorded fixture answer — 界");
     let context = ResourceContext {
         runtime_id: "fixture-A".into(),
         principal_id: "fixture-owner".into(),
@@ -473,30 +475,51 @@ async fn registered_ingress() {
         .await
         .into_current(&session)
         .unwrap();
-    assert_eq!(stream.run_id(), "fixture-run");
-    for (i, event) in expected.iter().enumerate() {
-        let envelope = stream.next().await.into_current(&session).unwrap().unwrap();
-        assert_eq!(envelope.sequence, i as i64 + 1);
-        assert_eq!(&envelope.event, event);
-    }
-    assert!(stream
-        .next()
-        .await
-        .into_current(&session)
-        .unwrap()
-        .is_none());
-    let mut replay = session
-        .subscribe_run("fixture-run", 2)
-        .await
-        .into_current(&session)
-        .unwrap();
-    let stale = replay.next().await;
     let switched = ClientSession::new(http.clone(), context);
-    assert_eq!(
-        stale.into_current(&switched),
-        Err(ClientError::StaleContext)
-    );
-    drop(replay);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        assert_eq!(stream.run_id(), "fixture-run");
+        for (i, event) in expected.iter().enumerate() {
+            let envelope = stream.next().await.into_current(&session).unwrap().unwrap();
+            assert_eq!(envelope.sequence, i as i64 + 1);
+            assert_eq!(&envelope.event, event);
+        }
+        assert!(stream
+            .next()
+            .await
+            .into_current(&session)
+            .unwrap()
+            .is_none());
+
+        let mut replay = session
+            .subscribe_run("fixture-run", 2)
+            .await
+            .into_current(&session)
+            .unwrap();
+        for (i, event) in expected.iter().enumerate().skip(2) {
+            let envelope = replay.next().await.into_current(&session).unwrap().unwrap();
+            assert_eq!(envelope.sequence, i as i64 + 1);
+            assert_eq!(&envelope.event, event);
+        }
+        assert!(replay
+            .next()
+            .await
+            .into_current(&session)
+            .unwrap()
+            .is_none());
+
+        let mut replay = session
+            .subscribe_run("fixture-run", 2)
+            .await
+            .into_current(&session)
+            .unwrap();
+        let stale = replay.next().await;
+        assert_eq!(
+            stale.into_current(&switched),
+            Err(ClientError::StaleContext)
+        );
+    })
+    .await
+    .expect("terminal run streams must replay and reach EOF");
     assert_eq!(
         kanto_runtime::storage::db::queries::runs::agent_run_status(&store.database, "fixture-run")
             .await
@@ -517,6 +540,44 @@ async fn registered_ingress() {
         .await
         .into_current(&session)
         .unwrap();
+
+    let project_id = http
+        .create_project("Move target".into(), None)
+        .await
+        .unwrap();
+    let attached_chat = store.create_chat("Chat with an attachment").await.unwrap();
+    let mut tx = store.database.transaction().await.unwrap();
+    kanto_runtime::storage::db::queries::runs::chat_admission::insert_user_message(
+        &mut tx,
+        attached_chat,
+        "See attached",
+        None,
+        &[kanto_contracts::attachments::StoredAttachment {
+            id: "fixture-attachment".into(),
+            name: "notes.txt".into(),
+            content_type: "text/plain".into(),
+            size: 4,
+        }],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut change = ChatProjectChange {
+        chat_id: attached_chat,
+        project_id: Some(project_id),
+        expected_project_id: None,
+    };
+    assert_eq!(
+        http.move_chat(change.clone()).await,
+        Err(ClientError::Refused {
+            status: 422,
+            message: "Chats with attachments can't move to another project.".into(),
+        })
+    );
+    change.expected_project_id = change.project_id;
+    assert_eq!(http.move_chat(change).await, Err(ClientError::Conflict));
+
     store.identity().revoke_session(&token.token).await.unwrap();
     assert_eq!(http.goal(chat).await, Err(ClientError::Unauthorized));
     assert!(
@@ -525,7 +586,7 @@ async fn registered_ingress() {
     );
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
-        3,
+        2,
         "replay/subscription/cancellation never resend inference"
     );
     assert!(resources

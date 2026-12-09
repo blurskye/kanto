@@ -4,7 +4,10 @@
 
 use kanto_contracts::projects::terminal::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Weak,
+};
 
 /// Most input items that may wait behind the call in flight.
 const MAX_QUEUED_ITEMS: usize = 256;
@@ -33,10 +36,22 @@ pub enum Call {
 #[derive(Clone, PartialEq, Eq)]
 pub struct TerminalRequest {
     token: u64,
+    // Travels with the work and its reply. If both are dropped, no reply can arrive.
+    lease: Arc<()>,
     pub call: Call,
 }
 
-/// The transport's answer to one request.
+impl TerminalRequest {
+    fn new(token: u64, call: Call) -> Self {
+        Self {
+            token,
+            lease: Arc::new(()),
+            call,
+        }
+    }
+}
+
+/// The transport's answer to one request, with any successful snapshot already validated.
 pub struct TerminalReply {
     pub request: TerminalRequest,
     pub result: Result<TerminalSnapshot, TerminalFailure>,
@@ -47,10 +62,12 @@ pub struct TerminalReply {
 pub struct TerminalFailure {
     /// The transport's words for the failure.
     pub message: String,
-    /// The runtime or the transport says the call did not run, so it is not kept for a retry.
+    /// The runtime or transport says this attempt did not run.
     pub definite: bool,
     /// The runtime no longer has this terminal session.
     pub missing: bool,
+    /// The runtime refused a command because the terminal is no longer running.
+    pub not_running: bool,
 }
 
 /// Why a request was not sent. The frontend words the reason for its user.
@@ -83,15 +100,34 @@ pub enum Outcome {
     },
     /// The reply is older than the current snapshot, so nothing else changed.
     Superseded,
-    /// The call failed. `kept` says the request stays in flight, uncertain, for a retry.
+    /// The call failed. `kept` says the request stays pending, uncertain, for retry or cleanup.
     Failed { message: String, kept: bool },
 }
 
 /// The call in flight.
 struct Pending {
     call: Call,
+    token: u64,
+    attempt: Weak<()>,
     /// The call may or may not have run. It is retried unchanged, never replaced.
     uncertain: bool,
+    /// A retry returned NotRunning. Keep the command until a read confirms cleanup.
+    checking_cleanup: bool,
+}
+
+impl Pending {
+    fn in_flight(&self) -> bool {
+        self.attempt.strong_count() != 0
+    }
+
+    fn matches(&self, request: &TerminalRequest) -> bool {
+        self.token == request.token && self.call == request.call
+    }
+
+    fn lose_reply(&mut self) {
+        self.attempt = Weak::new();
+        self.uncertain = true;
+    }
 }
 
 /// One terminal's protocol state. A frontend draws `snapshot`, sends the requests that `start`,
@@ -99,9 +135,12 @@ struct Pending {
 pub struct TerminalSession {
     scope: TerminalScope,
     snapshot: Option<TerminalSnapshot>,
+    screen_revision: Option<u64>,
+    applied_size: Option<TerminalSize>,
     pending: Option<Pending>,
     /// The token of the read in flight.
     read: Option<u64>,
+    read_after_command: bool,
     queued: VecDeque<TerminalAction>,
     size: TerminalSize,
     scrollback: usize,
@@ -114,8 +153,11 @@ impl TerminalSession {
         Self {
             scope,
             snapshot: None,
+            screen_revision: None,
+            applied_size: None,
             pending: None,
             read: None,
+            read_after_command: false,
             queued: VecDeque::new(),
             size: TerminalSize::default(),
             scrollback: 0,
@@ -143,6 +185,13 @@ impl TerminalSession {
         self.pending
             .as_ref()
             .is_some_and(|pending| pending.uncertain)
+    }
+
+    /// Whether an uncertain command is waiting for a read to confirm cleanup.
+    pub fn checking_cleanup(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.checking_cleanup)
     }
 
     /// Whether a stop is waiting for its reply.
@@ -215,11 +264,15 @@ impl TerminalSession {
             acknowledgement: Some(HostAccessAcknowledgement::FullHostAccess),
             size,
         });
+        let request = TerminalRequest::new(token, call);
         self.pending = Some(Pending {
-            call: call.clone(),
+            call: request.call.clone(),
+            token,
+            attempt: Arc::downgrade(&request.lease),
             uncertain: false,
+            checking_cleanup: false,
         });
-        Ok(TerminalRequest { token, call })
+        Ok(request)
     }
 
     /// Sends typed text or a paste now, or queues it behind the call in flight.
@@ -230,7 +283,7 @@ impl TerminalSession {
         if !self.is_running() || self.stopping() {
             return Err(NotSent::NotReady);
         }
-        if self.pending.is_none() && self.queued.is_empty() {
+        if self.pending.is_none() && self.queued.is_empty() && !self.read_after_command {
             return self
                 .command(TerminalAction::Input { text, paste })
                 .map(Some);
@@ -276,11 +329,15 @@ impl TerminalSession {
             action,
         });
         let token = next_token();
+        let request = TerminalRequest::new(token, call);
         self.pending = Some(Pending {
-            call: call.clone(),
+            call: request.call.clone(),
+            token,
+            attempt: Arc::downgrade(&request.lease),
             uncertain: false,
+            checking_cleanup: false,
         });
-        Ok(TerminalRequest { token, call })
+        Ok(request)
     }
 
     /// Stops the terminal. Input that was never sent is dropped now, unless a call in flight may
@@ -300,10 +357,15 @@ impl TerminalSession {
         });
     }
 
-    /// The read that brings the view up to date. None while a read is in flight, or another call
-    /// is pending unless the session is missing, or the final snapshot is already shown.
+    /// Reads the current screen or reconciles a command whose reply was uncertain.
     pub fn read(&mut self) -> Option<TerminalRequest> {
-        if self.read.is_some() || (self.pending.is_some() && !self.unavailable) {
+        let checking_cleanup = self.checking_cleanup();
+        if self.read.is_some()
+            || (self.pending.is_some()
+                && !self.uncertain()
+                && !checking_cleanup
+                && !self.unavailable)
+        {
             return None;
         }
         let snapshot = self.snapshot.as_ref()?;
@@ -311,32 +373,122 @@ impl TerminalSession {
             .screen
             .as_ref()
             .is_some_and(|screen| screen.scrollback == self.scrollback);
-        if snapshot.status.cleanup_confirmed && same_viewport {
+        if snapshot.status.cleanup_confirmed
+            && !checking_cleanup
+            && ((same_viewport && self.screen_revision == Some(snapshot.revision))
+                || (snapshot.status.phase == TerminalPhase::Revoked && snapshot.screen.is_none()))
+        {
             return None;
         }
         let call = Call::Read(ReadTerminal {
             scope: self.scope.clone(),
             session_id: snapshot.session_id.clone(),
-            after_revision: same_viewport.then_some(snapshot.revision),
+            after_revision: if same_viewport && self.scrollback == 0 {
+                self.screen_revision
+            } else {
+                None
+            },
             scrollback: self.scrollback,
         });
         let token = next_token();
         self.read = Some(token);
-        Some(TerminalRequest { token, call })
+        self.read_after_command = false;
+        Some(TerminalRequest::new(token, call))
     }
 
-    /// Sends the call in flight again, unchanged: same sequence, same action. It stays uncertain
-    /// until its reply arrives. With no call in flight, it reads again instead.
-    pub fn retry(&mut self) -> Option<TerminalRequest> {
-        if let Some(pending) = self.pending.as_mut() {
-            pending.uncertain = true;
-            return Some(TerminalRequest {
-                token: next_token(),
-                call: pending.call.clone(),
-            });
+    fn can_read(&self) -> bool {
+        self.read.is_none()
+            && (self.pending.is_none() || self.unavailable)
+            && self
+                .snapshot()
+                .is_some_and(|s| !s.status.cleanup_confirmed || !self.same_viewport())
+    }
+
+    fn same_viewport(&self) -> bool {
+        self.snapshot()
+            .and_then(|s| s.screen.as_ref())
+            .is_some_and(|screen| screen.scrollback == self.scrollback)
+    }
+
+    fn should_resize(&self, size: TerminalSize) -> bool {
+        self.pending.is_none()
+            && self.read.is_none()
+            && self.is_running()
+            && self
+                .snapshot()
+                .and_then(|s| s.screen.as_ref())
+                .is_some_and(|screen| screen.size != size)
+    }
+
+    fn can_send_input(&self) -> bool {
+        self.pending.is_none() && self.is_running() && !self.queued.is_empty()
+    }
+
+    /// Whether polling has a request to send.
+    pub fn can_poll(&self, size: TerminalSize, paused: bool) -> bool {
+        !self.unavailable
+            && (self.can_read() || (!paused && (self.should_resize(size) || self.can_send_input())))
+    }
+
+    /// Drops an outgoing request the caller knows it has not dispatched.
+    /// Dropping input also discards the unsent input that follows it.
+    pub fn discard_unsent(&mut self, request: &TerminalRequest) -> bool {
+        if !self.accepts(request) {
+            return false;
         }
+        match &request.call {
+            Call::Read(_) => self.read = None,
+            _ if self.uncertain() => return false,
+            call => {
+                self.pending = None;
+                if matches!(
+                    call,
+                    Call::Command(TerminalCommand {
+                        action: TerminalAction::Input { .. },
+                        ..
+                    })
+                ) {
+                    self.queued.clear();
+                }
+            }
+        }
+        true
+    }
+
+    /// Replace an abandoned read without replaying any pending command.
+    pub fn replace_read(&mut self) -> Option<TerminalRequest> {
         self.read = None;
         self.read()
+    }
+
+    /// A frontend driver was replaced and will not deliver its dispatched reply.
+    pub fn lose_reply(&mut self) {
+        // A mutation queued behind this read may not have been sent yet.
+        if self.read.take().is_none() {
+            if let Some(pending) = self.pending.as_mut() {
+                pending.lose_reply();
+            }
+        }
+    }
+
+    /// Retry an ambiguous or abandoned mutation unchanged, with a fresh attempt token.
+    /// When checking cleanup or with no mutation pending, read instead.
+    pub fn retry(&mut self) -> Option<TerminalRequest> {
+        if self.checking_cleanup() {
+            return self.read();
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            if pending.in_flight() {
+                return None;
+            }
+            let token = next_token();
+            let request = TerminalRequest::new(token, pending.call.clone());
+            pending.uncertain = true;
+            pending.token = token;
+            pending.attempt = Arc::downgrade(&request.lease);
+            return Some(request);
+        }
+        self.replace_read()
     }
 
     /// The next request for a terminal shown at `size`. `paused` is true while the view only reads
@@ -349,16 +501,17 @@ impl TerminalSession {
         if paused {
             return self.read();
         }
+        if self.read_after_command {
+            // Status-only acknowledgements do not refresh the grid.
+            if let Some(read) = self.read() {
+                return Some(read);
+            }
+        }
         let idle = self.pending.is_none() && self.read.is_none();
-        let shown = self
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.screen.as_ref())
-            .map(|screen| screen.size);
-        if idle && self.is_running() && shown.is_some_and(|shown| shown != size) {
+        if idle && self.is_running() && self.applied_size.is_some_and(|applied| applied != size) {
             return self.command(TerminalAction::Resize { size }).ok();
         }
-        if self.pending.is_none() && self.is_running() {
+        if self.can_send_input() {
             if let Some(action) = self.queued.pop_front() {
                 return self.command(action).ok();
             }
@@ -370,10 +523,10 @@ impl TerminalSession {
     pub fn accepts(&self, request: &TerminalRequest) -> bool {
         match &request.call {
             Call::Read(_) => self.read == Some(request.token),
-            call => self
+            _ => self
                 .pending
                 .as_ref()
-                .is_some_and(|pending| &pending.call == call),
+                .is_some_and(|pending| pending.in_flight() && pending.matches(request)),
         }
     }
 
@@ -384,13 +537,14 @@ impl TerminalSession {
         }
         let TerminalReply { request, result } = reply;
         let checked = result.and_then(|snapshot| {
-            if check_snapshot(&self.scope, &request.call, &snapshot) {
+            if snapshot_answers(&self.scope, &request.call, &snapshot) {
                 Ok(snapshot)
             } else {
                 Err(TerminalFailure {
                     message: INVALID_REPLY.to_owned(),
                     definite: false,
                     missing: false,
+                    not_running: false,
                 })
             }
         });
@@ -400,27 +554,89 @@ impl TerminalSession {
         })
     }
 
+    /// Reconcile an ambiguous Close from an independent, correlated cleanup read.
+    /// This is not a mutation reply and cannot acknowledge a newer attempt.
+    pub fn apply_close_probe(&mut self, reply: TerminalReply) -> Option<Outcome> {
+        let TerminalReply { request, result } = reply;
+        let pending = self.pending.as_ref()?;
+        if !pending.uncertain
+            || pending.in_flight()
+            || !pending.matches(&request)
+            || !matches!(&request.call, Call::Command(command) if command.action == TerminalAction::Close)
+        {
+            return None;
+        }
+        match result {
+            Ok(snapshot)
+                if snapshot.status.cleanup_confirmed
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_none_or(|old| snapshot.revision >= old.revision)
+                    && snapshot_answers(&self.scope, &request.call, &snapshot) =>
+            {
+                Some(self.accept(&request.call, snapshot))
+            }
+            Err(failure) if failure.missing => Some(self.fail(&request, failure)),
+            _ => None,
+        }
+    }
+
     fn accept(&mut self, call: &Call, mut snapshot: TerminalSnapshot) -> Outcome {
         match call {
-            Call::Read(_) => self.read = None,
-            Call::Start(_) | Call::Command(_) => self.pending = None,
+            Call::Read(_) => {
+                self.read = None;
+                if self.pending.as_ref().is_some_and(|pending| {
+                    matches!(&pending.call, Call::Command(command)
+                        if pending.uncertain && (snapshot.status.cleanup_confirmed
+                            || snapshot.next_sequence > command.sequence))
+                }) {
+                    // A consumed sequence is not proof of delivery. Never resend its bytes.
+                    self.pending = None;
+                }
+            }
+            Call::Start(_) => self.pending = None,
+            Call::Command(command) => {
+                self.pending = None;
+                self.read_after_command =
+                    snapshot.screen.is_none() && !matches!(command.action, TerminalAction::Close);
+            }
         }
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|old| old.revision > snapshot.revision)
-        {
-            return Outcome::Superseded;
+        if let Some(old) = self.snapshot.as_mut() {
+            // Commands may advance the sequence without changing the screen revision.
+            let next_sequence = old.next_sequence.max(snapshot.next_sequence);
+            if old.revision > snapshot.revision {
+                old.next_sequence = next_sequence;
+                return Outcome::Superseded;
+            }
+            snapshot.next_sequence = next_sequence;
         }
         self.unavailable = false;
         self.observation_failed = false;
-        if snapshot.screen.is_none() {
-            snapshot.screen = self.snapshot.as_ref().and_then(|old| old.screen.clone());
+        if let Some(screen) = &snapshot.screen {
+            self.scrollback = self.scrollback.min(screen.scrollback_available);
+            self.applied_size = Some(screen.size);
+            self.screen_revision = Some(snapshot.revision);
+        } else if matches!(call, Call::Read(_)) && snapshot.status.phase == TerminalPhase::Revoked {
+            self.screen_revision = None;
+        } else {
+            if let Call::Command(TerminalCommand {
+                action: TerminalAction::Resize { size },
+                ..
+            }) = call
+            {
+                self.applied_size = Some(*size);
+            }
+            snapshot.screen = self.snapshot.as_mut().and_then(|old| old.screen.take());
         }
         let cleanup_confirmed = snapshot.status.cleanup_confirmed;
         let unsent_input = cleanup_confirmed && !self.queued.is_empty();
         if cleanup_confirmed {
             self.queued.clear();
+            self.read_after_command = false;
+            if self.checking_cleanup() {
+                self.pending = None;
+            }
         }
         self.snapshot = Some(snapshot);
         Outcome::Snapshot {
@@ -433,10 +649,34 @@ impl TerminalSession {
         self.observation_failed = true;
         if failure.missing {
             self.unavailable = true;
+            self.pending = None;
+            self.read = None;
+            self.read_after_command = false;
+            let unsent_input = self.queued_bytes() > 0;
+            self.queued.clear();
+            let message = if unsent_input {
+                format!("{} Queued input wasn't sent.", failure.message)
+            } else {
+                failure.message
+            };
+            return Outcome::Failed {
+                message,
+                kept: false,
+            };
         }
         let kept = match &request.call {
             Call::Read(_) => {
                 self.read = None;
+                false
+            }
+            Call::Command(_)
+                if self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.status.cleanup_confirmed) =>
+            {
+                // A concurrent read can confirm cleanup before this command fails.
+                self.pending = None;
                 false
             }
             _ if failure.definite
@@ -450,7 +690,10 @@ impl TerminalSession {
             }
             _ => {
                 if let Some(pending) = self.pending.as_mut() {
-                    pending.uncertain = true;
+                    pending.checking_cleanup |= failure.not_running
+                        && pending.uncertain
+                        && matches!(&pending.call, Call::Command(_));
+                    pending.lose_reply();
                 }
                 true
             }
@@ -481,19 +724,11 @@ pub fn fit_size(rows: u16, cols: u16) -> TerminalSize {
     }
 }
 
-/// Whether `snapshot` can answer `call` in `scope`. Every frontend checks replies this way, so a
-/// reply from another runtime, project, chat or session never reaches the screen.
+/// Checks a wire reply's shape and its association with the request.
 pub fn check_snapshot(scope: &TerminalScope, call: &Call, snapshot: &TerminalSnapshot) -> bool {
-    let (answered_session, answers_sequence) = match call {
-        Call::Start(_) => (None, true),
-        Call::Read(read) => (Some(read.session_id.as_str()), true),
-        Call::Command(command) => (
-            Some(command.session_id.as_str()),
-            snapshot.next_sequence > command.sequence
-                || (matches!(command.action, TerminalAction::Close)
-                    && snapshot.status.cleanup_confirmed),
-        ),
-    };
+    if !snapshot_answers(scope, call, snapshot) {
+        return false;
+    }
     let invalid_screen = snapshot.screen.as_ref().is_some_and(|screen| {
         !screen.size.valid()
             || screen.rows.len() != usize::from(screen.size.rows)
@@ -503,7 +738,10 @@ pub fn check_snapshot(scope: &TerminalScope, call: &Call, snapshot: &TerminalSna
             || screen.scrollback_available > SCROLLBACK_ROWS
             || screen.rows.iter().any(|row| {
                 row.cells.len() != usize::from(screen.size.cols)
-                    || row.cells.iter().any(|cell| cell.text.len() > 64)
+                    || row
+                        .cells
+                        .iter()
+                        .any(|cell| cell.text.len() > MAX_CELL_BYTES)
             })
     });
     let long_status = snapshot
@@ -516,14 +754,27 @@ pub fn check_snapshot(scope: &TerminalScope, call: &Call, snapshot: &TerminalSna
             .signal
             .as_ref()
             .is_some_and(|signal| signal.len() > 128);
+    !invalid_screen && !long_status
+}
+
+/// Checks which call an already validated snapshot can answer.
+pub fn snapshot_answers(scope: &TerminalScope, call: &Call, snapshot: &TerminalSnapshot) -> bool {
+    let (answered_session, answers_sequence) = match call {
+        Call::Start(_) => (None, true),
+        Call::Read(read) => (Some(read.session_id.as_str()), true),
+        Call::Command(command) => (
+            Some(command.session_id.as_str()),
+            snapshot.next_sequence > command.sequence
+                || (matches!(command.action, TerminalAction::Close)
+                    && snapshot.status.cleanup_confirmed),
+        ),
+    };
     &snapshot.scope == scope
         && answered_session.is_none_or(|session| snapshot.session_id == session)
         && !snapshot.session_id.is_empty()
         && snapshot.session_id.len() <= 128
         && snapshot.revision != 0
         && snapshot.next_sequence != 0
-        && !invalid_screen
-        && !long_status
         && answers_sequence
 }
 
@@ -604,6 +855,7 @@ mod tests {
             message: message.into(),
             definite,
             missing: false,
+            not_running: false,
         })
     }
 
@@ -634,7 +886,45 @@ mod tests {
         assert!(session.uncertain());
         let retried = session.retry().unwrap();
         assert!(retried.call == first.call);
+        assert!(!session.accepts(&first));
+        assert!(session
+            .apply(TerminalReply {
+                request: first,
+                result: refused("late", true),
+            })
+            .is_none());
         assert!(session.accepts(&retried));
+        assert!(session.retry().is_none());
+
+        let read = session.read().unwrap();
+        let mut settled = snapshot(2, 1);
+        settled.screen = None;
+        session.apply(TerminalReply {
+            request: read,
+            result: Ok(settled),
+        });
+        assert!(session.pending().is_none());
+        assert!(!session.accepts(&retried));
+        let next = session.input("b".into(), false).unwrap().unwrap();
+        assert!(matches!(next.call, Call::Command(command) if command.sequence == 2));
+    }
+
+    #[test]
+    fn retry_does_not_resend_start_before_a_definite_refusal() {
+        let mut session = TerminalSession::new(scope());
+        let start = session.start("test", TerminalSize::default()).unwrap();
+        assert!(session.retry().is_none());
+        assert_eq!(
+            session.apply(TerminalReply {
+                request: start,
+                result: refused("busy", true)
+            }),
+            Some(Outcome::Failed {
+                message: "busy".into(),
+                kept: false
+            }),
+        );
+        assert!(session.start("test", TerminalSize::default()).is_ok());
     }
 
     #[test]
@@ -660,10 +950,7 @@ mod tests {
     fn a_reply_to_another_read_is_not_applied() {
         let mut session = running();
         let read = session.read().unwrap();
-        let stale = TerminalRequest {
-            token: read.token + 1000,
-            call: read.call.clone(),
-        };
+        let stale = TerminalRequest::new(read.token + 1000, read.call.clone());
         let outcome = session.apply(TerminalReply {
             request: stale,
             result: Ok(snapshot(1, 2)),

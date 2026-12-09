@@ -1,6 +1,7 @@
 //! A provider-driven session inside Kanto's common run lifecycle. The provider
 //! owns its inference/context loop; the existing MCP lease is the only tool writer.
 use super::{RunContext, RuntimeCandidate};
+#[cfg(target_os = "linux")]
 use crate::providers::adapters::claude::agent_sdk::input::{
     content, private_directory, sdk_environment,
 };
@@ -26,11 +27,11 @@ pub(super) async fn run_session(
     context: &RunContext<'_>,
     request: &AdmittedRunRequest,
     runtime: &RuntimeCandidate,
-    messages: Vec<ChatMessage>,
+    runtime_context: String,
     run: &str,
     depth: i64,
 ) -> Result<super::RunOutput> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let capture = context.capture_provider_context();
         let request = request.clone();
@@ -58,7 +59,13 @@ pub(super) async fn run_session(
                             crate::hooks::native::scope(
                                 hooks,
                                 run_inner(
-                                    &context, &request, &runtime, messages, &run, depth, abandoned,
+                                    &context,
+                                    &request,
+                                    &runtime,
+                                    runtime_context,
+                                    &run,
+                                    depth,
+                                    abandoned,
                                 ),
                             ),
                         ),
@@ -70,19 +77,19 @@ pub(super) async fn run_session(
         task.await
             .context("Provider session owner did not join; its outcome is unconfirmed.")?
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
-        let _ = (context, request, runtime, messages, run, depth);
+        let _ = (context, request, runtime, runtime_context, run, depth);
         anyhow::bail!("Claude SDK sessions require the supported Linux runtime.")
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn run_inner(
     context: &RunContext<'_>,
     request: &AdmittedRunRequest,
     runtime: &RuntimeCandidate,
-    messages: Vec<ChatMessage>,
+    runtime_context: String,
     run: &str,
     depth: i64,
     mut abandoned: oneshot::Receiver<()>,
@@ -110,13 +117,6 @@ async fn run_inner(
         .first()
         .context("Session API-key account is missing.")?;
     crate::storage::db::queries::tasks::require_session_budget(context.database, run).await?;
-    crate::providers::model_settings::validate_selection(
-        &runtime.provider_id,
-        adapter.connection_method(),
-        model,
-        &request.model_settings,
-        request.thinking_variant,
-    )?;
     // Claude Code applies the run's effort with --effort; the SDK has no such control.
     let cli = account.method == "claude_code";
     let effort = if cli {
@@ -158,24 +158,40 @@ async fn run_inner(
     // folder, so its environment note names that project. Auto has no project
     // until a turn selects one, so it keeps the chat's stable private folder,
     // the same one the SDK path uses, and a session never changes folder.
-    let cwd = match request.project_directory_id().filter(|_| cli) {
-        Some(project) => {
-            crate::projects::Projects::new(context.database.clone())
-                .frozen_root(&runtime.principal_id, project)
-                .await?
-        }
-        None => {
-            let private = context
-                .data_dir
-                .join("provider-session-workspaces")
-                .join(request.chat_id.to_string());
-            private_directory(&private)?;
-            private
-        }
+    let (cwd, checkout) = if let Some(project) = request.project_directory_id().filter(|_| cli) {
+        let (selected, directory) = crate::projects::lease::captured_project()?;
+        ensure!(
+            selected == project,
+            "Session project differs from the physical run project."
+        );
+        let current = Box::pin(crate::bots::grants::current_checkout(
+            context.database,
+            &runtime.principal_id,
+            project,
+            request,
+        ))
+        .await?;
+        ensure!(
+            directory.same_directory(&current.directory)?,
+            "The bound session checkout is no longer at its original path."
+        );
+        (current.path, Some(directory))
+    } else {
+        let private = context
+            .data_dir
+            .join("provider-session-workspaces")
+            .join(request.chat_id.to_string());
+        private_directory(&private)?;
+        (private, None)
     };
+
     // Every session method signs in through Kanto. The sign-in rotates first when it
     // is close to expiry, so the process starts with a token that lasts the launch margin.
     let sign_in = launch_sign_in(context, &account.id, adapter, &network, &authority).await?;
+    let _sign_in_pin = context
+        .database
+        .pinned_secrets
+        .pin("", sign_in.token.clone());
     let tools = SessionTools::open(context, request, run).await?;
     let system = request
         .instructions
@@ -225,90 +241,105 @@ async fn run_inner(
     };
     let mut required = selected.requirements();
     required.tools = true;
-    if messages.iter().flat_map(|m| &m.content_parts).any(|p| {
-        matches!(
-            p,
-            ChatContentPart::Image { .. } | ChatContentPart::ImageUrl { .. }
-        )
-    }) {
-        if !required.input_modalities.iter().any(|m| m == "image") {
-            required.input_modalities.push("image".into());
-        }
-    }
     let compatibility = data_hash(&json!({
         "principal":runtime.principal_id,"provider":runtime.provider_id,"account":account.id,"model":model.id,
         "cwd":cwd,"cwd_identity":crate::projects::Directory::identity(cwd.to_str().context("Session directory is not UTF-8.")?)?,
         "system":system,"runtime":provider.runtime_compatibility(),"key":data_hash(&account.id),
-        "mode":request.mode,"access":request.access_scope,"agent":request.agent_id,"settings":request.model_settings,
+        "mode":request.mode,"access":request.access_scope,"agent":request.agent_id,
         "instructions":request.project_context,"bundles":request.instruction_bundles,
         "tools":tools.tools.captured_tools(),"allowed":request.allowed_tools,
         "tool_accounts":request.tool_accounts,"installed_tools":request.installed_tools,
         "tool_policy_revision":request.tool_policy_revision,"scripting":crate::tools::codemode::scripting(request),
     }));
     // Validate the exact encoded prompt before changing a retained session.
-    let retained_boundary = sessions::input_boundary(context.database, request).await?;
+    let retained_boundary = sessions::input_boundary(context.database, run, request).await?;
     let resume = retained_boundary.is_some();
     let (rows, input_boundary) = sessions::portable_since(
         context.database,
         request.chat_id,
-        request
-            .fresh_retry
-            .as_ref()
-            .map_or(retained_boundary.unwrap_or(0), |retry| {
-                retry.user_message_id - 1
-            }),
+        retained_boundary.unwrap_or_else(|| {
+            request
+                .fresh_retry
+                .as_ref()
+                .map_or(0, |retry| retry.user_message_id - 1)
+        }),
+        resume,
+        crate::execution::json_process::FRAME_LIMIT,
     )
     .await?;
-    let mut input = portable_input(rows, resume);
-    if let Some(update) = messages
-        .iter()
-        .rev()
-        .find(|m| m.injected && m.content.starts_with("Current runtime context"))
-    {
-        input.push(update.clone());
-    }
+    let mut input = portable_input(rows);
+    let context_message =
+        crate::runs::context::session_context(context.database, request, runtime_context).await?;
+    input.push(context_message);
+    input.extend(crate::extensions::bindings::instruction_message(
+        &request.instruction_bundles,
+    ));
     if request.mode == kanto_contracts::runs::AgentRunMode::Plan {
         input.push(ChatMessage::text(
             ChatRole::SystemUpdate,
             super::mode_instructions(request.mode),
         ));
     }
+    let attachments = super::prompt::attachment_message(request);
     let mut images = ChatMessage::text(
         ChatRole::User,
         "Authorized conversation images supplied by Kanto:",
     );
-    images.content_parts = image_parts(&messages, resume, !request.attachment_ids.is_empty());
+    images.content_parts =
+        image_parts(context.database, request, resume, attachments.as_ref()).await?;
     if !images.content_parts.is_empty() {
+        super::hydrate_attachment_parts(
+            context.database,
+            &context.data_dir,
+            &context.handles.blobs,
+            request,
+            &mut images,
+        )
+        .await?;
+    }
+    if !images.content_parts.is_empty() {
+        if !required.input_modalities.iter().any(|m| m == "image") {
+            required.input_modalities.push("image".into());
+        }
         input.push(images);
     }
-    if let Some(attachments) = messages
-        .last()
-        .filter(|m| !request.attachment_ids.is_empty() && m.content.starts_with("Uploaded files:"))
-    {
+    if let Some(attachments) = attachments.as_ref() {
         input.push(ChatMessage::text(
             ChatRole::User,
             attachments.content.clone(),
         ));
     }
-    // Refuse large attachment batches before applying pending reports, too.
     validate_input(&input)?;
-    input.extend(
-        crate::runs::root_reports::apply_for_run(
+    if let Some(attachments) = attachments.as_ref() {
+        super::persist_message(
+            context.database,
+            request.chat_id,
+            "provider_context",
+            "",
+            Some(attachments),
+        )
+        .await?;
+    }
+    let prepare_reports = || {
+        crate::runs::root_reports::prepare_for_run(
             context.database,
             Some(&context.credentials),
             request.chat_id,
             request.fresh_retry.as_ref().map(|_| run),
         )
-        .await?,
-    );
+    };
+    let mut reports = prepare_reports().await?;
+    input.extend(reports.iter().map(|report| report.message.clone()));
     input.extend(crate::tasks::steering::apply(context.database, run, false).await?);
+    let reminder_turns =
+        crate::runs::prompt_reminders::completed(context.database, request).await?;
     let mut tail = crate::runs::tail::Tail::load(context.database, request).await?;
     tail.inject(context, run, request, request.chat_id, 0, &mut input)
         .await?;
     validate_input(&input)?;
     let logical = uuid::Uuid::new_v4().to_string();
-    let give_up = std::time::Instant::now()
-        + selected.queue_wait(crate::runs::execution::stream::operation::CAPACITY_WAIT);
+    let give_up =
+        std::time::Instant::now() + crate::runs::execution::stream::operation::CAPACITY_WAIT;
     let continuity = pools::Continuity::Opaque(exact);
     let reservation = loop {
         (authority)().await?;
@@ -369,25 +400,38 @@ async fn run_inner(
             return Err(error);
         }
     };
-    // Claude Code keeps its session files in the account's own folder. The SDK keeps
-    // a private folder per session, because its system prompt file is written there.
-    let config_dir = if cli {
-        claude::claude_code::config_dir(&context.data_dir, &account.id)?
-    } else {
-        context
-            .data_dir
-            .join("provider-session-data")
-            .join(&claim.session)
-    };
     let mut dispatched = false;
+    let mut prompt_attempted = false;
+    // Claude Code reports its init only after the first prompt arrives.
+    let mut initialized = false;
     let outcome = async {
+        // Claude Code keeps its session files in the account's own folder. The SDK keeps
+        // a private folder per session, because its system prompt file is written there.
+        let config_dir = if cli {
+            claude::claude_code::config_dir(&context.data_dir, &account.id)?
+        } else {
+            context
+                .data_dir
+                .join("provider-session-data")
+                .join(&claim.session)
+        };
         ensure!(claim.resume == resume && claim.last_message == retained_boundary.unwrap_or(0), "SDK input boundary changed before session claim.");
         private_directory(&config_dir)?;
         (authority)().await?;
         network.for_dispatch(crate::providers::usage_reporting::now()).await.map_err(|_| anyhow::anyhow!("Captured SDK egress/account authority changed before open."))?;
+        let scrub = crate::credentials::scrub::Scrubber::load(context.database).await?;
+        let system = scrub.redact_output(&system);
         let offered = tools.tools.offered_names();
+        ensure!(!offered.iter().any(|name| scrub.contains(name)) && !scrub.contains(&model.id),
+            "SDK model or tool identity contains a saved secret.");
         // Each process this run starts is built here; only the sign-in and the resume flag change.
         let open = |credential: String, resume: bool| -> Result<SessionOpen> {
+            if let Some(directory) = &checkout {
+                ensure!(
+                    directory.same_directory(&crate::projects::Directory::at(&cwd)?)?,
+                    "The bound session checkout changed before launch."
+                );
+            }
             Ok(SessionOpen {
                 model: model.id.clone(), cwd: cwd.clone(), config_dir: config_dir.clone(),
                 system_prompt: system.clone(), session_id: claim.session.clone(), resume,
@@ -398,12 +442,23 @@ async fn run_inner(
                 lifecycle: context.handles.lifecycle.clone(), run_id: run.into(),
             })
         };
+        if checkout.is_some() {
+            crate::tools::dispatch::authorize_project(
+                context.database,
+                Some(&context.data_dir),
+                &runtime.principal_id,
+                request,
+            )
+            .await?;
+            (authority)().await?;
+        }
         let opening = provider.open(open(sign_in.token.clone(), claim.resume)?);
         let mut session = tokio::select! {
             result = opening => result?,
             _ = &mut abandoned => anyhow::bail!("Provider session waiter ended before open; no prompt was sent."),
         };
         let mut prompts = 0_usize;
+        let mut received = Received::default();
         let run_result = async {
             pools::begin_dispatch(context.database, &selected, &reservation, run).await?;
             dispatched = true;
@@ -411,16 +466,37 @@ async fn run_inner(
             crate::runs::events::append_event(context.database, run, &AgentEvent::RuntimeSelected {
                 provider_id:runtime.provider_id.clone(), model_id:model.id.clone(),
             }).await?;
-            let mut received = Received::default();
             loop {
                 if let Some(note) = super::goal::stop_at_turn_limit(context, request, run, depth, prompts).await? { return Ok(note.into()); }
                 (authority)().await?;
                 current(context, request, run, &selected, &reservation, &network).await?;
                 ensure!(!input.is_empty(), "SDK continuation has no admitted portable input; no empty query was sent.");
                 crate::runs::lifecycle::update_phase(context.database, run, crate::runs::lifecycle::RunPhase::Provider, 1).await?;
-                session.control.send(content(&input)?).await?;
-                input.clear();
+                if let Some(reminder) = crate::runs::prompt_reminders::prepare(
+                    context.database, request, run, reminder_turns, prompts,
+                ).await? {
+                    input.push(reminder);
+                }
+                let scrub = crate::credentials::scrub::Scrubber::load(context.database).await?;
+                scrub.messages(&mut input)?;
+                let input_content = content(&input)?;
+                received.begin_stream(&scrub);
+                ensure!(
+                    matches!(abandoned.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+                    "Provider session waiter ended before the next prompt."
+                );
+                // A send failure may happen after the process receives the prompt.
+                prompt_attempted = true;
+                session.control.send(input_content).await?;
                 prompts += 1;
+                received.output_bytes = 0;
+                // Opening or preparing a prompt must not consume a queued report.
+                crate::runs::root_reports::record_delivery(
+                    context.database,
+                    std::mem::take(&mut reports),
+                )
+                .await?;
+                input.clear();
                 received.last_answer.clear();
                 let mut poll = tokio::time::interval(Duration::from_millis(250));
                 poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -433,22 +509,46 @@ async fn run_inner(
                             // Steering is applied at the next SDK result boundary;
                             // never queue a prompt into a running SDK cycle.
                         },
-                        event = session.events.recv() => {
+                        event = session.next_event() => {
                             match event.context("SDK event stream ended without an explicit result; EOF is not success.")?? {
                                 SessionEvent::Completed(result) => break result,
-                                event => received.record(context, request, run, event).await?,
+                                event => {
+                                    initialized |= matches!(event, SessionEvent::Initialized);
+                                    received.record(context, request, run, event).await?
+                                }
                             }
                         },
                     }
                 };
                 received.flush(context, run).await?;
-                tools.tools.drained().await?;
+                let mut result = result;
+                result.code = scrub.redact_output(&result.code);
+                // A failed SDK result may leave a tool waiting for approval. Let
+                // finish close intake before joining owners on that path.
+                if result.success {
+                    tools.tools.drained().await?;
+                }
                 record_result(context, request, run, prompts, &result).await?;
                 ensure!(result.success, "Claude SDK stopped with {}. Reported SDK turns: {}. No hidden request count or automatic retry was inferred.", result.code, result.turns);
                 crate::runs::events::append_event(context.database, run, &AgentEvent::TurnCompleted { turn:prompts }).await?;
                 ensure!(!received.last_answer.trim().is_empty(), "SDK reported completion without received public answer text.");
-                match super::closing::after_answer(context, request, run, depth, &received.last_answer, tools.tools.todos_written()).await? {
-                    super::closing::AfterAnswer::Finish(completed_goal) => return Ok(super::RunOutput { answer: received.last_answer.clone(), completed_goal }),
+                reports = prepare_reports().await?;
+                let updates = reports.iter().map(|report| report.message.clone()).collect();
+                match super::closing::after_answer(
+                    context,
+                    request,
+                    run,
+                    depth,
+                    &received.last_answer,
+                    tools.tools.todos_written(),
+                    updates,
+                )
+                .await?
+                {
+                    super::closing::AfterAnswer::Finish(completed_goal) => {
+                        super::learning::learn(context, request, run, depth, &received.last_answer).await;
+                        return Ok(super::RunOutput { answer: received.last_answer.clone(), completed_goal });
+                    }
                     super::closing::AfterAnswer::Continue(updates) => input = updates,
                 }
                 tail.inject(context, run, request, request.chat_id, prompts, &mut input).await?;
@@ -457,47 +557,57 @@ async fn run_inner(
         // Interrupt while the independent reader continues. On stop/error all
         // already queued public frames are persisted before physical cleanup.
         if run_result.is_err() { let _ = session.control.interrupt().await; }
-        let closing = session.control.close();
+        let control = session.control.clone();
+        let closing = control.close();
         tokio::pin!(closing);
         let mut cleanup_error = None;
         let close_result = loop {
             tokio::select! {
                 result = &mut closing => break result,
-                event = session.events.recv() => match event {
+                event = session.next_event() => match event {
                     Some(Ok(event)) => {
-                        if let Err(error) = received_cleanup(context, request, run, prompts, event).await { cleanup_error.get_or_insert(error); }
+                        if let Err(error) = received.cleanup(context, request, run, prompts, event).await { cleanup_error.get_or_insert(error); }
                     },
                     Some(Err(error)) => { cleanup_error.get_or_insert(error); },
                     None => break closing.await,
                 },
             }
         };
-        while let Some(event) = session.events.recv().await {
+        while let Some(event) = session.next_event().await {
             let recorded = match event {
-                Ok(event) => received_cleanup(context, request, run, prompts, event).await,
+                Ok(event) => received.cleanup(context, request, run, prompts, event).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = recorded { cleanup_error.get_or_insert(error); }
         }
         // A failed DB append must not abandon process cleanup or release its
         // capacity early. All physical owners have joined before returning it.
-        crate::runs::events::materialize_received_text(context.database, run, true).await?;
+        if let Err(error) = received.flush_streams(context, run).await {
+            cleanup_error.get_or_insert(error);
+        }
+        let materialized =
+            crate::runs::events::materialize_received_text(context.database, run, true).await;
+        let output = run_result?;
+        if let Some(error) = cleanup_error {
+            return Err(error);
+        }
+        materialized?;
         close_result?;
-        if let Some(error) = cleanup_error { return Err(error); }
-        run_result
+        Ok(output)
     }.await;
     // Tool owners retain the same physical lease until their receipts join.
     // This does not release provider capacity at arbitrary MCP boundaries.
     let tool_result = tools.finish().await;
     let success = outcome.is_ok() && tool_result.is_ok();
-    let binding_result = sessions::finish(
-        context.database,
-        request.chat_id,
-        run,
-        success,
+    let binding_outcome = binding_outcome(
+        &claim,
         input_boundary,
-    )
-    .await;
+        prompt_attempted,
+        initialized,
+        success,
+    );
+    let binding_result =
+        sessions::finish(context.database, request.chat_id, run, binding_outcome).await;
     let settled = pools::settle_operation(
         context.database,
         &selected,
@@ -519,14 +629,47 @@ async fn run_inner(
         "SDK account reservation changed before it could be released."
     );
     binding_result?;
+    if !cli && !prompt_attempted && !claim.resume {
+        let cleanup = async {
+            let id = uuid::Uuid::parse_str(&claim.session)?;
+            crate::providers::session::remove_private_data(&context.data_dir, id).await
+        };
+        if let Err(error) = cleanup.await {
+            tracing::warn!(%error, "Could not remove unused provider session data");
+        }
+    }
     tool_result?;
     outcome
+}
+
+/// How the chat's session binding settles after a run. Claude Code checks its
+/// surface only once the first prompt has arrived, so a prompt can be attempted
+/// on a session that then fails init. A new session like that never started:
+/// it is retired and the next turn starts a new one. A resumed session that
+/// fails init may already hold the prompt, so it stays interrupted.
+#[cfg(target_os = "linux")]
+fn binding_outcome(
+    claim: &sessions::Claim,
+    input_boundary: i64,
+    prompt_attempted: bool,
+    initialized: bool,
+    success: bool,
+) -> sessions::Finish<'_> {
+    if !prompt_attempted {
+        sessions::Finish::Unsent(claim.previous_run.as_deref())
+    } else if success {
+        sessions::Finish::Ready(input_boundary)
+    } else if !initialized && !claim.resume {
+        sessions::Finish::NeverStarted
+    } else {
+        sessions::Finish::Interrupted
+    }
 }
 
 /// A subscription sign-in ready for a launch. The stored sign-in rotates first when
 /// it is close to expiry, under the account's own locks, and the rotated sign-in is
 /// stored before any other network I/O.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn launch_sign_in(
     context: &RunContext<'_>,
     account: &str,
@@ -567,11 +710,11 @@ async fn launch_sign_in(
 }
 
 /// Sign-in refresh requests check the run's current authority, and nothing else.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct LaunchDispatch {
     authority: crate::projects::effect::LiveAuthority,
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl crate::configuration::network::HttpDispatchGuard for LaunchDispatch {
     fn authorize(
         &self,
@@ -592,20 +735,19 @@ impl crate::configuration::network::HttpDispatchGuard for LaunchDispatch {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct SessionTools {
     _lease: crate::harness_mcp::http::Lease,
     tools: crate::harness_mcp::http::ToolLease,
     endpoint: String,
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl SessionTools {
     async fn open(
         context: &RunContext<'_>,
         request: &AdmittedRunRequest,
         run: &str,
     ) -> Result<Self> {
-        use crate::harness_mcp::http::PluginEngine;
         let endpoint = context.handles.engine_endpoint.get().context("Claude SDK requires the runtime-owned loopback Kanto MCP endpoint; start the daemon with its tool route installed.")?.clone();
         let owner = context
             .run_owner()
@@ -621,7 +763,6 @@ impl SessionTools {
                     run,
                     request,
                     owner,
-                    PluginEngine::ProviderSession,
                     "kanto-provider-tools",
                 )
                 .await?
@@ -636,14 +777,7 @@ impl SessionTools {
             resources
                 .handles
                 .engine_plugins
-                .register_dispatched(
-                    &resources,
-                    run,
-                    request,
-                    owner,
-                    PluginEngine::ProviderSession,
-                    "kanto-provider-tools",
-                )
+                .register_dispatched(&resources, run, request, owner, "kanto-provider-tools")
                 .await?
         };
         let tools = lease.enable_session_tools().await?;
@@ -658,41 +792,60 @@ impl SessionTools {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn validate_input(input: &[ChatMessage]) -> Result<()> {
     crate::execution::json_process::validate_frame(
         &json!({"type":"send", "content":content(input)?}),
     )
 }
 
-fn image_parts(
-    messages: &[ChatMessage],
+#[cfg(target_os = "linux")]
+async fn image_parts(
+    database: &crate::storage::db::Database,
+    request: &AdmittedRunRequest,
     resume: bool,
-    has_attachments: bool,
-) -> Vec<ChatContentPart> {
-    let input = if !resume {
-        messages
-    } else if has_attachments {
-        // Native preparation appends this request's authorized attachment wrapper last.
-        messages
-            .last()
-            .filter(|m| m.content.starts_with("Uploaded files:"))
-            .map(std::slice::from_ref)
-            .unwrap_or_default()
+    attachments: Option<&ChatMessage>,
+) -> Result<Vec<ChatContentPart>> {
+    use crate::execution::json_process::FRAME_LIMIT;
+
+    // A resumed session already owns its old images; a retry starts at its own turn.
+    let mut images = if resume || request.fresh_retry.is_some() {
+        Vec::new()
     } else {
-        &[]
+        crate::storage::db::queries::conversations::session_images(
+            database,
+            request.chat_id,
+            crate::runs::context::mode(request)
+                == kanto_contracts::configuration::CompactionMode::Provider,
+            request.bot_id.as_deref(),
+            FRAME_LIMIT,
+        )
+        .await?
     };
-    input
-        .iter()
-        .flat_map(|m| &m.content_parts)
-        .filter(|part| {
-            matches!(
-                part,
-                ChatContentPart::Image { .. } | ChatContentPart::ImageUrl { .. }
-            )
-        })
-        .cloned()
-        .collect()
+    if let Some(attachments) = attachments {
+        images.extend(attachments.content_parts.iter().cloned());
+    }
+    // Bound aggregate image bytes before hydrating historical blobs. The exact
+    // frame check then includes text, escaping and the transport envelope.
+    let mut bytes = 0_u64;
+    for image in &images {
+        let size = match image {
+            ChatContentPart::Image { data, .. } => data.len() as u64,
+            ChatContentPart::ImageUrl { url } => url
+                .strip_prefix("attachment://")
+                .and_then(|id| request.attachments.iter().find(|a| a.file.id == id))
+                .map_or(0, |attachment| {
+                    attachment.file.size.div_ceil(3).saturating_mul(4)
+                }),
+            _ => 0,
+        };
+        bytes = bytes.saturating_add(size);
+        ensure!(
+            bytes < FRAME_LIMIT as u64,
+            "Engine frame exceeds its bound; nothing was sent."
+        );
+    }
+    Ok(images)
 }
 
 fn data_hash(value: &impl serde::Serialize) -> String {
@@ -701,7 +854,7 @@ fn data_hash(value: &impl serde::Serialize) -> String {
         serde_json::to_vec(value).expect("session compatibility serialization"),
     ))
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn current(
     context: &RunContext<'_>,
     request: &AdmittedRunRequest,
@@ -733,13 +886,76 @@ async fn current(
         })?;
     Ok(())
 }
+// Bound all decoded answer and reasoning bytes across a single SDK prompt.
+const MAX_PROMPT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Default)]
 struct Received {
+    output_bytes: usize,
     text: String,
     reasoning: String,
     last_answer: String,
+    answer_scrub: Option<crate::credentials::scrub::ScrubStream>,
+    reasoning_scrub: Option<crate::credentials::scrub::ScrubStream>,
 }
 impl Received {
+    fn begin_stream(&mut self, scrub: &crate::credentials::scrub::Scrubber) {
+        self.answer_scrub = Some(scrub.stream());
+        self.reasoning_scrub = Some(scrub.stream());
+    }
+
+    async fn delta(
+        &mut self,
+        context: &RunContext<'_>,
+        run: &str,
+        text: &str,
+        reasoning: bool,
+        eof: bool,
+    ) -> Result<()> {
+        let stream = if reasoning {
+            &mut self.reasoning_scrub
+        } else {
+            &mut self.answer_scrub
+        };
+        let text = match stream {
+            Some(stream) => stream.push_text(text, eof),
+            None if text.is_empty() => return Ok(()),
+            None => {
+                let scrub = crate::credentials::scrub::Scrubber::load(context.database).await?;
+                let stream = stream.insert(scrub.stream());
+                stream.push_text(text, eof)
+            }
+        };
+        if text.is_empty() {
+            return Ok(());
+        }
+        let (segment, event) = if reasoning {
+            (
+                &mut self.reasoning,
+                AgentEvent::ThinkingDelta { text: text.clone() },
+            )
+        } else {
+            (
+                &mut self.text,
+                AgentEvent::AssistantDelta { text: text.clone() },
+            )
+        };
+        crate::runs::events::append_event(context.database, run, &event).await?;
+        segment.push_str(&text);
+        Ok(())
+    }
+
+    fn count_output(&mut self, event: &SessionEvent) -> Result<()> {
+        if let SessionEvent::Text(text) | SessionEvent::Reasoning(text) = event {
+            self.output_bytes = self.output_bytes.saturating_add(text.len());
+            ensure!(
+                self.output_bytes <= MAX_PROMPT_OUTPUT_BYTES,
+                "Claude SDK output exceeded the limit; the prompt did not complete."
+            );
+        }
+        Ok(())
+    }
+
     async fn record(
         &mut self,
         context: &RunContext<'_>,
@@ -747,25 +963,10 @@ impl Received {
         run: &str,
         event: SessionEvent,
     ) -> Result<()> {
+        self.count_output(&event)?;
         match event {
-            SessionEvent::Text(text) => {
-                crate::runs::events::append_event(
-                    context.database,
-                    run,
-                    &AgentEvent::AssistantDelta { text: text.clone() },
-                )
-                .await?;
-                self.text.push_str(&text);
-            }
-            SessionEvent::Reasoning(text) => {
-                crate::runs::events::append_event(
-                    context.database,
-                    run,
-                    &AgentEvent::ThinkingDelta { text: text.clone() },
-                )
-                .await?;
-                self.reasoning.push_str(&text);
-            }
+            SessionEvent::Text(text) => self.delta(context, run, &text, false, false).await?,
+            SessionEvent::Reasoning(text) => self.delta(context, run, &text, true, false).await?,
             SessionEvent::MessageStarted => {
                 self.flush(context, run).await?;
                 self.last_answer.clear();
@@ -780,6 +981,7 @@ impl Received {
         Ok(())
     }
     async fn flush(&mut self, context: &RunContext<'_>, run: &str) -> Result<()> {
+        self.flush_streams(context, run).await?;
         if !self.reasoning.is_empty() {
             crate::storage::db::queries::runs::reasoning::persist_thinking_segment(
                 context.database,
@@ -802,40 +1004,34 @@ impl Received {
         }
         Ok(())
     }
-}
-async fn received_cleanup(
-    context: &RunContext<'_>,
-    request: &AdmittedRunRequest,
-    run: &str,
-    prompt: usize,
-    event: SessionEvent,
-) -> Result<()> {
-    match event {
-        SessionEvent::Text(text) => {
-            crate::runs::events::append_event(
-                context.database,
-                run,
-                &AgentEvent::AssistantDelta { text },
-            )
-            .await?;
-        }
-        SessionEvent::Reasoning(text) => {
-            crate::runs::events::append_event(
-                context.database,
-                run,
-                &AgentEvent::ThinkingDelta { text },
-            )
-            .await?;
-        }
-        SessionEvent::Compaction { input_tokens } => {
-            record_compaction(context, request, run, input_tokens).await?
-        }
-        SessionEvent::Completed(result) => {
-            record_result(context, request, run, prompt, &result).await?
-        }
-        _ => {}
+
+    async fn flush_streams(&mut self, context: &RunContext<'_>, run: &str) -> Result<()> {
+        self.delta(context, run, "", false, true).await?;
+        self.delta(context, run, "", true, true).await
     }
-    Ok(())
+
+    async fn cleanup(
+        &mut self,
+        context: &RunContext<'_>,
+        request: &AdmittedRunRequest,
+        run: &str,
+        prompt: usize,
+        event: SessionEvent,
+    ) -> Result<()> {
+        self.count_output(&event)?;
+        match event {
+            SessionEvent::Text(text) => self.delta(context, run, &text, false, false).await?,
+            SessionEvent::Reasoning(text) => self.delta(context, run, &text, true, false).await?,
+            SessionEvent::Compaction { input_tokens } => {
+                record_compaction(context, request, run, input_tokens).await?
+            }
+            SessionEvent::Completed(result) => {
+                record_result(context, request, run, prompt, &result).await?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 async fn record_compaction(
     context: &RunContext<'_>,
@@ -872,7 +1068,7 @@ async fn record_result(
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     #[tokio::test]
@@ -881,7 +1077,7 @@ mod tests {
             admission::{self, original_authority::tests as original},
             lifecycle,
         };
-        for ready in [false, true] {
+        for ready in [None, Some(false), Some(true)] {
             let f = original::fixture().await;
             let ctx = f.context();
             let first = f.queue("first-session").await;
@@ -899,9 +1095,16 @@ mod tests {
             let old = sessions::claim(ctx.database, binding(), &first.run_id)
                 .await
                 .unwrap();
-            sessions::finish(ctx.database, first.chat_id, &first.run_id, ready, 1)
-                .await
-                .unwrap();
+            if let Some(ready) = ready {
+                let outcome = if ready {
+                    sessions::Finish::Ready(1)
+                } else {
+                    sessions::Finish::Interrupted
+                };
+                sessions::finish(ctx.database, first.chat_id, &first.run_id, outcome)
+                    .await
+                    .unwrap();
+            }
             lifecycle::settle(
                 ctx.database,
                 &first.run_id,
@@ -928,12 +1131,6 @@ mod tests {
                 source_run_id: first.run_id.clone(),
                 user_message_id: 2,
             });
-            assert_eq!(
-                sessions::input_boundary(ctx.database, &prepared.request)
-                    .await
-                    .unwrap(),
-                None
-            );
             let retry = admission::persist_queued_chat_fixture(
                 &ctx,
                 f.caller.principal(),
@@ -942,6 +1139,37 @@ mod tests {
             )
             .await
             .unwrap();
+            let retry_request = kanto_contracts::runs::submissions::RetryRequest {
+                runtime_id: "fixture-runtime".into(),
+                operation_id: "fixture-retry".into(),
+                source_run_id: first.run_id.clone(),
+                chat_id: first.chat_id,
+            };
+            let mut tx = ctx.database.write_transaction().await.unwrap();
+            crate::storage::db::queries::runs::retry::record(
+                &mut tx,
+                "owner",
+                &retry_request,
+                &kanto_contracts::runs::StartedAgentRun {
+                    run_id: retry.run_id.clone(),
+                    chat_id: retry.chat_id,
+                    title: retry.title.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let admitted = crate::runs::service::load_execution(ctx.database, &retry.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .1;
+            assert_eq!(
+                sessions::input_boundary(ctx.database, &retry.run_id, &admitted)
+                    .await
+                    .unwrap(),
+                None
+            );
             lifecycle::mark_running(ctx.database, &retry.run_id)
                 .await
                 .unwrap();
@@ -960,6 +1188,122 @@ mod tests {
                 .is_err());
             f.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_session_refused_at_init_does_not_block_the_next_turn() {
+        use crate::runs::{
+            admission::{self, original_authority::tests as original},
+            lifecycle,
+        };
+        let f = original::fixture().await;
+        let ctx = f.context();
+        let first = f.queue("refused-at-init").await;
+        let binding = || sessions::Binding {
+            chat: first.chat_id,
+            principal: "owner",
+            provider: "custom",
+            account: "original-account",
+            model: "original-model",
+            compatibility: "fixture",
+        };
+        lifecycle::mark_running(ctx.database, &first.run_id)
+            .await
+            .unwrap();
+        let refused = sessions::claim(ctx.database, binding(), &first.run_id)
+            .await
+            .unwrap();
+        // The prompt went out, then Claude Code's init was refused.
+        let outcome = binding_outcome(&refused, 1, true, false, false);
+        assert!(matches!(outcome, sessions::Finish::NeverStarted));
+        sessions::finish(ctx.database, first.chat_id, &first.run_id, outcome)
+            .await
+            .unwrap();
+        lifecycle::settle(
+            ctx.database,
+            &first.run_id,
+            lifecycle::TerminalStatus::Failed,
+            None,
+        )
+        .await
+        .unwrap();
+        // The next turn in the chat is a new message, not an exact retry.
+        let mut intent = original::intent();
+        intent.chat_id = first.chat_id;
+        let prepared = admission::prepare_agent_chat(
+            ctx.database,
+            &ctx.data_dir,
+            &ctx.credential_store,
+            &ctx.credentials,
+            &ctx.handles,
+            f.caller.principal(),
+            intent,
+            admission::AdmissionScope::Conversation,
+        )
+        .await
+        .unwrap();
+        let next = admission::persist_queued_chat_fixture(
+            &ctx,
+            f.caller.principal(),
+            prepared,
+            "next-turn",
+        )
+        .await
+        .unwrap();
+        lifecycle::mark_running(ctx.database, &next.run_id)
+            .await
+            .unwrap();
+        let claim = sessions::claim(ctx.database, binding(), &next.run_id)
+            .await
+            .unwrap();
+        assert!(!claim.resume);
+        assert_eq!(claim.last_message, 0);
+        assert_ne!(claim.session, refused.session);
+        assert!(
+            sessions::all_sessions(ctx.database)
+                .await
+                .unwrap()
+                .contains(&refused.session),
+            "the chat keeps custody of the refused session"
+        );
+        f.close().await;
+    }
+
+    #[test]
+    fn only_a_new_session_that_failed_init_is_retired() {
+        let claim = |resume: bool| sessions::Claim {
+            session: "session".into(),
+            resume,
+            last_message: 4,
+            previous_run: resume.then(|| "previous".to_owned()),
+        };
+        let (fresh, resumed) = (claim(false), claim(true));
+        assert!(matches!(
+            binding_outcome(&fresh, 9, false, false, false),
+            sessions::Finish::Unsent(None)
+        ));
+        assert!(matches!(
+            binding_outcome(&resumed, 9, false, false, false),
+            sessions::Finish::Unsent(Some("previous"))
+        ));
+        assert!(matches!(
+            binding_outcome(&fresh, 9, true, true, true),
+            sessions::Finish::Ready(9)
+        ));
+        assert!(matches!(
+            binding_outcome(&fresh, 9, true, false, false),
+            sessions::Finish::NeverStarted
+        ));
+        // A resumed session may already hold the prompt, and a session past
+        // init failed mid-turn: both stay interrupted.
+        assert!(matches!(
+            binding_outcome(&resumed, 9, true, false, false),
+            sessions::Finish::Interrupted
+        ));
+        assert!(matches!(
+            binding_outcome(&fresh, 9, true, true, false),
+            sessions::Finish::Interrupted
+        ));
     }
 
     #[tokio::test]
@@ -1006,7 +1350,7 @@ mod tests {
                 .await
                 .unwrap();
             if resume {
-                sessions::finish(database, chat, &run, true, 0)
+                sessions::finish(database, chat, &run, sessions::Finish::Ready(0))
                     .await
                     .unwrap();
                 lifecycle::settle(database, &run, lifecycle::TerminalStatus::Completed, None)
@@ -1050,15 +1394,16 @@ mod tests {
                 .await
                 .unwrap();
             // Cleanup uses the sent prompt's identity too, not a new turn.
-            received_cleanup(
-                &context,
-                &request,
-                &run,
-                prompt,
-                SessionEvent::Completed(second_result),
-            )
-            .await
-            .unwrap();
+            Received::default()
+                .cleanup(
+                    &context,
+                    &request,
+                    &run,
+                    prompt,
+                    SessionEvent::Completed(second_result),
+                )
+                .await
+                .unwrap();
             let mut query = crate::storage::db::queries::providers::usage_reporting::tests::query();
             query.from = now() - 60;
             query.until = now() + 60;
@@ -1108,6 +1453,37 @@ mod tests {
                     (Some(100), Some(20), Some(30), Some(40), 100_000),
                 ]
             );
+            if resume {
+                let invalid_usage = SessionCompletion {
+                    success: true,
+                    code: "completed".into(),
+                    turns: 8,
+                    input_tokens: Some(170),
+                    output_tokens: Some(u64::MAX),
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    estimated_cost_usd: None,
+                };
+                record_result(&context, &request, &run, prompt + 1, &invalid_usage)
+                    .await
+                    .unwrap();
+                sessions::finish(database, chat, &run, sessions::Finish::Ready(0))
+                    .await
+                    .unwrap();
+                let history = reporting.requests("owner", query.clone()).await.unwrap();
+                let observation = history
+                    .requests
+                    .iter()
+                    .flat_map(|request| &request.attempts)
+                    .find(|row| row.attempt_id == format!("sdk:{run}:{}", prompt + 1))
+                    .unwrap();
+                assert_eq!(
+                    observation.outcome,
+                    kanto_contracts::providers::usage::reporting::Outcome::Succeeded
+                );
+                assert_eq!(observation.tokens.input, Some(10));
+                assert_eq!(observation.tokens.output, None);
+            }
             query.account_id = Some("another-account".into());
             assert!(reporting
                 .requests("owner", query)
@@ -1115,24 +1491,30 @@ mod tests {
                 .unwrap()
                 .requests
                 .is_empty());
-            sessions::finish(database, chat, &run, false, 0)
+            let status = if resume {
+                // The successful third turn already released its active session.
+                lifecycle::TerminalStatus::Completed
+            } else {
+                sessions::finish(database, chat, &run, sessions::Finish::Interrupted)
+                    .await
+                    .unwrap();
+                lifecycle::TerminalStatus::Interrupted
+            };
+            lifecycle::settle(database, &run, status, None)
                 .await
                 .unwrap();
-            lifecycle::settle(
-                database,
-                &run,
-                lifecycle::TerminalStatus::Interrupted,
-                Some("fixture complete"),
-            )
-            .await
-            .unwrap();
             assert_eq!(f.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
             f.close().await;
         }
     }
 
-    #[test]
-    fn resume_supplies_only_images_selected_for_this_request() {
+    #[tokio::test]
+    async fn resume_supplies_only_images_selected_for_this_request() {
+        let fixture = crate::storage::db::test_support::Fixture::sqlite().await;
+        let db = &fixture.database;
+        crate::storage::db::test_support::seed_chat(db, 1).await;
+        let request: AdmittedRunRequest =
+            serde_json::from_value(json!({"prompt":"follow-up","chat_id":1})).unwrap();
         let image = |name: &str| {
             let mut message = ChatMessage::text(ChatRole::User, "Uploaded files:\n");
             message.content_parts.push(ChatContentPart::Image {
@@ -1141,15 +1523,22 @@ mod tests {
             });
             message
         };
-        let history = vec![image("old"), ChatMessage::text(ChatRole::User, "follow-up")];
-        assert!(image_parts(&history, true, false).is_empty());
-        let mut next = history.clone();
-        next.push(image("new"));
+        super::super::persist_message(db, 1, "provider_context", "", Some(&image("old")))
+            .await
+            .unwrap();
+        assert!(image_parts(db, &request, true, None)
+            .await
+            .unwrap()
+            .is_empty());
+        let new = image("new");
         assert_eq!(
-            image_parts(&next, true, true),
-            image_parts(&next[2..], false, true)
+            image_parts(db, &request, true, Some(&new)).await.unwrap(),
+            new.content_parts
         );
-        assert_eq!(image_parts(&next, false, true).len(), 2);
+        assert_eq!(
+            image_parts(db, &request, false, Some(&new)).await.unwrap(),
+            [image("old").content_parts, new.content_parts].concat()
+        );
     }
 
     #[test]
@@ -1261,20 +1650,12 @@ mod tests {
     }
 }
 
-fn portable_input(rows: Vec<sessions::PortableMessage>, resume: bool) -> Vec<ChatMessage> {
+fn portable_input(rows: Vec<(String, String)>) -> Vec<ChatMessage> {
     rows.into_iter()
-        .filter(|row| {
-            (row.role == "user" && (!resume || !row.applied_steering))
-                || (!resume && matches!(row.role.as_str(), "assistant" | "tool"))
-        })
-        .map(|row| {
+        .map(|(role, content)| {
             ChatMessage::text(
                 ChatRole::User,
-                format!(
-                    "Kanto conversation ({role}):\n{content}",
-                    role = row.role,
-                    content = row.content
-                ),
+                format!("Kanto conversation ({role}):\n{content}"),
             )
         })
         .collect()
@@ -1283,31 +1664,40 @@ fn portable_input(rows: Vec<sessions::PortableMessage>, resume: bool) -> Vec<Cha
 #[cfg(test)]
 mod portable_tests {
     use super::*;
-    fn rows() -> Vec<sessions::PortableMessage> {
-        [
-            ("user", "New prompt", false),
-            ("user", "Applied steering", true),
-            ("assistant", "Prior answer", false),
-            ("tool", "Result", false),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(
-            |(id, (role, content, applied_steering))| sessions::PortableMessage {
-                id: id as i64,
-                role: role.into(),
-                content: content.into(),
-                applied_steering,
-            },
+
+    #[tokio::test]
+    async fn resume_does_not_replay_steering_or_provider_output() {
+        use crate::storage::db::{queries::runs::fixture, test_support};
+        let fixture = test_support::Fixture::sqlite().await;
+        let db = &fixture.database;
+        let pool = db.sqlite_pool().unwrap();
+        test_support::seed_user(db, "owner").await;
+        fixture::insert_agent_run(db, "worker", 1, "{}")
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into messages(id,chat_id,role,content) values
+            (1,1,'user','New prompt'),(2,1,'user','Applied steering'),
+            (3,1,'assistant','Prior answer'),(4,1,'tool','Result')",
         )
-        .collect()
-    }
-    #[test]
-    fn resume_does_not_replay_steering_or_provider_output() {
-        let resumed = portable_input(rows(), true);
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("insert into worker_steering(run_id,sequence,operation_id,message,principal_id,received_at,applied_message_id)
+            values('worker',1,'steer','Applied steering','owner',1,2)")
+            .execute(pool)
+            .await
+            .unwrap();
+        let (rows, _) = sessions::portable_since(db, 1, 0, true, 1024)
+            .await
+            .unwrap();
+        let resumed = portable_input(rows);
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0].content, "Kanto conversation (user):\nNew prompt");
         assert_eq!(resumed[0].role, ChatRole::User);
-        assert_eq!(portable_input(rows(), false).len(), 4);
+        let (rows, _) = sessions::portable_since(db, 1, 0, false, 1024)
+            .await
+            .unwrap();
+        assert_eq!(portable_input(rows).len(), 4);
     }
 }

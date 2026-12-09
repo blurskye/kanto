@@ -4,7 +4,9 @@ use super::{json, tool, Value};
 use kanto_contracts::providers::{
     catalog::ModelProtocol,
     metadata::Model,
-    wire::{ChatMessage, ChatRequest, ChatRole, ChatStreamEvent, FinishReason, ToolChoice},
+    wire::{
+        ChatMessage, ChatRequest, ChatRole, ChatStreamEvent, FinishReason, ToolCall, ToolChoice,
+    },
 };
 
 pub(super) fn descriptor() -> Value {
@@ -94,8 +96,30 @@ pub(super) fn assert_decoded(model: &Model) {
         .unwrap()
         .clone();
     for choice in [ToolChoice::Required, ToolChoice::Tool("file_read".into())] {
+        let mut messages = vec![ChatMessage::text(
+            ChatRole::User,
+            "Read the fixture input through the declared tool.",
+        )];
+        let expected_path = if matches!(&choice, ToolChoice::Tool(_)) {
+            for (id, path) in [("prior-input", "input.txt"), ("prior-proof", "proof.txt")] {
+                let mut call = ChatMessage::text(ChatRole::Assistant, "");
+                call.tool_calls.push(ToolCall {
+                    id: id.into(),
+                    name: "file_read".into(),
+                    arguments: json!({"path":path}),
+                });
+                messages.push(call);
+                let mut result = ChatMessage::text(ChatRole::Tool, "fixture marker");
+                result.tool_call_id = Some(id.into());
+                result.tool_name = Some("file_read".into());
+                messages.push(result);
+            }
+            "proof.txt"
+        } else {
+            "input.txt"
+        };
         let request = ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: None,
             realtime_call: None,
             realtime_text_only: false,
@@ -103,10 +127,7 @@ pub(super) fn assert_decoded(model: &Model) {
             model_id: model.id.clone(),
             account_id: Some("fixture-account".into()),
             api_key: String::new(),
-            messages: vec![ChatMessage::text(
-                ChatRole::User,
-                "Read the fixture input through the declared tool.",
-            )],
+            messages,
             thinking_variant: None,
             speed_variant: None,
             tools: vec![definition.clone()],
@@ -129,7 +150,7 @@ pub(super) fn assert_decoded(model: &Model) {
             events
                 .iter()
                 .filter(|e| matches!(e, ChatStreamEvent::ToolCall { call }
-            if call.name == "file_read" && call.arguments == json!({"path":"input.txt"})))
+            if call.name == "file_read" && call.arguments == json!({"path":expected_path})))
                 .count(),
             1
         );

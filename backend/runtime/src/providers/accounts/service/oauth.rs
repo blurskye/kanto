@@ -32,7 +32,10 @@ pub async fn start_oauth(
         "OAuth custody owner mismatch."
     );
     let method = sign_in_method(&provider, &method)?;
-    let admission = caller.admit_for(database, principal, custody).await?;
+    let admission = caller
+        .admit_for(database, principal, custody)
+        .await
+        .map_err(|_| AccountRefused("Could not start provider sign-in. Try again.".into()))?;
     let owner = caller.owner().clone();
     let (database, custody, principal) = (database.clone(), custody.clone(), principal.to_owned());
     let (reply, receive) = tokio::sync::oneshot::channel();
@@ -67,7 +70,7 @@ pub async fn start_oauth(
                 biased;
                 _ = caller.owner().wait_for_stop() => anyhow::bail!("Runtime stopped during provider sign-in."),
                 _ = replaced(&database, &attempt.id) => anyhow::bail!("A newer sign-in replaced this one."),
-                value = tokio::time::timeout(Duration::from_secs(10), network::oauth(&database, &custody, &principal, adapter, &attempt.id, &caller)) => {
+                value = tokio::time::timeout(Duration::from_secs(10), network::oauth(&database, &custody, &principal, adapter, &attempt, &caller)) => {
                     value.map_err(|_| anyhow::anyhow!("Account egress could not be captured in time. Try again."))??
                 }
             };
@@ -75,22 +78,25 @@ pub async fn start_oauth(
             let oauth = custody.lock_oauth(&principal, &attempt.provider_id).await?;
             // A sign-in replaced while it waited for the lock must not open a callback port.
             client.authorize_dispatch().await?;
-            let authorization = {
-                let _lock = operation.try_lock().map_err(|_| anyhow::anyhow!("Provider credential operation in progress."))?;
-                caller.verify().await?;
-                tokio::select! {
-                    biased;
-                    _ = caller.owner().wait_for_stop() => anyhow::bail!("Runtime stopped during provider sign-in."),
-                    _ = replaced(&database, &attempt.id) => anyhow::bail!("A newer sign-in replaced this one."),
-                    value = tokio::time::timeout(Duration::from_secs(60), adapter.start_oauth_flow(&client, None, flow)) => value??,
-                }
+            caller.verify().await?;
+            let authorization = tokio::select! {
+                biased;
+                _ = caller.owner().wait_for_stop() => anyhow::bail!("Runtime stopped during provider sign-in."),
+                _ = replaced(&database, &attempt.id) => anyhow::bail!("A newer sign-in replaced this one."),
+                value = tokio::time::timeout(Duration::from_secs(60), adapter.start_oauth_flow(&client, None, flow)) => value??,
             };
-            let started = StartedSignIn { adapter, authorization: authorization.clone() };
+            let started = StartedSignIn {
+                adapter,
+                authorization: authorization.clone(),
+                _oauth: oauth,
+            };
             let recorded: anyhow::Result<()> = async {
                 caller.verify().await?;
                 own_oauth(&database, &principal, &attempt.id).await?;
+                let verification_uri = verification_url(&attempt.provider_id, &authorization.verification_uri)
+                    .ok_or_else(|| anyhow::anyhow!("The provider returned an invalid sign-in address."))?;
                 attempt.status = match flow { OAuthFlow::Browser => "browser_authorization_required", OAuthFlow::DeviceCode => "device_code_required" }.into();
-                attempt.verification_uri = Some(authorization.verification_uri.clone());
+                attempt.verification_uri = Some(verification_uri.into());
                 attempt.user_code = Some(authorization.user_code.clone());
                 attempt.expires_at = Some(now().saturating_add(i64::try_from(authorization.expires_in_seconds)?));
                 account_effects::settle(&database, &principal, &attempt, now()).await
@@ -98,10 +104,10 @@ pub async fn start_oauth(
             .await;
             // An error here drops `started`, which abandons the flow it started.
             recorded?;
-            Ok::<_, anyhow::Error>((started, client, oauth))
+            Ok::<_, anyhow::Error>((started, client))
         }.await;
         match start {
-            Ok((started, client, _oauth)) => {
+            Ok((started, client)) => {
                 // Public ACK follows committed authorization metadata. Completion
                 // keeps this same task/admission even when receiver is gone.
                 let _ = reply.send(Ok(oauth_attempt_view(attempt.clone())));
@@ -128,10 +134,30 @@ pub async fn start_oauth(
                 let _ = reply.send(Err(error));
             },
         }
-    }).ok_or_else(|| anyhow::anyhow!("Provider runtime stopped before sign-in dispatch."))?;
+    }).ok_or_else(|| AccountRefused("Provider runtime stopped before sign-in dispatch.".into()))?;
     receive.await.map_err(|_| {
         anyhow::anyhow!("Provider sign-in ACK unavailable; inspect the retained attempt.")
     })?
+}
+
+pub(super) fn verification_url(provider: &str, raw: &str) -> Option<url::Url> {
+    let host = match provider {
+        "alibaba" => "chat.qwen.ai",
+        "claude" => "claude.ai",
+        "github_copilot" => "github.com",
+        "google" => "accounts.google.com",
+        "moonshotai" => "auth.kimi.com",
+        "openai" => "auth.openai.com",
+        "xai" => "auth.x.ai",
+        _ => return None,
+    };
+    let url = url::Url::parse(raw).ok()?;
+    (url.scheme() == "https"
+        && url.host_str() == Some(host)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
 }
 
 async fn accept_sign_in(
@@ -191,6 +217,8 @@ async fn replaced(database: &Database, id: &str) {
 struct StartedSignIn {
     adapter: &'static dyn crate::providers::adapter::ProviderAdapter,
     authorization: OAuthDeviceAuthorization,
+    // Drop abandons the flow before this releases the sign-in lock.
+    _oauth: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl Drop for StartedSignIn {
@@ -218,7 +246,7 @@ async fn finish(
         ensure_new_identity(database, &attempt.id).await?;
     }
     let received = Arc::new(Mutex::new(None));
-    let client = client.with_token_received(save_token_callback(custody, received.clone()));
+    let client = client.with_token_received(save_token_callback(received.clone()));
     let expires_at = attempt
         .expires_at
         .ok_or_else(|| anyhow::anyhow!("OAuth authorization has no expiry."))?;
@@ -229,17 +257,15 @@ async fn finish(
         _ = replaced(database, &attempt.id) => anyhow::bail!("A newer sign-in replaced this one."),
         value = tokio::time::timeout(timeout, adapter.finish_oauth(&client, authorization)) => value??,
     };
-    // The one-time credential is written to custody before anything else can
-    // fail, and waits for no lock: custody writes take only the file's own lock,
-    // briefly. Neither the early token nor the final credential replaces the
-    // account's credential until settlement commits.
+    // The early token is held in memory only. Neither it nor the final
+    // credential replaces the account's credential until the SQLite commit.
     let _early = received
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     // The final credential includes discovery fields that the early token
     // callback may not yet have known (for example Gemini's project).
-    let saved = crate::credentials::service::save_credential(custody, &connection.credential)?;
+    let saved = crate::credentials::service::save_credential(&connection.credential);
     client.authorize_dispatch().await?;
     publish_connection(
         database,
@@ -261,10 +287,38 @@ fn completion_timeout(expires_at: i64, now: i64) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use super::super::late_authorization_tests::fixture;
+    use super::*;
     use crate::resources::RuntimeResources;
+
+    #[test]
+    fn verification_urls_allow_shipped_sign_in_hosts_only() {
+        for (provider, address) in [
+            ("alibaba", "https://chat.qwen.ai/authorize?user_code=CODE"),
+            ("claude", "https://claude.ai/oauth/authorize"),
+            ("github_copilot", "https://github.com/login/device"),
+            ("google", "https://accounts.google.com/o/oauth2/v2/auth"),
+            ("moonshotai", "https://auth.kimi.com/device?user_code=CODE"),
+            ("openai", "https://auth.openai.com/codex/device"),
+            ("xai", "https://auth.x.ai/device?user_code=CODE"),
+        ] {
+            assert_eq!(
+                verification_url(provider, address).unwrap().as_str(),
+                address
+            );
+        }
+        for address in [
+            "javascript:void(0)",
+            "http://chat.qwen.ai/authorize",
+            "https://github.com/login/device",
+            "https://chat.qwen.ai.example.test/authorize",
+            "https://user:pass@chat.qwen.ai/authorize",
+            "https://chat.qwen.ai:444/authorize",
+            "not an address",
+        ] {
+            assert!(verification_url("alibaba", address).is_none(), "{address}");
+        }
+    }
 
     fn bound_attempt(id: &str) -> ConnectionAttempt {
         ConnectionAttempt {
@@ -316,12 +370,10 @@ mod tests {
                 payg: crate::providers::payg::Status::Unavailable,
                 account_label: None,
                 updated_credential: None,
+                codex_usage: None,
             },
         };
-        let saved = crate::credentials::service::save_credential(
-            &resources.credentials,
-            &connection.credential,
-        )?;
+        let saved = crate::credentials::service::save_credential(&connection.credential);
         publish_connection(
             &resources.store.database,
             &resources.credentials,
@@ -336,14 +388,27 @@ mod tests {
 
     #[tokio::test]
     async fn reauthorization_binds_the_matching_account_and_settles_once() {
-        let (resources, caller, _) = fixture().await;
+        let (_root, resources, caller, _) = fixture().await;
         existing_account(&resources).await;
         let db = &resources.store.database;
-        let attempt = bound_attempt("retained");
-        accept_sign_in(db, "owner", &attempt, Some(0), &caller)
+        let observation = Observation {
+            model_revision: 0,
+            models: vec![],
+            usage: kanto_contracts::providers::usage::ProviderUsage {
+                subscription_quota: crate::providers::quota::Status::Unavailable,
+                payg: crate::providers::payg::Status::Unavailable,
+            },
+            cached_at: 1,
+            account_label: None,
+        };
+        publish_observation(db, "owner", "openai", "original", &observation)
             .await
             .unwrap();
-        assert!(accept_sign_in(db, "owner", &attempt, Some(0), &caller)
+        let attempt = bound_attempt("retained");
+        accept_sign_in(db, "owner", &attempt, Some(1), &caller)
+            .await
+            .unwrap();
+        assert!(accept_sign_in(db, "owner", &attempt, Some(1), &caller)
             .await
             .is_err());
         let accepted = oauth_status(db, "owner", &attempt.id).await.unwrap();
@@ -374,20 +439,22 @@ mod tests {
                 .as_deref(),
             Some("new")
         );
-        assert_eq!(
-            account_effects::revision(db, "owner", "openai", "original")
+        let (revision, model_revision, _) =
+            provider_queries::account_observation_payload(db, "owner", "original")
                 .await
-                .unwrap(),
-            Some(1)
+                .unwrap()
+                .unwrap();
+        assert_eq!(revision, 2);
+        assert_eq!(
+            model_revision, 2,
+            "a new sign-in invalidates unchanged models"
         );
-        let root = resources.data_dir.clone();
         drop((resources, caller));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
     async fn reauthorization_keeps_credentials_when_refused_cancelled_replaced_or_interrupted() {
-        let (resources, caller, _) = fixture().await;
+        let (_root, resources, caller, _) = fixture().await;
         existing_account(&resources).await;
         let db = &resources.store.database;
         let mut wrong_method = bound_attempt("wrong-method");
@@ -453,9 +520,7 @@ mod tests {
                 .len(),
             1
         );
-        let root = resources.data_dir.clone();
         drop((resources, caller));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -530,7 +595,19 @@ pub(super) async fn publish_connection(
     // Check the accepted revision before publication advances it.
     account_effects::settle_in(&mut tx, principal, &connected, now()).await?;
     saved.swap_in(&mut tx, id, now()).await?;
-    publish_observation_in(&mut tx, principal, id, &observation).await?;
+    publish_observation_in(
+        &mut tx,
+        principal,
+        id,
+        &observation,
+        attempt.account_id.is_some(),
+        connection
+            .remote
+            .codex_usage
+            .as_ref()
+            .map(|fact| (attempt.provider_id.as_str(), fact)),
+    )
+    .await?;
     tx.commit().await
 }
 

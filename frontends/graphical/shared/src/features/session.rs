@@ -4,14 +4,9 @@ use kanto_client::connection::ClientError;
 mod identity;
 pub(crate) mod operations;
 pub(crate) use identity::{verify_paired_owner, OwnerIdentity, VerifiedPairedOwner};
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 pub(crate) mod fixtures;
-#[cfg(any(all(target_os = "android", feature = "remote-client"), test))]
+#[cfg(test)]
 use kanto_client::connection::{ClientSession, ResourceContext};
 
 /// The session owned by one verified mount.
@@ -20,13 +15,13 @@ use kanto_client::connection::{ClientSession, ResourceContext};
 /// verification or bootstrap retries reuse that exact instance, so the feature
 /// context, bootstrap loading and retry all share one epoch instead of racing
 /// a newer session. Dropped with its mount; no process-global state.
-#[cfg(any(all(target_os = "android", feature = "remote-client"), test))]
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct MountedSession<C> {
     slot: std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<ClientSession<C>>>>>,
 }
 
-#[cfg(any(all(target_os = "android", feature = "remote-client"), test))]
+#[cfg(test)]
 impl<C> Default for MountedSession<C> {
     fn default() -> Self {
         Self {
@@ -35,7 +30,7 @@ impl<C> Default for MountedSession<C> {
     }
 }
 
-#[cfg(any(all(target_os = "android", feature = "remote-client"), test))]
+#[cfg(test)]
 impl<C> MountedSession<C> {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -57,24 +52,7 @@ impl<C> MountedSession<C> {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) type Endpoint = kanto_client::browser::BrowserConnection;
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    target_os = "linux",
-    feature = "desktop-client",
-    not(feature = "server")
-))]
-pub(crate) type Endpoint = kanto_client::native::NativeConnection;
-#[cfg(all(target_os = "android", feature = "remote-client"))]
-pub(crate) type Endpoint = kanto_client::iroh::IrohConnection;
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    )),
-    not(all(target_os = "android", feature = "remote-client"))
-))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) type Endpoint = kanto_client::in_process::InProcessConnection;
 #[derive(Clone)]
 pub(crate) struct Connection {
@@ -126,68 +104,9 @@ pub(crate) fn provide() {
                 .ok_or(ClientError::Unauthorized)?;
             connection.for_session(binding)
         });
-        #[cfg(all(
-            not(target_arch = "wasm32"),
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        ))]
-        let native_session = try_consume_context::<crate::native::NativeSession>();
-        #[cfg(all(
-            not(target_arch = "wasm32"),
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        ))]
-        let endpoint = native_session
-            .as_ref()
-            .map(|session| session.0.connection().clone())
-            .ok_or(ClientError::Offline);
-        #[cfg(all(target_os = "android", feature = "remote-client"))]
-        let mobile_session = try_consume_context::<crate::mobile::MobileSession>();
-        #[cfg(all(target_os = "android", feature = "remote-client"))]
-        let endpoint = mobile_session
-            .as_ref()
-            .map(|session| session.0.connection().clone())
-            .ok_or(ClientError::Offline);
-        #[cfg(all(
-            not(target_arch = "wasm32"),
-            not(all(
-                target_os = "linux",
-                feature = "desktop-client",
-                not(feature = "server")
-            )),
-            not(all(target_os = "android", feature = "remote-client"))
-        ))]
+        #[cfg(not(target_arch = "wasm32"))]
         let endpoint: Result<Endpoint, ClientError> = Err(ClientError::Offline);
         let paired = try_consume_context::<VerifiedPairedOwner>();
-        // A verified token must retain the SAME native/mobile ClientSession mount.
-        #[cfg(all(
-            not(target_arch = "wasm32"),
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        ))]
-        let paired_matches = paired.as_ref().is_none_or(|owner| {
-            native_session
-                .as_ref()
-                .is_some_and(|session| owner.matches_session(&session.0))
-        });
-        #[cfg(all(target_os = "android", feature = "remote-client"))]
-        let paired_matches = paired.as_ref().is_none_or(|owner| {
-            mobile_session
-                .as_ref()
-                .is_some_and(|session| owner.matches_session(&session.0))
-        });
-        #[cfg(not(any(
-            all(
-                not(target_arch = "wasm32"),
-                target_os = "linux",
-                feature = "desktop-client",
-                not(feature = "server")
-            ),
-            all(target_os = "android", feature = "remote-client")
-        )))]
         let paired_matches = paired.is_none();
         let endpoint = if !paired_matches {
             Err(ClientError::StaleContext)

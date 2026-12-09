@@ -2,6 +2,8 @@
 
 use super::*;
 use serde::Serialize;
+use std::time::Duration;
+use tokio::time::{self, Instant};
 
 #[derive(Serialize)]
 struct Metadata<'a> {
@@ -15,6 +17,8 @@ struct Metadata<'a> {
     file_target: &'a Option<kanto_contracts::projects::editor::FileTarget>,
     intent_fingerprint: &'a Option<String>,
     file_targets_observable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_absent: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     needs_you: &'a Option<NeedsYouPayload>,
 }
@@ -40,6 +44,7 @@ pub(super) fn metadata(event: &HookEvent, capture: &q::CaptureRecord) -> Result<
         }),
         original_outcome: event.original_outcome,
         file_targets_observable: event.file_targets_observable,
+        file_absent: event.file_absent.then_some(true),
         needs_you: &event.needs_you,
     })?;
     ensure!(
@@ -48,80 +53,97 @@ pub(super) fn metadata(event: &HookEvent, capture: &q::CaptureRecord) -> Result<
     );
     Ok(payload)
 }
+async fn preflight<'a>(
+    context: &'a HookContext,
+    hook: &q::StoredHook,
+    event: &HookEvent,
+    installation: &HookInstallation,
+) -> Result<Option<&'a HookConnectorBinding>> {
+    current(context, hook).await?;
+    let draft = &hook.definition.draft;
+    let support = validation::installed_support(draft, installation);
+    ensure!(support.available, "Unsupported hook action.");
+    // A Needs you hook is no part of an admitted run; its command's folder was authorized
+    // when the hook was saved and is checked again by `current` above.
+    if !context.capture.is_test && event.kind != HookEventKind::NeedsYou {
+        let fixed = draft.action.directory_id().or(match &draft.scope {
+            HookScope::Project { directory_id } => Some(directory_id.as_str()),
+            HookScope::Machine | HookScope::Bot { .. } => None,
+        });
+        if let Some(directory) = fixed {
+            ensure!(
+                context.capture.directory_id.as_deref() == Some(directory),
+                "Hook effect cannot expand the admitted run's exact project binding."
+            );
+        }
+    }
+    // A command not made for one project runs in the run's; a run without one skips it.
+    if draft.action.command().is_some() {
+        context
+            .command_project(draft)
+            .ok_or(HookSetupError::NoProject)?;
+    }
+    let binding = match &draft.action {
+        HookAction::ConnectorNotification {
+            bot_id,
+            destination,
+        } => Some(
+            context
+                .connectors
+                .iter()
+                .find(|binding| {
+                    &binding.bot_id == bot_id
+                        && &binding.destination == destination
+                        && binding.principal_id == context.principal.user_id()
+                        && context.capture.bot_id.as_ref() == Some(bot_id)
+                })
+                .ok_or(HookSetupError::ConnectorBinding)?,
+        ),
+        _ => None,
+    };
+    // Hooks use the chat's access and shared budget. An uncaptured connection
+    // cannot send anything, so it warns without reserving a tool call.
+    (context.reserve)(draft.timeout_seconds).await?;
+    current(context, hook).await?;
+    Ok(binding)
+}
+
 pub(super) async fn execute(
     context: &HookContext,
     hook: &q::StoredHook,
     event: &HookEvent,
     invocation: &str,
     installation: &HookInstallation,
+    stdin_metadata: &[u8],
+    notification_deadline: Option<std::time::SystemTime>,
 ) -> Result<HookEffectResult> {
-    current(context, hook).await?;
     let draft = &hook.definition.draft;
-    let support = validation::support(draft, installation);
-    ensure!(support.available, "Unsupported hook action.");
-    let action_directory = match &draft.action {
+    let deadline = Instant::now() + Duration::from_secs(u64::from(draft.timeout_seconds));
+    let preflight = preflight(context, hook, event, installation);
+    let binding = if matches!(
+        &draft.action,
         HookAction::Check {
-            check: HookCheck::FileExists { directory_id, .. },
-        } => Some(directory_id),
-        HookAction::Command { command }
-        | HookAction::ManagedFormatter { command }
-        | HookAction::Check {
-            check: HookCheck::Command { command },
-        } => Some(&command.directory_id),
-        _ => None,
-    };
-    // A Needs you hook is no part of an admitted run; its command's folder was authorized
-    // when the hook was saved and is checked again by `current` above.
-    if !context.capture.is_test && event.kind != HookEventKind::NeedsYou {
-        if let Some(directory) = action_directory {
-            ensure!(
-                context.capture.directory_id.as_ref() == Some(directory),
-                "Hook effect cannot expand the admitted run's exact project binding."
-            );
+            check: HookCheck::FileExists { .. } | HookCheck::FileRevisionUnchanged
         }
-    }
-    // Hooks are the person's own setup, so they run whatever access the chat has,
-    // like hooks in other coding agents. The project binding above still applies.
-    // Reserve before effects. No command, formatter or notification is exempt.
-    (context.reserve)(draft.timeout_seconds).await?;
-    current(context, hook).await?;
-    let authority = effect_authority(context, hook);
-    let stdin_metadata = metadata(event, &context.capture)?;
+    ) {
+        match time::timeout_at(deadline, preflight).await {
+            Ok(result) if Instant::now() < deadline => result?,
+            _ => return Ok(HookEffectResult::TimedOut),
+        }
+    } else {
+        preflight.await?
+    };
     match &draft.action {
         HookAction::Check {
             check: HookCheck::FileExists { directory_id, path },
         } => {
             #[cfg(unix)]
             {
-                let projects =
-                    crate::projects::Projects::new(context.resources.store.database.clone());
-                let checkout = context.checkout_for(directory_id);
-                let directory = super::effect_directory(
-                    &projects,
-                    context.principal.user_id(),
-                    directory_id,
-                    checkout.as_deref(),
-                )
-                .await?;
-                current(context, hook).await?;
-                let path = path.clone();
-                let context_owned = context.clone();
-                let hook_owned = hook.clone();
-                let executor = tokio::runtime::Handle::current();
-                let exists = tokio::task::spawn_blocking(move || {
-                    executor.block_on(current(&context_owned, &hook_owned))?;
-                    directory.file_exists(&path)
-                })
-                .await??;
-                current(context, hook).await?;
-                Ok(if exists {
-                    HookEffectResult::Passed
-                } else {
-                    HookEffectResult::Denied
-                })
+                file_check(context, hook, directory_id, path, None, deadline).await
             }
             #[cfg(not(unix))]
             {
+                let _ = (directory_id, path);
                 anyhow::bail!("File check unavailable.")
             }
         }
@@ -130,32 +152,41 @@ pub(super) async fn execute(
         } => {
             #[cfg(unix)]
             {
+                if event.file_absent {
+                    let target = event
+                        .file_target
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("No exact captured file target."))?;
+                    let directory = context.file_directory(&target.project_directory_id).await?;
+                    let path = target.path.clone();
+                    let latest =
+                        tokio::task::spawn_blocking(move || directory.read_optional(&path))
+                            .await??;
+                    current(context, hook).await?;
+                    return Ok(if latest.is_none() {
+                        HookEffectResult::Passed
+                    } else {
+                        HookEffectResult::VersionConflict
+                    });
+                }
                 let file = event
                     .file
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("No exact captured file target."))?;
+                let directory_id = &file.target.project_directory_id;
                 ensure!(
-                    context.capture.directory_id.as_deref()
-                        == Some(file.target.project_directory_id.as_str()),
+                    context.capture.directory_id.as_ref() == Some(directory_id),
                     "File event project differs from run."
                 );
-                let projects =
-                    crate::projects::Projects::new(context.resources.store.database.clone());
-                // An isolated worker's revision lives in its checkout, so read it there.
-                let checkout = context.checkout_for(&file.target.project_directory_id);
-                let latest = crate::projects::editor::open_in_checkout(
-                    &projects,
-                    &context.principal,
-                    file.target.clone(),
-                    checkout.as_deref(),
+                file_check(
+                    context,
+                    hook,
+                    directory_id,
+                    &file.target.path,
+                    Some(&file.revision.0),
+                    deadline,
                 )
-                .await?;
-                current(context, hook).await?;
-                Ok(if latest.revision == file.revision {
-                    HookEffectResult::Passed
-                } else {
-                    HookEffectResult::VersionConflict
-                })
+                .await
             }
             #[cfg(not(unix))]
             {
@@ -170,15 +201,27 @@ pub(super) async fn execute(
                 .command
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Typed process owner unavailable."))?;
+            let project = context
+                .command_project(draft)
+                .ok_or(HookSetupError::NoProject)?
+                .to_owned();
+            #[cfg(not(unix))]
+            ensure!(
+                matches!(draft.scope, HookScope::Project { .. }),
+                HookSetupError::NoProject
+            );
             adapter(HookCommandDispatch {
-                invocation_id: invocation.into(),
+                invocation_id: invocation.to_owned(),
                 hook_id: hook.definition.id.clone(),
                 principal: context.principal.clone(),
                 command: command.clone(),
-                stdin_metadata,
+                stdin_metadata: stdin_metadata.to_vec(),
                 timeout_seconds: draft.timeout_seconds,
-                authority,
-                checkout: context.checkout_for(&command.directory_id),
+                authority: effect_authority(context, hook),
+                checkout: context.checkout_for(&project),
+                project,
+                #[cfg(unix)]
+                sandbox: context.command_sandbox(draft)?,
             })
             .await
         }
@@ -196,42 +239,149 @@ pub(super) async fn execute(
                 .formatter
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Guarded formatter publication unavailable."))?;
+            #[cfg(not(unix))]
+            ensure!(
+                matches!(draft.scope, HookScope::Project { .. }),
+                HookSetupError::NoProject
+            );
+            let checkout = context.checkout_for(&input.target.project_directory_id);
             // The adapter rechecks the captured disk revision under publication
             // custody; invoking an in-place formatter is forbidden.
             adapter(HookFormatterDispatch {
-                invocation_id: invocation.into(),
+                invocation_id: invocation.to_owned(),
                 hook_id: hook.definition.id.clone(),
                 principal: context.principal.clone(),
                 command: command.clone(),
-                stdin_metadata,
+                stdin_metadata: stdin_metadata.to_vec(),
                 input,
                 timeout_seconds: draft.timeout_seconds,
-                authority,
-                checkout: context.checkout_for(&command.directory_id),
+                authority: effect_authority(context, hook),
+                checkout,
+                #[cfg(unix)]
+                sandbox: context.command_sandbox(draft)?,
             })
             .await
         }
-        HookAction::ConnectorNotification {
-            bot_id,
-            destination,
-        } => {
-            let binding = context.connectors.iter().find(|b| &b.bot_id == bot_id && &b.destination == destination && b.principal_id == context.principal.user_id() && context.capture.bot_id.as_ref() == Some(bot_id)).cloned()
-                .ok_or_else(|| anyhow::anyhow!("Original permitted Bot connection binding unavailable. No current-mapping fallback."))?;
+        HookAction::ConnectorNotification { .. } => {
+            let binding = binding.cloned().ok_or(HookSetupError::ConnectorBinding)?;
             let adapter = installation
                 .notification
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Connector owner unavailable."))?;
+            let deadline = notification_deadline
+                .ok_or_else(|| anyhow::anyhow!("Hook notification deadline unavailable."))?;
+            // The writer checks the same wall deadline. Wait on a monotonic
+            // timer for what remains of the original invocation window.
+            let now = tokio::time::Instant::now();
+            let remaining = deadline
+                .duration_since(std::time::SystemTime::now())
+                .unwrap_or_default();
             adapter(HookNotificationDispatch {
-                invocation_id: invocation.into(),
+                invocation_id: invocation.to_owned(),
                 principal: context.principal.clone(),
                 binding,
                 run_id: context.capture.run_id.clone(),
                 event: event.kind,
                 outcome: event.original_outcome,
-                timeout_seconds: draft.timeout_seconds,
-                authority,
+                deadline: now + remaining,
+                authority: effect_authority(context, hook),
             })
             .await
         }
+    }
+}
+
+#[cfg(unix)]
+async fn file_check(
+    context: &HookContext,
+    hook: &q::StoredHook,
+    directory_id: &str,
+    path: &str,
+    revision: Option<&str>,
+    deadline: Instant,
+) -> Result<HookEffectResult> {
+    if Instant::now() >= deadline {
+        return Ok(HookEffectResult::TimedOut);
+    }
+    let prepare = async {
+        let directory = context.file_directory(directory_id).await?;
+        current(context, hook).await?;
+        Ok::<_, anyhow::Error>(directory)
+    };
+    let directory = match time::timeout_at(deadline, prepare).await {
+        Ok(result) if Instant::now() < deadline => result?,
+        _ => return Ok(HookEffectResult::TimedOut),
+    };
+    let path = path.to_owned();
+    let revision = revision.map(str::to_owned);
+    // Keep FileExists's last authority check at read start, but release it
+    // (and the run owner it may hold) before entering the filesystem call.
+    let authority = revision.is_none().then(|| {
+        (
+            tokio::runtime::Handle::current(),
+            effect_authority(context, hook),
+        )
+    });
+    let mut read = context
+        .resources
+        .handles
+        .lifecycle
+        .spawn_blocking_effect(
+            context.capture.run_id.clone(),
+            move || -> Result<HookEffectResult> {
+                if Instant::now() >= deadline {
+                    return Ok(HookEffectResult::TimedOut);
+                }
+                if let Some((executor, authority)) = authority {
+                    let checked = executor.block_on(async move {
+                        time::timeout_at(deadline, async move { authority().await }).await
+                    });
+                    match checked {
+                        Ok(result) => result?,
+                        Err(_) => return Ok(HookEffectResult::TimedOut),
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(HookEffectResult::TimedOut);
+                    }
+                }
+                if let Some(revision) = revision {
+                    use sha2::Digest;
+                    let latest = directory.read(&path)?;
+                    let latest =
+                        data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(latest.as_bytes()));
+                    Ok(if latest == revision {
+                        HookEffectResult::Passed
+                    } else {
+                        HookEffectResult::VersionConflict
+                    })
+                } else {
+                    Ok(if directory.file_exists(&path)? {
+                        HookEffectResult::Passed
+                    } else {
+                        HookEffectResult::Denied
+                    })
+                }
+            },
+        )
+        .ok_or_else(|| anyhow::anyhow!("Runtime stopped before file check."))?;
+    let result = match time::timeout_at(deadline, &mut read).await {
+        Ok(result) if Instant::now() < deadline => result??,
+        Ok(_) => return Ok(HookEffectResult::TimedOut),
+        Err(_) => {
+            // Abort a queued read, or join an active one before reporting cleanup.
+            read.abort();
+            let _ = read.await;
+            return Ok(HookEffectResult::TimedOut);
+        }
+    };
+    if result == HookEffectResult::TimedOut || Instant::now() >= deadline {
+        return Ok(HookEffectResult::TimedOut);
+    }
+    match time::timeout_at(deadline, current(context, hook)).await {
+        Ok(authority) if Instant::now() < deadline => {
+            authority?;
+            Ok(result)
+        }
+        _ => Ok(HookEffectResult::TimedOut),
     }
 }

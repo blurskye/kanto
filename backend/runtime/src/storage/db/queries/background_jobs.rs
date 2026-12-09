@@ -1,43 +1,59 @@
 //! Chat-owned command rows, output cursors and atomic report publication.
 use crate::storage::db::{with_transaction, Database, Transaction};
-use kanto_contracts::tools::project::{BackgroundJob, JobNotify};
+use kanto_contracts::tools::project::{BackgroundJob, JobNotify, BACKGROUND_JOB_HISTORY_PAGE_SIZE};
 use sqlx::Row;
 
 pub struct StoredJob {
     pub job: BackgroundJob,
-    pub output_path: String,
     pub output_start: i64,
 }
-fn decode(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<StoredJob> {
-    Ok(StoredJob {
-        job: BackgroundJob {
-            id: row.try_get("id")?,
-            chat_id: row.try_get("chat_id")?,
-            started_by_run_id: row.try_get("started_by_run_id")?,
-            command: row.try_get("command")?,
-            cwd: row.try_get("cwd")?,
-            notify: match row.try_get::<&str, _>("notify")? {
-                "lines" => JobNotify::Lines,
-                _ => JobNotify::Exit,
-            },
-            status: row.try_get("status")?,
-            exit_code: row.try_get("exit_code")?,
-            started_at: row.try_get("started_at")?,
-            ended_at: row.try_get("ended_at")?,
+fn decode_job(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<BackgroundJob> {
+    Ok(BackgroundJob {
+        id: row.try_get("id")?,
+        chat_id: row.try_get("chat_id")?,
+        started_by_run_id: row.try_get("started_by_run_id")?,
+        command: row.try_get("command")?,
+        cwd: row.try_get("cwd")?,
+        notify: match row.try_get::<&str, _>("notify")? {
+            "lines" => JobNotify::Lines,
+            _ => JobNotify::Exit,
         },
-        output_path: row.try_get("output_path")?,
-        output_start: row.try_get("output_start")?,
+        status: row.try_get("status")?,
+        exit_code: row.try_get("exit_code")?,
+        started_at: row.try_get("started_at")?,
+        ended_at: row.try_get("ended_at")?,
     })
 }
-/// `principal` is the user whose run started the command. Only that user can
-/// list, read or stop it, even when other admins use the same chat.
-pub async fn insert(
+fn decode(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<StoredJob> {
+    let output_start: i64 = row.try_get("output_start")?;
+    anyhow::ensure!(
+        output_start >= 0,
+        "Background command output offset is invalid."
+    );
+    Ok(StoredJob {
+        job: decode_job(&row)?,
+        output_start,
+    })
+}
+
+#[cfg(test)]
+pub(crate) async fn insert(
     database: &Database,
     job: &BackgroundJob,
-    path: &str,
     principal: &str,
 ) -> anyhow::Result<()> {
     let mut tx = database.write_transaction().await?;
+    insert_in(&mut tx, job, principal).await?;
+    tx.commit().await
+}
+
+/// `principal` is the user whose run started the command. Only that user can
+/// list, read or stop it, even when other admins use the same chat.
+pub(crate) async fn insert_in(
+    tx: &mut Transaction<'_>,
+    job: &BackgroundJob,
+    principal: &str,
+) -> anyhow::Result<()> {
     let count: i64 = sqlx::query_scalar(
         "select count(*) from background_jobs where chat_id=$1 and status='running'",
     )
@@ -48,11 +64,11 @@ pub async fn insert(
         count < 8,
         "This chat already has 8 running background commands. Stop one before starting another."
     );
-    sqlx::query("insert into background_jobs(id,chat_id,started_by_run_id,principal,command,cwd,notify,status,started_at,output_path) values($1,$2,$3,$4,$5,$6,$7,'running',$8,$9)")
+    sqlx::query("insert into background_jobs(id,chat_id,started_by_run_id,principal,command,cwd,notify,status,started_at) values($1,$2,$3,$4,$5,$6,$7,'running',$8)")
         .bind(&job.id).bind(job.chat_id).bind(&job.started_by_run_id).bind(principal).bind(&job.command).bind(&job.cwd)
         .bind(if job.notify == JobNotify::Lines { "lines" } else { "exit" })
-        .bind(job.started_at).bind(path).execute(&mut **tx.transaction_mut()).await?;
-    tx.commit().await
+        .bind(job.started_at).execute(&mut **tx.transaction_mut()).await?;
+    Ok(())
 }
 pub async fn get(database: &Database, chat: i64, id: &str) -> anyhow::Result<StoredJob> {
     let row = sqlx::query("select * from background_jobs where chat_id=$1 and id=$2")
@@ -103,49 +119,103 @@ pub async fn list(
     database: &Database,
     chat: i64,
     principal: &str,
+    before: Option<&str>,
 ) -> anyhow::Result<Vec<BackgroundJob>> {
-    sqlx::query("select * from background_jobs where chat_id=$1 and principal=$2 order by started_at desc,id")
-        .bind(chat)
-        .bind(principal)
-        .fetch_all(database.pool())
-        .await?
-        .into_iter()
-        .map(|row| Ok(decode(row)?.job))
-        .collect()
-}
-/// Whether this principal has a command in the chat, including retained output
-/// from commands that have already ended.
-pub async fn has_owned(database: &Database, chat: i64, principal: &str) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar(
-        "select exists(select 1 from background_jobs where chat_id=$1 and principal=$2)",
+    // Include active jobs on the first page only. A history cursor belongs to
+    // the same chat and principal and follows the listing's tie-break on id.
+    sqlx::query(
+        "with cursor as (
+             select started_at,id from background_jobs
+             where chat_id=$1 and principal=$2 and id=$3 and status<>'running'
+         ), recent as (
+             select j.* from background_jobs j
+             where j.chat_id=$1 and j.principal=$2 and j.status<>'running'
+               and ($3 is null or exists (
+                   select 1 from cursor c
+                   where j.started_at<c.started_at or (j.started_at=c.started_at and j.id<c.id)
+               ))
+             order by j.started_at desc,j.id desc limit $4
+         )
+         select * from background_jobs where chat_id=$1 and principal=$2 and status='running' and $3 is null
+         union all select * from recent order by started_at desc,id desc",
     )
     .bind(chat)
     .bind(principal)
-    .fetch_one(database.pool())
-    .await?)
+    .bind(before)
+    .bind(BACKGROUND_JOB_HISTORY_PAGE_SIZE as i64)
+    .fetch_all(database.pool())
+    .await?
+    .iter()
+    .map(decode_job)
+    .collect()
 }
-pub async fn running(database: &Database) -> anyhow::Result<Vec<StoredJob>> {
-    sqlx::query("select * from background_jobs where status='running'")
-        .fetch_all(database.pool())
-        .await?
-        .into_iter()
-        .map(decode)
-        .collect()
-}
-pub async fn retained_output_paths(database: &Database) -> anyhow::Result<Vec<String>> {
-    Ok(
-        sqlx::query_scalar("select output_path from background_jobs")
-            .fetch_all(database.pool())
-            .await?,
-    )
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListCursor {
+    pub(crate) started_at: i64,
+    pub(crate) id: String,
 }
 
-pub async fn completed_output_paths_in(
-    tx: &mut Transaction<'_>,
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(sqlx::FromRow)]
+pub(crate) struct JobPreview {
+    pub(crate) id: String,
+    pub(crate) command: String,
+    pub(crate) status: String,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) started_at: i64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn list_previews(
+    database: &Database,
     chat: i64,
-) -> anyhow::Result<Vec<String>> {
+    principal: &str,
+    before: Option<&ListCursor>,
+    limit: i64,
+) -> anyhow::Result<Vec<JobPreview>> {
+    let query = match before {
+        Some(cursor) => sqlx::query_as(
+            "select id,substr(command,1,200) as command,status,exit_code,started_at \
+             from background_jobs where chat_id=$1 and principal=$2 \
+             and (started_at,id)<($3,$4) order by started_at desc,id desc limit $5",
+        )
+        .bind(chat)
+        .bind(principal)
+        .bind(cursor.started_at)
+        .bind(&cursor.id),
+        None => sqlx::query_as(
+            "select id,substr(command,1,200) as command,status,exit_code,started_at \
+             from background_jobs where chat_id=$1 and principal=$2 \
+             order by started_at desc,id desc limit $3",
+        )
+        .bind(chat)
+        .bind(principal),
+    };
+    Ok(query.bind(limit).fetch_all(database.pool()).await?)
+}
+
+pub async fn running(database: &Database) -> anyhow::Result<Vec<BackgroundJob>> {
+    sqlx::query(
+        "select id,chat_id,started_by_run_id,command,cwd,notify,status,exit_code,started_at,ended_at
+         from background_jobs where status='running'",
+    )
+    .fetch_all(database.pool())
+    .await?
+    .iter()
+    .map(decode_job)
+    .collect()
+}
+pub async fn retained_ids(database: &Database) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar("select id from background_jobs")
+        .fetch_all(database.pool())
+        .await?)
+}
+
+pub async fn completed_ids_in(tx: &mut Transaction<'_>, chat: i64) -> anyhow::Result<Vec<String>> {
     with_transaction!(tx, |conn| Ok(sqlx::query_scalar(
-        "select output_path from background_jobs where chat_id=$1 and status<>'running'"
+        "select id from background_jobs where chat_id=$1 and status<>'running'"
     )
     .bind(chat)
     .fetch_all(&mut **conn)

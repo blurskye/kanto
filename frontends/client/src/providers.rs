@@ -14,6 +14,11 @@ pub trait ProviderCatalogConnection {
     ) -> impl Future<Output = Result<kanto_contracts::providers::catalog::AccountCatalog, ClientError>>;
 }
 
+/// A refresh refusal that needs no lookup of the original operation.
+pub fn refresh_was_rejected(error: &ClientError) -> bool {
+    error.definitely_rejected() || matches!(error, ClientError::Conflict)
+}
+
 pub trait ProviderAccountsConnection {
     fn exported_tools(
         &self,
@@ -46,11 +51,16 @@ pub trait ProviderAccountsConnection {
         &self,
         request: UpdateProviderAccountRequest,
     ) -> impl Future<Output = Result<ProviderAccountView, ClientError>>;
+    fn provider_account_delete_impact(
+        &self,
+        provider: String,
+        account: String,
+    ) -> impl Future<Output = Result<AccountRemoval, ClientError>>;
     fn delete_provider_account(
         &self,
         provider: String,
         account: String,
-    ) -> impl Future<Output = Result<(), ClientError>>;
+    ) -> impl Future<Output = Result<AccountRemoval, ClientError>>;
     fn refresh_provider_account(
         &self,
         request: RefreshProviderAccountRequest,

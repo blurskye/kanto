@@ -22,8 +22,9 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-/// The existing native private-draft ceiling. Installation secret bounds are unrelated.
-pub const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
+/// Upper ceiling for device records. Each caller still supplies its own limit; installation
+/// secret bounds are unrelated.
+pub const MAX_RECORD_BYTES: usize = 6 * 1024 * 1024;
 
 /// No Debug: paths/record names can identify private principals, not diagnostics.
 pub struct Root {
@@ -36,7 +37,7 @@ struct State {
     descendants: BTreeMap<PathBuf, Directory>,
     // Parents whose entries this owner created; unchanged shared ancestors need
     // not support writes/fsync merely because they are traversal authorities.
-    created_parents: Vec<Directory>,
+    created_parents: Vec<(usize, Directory)>,
     // OS publication uncertainty, not another application journal. Only the
     // published inode identity is retained; no record contents or credentials.
     uncertain: BTreeMap<PathBuf, Identity>,
@@ -97,20 +98,46 @@ impl Root {
     }
 
     pub fn read(&self, record: &Path, limit: usize) -> Result<Option<Vec<u8>>, RecordError> {
+        self.read_inner(record, limit, Ok)
+    }
+
+    pub fn read_text(&self, record: &Path, limit: usize) -> Result<Option<String>, RecordError> {
+        self.read_inner(record, limit, |bytes| {
+            String::from_utf8(bytes).map_err(|_| RecordError::InvalidText)
+        })
+    }
+
+    fn read_inner<T>(
+        &self,
+        record: &Path,
+        limit: usize,
+        decode: impl FnOnce(Vec<u8>) -> Result<T, RecordError>,
+    ) -> Result<Option<T>, RecordError> {
         let names = record_names(record, limit)?;
         let mut state = self.lock()?;
         let Some(chain) = state.walk(&names[..names.len() - 1], false)? else {
             return Ok(None);
         };
         let directory = chain.last().expect("private root");
-        let bytes = directory
+        let value = directory
             .open_record(names.last().expect("record name"))?
-            .map(|file| read_file(file, limit))
+            .map(|file| read_file(file, limit).and_then(decode))
             .transpose()?;
         // Reload accepts the currently saved value after a failed durability sync.
         // A subsequent explicit save may replace it normally.
         state.uncertain.remove(record);
-        Ok(bytes)
+        Ok(value)
+    }
+
+    /// Tighten an older owned record before a save; callers hold the record's writer lock.
+    pub fn protect_record(&self, record: &Path, limit: usize) -> Result<(), RecordError> {
+        let names = record_names(record, limit)?;
+        let mut state = self.lock()?;
+        if let Some(chain) = state.walk(&names[..names.len() - 1], false)? {
+            let directory = chain.last().expect("private root");
+            directory.protect_record(names.last().expect("record name"))?;
+        }
+        Ok(())
     }
 
     /// Return success only after physical file and original-directory durability.
@@ -121,7 +148,39 @@ impl Root {
         bytes: &[u8],
         limit: usize,
     ) -> Result<DurableWrite, WriteFailure> {
-        self.write_inner(record, bytes, limit, &write::System)
+        self.write_inner(record, bytes, limit, Some(limit), &write::System)
+    }
+
+    /// Explicitly replace a record without reading its old bytes. The existing
+    /// file and its directory still pass the same descriptor and identity checks.
+    pub fn reset(
+        &self,
+        record: &Path,
+        bytes: &[u8],
+        limit: usize,
+    ) -> Result<DurableWrite, WriteFailure> {
+        self.write_inner(record, bytes, limit, None, &write::System)
+    }
+
+    /// Keep invalid existing text intact rather than replacing it.
+    pub fn write_text(
+        &self,
+        record: &Path,
+        value: &str,
+        limit: usize,
+    ) -> Result<DurableWrite, WriteFailure> {
+        self.write_checked(
+            record,
+            value.as_bytes(),
+            limit,
+            Some(limit),
+            &write::System,
+            |bytes| {
+                std::str::from_utf8(bytes)
+                    .map(|_| ())
+                    .map_err(|_| RecordError::InvalidText)
+            },
+        )
     }
 
     /// Confirm an uncertain publication without renaming/replaying it. Requires
@@ -156,7 +215,7 @@ impl Root {
                 return Err(RecordError::Changed);
             }
             file.sync_all().map_err(RecordError::io)?;
-            state.sync_chain(&chain)?;
+            state.sync_chain(&chain, &write::System)?;
             Ok(())
         })();
         match operation {
@@ -202,8 +261,10 @@ impl State {
                 Some(next) => next,
                 None if !create => return Ok(None),
                 None => {
-                    let next = parent.create_child(name)?;
-                    self.created_parents.push(parent.clone());
+                    let (next, created) = parent.create_child(name)?;
+                    if created {
+                        self.created_parents.push((index, parent.clone()));
+                    }
                     next
                 }
             };
@@ -230,8 +291,11 @@ impl State {
                     Some(next) => next,
                     None if !create => return Ok(None),
                     None => {
-                        let next = parent.create_child(name)?;
-                        self.created_parents.push(parent.clone());
+                        let (next, created) = parent.create_child(name)?;
+                        if created {
+                            self.created_parents
+                                .push((self.root_names.len() + chain.len() - 1, parent.clone()));
+                        }
                         next
                     }
                 };
@@ -245,15 +309,26 @@ impl State {
         Ok(Some(chain))
     }
 
-    fn sync_chain(&self, chain: &[Directory]) -> Result<(), RecordError> {
-        // Children first, then ORIGINAL parents whose entries we created. This
-        // also confirms entries from earlier interrupted writes, without chmod
-        // or unnecessary fsync of unrelated unchanged shared ancestors.
-        for directory in chain.iter().rev() {
-            directory.sync()?;
+    fn sync_chain(
+        &self,
+        chain: &[Directory],
+        ops: &impl write::Operations,
+    ) -> Result<(), RecordError> {
+        // Sync the record's parent and every original directory whose entries
+        // we created, including entries from interrupted writes. Children first.
+        let leaf = chain.last().expect("private root");
+        let mut directories = vec![(self.root_names.len() + chain.len() - 1, leaf)];
+        for (depth, directory) in &self.created_parents {
+            if !directories
+                .iter()
+                .any(|(_, queued)| std::sync::Arc::ptr_eq(&queued.file, &directory.file))
+            {
+                directories.push((*depth, directory));
+            }
         }
-        for directory in self.created_parents.iter().rev() {
-            directory.sync()?;
+        directories.sort_unstable_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+        for (_, directory) in directories {
+            ops.sync_directory(directory)?;
         }
         Ok(())
     }

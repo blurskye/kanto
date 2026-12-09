@@ -6,10 +6,11 @@ use crate::{
     features::{
         attention::needs,
         workspace::timeline::{
-            day_label, labelled_ghosts, pack_rows, run_end, run_start, Ghost, Target, TimelineView,
-            DAY, GLIDE_MS,
+            day_label, labelled_ghosts, pack_intervals, run_end, run_start, Ghost, Target,
+            TimelineView, GLIDE_MS,
         },
     },
+    platform::frame,
     primitives::{
         controls::{Button, Div},
         motion::{clock_ms, ease_out, FRAME},
@@ -20,6 +21,7 @@ use kanto_contracts::runs::{
     history::{RunKind, RunRecord},
     RunLifecycleState,
 };
+use std::rc::Rc;
 
 /// Row pitch and bar height, in px.
 const PITCH: f64 = 30.0;
@@ -35,11 +37,11 @@ pub(crate) fn glide(mut view: Signal<TimelineView>, target: Target, reduced: boo
         let view = view.peek();
         (view.motion, view.start)
     };
-    let began = clock_ms();
+    let began = frame::now();
     spawn(async move {
         loop {
             futures_timer::Delay::new(FRAME).await;
-            let progress = ((clock_ms() - began) / GLIDE_MS).min(1.0);
+            let progress = ((frame::now() - began) / GLIDE_MS).min(1.0);
             let mut view = view.write();
             if view.motion != motion {
                 return;
@@ -63,11 +65,11 @@ pub(crate) fn fling(mut view: Signal<TimelineView>, speed: f64, reduced: bool) {
     view.with_mut(TimelineView::fling);
     let motion = view.peek().motion;
     spawn(async move {
-        let mut last = clock_ms();
+        let mut last = frame::now();
         let mut speed = speed;
         loop {
             futures_timer::Delay::new(FRAME).await;
-            let time = clock_ms();
+            let time = frame::now();
             let dt = time - last;
             last = time;
             let mut view = view.write();
@@ -82,8 +84,8 @@ pub(crate) fn fling(mut view: Signal<TimelineView>, speed: f64, reduced: bool) {
     });
 }
 
-fn clock(at: f64, offset: i32) -> String {
-    needs::clock((at / 1000.0).floor() as i64, offset)
+fn clock(at: f64, view: &TimelineView) -> String {
+    needs::clock((at / 1000.0).floor() as i64, view.offset_at(at))
 }
 
 pub(crate) const fn kind_label(kind: RunKind) -> &'static str {
@@ -108,8 +110,8 @@ pub(crate) fn result(run: &RunRecord) -> (&'static str, &'static str) {
     }
 }
 
-fn ghost_text(ghost: &Ghost, offset: i32) -> String {
-    format!("{} {}", clock(ghost.at, offset), ghost.title)
+fn ghost_text(ghost: &Ghost, view: &TimelineView) -> String {
+    format!("{} {}", clock(ghost.at, view), ghost.title)
 }
 
 /// A pointer held on the track, and how fast it last moved (px per ms).
@@ -125,11 +127,10 @@ struct Drag {
 
 /// One machine's lane as drawn: its rows of bars, the ghosts in view and which
 /// of them keep a label.
-struct Lane {
-    rows: Vec<Vec<RunRecord>>,
+struct Lane<'a> {
+    rows: Vec<Vec<&'a RunRecord>>,
     near: Vec<Ghost>,
     labelled: std::collections::BTreeSet<String>,
-    counts: String,
     height: f64,
 }
 
@@ -178,7 +179,7 @@ struct Tip {
 pub(super) fn Timeline(
     view: Signal<TimelineView>,
     /// Every run read so far, today's and earlier days'.
-    runs: Vec<RunRecord>,
+    runs: Rc<Vec<RunRecord>>,
     /// Scheduled runs within a day, past now.
     ghosts: Vec<Ghost>,
     machine: String,
@@ -200,11 +201,66 @@ pub(super) fn Timeline(
         }
     });
 
+    let runs = use_memo(use_reactive!(|runs| runs));
+    let span = use_memo(move || view.read().span);
+    // Open bars stay on their row until a refreshed record gives them an end.
+    let placed = use_memo(move || {
+        let per_ms = width() / span();
+        let intervals: Vec<_> = runs
+            .read()
+            .iter()
+            .map(|run| {
+                let start = run_start(run);
+                let end = run_end(run).unwrap_or(f64::INFINITY);
+                let letters = run.title.chars().count() as f64;
+                let label = if (end - start) * per_ms < (24.0 + 7.0 * letters).min(96.0) {
+                    (7.0 * letters + 16.0) / per_ms
+                } else {
+                    0.0
+                };
+                (start, end, label)
+            })
+            .collect();
+        let rows = pack_intervals(
+            intervals
+                .iter()
+                .map(|&(start, end, label)| (start, end + label)),
+        );
+        (rows, intervals)
+    });
+    let day = use_memo(move || {
+        let view = view.read();
+        let day = view.day();
+        (day, view.day_end(day))
+    });
+    let counts = use_memo(move || {
+        let (day, end) = day();
+        let (mut live, mut done) = (0, 0);
+        for run in runs.read().iter().filter(|run| run.parent_run_id.is_none()) {
+            if run_start(run) >= end {
+                continue;
+            }
+            match run_end(run) {
+                None => live += 1,
+                Some(settled) if settled >= day && run.status == RunLifecycleState::Completed => {
+                    done += 1;
+                }
+                _ => {}
+            }
+        }
+        [(live, "running"), (done, "done")]
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, label)| format!("{count} {label}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    });
+    let counts = counts();
+    let runs = runs.read();
+    let placed = placed.read();
     let v = view.read().clone();
-    let offset = v.offset_minutes;
     let track = width();
     let now = v.now;
-    let ghosts: Vec<Ghost> = ghosts.into_iter().filter(|ghost| ghost.at > now).collect();
     let per_ms = track / v.span;
     let end_of = |run: &RunRecord| run_end(run).unwrap_or(now);
     // A bar that began before the window is drawn from the edge, cut flat, with its title in the part you can see.
@@ -222,29 +278,24 @@ pub(super) fn Timeline(
     let inside = |run: &RunRecord| shown_px(run) >= (24.0 + 7.0 * letters(run)).min(96.0);
     // A bar cut at the edge keeps its title inside or not at all, so it never runs into the next bar on its row.
     let outside = |run: &RunRecord| !inside(run) && !cut(run) && end_of(run) >= v.start;
-    // A label after a short bar takes room on its row, so packing counts it.
-    let range = |run: &RunRecord| {
-        let label = if outside(run) {
-            (7.0 * letters(run) + 16.0) / per_ms
-        } else {
-            0.0
-        };
-        (run_start(run), end_of(run) + label)
-    };
     let ghost_room = |ghost: &Ghost| {
         14.0 + if ghost.bot.is_some() { 19.0 } else { 0.0 }
-            + 6.6 * ghost_text(ghost, offset).chars().count() as f64
+            + 6.6 * ghost_text(ghost, &v).chars().count() as f64
     };
     let flip = |ghost: &Ghost| v.at(ghost.at) > 70.0;
 
     // A machine that never ran anything and has nothing scheduled has no lane.
     let lane = (!runs.is_empty() || !ghosts.is_empty()).then(|| {
         let margin = v.span / 4.0;
-        let rows: Vec<Vec<RunRecord>> = pack_rows(&runs, range)
-            .into_iter()
+        let (rows, intervals) = &*placed;
+        let rows: Vec<Vec<&RunRecord>> = rows
+            .iter()
             .map(|row| {
-                row.into_iter()
-                    .filter(|run| v.touches(run_start(run), end_of(run), margin))
+                let first = row.partition_point(|&index| intervals[index].1 < v.start - margin);
+                row[first..]
+                    .iter()
+                    .take_while(|&&index| intervals[index].0 <= v.end() + margin)
+                    .map(|&index| &runs[index])
                     .collect()
             })
             .collect();
@@ -253,24 +304,6 @@ pub(super) fn Timeline(
             .filter(|ghost| ghost.at >= v.start && ghost.at <= v.end())
             .cloned()
             .collect();
-        let day = v.day();
-        let on_day: Vec<&RunRecord> = runs
-            .iter()
-            .filter(|run| {
-                run.parent_run_id.is_none() && end_of(run) >= day && run_start(run) < day + DAY
-            })
-            .collect();
-        let live = on_day.iter().filter(|run| run_end(run).is_none()).count();
-        let done = on_day
-            .iter()
-            .filter(|run| run_end(run).is_some() && run.status == RunLifecycleState::Completed)
-            .count();
-        let counts = [(live, "running"), (done, "done")]
-            .iter()
-            .filter(|(count, _)| *count > 0)
-            .map(|(count, label)| format!("{count} {label}"))
-            .collect::<Vec<_>>()
-            .join(" · ");
         // Rows keep their place while you pan; the lane is only as tall as the rows in view.
         let used = rows
             .iter()
@@ -288,7 +321,6 @@ pub(super) fn Timeline(
             rows,
             near,
             labelled,
-            counts,
             height,
         }
     });
@@ -308,12 +340,7 @@ pub(super) fn Timeline(
     }
     later.sort_by(|a, b| a.at.total_cmp(&b.at));
 
-    let midnights = v.midnights();
-    let ticks: Vec<(f64, bool)> = v
-        .ticks()
-        .into_iter()
-        .map(|tick| (tick, midnights.contains(&tick)))
-        .collect();
+    let ticks = v.axis_ticks();
     let axis_ticks: Vec<(f64, bool, String)> = ticks
         .iter()
         .filter(|(tick, _)| v.tick_shown(*tick, track))
@@ -321,13 +348,13 @@ pub(super) fn Timeline(
             let label = if *day {
                 day_label(&v, *tick)
             } else {
-                clock(*tick, offset)
+                clock(*tick, &v)
             };
             (*tick, *day, label)
         })
         .collect();
     let now_at = v.at(now) / 100.0;
-    let shows_now = v.shows_now();
+    let shows_now = v.is_today() && v.shows_now();
     let dragging = drag().is_some_and(|drag| drag.moved);
 
     // What the drawing needs per bar and per ghost, worked out once.
@@ -337,7 +364,7 @@ pub(super) fn Timeline(
                 .rows
                 .iter()
                 .enumerate()
-                .flat_map(|(row, runs)| runs.iter().map(move |run| (row, run)))
+                .flat_map(|(row, runs)| runs.iter().map(move |&run| (row, run)))
                 .map(|(row, run)| {
                     let live = run_end(run).is_none();
                     let failed = !live && run.status == RunLifecycleState::Failed;
@@ -385,7 +412,7 @@ pub(super) fn Timeline(
                 .iter()
                 .map(|ghost| GhostView {
                     id: ghost.id.clone(),
-                    text: ghost_text(ghost, offset),
+                    text: ghost_text(ghost, &v),
                     bot: ghost.bot.clone(),
                     left: v.at(ghost.at),
                     flip: flip(ghost),
@@ -422,8 +449,8 @@ pub(super) fn Timeline(
         let when = format!(
             "{} · {}–{} · {}",
             day_label(&v, v.day_start(start)),
-            clock(start, offset),
-            end.map_or_else(|| "now".to_owned(), |end| clock(end, offset)),
+            clock(start, &v),
+            end.map_or_else(|| "now".to_owned(), |end| clock(end, &v)),
             needs::duration(((end.unwrap_or(now) - start) / 1000.0) as i64)
         );
         let (word, result) = result(run);
@@ -459,7 +486,7 @@ pub(super) fn Timeline(
         drag.set(Some(Drag {
             id: event.pointer_id(),
             last_x: event.client_coordinates().x,
-            last_time: clock_ms(),
+            last_time: frame::now(),
             velocity: 0.0,
             moved: false,
             touch,
@@ -472,12 +499,20 @@ pub(super) fn Timeline(
         if held.id != event.pointer_id() {
             return;
         }
+        if !held.touch
+            && !event
+                .held_buttons()
+                .contains(dioxus::html::input_data::MouseButton::Primary)
+        {
+            drag.set(None);
+            return;
+        }
         let x = event.client_coordinates().x;
         let dx = x - held.last_x;
         if dx.abs() < 1.0 {
             return;
         }
-        let time = clock_ms();
+        let time = frame::now();
         let dt = (time - held.last_time).max(1.0);
         pan_by(-dx);
         held.moved = true;
@@ -497,7 +532,7 @@ pub(super) fn Timeline(
         if held.moved
             && held.touch
             && held.velocity.abs() > 0.05
-            && clock_ms() - held.last_time < 80.0
+            && frame::now() - held.last_time < 80.0
         {
             let ms_per_px = view.peek().span / width.peek().max(1.0);
             fling(view, -held.velocity * ms_per_px, reduced);
@@ -526,7 +561,7 @@ pub(super) fn Timeline(
                         small { key: "{tick}", class: match (day, v.at(tick) < 3.0) { (true, true) => "day edge", (true, false) => "day", (false, true) => "edge", _ => "" },
                             style: "left:{v.at(tick)}%", "{label}" }
                     }
-                    if shows_now { b { class: "tl-now-tag", i {} {clock(now, offset)} } }
+                    if shows_now { b { class: "tl-now-tag", i {} {clock(now, &v)} } }
                 }
             }
             Div { class: if dragging { "tl-body dragging" } else { "tl-body" }, role: "group",
@@ -535,6 +570,14 @@ pub(super) fn Timeline(
                 onpointermove: move |event| moving(event),
                 onpointerup: move |event| release(event),
                 onpointercancel: move |_| drag.set(None),
+                onpointerleave: move |event: PointerEvent| {
+                    let left_before_drag = drag.peek().is_some_and(|held| {
+                        held.id == event.pointer_id() && !held.touch && !held.moved
+                    });
+                    if left_before_drag {
+                        drag.set(None);
+                    }
+                },
                 onwheel: move |event: WheelEvent| {
                     let raw = event.delta().strip_units();
                     let scale = match event.delta() {
@@ -576,7 +619,7 @@ pub(super) fn Timeline(
                     Div { class: "tl-lane",
                         Div { class: "tl-lane-label",
                             strong { "{machine}" }
-                            small { "{lane.counts}" }
+                            small { "{counts}" }
                         }
                         Div { class: "tl-track", style: "height:{lane.height}px",
                             Div { class: "tl-clip",
@@ -646,7 +689,7 @@ pub(super) fn Timeline(
                     for ghost in later.iter().take(2) {
                         span { "·" }
                         Button { r#type: "button", onclick: move |_| ctx.open_scheduled(),
-                            {format!("{} {}", clock(ghost.at, offset), ghost.title)} }
+                            {format!("{} {}", clock(ghost.at, &v), ghost.title)} }
                     }
                     if later.len() > 2 {
                         span { "·" }
@@ -691,6 +734,8 @@ mod tests {
             kind: RunKind::Chat,
             title: title.into(),
             agent_id: None,
+            agent_name: None,
+            assignment: None,
             model: None,
             project_id: None,
             bot_id: None,
@@ -710,17 +755,17 @@ mod tests {
                 let app = use_context_provider(|| Signal::new(AppState::default()));
                 let live = crate::features::attention::provide(app);
                 let notice = use_signal(|| None::<String>);
-                let popover = use_signal(|| None::<String>);
+                let hold = super::super::rows::use_hold();
                 use_context_provider(|| Ctx {
                     app,
                     live,
                     on_load_chat: EventHandler::new(|_| {}),
-                    on_close: EventHandler::new(|_| {}),
                     notice,
-                    popover,
+                    hold,
+                    phone: None,
                 });
-                let view = use_signal(|| TimelineView::new(NOW, 0));
-                rsx! { Timeline { view, runs, ghosts, machine: "desync".to_string(), on_step: |_| {} } }
+                let view = use_signal(|| TimelineView::new(NOW, Some(0)));
+                rsx! { Timeline { view, runs: runs.into(), ghosts, machine: "workshop".to_string(), on_step: |_| {} } }
             },
             (runs, ghosts),
         );
@@ -804,7 +849,7 @@ mod tests {
                 },
             ],
         );
-        assert!(html.contains(">desync<"), "{html}");
+        assert!(html.contains(">workshop<"), "{html}");
         assert!(
             html.contains("1 running · 3 done"),
             "workers fold under their run: {html}"
@@ -817,7 +862,10 @@ mod tests {
             "a run that began before the window is cut at its edge"
         );
         assert!(html.contains("data-kind=\"subagent\""));
-        assert!(html.contains("bot-avatar"), "a bot's bar wears its face");
+        assert!(
+            html.contains("bot-avatar"),
+            "a bot's run shows its face on the bar, like the mock"
+        );
         assert!(html.contains("tl-now-tag"));
         assert!(html.contains("20:10"));
         // The now tag hides the hour tick it would cover; the others show.

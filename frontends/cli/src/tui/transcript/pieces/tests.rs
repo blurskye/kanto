@@ -91,6 +91,18 @@ fn progress_and_card_read_as_plain_lines() {
         out,
         ["Docs", "Line one", "Line two", "Guide: https://example.com"]
     );
-    let out = text(json!({"kind":"card","title":"Docs","link":{"url":"file:///etc/passwd"}}));
-    assert_eq!(out, ["Docs"]);
+    for url in [
+        "file:///etc/passwd",
+        "https://",
+        "https://:443",
+        "https://user@/docs",
+        "https://[]/",
+        "https://example.com:abc",
+    ] {
+        let out = text(json!({
+            "kind":"card","title":"Docs","body":"Read the guide",
+            "link":{"url":url,"label":"Guide"}
+        }));
+        assert_eq!(out, ["Docs", "Read the guide"], "{url}");
+    }
 }

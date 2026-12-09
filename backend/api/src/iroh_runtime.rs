@@ -1,61 +1,5 @@
-//! Owns the backend Iroh listener, bootstrap tickets and read-only ticket inspection.
-//! `native::start_server` creates a `native::RunningIrohServer`, and
-//! `inspect_iroh_ticket` checks a ticket without creating a persistent client identity.
-//! It does not enroll the requesting device's native profile; native clients own
-//! that identity, so `claim_remote_iroh_owner` rejects HTTP enrollment.
-
-#[cfg(feature = "server")]
-use dioxus::prelude::dioxus_server;
-use dioxus::prelude::{dioxus_fullstack, post, ServerFnError};
-
-pub use kanto_contracts::machines::{
-    ClaimRemoteOwnerRequest, IrohTicketInspection, RemoteServerProfile,
-};
-
-#[post("/api/iroh/ticket/inspect")]
-pub async fn inspect_iroh_ticket(ticket: String) -> Result<IrohTicketInspection, ServerFnError> {
-    #[cfg(all(feature = "server", feature = "iroh"))]
-    {
-        let ticket = kanto_iroh_transport::inspection::parse_live_ticket(
-            &ticket,
-            kanto_platform::clock::unix_timestamp(),
-        )
-        .map_err(|error| ServerFnError::ServerError {
-            code: 400,
-            message: error.to_string(),
-            details: None,
-        })?;
-        return native::inspect_ticket(&ticket)
-            .await
-            .map_err(|_| ServerFnError::ServerError {
-                code: 503,
-                message: kanto_iroh_transport::inspection::UNREACHABLE.into(),
-                details: None,
-            });
-    }
-    #[cfg(not(all(feature = "server", feature = "iroh")))]
-    {
-        let _ = ticket;
-        Err(ServerFnError::new(
-            "Iroh connections are unavailable in this backend build.",
-        ))
-    }
-}
-
-#[post("/api/iroh/ticket/claim-owner")]
-pub async fn claim_remote_iroh_owner(
-    request: ClaimRemoteOwnerRequest,
-) -> Result<RemoteServerProfile, ServerFnError> {
-    // Enrollment must run on the native device whose endpoint/credential is
-    // being authorized. HTTP has no such custody contract: forwarding this to
-    // a process-global frontend registry paired the daemon host, not the caller.
-    // Keep the route explicit rather than consume a ticket and report false
-    // device success. Native desktop/Android enrollment remains supported.
-    let _ = request;
-    Err(ServerFnError::new(
-        "Pair from the desktop or mobile app on the device you want to add.",
-    ))
-}
+//! Owns the backend Iroh listener and bootstrap tickets. Native clients verify
+//! tickets and enroll with their own device identity; HTTP cannot enroll them.
 
 /// Print a scannable QR of a pairing ticket so a phone can pair without typing.
 #[cfg(feature = "iroh")]
@@ -88,12 +32,12 @@ pub fn print_ticket_qr(ticket: &str) {
 
 #[cfg(all(feature = "server", feature = "iroh"))]
 pub mod native {
-    use std::{str::FromStr, sync::Arc, time::Duration};
+    use std::{sync::Arc, time::Duration};
 
     use kanto_iroh_transport::{
         identity::{encode, load_or_create_secret, random_id},
-        BootstrapClient, BootstrapRequest, BootstrapResponse, BootstrapServer, BootstrapService,
-        ControlRequest, ControlResponse, ControlService, KantoTicket, NetworkMode,
+        BootstrapRequest, BootstrapResponse, BootstrapServer, BootstrapService, ControlRequest,
+        ControlResponse, ControlService, InvitationPurpose, KantoTicket, NetworkMode,
     };
     use kanto_platform::clock::unix_timestamp;
     use kanto_runtime::machines::secret_hash;
@@ -101,12 +45,9 @@ pub mod native {
     use kanto_runtime::machines::IrohInvitation;
     use kanto_runtime::storage::installed::DurableStore;
 
-    use super::IrohTicketInspection;
-
     const DEFAULT_INVITATION_TTL_SECONDS: i64 = 15 * 60;
     pub struct RunningIrohServer {
         server: BootstrapServer,
-        store: DurableStore,
         pub(crate) ingress: crate::machines::MachineIngress,
     }
 
@@ -125,13 +66,55 @@ pub mod native {
             router.layer(dioxus::server::axum::Extension(self.ingress.clone()))
         }
 
+        /// Explicit local setup may wait briefly for a relay address in the
+        /// ticket; normal service startup does not wait for relay availability.
+        pub async fn create_setup_ticket(&self) -> anyhow::Result<String> {
+            let _ = tokio::time::timeout(Duration::from_secs(10), self.server.endpoint().online())
+                .await;
+            self.ingress.create_bootstrap_ticket(unix_timestamp()).await
+        }
+
+        pub async fn shutdown(self) -> anyhow::Result<()> {
+            self.server.shutdown().await
+        }
+    }
+
+    /// Render a ticket for a local setup terminal. The API never logs its contents.
+    pub fn render_ticket_qr(ticket: &str) -> Option<String> {
+        use qrcodegen::{QrCode, QrCodeEcc};
+        let code = QrCode::encode_text(ticket, QrCodeEcc::Medium).ok()?;
+        let border = 4;
+        let size = code.size();
+        let module = |x, y| x >= 0 && y >= 0 && x < size && y < size && code.get_module(x, y);
+        let mut out = String::new();
+        for y in (0..size + border * 2).step_by(2) {
+            for x in 0..size + border * 2 {
+                let top = module(x - border, y - border);
+                let bottom = module(x - border, y + 1 - border);
+                out.push(match (top, bottom) {
+                    (true, true) => '█',
+                    (true, false) => '▀',
+                    (false, true) => '▄',
+                    (false, false) => ' ',
+                });
+            }
+            out.push('\n');
+        }
+        Some(out)
+    }
+
+    impl crate::machines::MachineIngress {
+        /// Mint for a private local socket or an explicit local setup launch.
         pub async fn create_bootstrap_ticket(&self, now: i64) -> anyhow::Result<String> {
-            let ticket = KantoTicket::generate(
-                self.server.endpoint_addr(),
-                now + DEFAULT_INVITATION_TTL_SECONDS,
-            );
-            self.store
-                .machines()
+            let endpoint = self
+                .endpoint
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("Machine endpoint is starting."))?;
+            let expires_at = now
+                .checked_add(DEFAULT_INVITATION_TTL_SECONDS)
+                .ok_or_else(|| anyhow::anyhow!("Clock is invalid."))?;
+            let ticket = KantoTicket::generate(endpoint.addr(), expires_at);
+            self.service
                 .create_bootstrap_invitation(
                     &encode(&ticket.invitation_id()),
                     &secret_hash(&ticket.invitation_secret()),
@@ -140,10 +123,6 @@ pub mod native {
                 )
                 .await?;
             Ok(ticket.to_string())
-        }
-
-        pub async fn shutdown(self) -> anyhow::Result<()> {
-            self.server.shutdown().await
         }
     }
 
@@ -154,34 +133,66 @@ pub mod native {
     }
 
     impl BootstrapService for AuthorityBootstrapService {
+        async fn check_invitation(
+            &self,
+            invitation_id: &[u8; 16],
+            invitation_secret: &[u8; 32],
+        ) -> bool {
+            self.valid_invitation(invitation_id, invitation_secret, unix_timestamp())
+                .await
+                .is_some()
+        }
+
         async fn handle(
             &self,
             remote_endpoint_id: kanto_iroh_transport::EndpointId,
             request: BootstrapRequest,
         ) -> BootstrapResponse {
-            let Ok(configuration) =
-                kanto_runtime::configuration::service::current(&self.store.database).await
-            else {
-                return BootstrapResponse::error(
-                    "unavailable",
-                    "Machine configuration is unavailable.",
-                );
-            };
-            let server_name = configuration.machine_name.unwrap_or_default();
+            if let BootstrapRequest::PairWithSetupCode {
+                code,
+                device_id,
+                device_name,
+                device_secret,
+            } = &request
+            {
+                return match self
+                    .store
+                    .machines()
+                    .pair_device_by_setup_code(
+                        code,
+                        &remote_endpoint_id.to_string(),
+                        device_id,
+                        device_name,
+                        device_secret,
+                    )
+                    .await
+                {
+                    Ok(principal) => BootstrapResponse::Claimed {
+                        server_name: kanto_runtime::configuration::service::machine_name(
+                            &self.store.database,
+                        )
+                        .await,
+                        endpoint_id: self.endpoint_id.to_string(),
+                        device_id: device_id.clone(),
+                        user_id: principal.user_id().into(),
+                        role: if principal.is_admin() {
+                            "admin"
+                        } else {
+                            "user"
+                        }
+                        .into(),
+                    },
+                    Err(_) => BootstrapResponse::error(
+                        "pairing_rejected",
+                        "Invalid or expired setup code.",
+                    ),
+                };
+            }
+            let server_name =
+                kanto_runtime::configuration::service::machine_name(&self.store.database).await;
             match request {
-                BootstrapRequest::Describe => {
-                    match self.store.identity().owner_configured().await {
-                        Ok(owner_configured) => BootstrapResponse::Server {
-                            server_name,
-                            endpoint_id: self.endpoint_id.to_string(),
-                            protocol_version: kanto_iroh_transport::PROTOCOL_VERSION,
-                            owner_configured,
-                        },
-                        Err(_) => BootstrapResponse::error(
-                            "unavailable",
-                            "Runtime identity is unavailable.",
-                        ),
-                    }
+                BootstrapRequest::PairWithSetupCode { .. } => {
+                    unreachable!("setup code handled above")
                 }
                 BootstrapRequest::PairDevice {
                     invitation_id,
@@ -215,6 +226,12 @@ pub mod native {
                             "The invitation is invalid, expired, or already used.",
                         );
                     };
+                    let Ok(purpose) = invitation.purpose.parse::<InvitationPurpose>() else {
+                        return BootstrapResponse::error(
+                            "invitation_invalid",
+                            "The invitation is invalid, expired, or already used.",
+                        );
+                    };
                     let Ok(owner_configured) = self.store.identity().owner_configured().await
                     else {
                         return BootstrapResponse::error(
@@ -225,7 +242,7 @@ pub mod native {
                     BootstrapResponse::Invitation {
                         server_name,
                         endpoint_id: self.endpoint_id.to_string(),
-                        purpose: invitation.purpose,
+                        purpose,
                         expires_at: invitation.expires_at,
                         owner_configured,
                     }
@@ -269,20 +286,19 @@ pub mod native {
     }
 
     impl ControlService for AuthorityBootstrapService {
+        async fn is_active_endpoint(&self, endpoint: kanto_iroh_transport::EndpointId) -> bool {
+            self.store
+                .machines()
+                .has_active_iroh_endpoint(&endpoint.to_string())
+                .await
+                .unwrap_or(false)
+        }
+
         async fn authenticate(
             &self,
             remote_endpoint_id: kanto_iroh_transport::EndpointId,
             request: ControlRequest,
         ) -> ControlResponse {
-            let Ok(configuration) =
-                kanto_runtime::configuration::service::current(&self.store.database).await
-            else {
-                return ControlResponse::error(
-                    "unavailable",
-                    "Machine configuration is unavailable.",
-                );
-            };
-            let server_name = configuration.machine_name.unwrap_or_default();
             let authenticated = self
                 .store
                 .machines()
@@ -295,7 +311,10 @@ pub mod native {
                 .await;
             match authenticated {
                 Ok(principal) => ControlResponse::Authenticated {
-                    server_name,
+                    server_name: kanto_runtime::configuration::service::machine_name(
+                        &self.store.database,
+                    )
+                    .await,
                     endpoint_id: self.endpoint_id.to_string(),
                     user_id: principal.user_id().into(),
                     role: if principal.is_admin() {
@@ -305,10 +324,7 @@ pub mod native {
                     }
                     .into(),
                 },
-                Err(_) => ControlResponse::error(
-                    "unauthorized_device",
-                    "This device is not authorized for the selected server.",
-                ),
+                Err(_) => ControlResponse::unauthorized_device(),
             }
         }
     }
@@ -394,35 +410,10 @@ pub mod native {
             application,
         )
         .await?;
-        let _ = ingress
-            .endpoint
-            .set(kanto_contracts::machines::MachineConnectionInfo {
-                endpoint_id: server.endpoint_id().to_string(),
-                address: kanto_iroh_transport::encode_endpoint(server.endpoint_addr()),
-                protocol_version: kanto_iroh_transport::PROTOCOL_VERSION,
-            });
-        if network == NetworkMode::N0 {
-            let _ = tokio::time::timeout(Duration::from_secs(10), server.wait_online()).await;
-        }
-        Ok(RunningIrohServer {
-            server,
-            store,
-            ingress,
-        })
-    }
-
-    pub async fn inspect_ticket(ticket: &KantoTicket) -> anyhow::Result<IrohTicketInspection> {
-        // Read-only inspection needs no persistent device identity or registry.
-        // The endpoint is scoped to this request and closed even on rejection.
-        let client = tokio::time::timeout(
-            Duration::from_secs(30),
-            BootstrapClient::bind(kanto_iroh_transport::SecretKey::generate(), NetworkMode::N0),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!(kanto_iroh_transport::inspection::UNREACHABLE))??;
-        let result = kanto_iroh_transport::inspection::inspect_ticket(&client, &ticket).await;
-        client.close().await;
-        result
+        // The endpoint connects to relays independently of local readiness.
+        // Each pairing request reads the endpoint's current address.
+        let _ = ingress.endpoint.set(server.endpoint().clone());
+        Ok(RunningIrohServer { server, ingress })
     }
 
     fn public_claim_error(error: &anyhow::Error) -> String {
@@ -442,6 +433,7 @@ pub mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use kanto_iroh_transport::BootstrapClient;
 
         #[tokio::test]
         async fn invitation_initializes_exactly_the_pinned_node() {
@@ -482,10 +474,11 @@ pub mod native {
                 );
             }
             let encoded = server
+                .ingress
                 .create_bootstrap_ticket(unix_timestamp())
                 .await
                 .unwrap();
-            let ticket = KantoTicket::from_str(&encoded).unwrap();
+            let ticket: KantoTicket = encoded.parse().unwrap();
             let client_secret = kanto_iroh_transport::SecretKey::generate();
             let client_endpoint = client_secret.public().to_string();
             let client = BootstrapClient::bind(client_secret, NetworkMode::Local)
@@ -497,18 +490,6 @@ pub mod native {
                 .unwrap();
             assert!(!inspected.owner_configured);
             assert_eq!(inspected.endpoint_id, server.endpoint_id());
-            // HTTP claiming must not consume a native-device invitation or pair
-            // the host by writing its process-global frontend profile registry.
-            let rejected = super::super::claim_remote_iroh_owner(
-                kanto_contracts::machines::ClaimRemoteOwnerRequest {
-                    ticket: encoded.clone(),
-                    username: "owner".into(),
-                    password: "correct horse battery staple".into(),
-                    device_name: "Requesting device".into(),
-                },
-            )
-            .await;
-            assert!(rejected.is_err());
             assert!(!store.identity().owner_configured().await.unwrap());
             assert!(store
                 .machines()
@@ -516,7 +497,10 @@ pub mod native {
                 .await
                 .unwrap()
                 .is_empty());
-            assert!(client.inspect(&ticket).await.is_ok());
+            assert!(matches!(
+                client.inspect(&ticket).await.unwrap(),
+                BootstrapResponse::Invitation { .. }
+            ));
 
             let response = client
                 .request(
@@ -572,10 +556,24 @@ pub mod native {
                 preserved, before,
                 "paired rename preserves every unrelated saved field"
             );
-            assert!(matches!(
-                client.request(&ticket, BootstrapRequest::Describe).await.unwrap(),
-                BootstrapResponse::Server { server_name, .. } if server_name == "Renamed remote"
-            ));
+            let now = unix_timestamp();
+            let device_ticket = KantoTicket::generate(server.server.endpoint_addr(), now + 60);
+            store
+                .machines()
+                .create_pairing_invitation(
+                    &caller,
+                    &encode(&device_ticket.invitation_id()),
+                    &secret_hash(&device_ticket.invitation_secret()),
+                    device_ticket.expires_at(),
+                    now,
+                )
+                .await
+                .unwrap();
+            let inspected =
+                kanto_iroh_transport::inspection::inspect_ticket(&client, &device_ticket)
+                    .await
+                    .unwrap();
+            assert_eq!(inspected.server_name, "Renamed remote");
             let authenticated = client
                 .authenticate(&ticket, device_id.clone(), [7; 32])
                 .await
@@ -586,6 +584,44 @@ pub mod native {
             ));
             assert!(store.identity().owner_configured().await.unwrap());
             assert_eq!(store.machines().list_iroh_devices().await.unwrap().len(), 1);
+
+            let setup = store.machines().issue_setup_code(&caller).await.unwrap();
+            let new_device = BootstrapClient::bind(
+                kanto_iroh_transport::SecretKey::generate(),
+                NetworkMode::Local,
+            )
+            .await
+            .unwrap();
+            let target = server.server.endpoint_addr();
+            let redeem = BootstrapRequest::PairWithSetupCode {
+                code: setup.code,
+                device_id: "dev_BBBBBBBBBBBBBBBBBBBBBB".into(),
+                device_name: "New device".into(),
+                device_secret: [8; 32],
+            };
+            let claimed = new_device
+                .request_endpoint(target.clone(), redeem.clone())
+                .await
+                .unwrap();
+            assert!(
+                matches!(claimed, BootstrapResponse::Claimed { endpoint_id, role, .. }
+                if endpoint_id == server.endpoint_id() && role == "admin")
+            );
+            assert!(matches!(
+                new_device
+                    .request_endpoint(target.clone(), redeem)
+                    .await
+                    .unwrap(),
+                BootstrapResponse::Error { .. }
+            ));
+            assert!(matches!(
+                new_device
+                    .authenticate_endpoint(target, "dev_BBBBBBBBBBBBBBBBBBBBBB".into(), [8; 32])
+                    .await
+                    .unwrap(),
+                ControlResponse::Authenticated { .. }
+            ));
+            new_device.close().await;
 
             let replay = client
                 .request(
@@ -601,7 +637,10 @@ pub mod native {
                 )
                 .await
                 .unwrap();
-            assert!(matches!(replay, BootstrapResponse::Error { .. }));
+            assert!(matches!(
+                replay,
+                BootstrapResponse::Error { code, .. } if code == "invitation_invalid"
+            ));
 
             let rejected_secret = client
                 .authenticate(&ticket, device_id.clone(), [9; 32])
@@ -610,7 +649,7 @@ pub mod native {
             assert!(matches!(rejected_secret, ControlResponse::Error { .. }));
             assert!(store
                 .machines()
-                .revoke_iroh_device(&device_id, unix_timestamp())
+                .revoke_device(&caller, &device_id)
                 .await
                 .unwrap());
             let rejected_revoked_device = client
@@ -619,7 +658,7 @@ pub mod native {
                 .unwrap();
             assert!(matches!(
                 rejected_revoked_device,
-                ControlResponse::Error { .. }
+                ControlResponse::Error { code, .. } if code == "unauthorized_device"
             ));
 
             client.close().await;

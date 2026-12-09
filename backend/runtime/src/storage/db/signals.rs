@@ -7,8 +7,11 @@
 //! watcher turns the second into an event, because only it can see connectors and
 //! secrets. Nothing here carries a credential, a message or any text a person wrote.
 use kanto_contracts::events::AppEvent;
-use std::{collections::BTreeSet, sync::Mutex};
-use tokio::sync::{broadcast, Notify};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{broadcast, watch, Notify};
 
 /// A slow client misses the oldest events and re-reads the state instead of stalling writers.
 const QUEUE: usize = 256;
@@ -20,8 +23,44 @@ pub struct Scoped {
     pub event: AppEvent,
 }
 
+type RunSenders = Arc<Mutex<HashMap<String, watch::Sender<()>>>>;
+
+/// Coalesced wakes for one run; dropping the last reader removes its channel.
+pub struct RunChanges {
+    run: String,
+    senders: RunSenders,
+    receiver: Option<watch::Receiver<()>>,
+}
+
+impl RunChanges {
+    /// Wait for a committed change since the last wake.
+    pub async fn changed(&mut self) {
+        self.receiver
+            .as_mut()
+            .expect("Run reader still subscribed")
+            .changed()
+            .await
+            .expect("Run sender lives as long as its readers");
+    }
+}
+
+impl Drop for RunChanges {
+    fn drop(&mut self) {
+        let mut senders = self.senders.lock().unwrap_or_else(|e| e.into_inner());
+        // Unsubscribe while holding the lock so concurrent drops see the count.
+        drop(self.receiver.take());
+        if senders
+            .get(&self.run)
+            .is_some_and(|sender| sender.receiver_count() == 0)
+        {
+            senders.remove(&self.run);
+        }
+    }
+}
+
 pub struct Signals {
     events: broadcast::Sender<Scoped>,
+    runs: RunSenders,
     dirty: Mutex<BTreeSet<String>>,
     wake: Notify,
 }
@@ -30,6 +69,7 @@ impl Default for Signals {
     fn default() -> Self {
         Self {
             events: broadcast::channel(QUEUE).0,
+            runs: Arc::default(),
             dirty: Mutex::new(BTreeSet::new()),
             wake: Notify::new(),
         }
@@ -43,6 +83,27 @@ impl Signals {
             principal: principal.to_owned(),
             event,
         });
+    }
+
+    pub(crate) fn wake_run(&self, run: &str) {
+        let senders = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sender) = senders.get(run) {
+            sender.send_replace(());
+        }
+    }
+
+    /// Subscribe before reading the durable cursor; the signal carries no run data.
+    pub fn subscribe_run(&self, run: &str) -> RunChanges {
+        let mut senders = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let receiver = senders
+            .entry(run.to_owned())
+            .or_insert_with(|| watch::channel(()).0)
+            .subscribe();
+        RunChanges {
+            run: run.to_owned(),
+            senders: Arc::clone(&self.runs),
+            receiver: Some(receiver),
+        }
     }
 
     /// Something that may change this person's attention list happened.
@@ -79,6 +140,7 @@ impl Signals {
 pub(super) enum Pending {
     Touch(String),
     Event(String, AppEvent),
+    Run(String),
 }
 
 #[cfg(test)]

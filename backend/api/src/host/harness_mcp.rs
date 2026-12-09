@@ -1,6 +1,6 @@
 //! HTTP framing only. Runtime owns capability, original run/physical authority
 //! and the private observation queue/scoped MCP executor. No public issuance.
-use super::{axum, Router, RuntimeResources};
+use super::{axum, Router, RuntimeResources, ENGINE_MCP_PATH};
 use axum::{
     body::to_bytes,
     extract::{Extension, Request},
@@ -11,10 +11,10 @@ use axum::{
     Json,
 };
 use kanto_runtime::harness_mcp::http::{McpRequestProof, MCP_BODY_LIMIT, MCP_PROTOCOL_VERSION};
+use std::time::Duration;
 
-pub const MCP: &str = "/api/harness_mcp/mcp";
 pub(super) fn router() -> Router {
-    Router::new().route(MCP, post(receive_mcp))
+    Router::new().route(ENGINE_MCP_PATH, post(receive_mcp))
 }
 
 /// Called by the ordinary application auth gate AFTER deployment origin/Host/
@@ -28,7 +28,7 @@ pub(crate) async fn gate(mut request: Request, next: Next, token: String) -> Res
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     match request.uri().path() {
-        MCP => {
+        ENGINE_MCP_PATH => {
             let proof = match resources
                 .handles
                 .engine_plugins
@@ -117,26 +117,35 @@ async fn receive_mcp(Extension(proof): Extension<McpRequestProof>, request: Requ
     if !accepts(&request, "application/json") || !accepts(&request, "text/event-stream") {
         return StatusCode::NOT_ACCEPTABLE.into_response();
     }
-    if proof.require_session_header(session.as_deref()).is_err() {
+    let Ok(reserved) = proof.reserve_request(session.as_deref()).await else {
         return (StatusCode::CONFLICT, "The MCP request isn't available.").into_response();
-    }
+    };
     let bytes = tokio::select! {
         biased;
         _=proof.wait_for_close()=>return (StatusCode::CONFLICT,"The MCP connection closed before the request was confirmed.").into_response(),
-        body=to_bytes(request.into_body(),MCP_BODY_LIMIT-1)=>match body {
-            Ok(bytes)=>bytes,Err(_)=>return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        body=tokio::time::timeout(
+            Duration::from_secs(10),
+            to_bytes(request.into_body(), MCP_BODY_LIMIT - 1),
+        )=>match body {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
         },
     };
-    match proof.receive(&bytes, session.as_deref()).await {
+    let received = reserved.receive(&bytes, session.as_deref());
+    drop(bytes);
+    match received.await {
         Ok(received) => {
             let mut response = match received.payload {
                 Some(payload) => Json(payload).into_response(),
                 None => StatusCode::ACCEPTED.into_response(),
             };
-            let Ok(session) = received.session_id.parse() else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            };
-            response.headers_mut().insert("mcp-session-id", session);
+            if let Some(session) = received.session_id {
+                let Ok(session) = session.parse() else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                response.headers_mut().insert("mcp-session-id", session);
+            }
             response
         }
         Err(_) => (StatusCode::CONFLICT, "The MCP request isn't available.").into_response(),

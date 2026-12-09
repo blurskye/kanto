@@ -89,10 +89,7 @@ pub(super) fn memory_index(path: &Path, at: i64) -> ByteMeasurement {
     if !measurement.complete {
         tracing::debug!(reason = %measurement.explanation, "Memory index size was not fully measured");
     }
-    ByteMeasurement {
-        explanation: "File sizes on disk.".into(),
-        ..measurement
-    }
+    measurement
 }
 
 pub(super) fn measure(

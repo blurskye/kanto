@@ -5,6 +5,8 @@ use kanto_contracts::{
 };
 use std::{fmt, future::Future, sync::Arc};
 
+pub use kanto_contracts::runs::submissions::ProviderSignInRequired;
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClientError {
     Unauthorized,
@@ -21,6 +23,8 @@ pub enum ClientError {
         status: u16,
         message: String,
     },
+    /// The selected provider account needs to be reconnected before sending.
+    ProviderSignInRequired(ProviderSignInRequired),
     StaleContext,
 }
 impl ClientError {
@@ -38,11 +42,12 @@ impl ClientError {
                 | Self::Forbidden
                 | Self::InvalidRequest
                 | Self::Refused { .. }
+                | Self::ProviderSignInRequired(_)
                 | Self::Incompatible
                 | Self::StaleContext
         ) || matches!(
             self,
-            Self::Rejected(400 | 401 | 403 | 404 | 405 | 422 | 428)
+            Self::Rejected(400 | 401 | 403 | 404 | 405 | 413 | 422 | 428)
         )
     }
 }
@@ -58,7 +63,9 @@ impl fmt::Display for ClientError {
             Self::InvalidResponse => "Kanto sent a reply we couldn't read.",
             Self::ResponseTooLarge => "There's too much to show at once.",
             Self::Refused { message, .. } => return f.write_str(message),
-            Self::Rejected(_) => "Something went wrong. Try again.",
+            Self::ProviderSignInRequired(refusal) => return fmt::Display::fmt(refusal, f),
+            Self::Rejected(413) => "The request exceeds the transfer size limit.",
+            Self::Rejected(_) => "Something went wrong.",
             Self::StaleContext => "Kanto restarted or you switched accounts. Reload to continue.",
         })
     }
@@ -76,8 +83,8 @@ pub trait GoalConnection {
     ) -> impl Future<Output = Result<ChatGoal, ClientError>>;
 }
 pub trait RunSubmissionConnection {
-    /// Dispatch once with an identity retained BEFORE this call. Unknown ACKs
-    /// use original_composer_status, never another admission/fallback call.
+    /// Submit with an identity retained before dispatch. After a lost reply,
+    /// observe that original; any explicit retry must use the identical request.
     fn submit_original_composer(
         &self,
         _submitted: kanto_contracts::runs::submissions::SubmitComposerRun,
@@ -92,6 +99,23 @@ pub trait RunSubmissionConnection {
     ) -> impl Future<
         Output = Result<kanto_contracts::runs::submissions::ComposerSubmissionStatus, ClientError>,
     > {
+        async { Err(ClientError::Incompatible) }
+    }
+    /// Retry a message a signed-out send kept, with a fresh reference. After a lost
+    /// reply, observe that reference with `original_composer_status`.
+    fn send_unsent_message(
+        &self,
+        _reference: kanto_contracts::runs::submissions::ComposerSubmissionReference,
+        _message: kanto_contracts::runs::submissions::UnsentMessage,
+    ) -> impl Future<Output = Result<kanto_contracts::runs::submissions::ComposerAdmission, ClientError>>
+    {
+        async { Err(ClientError::Incompatible) }
+    }
+    /// Remove a kept message instead of sending it.
+    fn discard_unsent_message(
+        &self,
+        _message: kanto_contracts::runs::submissions::UnsentMessage,
+    ) -> impl Future<Output = Result<(), ClientError>> {
         async { Err(ClientError::Incompatible) }
     }
     fn start_run(
@@ -112,6 +136,7 @@ pub trait RuntimeConnection: GoalConnection {
     fn background_jobs(
         &self,
         _chat_id: i64,
+        _before: Option<&str>,
     ) -> impl Future<Output = Result<Vec<kanto_contracts::tools::project::BackgroundJob>, ClientError>>
     {
         async { Err(ClientError::Incompatible) }
@@ -273,6 +298,26 @@ impl<C: RunSubmissionConnection> ClientSession<C> {
         }
         self.reply(self.connection.original_composer_status(reference).await)
     }
+    pub async fn send_unsent_message(
+        &self,
+        reference: kanto_contracts::runs::submissions::ComposerSubmissionReference,
+        message: kanto_contracts::runs::submissions::UnsentMessage,
+    ) -> Reply<kanto_contracts::runs::submissions::ComposerAdmission> {
+        if reference.runtime_id != self.context.runtime_id {
+            return self.reply(Err(ClientError::StaleContext));
+        }
+        self.reply(
+            self.connection
+                .send_unsent_message(reference, message)
+                .await,
+        )
+    }
+    pub async fn discard_unsent_message(
+        &self,
+        message: kanto_contracts::runs::submissions::UnsentMessage,
+    ) -> Reply<()> {
+        self.reply(self.connection.discard_unsent_message(message).await)
+    }
     pub async fn start_run(
         &self,
         request: kanto_contracts::runs::AgentChatIntent,
@@ -334,15 +379,10 @@ impl<E: RunEvents> Subscription<E> {
         self.cursor
     }
     pub async fn next(&mut self) -> Reply<Option<SequencedAgentEvent>> {
-        let value = self.events.next().await.and_then(|event| {
-            if let Some(event) = &event {
-                if event.sequence <= self.cursor {
-                    return Err(ClientError::InvalidResponse);
-                }
-                self.cursor = event.sequence;
-            }
-            Ok(event)
-        });
+        let value = self.events.next().await;
+        if let Ok(Some(event)) = &value {
+            self.cursor = event.sequence;
+        }
         Reply {
             epoch: self.epoch.clone(),
             value,
@@ -370,7 +410,7 @@ mod tests {
         );
         assert_eq!(
             ClientError::Rejected(503).to_string(),
-            "Something went wrong. Try again."
+            "Something went wrong."
         );
         assert!(ClientError::Rejected(503).details().contains("503"));
         for error in [

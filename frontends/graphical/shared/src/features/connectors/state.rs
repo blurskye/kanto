@@ -30,29 +30,84 @@ impl Editor {
             senders: view.definition.draft.access.sender_ids.join("\n"),
         }
     }
+    /// Someone sent the pairing code: they may message the bot from that chat.
+    pub fn add_pair(&mut self, candidate: &ConnectorPairCandidate) {
+        let mut people = sender_lines(&self.senders);
+        if !people.contains(&candidate.sender_id) {
+            people.push(candidate.sender_id.clone());
+            self.senders = people.join("\n");
+        }
+        if !self
+            .draft
+            .access
+            .destinations
+            .contains(&candidate.destination)
+        {
+            self.draft
+                .access
+                .destinations
+                .push(candidate.destination.clone());
+        }
+    }
+    /// Take a person off before saving, with the chats only they paired from.
+    pub fn remove_person(&mut self, sender: &str, paired: &[ConnectorPairCandidate]) {
+        self.senders = sender_lines(&self.senders)
+            .into_iter()
+            .filter(|person| person != sender)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for candidate in paired
+            .iter()
+            .filter(|candidate| candidate.sender_id == sender)
+        {
+            let shared = paired.iter().any(|other| {
+                other.sender_id != sender && other.destination == candidate.destination
+            });
+            if !shared {
+                self.draft
+                    .access
+                    .destinations
+                    .retain(|destination| destination != &candidate.destination);
+            }
+        }
+    }
     pub fn request_draft(&self) -> ConnectorDraft {
         let mut draft = self.draft.clone();
-        draft.access.sender_ids = self
-            .senders
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
+        draft.access.sender_ids = sender_lines(&self.senders);
         draft
     }
+}
+fn sender_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+/// Add connection's pairing: the code while it lasts and who sent it. The
+/// code lives only here, never in settings or diagnostics.
+#[derive(Default)]
+pub(super) struct Pairing {
+    pub code: Option<String>,
+    pub failed: bool,
+    pub expired: bool,
+    pub found: Vec<ConnectorPairCandidate>,
+    pub removed: Vec<String>,
 }
 pub(super) struct PanelState {
     pub items: Vec<ConnectorView>,
     pub bots: Vec<Bot>,
     pub loaded: bool,
     pub loading: bool,
+    pub refresh_again: bool,
     pub generation: u64,
     pub editor: Option<Editor>,
     pub baseline: Option<Editor>,
     pub editor_source: Option<Source>,
     pub activity: Activity,
     pub save_operation: Option<(crate::features::draft::Edit, String)>,
+    /// The last save didn't land, so Add connection stays on this step.
+    pub save_failed: bool,
     pub pending: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -73,12 +128,14 @@ impl Default for PanelState {
             bots: vec![],
             loaded: false,
             loading: false,
+            refresh_again: false,
             generation: 0,
             editor: None,
             baseline: None,
             editor_source: None,
             activity: Default::default(),
             save_operation: None,
+            save_failed: false,
             pending: false,
             error: None,
             notice: None,
@@ -101,7 +158,15 @@ pub(super) enum Confirm {
     Resolve(ConnectorView),
     Bind(ConnectorView),
     Lifecycle(ConnectorView, LifecycleAction),
-    Test,
+    Test(TestConnectorMessage),
+}
+impl Confirm {
+    pub fn test_id(&self) -> Option<&str> {
+        match self {
+            Self::Test(request) => Some(&request.operation_id),
+            _ => None,
+        }
+    }
 }
 impl PanelState {
     pub fn publish_snapshot(&mut self, mut items: Vec<ConnectorView>, bots: Vec<Bot>) {
@@ -121,6 +186,11 @@ impl PanelState {
     }
     pub fn dirty(&self) -> bool {
         self.editor != self.baseline
+    }
+    pub fn saved_connection(&self, id: &str) -> Option<&ConnectorView> {
+        self.items
+            .iter()
+            .find(|view| view.definition.id == id && view.status != ConnectorStatus::Retired)
     }
     pub fn editor_current(&self) -> bool {
         self.editor_source
@@ -142,6 +212,7 @@ impl PanelState {
         self.generation = self.generation.wrapping_add(1);
         self.activity.edited();
         self.save_operation = None;
+        self.save_failed = false;
         self.error = None;
         self.events.clear();
         self.cursor = 0;
@@ -161,9 +232,9 @@ impl PanelState {
     pub fn acknowledge_saved(
         &mut self,
         view: &ConnectorView,
-        generation: u64,
+        submitted: &Editor,
         edit: &crate::features::draft::Edit,
-    ) -> bool {
+    ) {
         let newer_config = self.items.iter().any(|old| {
             old.definition.id == view.definition.id
                 && old.definition.revision > view.definition.revision
@@ -185,23 +256,25 @@ impl PanelState {
         } else {
             self.items.push(view.clone());
         }
-        if !self.accepts(generation, edit) {
-            self.notice =
-                Some("Saved. Your later edits were kept; compare before saving again.".into());
-            return false;
-        }
+        let untouched = self.activity.accepts(edit);
+        let mut baseline = submitted.clone();
+        baseline.id = Some(view.definition.id.clone());
+        baseline.revision = Some(view.definition.revision);
+        baseline.draft.access.sender_ids = view.definition.draft.access.sender_ids.clone();
         if let Some(editor) = &mut self.editor {
-            editor.id = Some(view.definition.id.clone());
-            editor.revision = Some(view.definition.revision);
-            editor.draft.access.sender_ids = view.definition.draft.access.sender_ids.clone();
+            editor.id = baseline.id.clone();
+            editor.revision = baseline.revision;
+            editor.draft.access.sender_ids = baseline.draft.access.sender_ids.clone();
         }
-        self.baseline = self.editor.clone();
+        self.baseline = Some(baseline);
+        self.save_operation = None;
         self.error = None;
         if newer_config {
             self.notice =
                 Some("Saved, but it changed again elsewhere. Compare before saving.".into());
+        } else if !untouched {
+            self.notice = Some("Saved. Your later edits were kept.".into());
         }
-        true
     }
     pub fn resolve_compared_revision(&mut self, view: &ConnectorView) -> bool {
         if !self.editor.as_ref().is_some_and(|e| {
@@ -218,9 +291,6 @@ impl PanelState {
         self.activity.edited();
         self.save_operation = None;
         true
-    }
-    pub fn accepts(&self, generation: u64, edit: &crate::features::draft::Edit) -> bool {
-        self.generation == generation && self.activity.accepts(edit)
     }
 }
 #[cfg(test)]
@@ -307,7 +377,7 @@ mod tests {
         newer.definition.draft.label = "Another client".into();
         state.items.push(newer);
         let edit = state.activity.edit.clone();
-        assert!(state.acknowledge_saved(&view, 0, &edit));
+        state.acknowledge_saved(&view, &original, &edit);
         assert_eq!(state.items[0].definition.revision, 3);
         let retained = state.editor.unwrap();
         assert_eq!(retained.senders.as_bytes(), original.senders.as_bytes());
@@ -345,9 +415,10 @@ mod tests {
         saved.binding.revision = 0;
         saved.binding.connection_id = None;
         state.items = vec![old.clone()];
-        state.editor = Some(Editor::from_view(&saved));
+        let editor = Editor::from_view(&saved);
+        state.editor = Some(editor.clone());
         let edit = state.activity.edit.clone();
-        assert!(state.acknowledge_saved(&saved, 0, &edit));
+        state.acknowledge_saved(&saved, &editor, &edit);
         assert_eq!(state.items, vec![saved.clone()]);
         state.items = vec![old];
         state.publish_snapshot(vec![saved.clone()], vec![]);
@@ -364,6 +435,43 @@ mod tests {
         let edit = state.activity.edit.clone();
         state.edit(|e| e.draft.label = "b".into());
         state.edit(|e| e.draft.label = "a".into());
-        assert!(!state.accepts(0, &edit));
+        assert!(!state.activity.accepts(&edit));
+    }
+
+    #[test]
+    fn a_paired_person_brings_their_chat_and_removing_them_keeps_a_shared_one() {
+        let chat = |id: &str, direct: bool| ExternalDestination {
+            source_id: id.into(),
+            conversation_id: id.into(),
+            thread_id: None,
+            direct,
+        };
+        let found = vec![
+            ConnectorPairCandidate {
+                sender_id: "1".into(),
+                destination: chat("1", true),
+            },
+            ConnectorPairCandidate {
+                sender_id: "1".into(),
+                destination: chat("group", false),
+            },
+            ConnectorPairCandidate {
+                sender_id: "2".into(),
+                destination: chat("group", false),
+            },
+        ];
+        let mut editor = Editor::new();
+        editor.senders = "9".into();
+        for candidate in &found {
+            editor.add_pair(candidate);
+        }
+        assert_eq!(editor.request_draft().access.sender_ids, ["9", "1", "2"]);
+        assert_eq!(
+            editor.draft.access.destinations,
+            [chat("1", true), chat("group", false)]
+        );
+        editor.remove_person("1", &found);
+        assert_eq!(editor.request_draft().access.sender_ids, ["9", "2"]);
+        assert_eq!(editor.draft.access.destinations, [chat("group", false)]);
     }
 }

@@ -1,14 +1,21 @@
 //! Runtime-owned voice sockets and temporary audio; runs own tool execution.
-use super::{configuration, decode, response, Event};
+use super::{configuration, decode, last_answer, response, Event};
 use crate::{
-    configuration::network::{CapturedHttpClient, HttpDispatchEffect, HttpDispatchGuard},
+    configuration::{
+        media_settings::{audio_upload_allowed, require_audio_upload},
+        network::{CapturedHttpClient, HttpDispatchEffect, HttpDispatchGuard},
+    },
     credentials::CredentialCustody,
     identity::caller::AuthenticatedCaller,
-    providers::inference::{
-        attempt::{AttemptCancelled, AttemptControl},
-        client, network, session as transport,
+    providers::{
+        inference::{
+            attempt::{AttemptCancelled, AttemptControl},
+            client, network, session as transport,
+        },
+        operations::media::dispatch::Reservation,
     },
     resources::{OwnedWork, RuntimeResources},
+    runs::{context::AdmittedRunRequest, execution::dispatch},
     storage::db::Database,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -91,7 +98,7 @@ pub(crate) struct Session {
     pub(crate) view: Mutex<CallView>,
     pub(crate) intent: StartCall,
     pub(crate) turns: Mutex<HashMap<u32, Arc<[u8]>>>,
-    pub(crate) admission: tokio::sync::Mutex<()>,
+    pub(crate) admission: Arc<tokio::sync::Mutex<()>>,
     commands: mpsc::Sender<Command>,
     output: Mutex<Option<mpsc::Sender<CallStreamEvent>>>,
     #[cfg(test)]
@@ -100,6 +107,8 @@ pub(crate) struct Session {
     pub(crate) before_generation_send: Mutex<Option<Arc<SendGate>>>,
     opened: Instant,
     live: AtomicBool,
+    /// Keeps Hang Up and the first accounted ASR send from passing each other.
+    first_append: tokio::sync::Mutex<()>,
     end_saved: tokio::sync::Mutex<bool>,
     retired: AtomicBool,
     press: Mutex<PressState>,
@@ -131,15 +140,19 @@ pub(crate) struct SendGate {
     pub(crate) release: Notify,
 }
 struct Exchange {
-    frame: Value,
+    frame: Arc<Value>,
     network: CapturedHttpClient,
     guard: Arc<dyn HttpDispatchGuard>,
     control: Arc<AttemptControl>,
     tx: mpsc::Sender<ChatStreamEvent>,
 }
 pub(super) struct Transcribe {
-    pub _physical_owner: Box<dyn Send + Sync>,
-    pub pcm: Arc<[u8]>,
+    pcm: Arc<[u8]>,
+    run: String,
+    request: AdmittedRunRequest,
+    reservation: Arc<Reservation>,
+    // Keeps the original physical run claim until the actor is done.
+    _physical_owner: Box<dyn Send + Sync>,
     pub guard: Arc<dyn HttpDispatchGuard>,
     pub reply: oneshot::Sender<anyhow::Result<(String, Value)>>,
 }
@@ -147,15 +160,42 @@ enum Command {
     Respond(Exchange, oneshot::Sender<anyhow::Result<()>>),
     Transcribe(Transcribe),
 }
-/// Only the actor's pre-Generation check constructs this transport handoff.
+/// The actor stopped before it could start the queued command.
 #[derive(Debug)]
-struct MediaEnded;
+pub(super) struct MediaEnded;
 impl std::fmt::Display for MediaEnded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Media ended before generation.")
     }
 }
 impl std::error::Error for MediaEnded {}
+
+/// Consent was refused before response.create was attempted.
+#[derive(Debug)]
+pub(crate) struct AudioUploadRefused(anyhow::Error);
+impl std::fmt::Display for AudioUploadRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for AudioUploadRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct TranscriptionBudgetRefused(pub(super) anyhow::Error);
+impl std::fmt::Display for TranscriptionBudgetRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for TranscriptionBudgetRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
 
 impl Sessions {
     #[cfg(test)]
@@ -201,6 +241,42 @@ impl Sessions {
             .filter(|s| s.caller.principal().user_id() == principal)
             .cloned())
     }
+    fn live_response_input(
+        &self,
+        id: &str,
+        principal: &str,
+        request: &ChatRequest,
+    ) -> anyhow::Result<Option<(Arc<Session>, HashMap<u32, Arc<[u8]>>)>> {
+        let registry = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Realtime registry unavailable."))?;
+        let Some(session) = registry.entries.get(id).filter(|session| {
+            session.caller.principal().user_id() == principal && session.is_live()
+        }) else {
+            return Ok(None);
+        };
+        // Keep the referenced PCM before any authority wait can let retirement clear it.
+        let turns = session
+            .turns
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Voice PCM custody unavailable."))?;
+        let mut input = HashMap::new();
+        for part in request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content_parts)
+        {
+            if let ChatContentPart::VoiceInput { call_id, turn, .. } = part {
+                if call_id == id {
+                    if let Some(pcm) = turns.get(turn) {
+                        input.insert(*turn, pcm.clone());
+                    }
+                }
+            }
+        }
+        Ok(Some((session.clone(), input)))
+    }
     pub(crate) fn get(&self, id: &str, principal: &str) -> anyhow::Result<Arc<Session>> {
         self.retained(id, principal)?
             .ok_or_else(|| anyhow::anyhow!("The voice recording isn't available anymore."))
@@ -231,7 +307,7 @@ impl Sessions {
             view: Mutex::new(view.clone()),
             intent,
             turns: Mutex::new(HashMap::new()),
-            admission: tokio::sync::Mutex::new(()),
+            admission: Arc::new(tokio::sync::Mutex::new(())),
             commands,
             output: Mutex::new(None),
             #[cfg(test)]
@@ -240,6 +316,7 @@ impl Sessions {
             before_generation_send: Mutex::new(None),
             opened: Instant::now(),
             live: AtomicBool::new(true),
+            first_append: tokio::sync::Mutex::new(()),
             end_saved: tokio::sync::Mutex::new(false),
             retired: AtomicBool::new(false),
             press: Mutex::new(PressState::default()),
@@ -319,15 +396,30 @@ impl Sessions {
                             let result=async {
                                 if !owned.is_live(){return Err(MediaEnded.into());}
                                 let connection=socket.as_mut().ok_or_else(||anyhow::anyhow!("Realtime media socket is unavailable; no generation was replayed."))?;
-                                run_exchange(Some(&owned),&view,connection,&exchange).await
+                                run_exchange(
+                                    Some(&owned),
+                                    &owned.caller.resources().store.database,
+                                    owned.caller.principal().user_id(),
+                                    &view,
+                                    connection,
+                                    &exchange,
+                                )
+                                .await
                             }.await;
                             if result.as_ref().is_err_and(|error|!error.is::<AttemptCancelled>() && !error.is::<MediaEnded>()) && owned.is_live(){let _=owned.finish(CallEndReason::TransportUnknown).await;}
                             let _=reply.send(result);
                         }
                         Some(Command::Transcribe(exchange))=>{
                             last=Instant::now();
-                            let result=match socket.as_mut(){Some(socket)=>transcribe(&owned,socket,&exchange).await,None=>Err(anyhow::anyhow!("Input transcription socket ended; audio was not replayed."))};
-                            if result.is_err(){let _=owned.finish(CallEndReason::TransportUnknown).await;}
+                            let mut result=match socket.as_mut(){Some(socket)=>transcribe(&owned,socket,&exchange).await,None=>Err(MediaEnded.into())};
+                            if result.is_err() && !owned.is_live() && !exchange.reservation.dispatch_started().await {
+                                result = Err(MediaEnded.into());
+                            }
+                            if result.as_ref().is_err_and(|error| {
+                                !error.is::<MediaEnded>() && !error.is::<TranscriptionBudgetRefused>()
+                            }) {
+                                let _=owned.finish(CallEndReason::TransportUnknown).await;
+                            }
                             let _=exchange.reply.send(result);
                         }
                         None=>break,
@@ -350,6 +442,17 @@ impl Sessions {
                         if let Some(connection)=socket.as_ref(){
                             if owned.is_live() && current_origin(&connection.network,&owned.caller).await.is_err(){let _=owned.finish(CallEndReason::AuthorityRevoked).await;}
                         }
+                    }
+                }
+            }
+            rx.close();
+            while let Some(command) = rx.recv().await {
+                match command {
+                    Command::Respond(_, reply) => {
+                        let _ = reply.send(Err(MediaEnded.into()));
+                    }
+                    Command::Transcribe(exchange) => {
+                        let _ = exchange.reply.send(Err(MediaEnded.into()));
                     }
                 }
             }
@@ -514,7 +617,10 @@ impl Session {
         if *saved {
             return Ok(());
         }
-        let first = self.live.swap(false, Ordering::SeqCst);
+        let first = {
+            let _append = self.first_append.lock().await;
+            self.live.swap(false, Ordering::SeqCst)
+        };
         let view = if first {
             let mut v = self
                 .view
@@ -609,7 +715,7 @@ async fn connect_for(
 ) -> anyhow::Result<Connection> {
     guard.authorize_effect(HttpDispatchEffect::Current).await?;
     let request = ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: None,
         realtime_text_only: true,
         realtime_call: Some(view.id.clone()),
@@ -714,38 +820,59 @@ pub(crate) async fn stream(
         .realtime_call
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("Realtime must be started from an admitted call."))?;
-    if let Some(session) = sessions
-        .retained(id, principal)?
-        .filter(|session| session.is_live() && !request.realtime_text_only)
-    {
+    let mut unsent_frame = None;
+    let live_input = if request.realtime_text_only {
+        None
+    } else {
+        sessions.live_response_input(id, principal, request)?
+    };
+    if let Some((session, input)) = live_input {
         session.caller.verify().await?;
         let view = session.snapshot()?;
         exact_binding(request, &view)?;
-        let frame = response(request, true, |call, turn| {
+        let frame = Arc::new(response(request, true, |call, turn| {
             anyhow::ensure!(call == id, "Voice input belongs to another call.");
-            session.pcm_optional(turn)
-        })?;
+            Ok(input.get(&turn).cloned())
+        })?);
+        drop(input);
         let (reply, result) = oneshot::channel();
         let exchange = Exchange {
-            frame,
+            frame: frame.clone(),
             network: network.clone(),
             guard: guard.clone(),
             control: control.clone(),
             tx: tx.clone(),
         };
-        tokio::select! {biased;_=control.cancelled()=>return Err(AttemptCancelled.into()),sent=session.commands.send(Command::Respond(exchange,reply))=>sent.map_err(|_|anyhow::anyhow!("Realtime owner ended; response was not resubmitted."))?}
-        match result
-            .await
-            .map_err(|_| anyhow::anyhow!("Lost the connection before the reply."))?
-        {
-            Err(error) if error.is::<MediaEnded>() => {}
-            result => return result,
+        let sent = tokio::select! {
+            biased;
+            _ = control.cancelled() => return Err(AttemptCancelled.into()),
+            sent = session.commands.send(Command::Respond(exchange, reply)) => sent,
+        };
+        if sent.is_ok() {
+            match result
+                .await
+                .map_err(|_| anyhow::anyhow!("Lost the connection before the reply."))?
+            {
+                Err(error) if error.is::<MediaEnded>() => {}
+                result => return result,
+            }
         }
-        // The actor refused this frame BEFORE Generation. Ended media is not
-        // execution authority; hand this same unsent attempt to its run owner.
+        // The command never started. Keep its validated input even if the
+        // retired call has already dropped the original audio.
+        unsent_frame = Some(frame);
     }
     text_dial(
-        sessions, database, custody, operation, request, principal, network, guard, control, tx,
+        sessions,
+        database,
+        custody,
+        operation,
+        request,
+        principal,
+        network,
+        guard,
+        control,
+        tx,
+        unsent_frame,
     )
     .await
 }
@@ -761,6 +888,7 @@ async fn text_dial(
     guard: Arc<dyn HttpDispatchGuard>,
     control: Arc<AttemptControl>,
     tx: mpsc::Sender<ChatStreamEvent>,
+    unsent_frame: Option<Arc<Value>>,
 ) -> anyhow::Result<()> {
     let id = request
         .realtime_call
@@ -769,13 +897,29 @@ async fn text_dial(
     let view =
         crate::storage::db::queries::conversations::calls::binding(database, principal, id).await?;
     exact_binding(request, &view)?;
-    let retained = sessions.retained(id, principal)?;
-    let frame = response(request, false, |call, turn| {
-        anyhow::ensure!(call == id, "Voice input belongs to another call.");
-        retained
-            .as_ref()
-            .map_or(Ok(None), |session| session.pcm_optional(turn))
-    })?;
+    let frame = match unsent_frame {
+        Some(frame) => frame,
+        None => {
+            let mut retained = sessions.retained(id, principal)?;
+            let after_answer = last_answer(&request.messages).map_or(0, |index| index + 1);
+            if retained.is_some()
+                && request.messages[after_answer..].iter().any(|message| {
+                    message.content_parts.iter().any(|part| {
+                        matches!(part, ChatContentPart::VoiceInput { call_id, .. } if call_id == id)
+                    })
+                })
+                && !audio_upload_allowed(database, principal).await?
+            {
+                retained = None;
+            }
+            Arc::new(response(request, false, |call, turn| {
+                anyhow::ensure!(call == id, "Voice input belongs to another call.");
+                retained
+                    .as_ref()
+                    .map_or(Ok(None), |session| session.pcm_optional(turn))
+            })?)
+        }
+    };
     // Missing unanswered PCM fails above, before any credential, dial or claim.
     #[cfg(test)]
     {
@@ -813,13 +957,15 @@ async fn text_dial(
         control,
         tx,
     };
-    let result = run_exchange(None, &view, &mut connection, &exchange).await;
+    let result = run_exchange(None, database, principal, &view, &mut connection, &exchange).await;
     let _ = tokio::time::timeout(Duration::from_secs(1), connection.socket.close(None)).await;
     result
 }
 
 async fn run_exchange(
     media: Option<&Session>,
+    database: &Database,
+    principal: &str,
     view: &CallView,
     connection: &mut Connection,
     exchange: &Exchange,
@@ -830,6 +976,21 @@ async fn run_exchange(
         return Err(MediaEnded.into());
     }
     exchange.control.ensure_active()?;
+    let has_audio = exchange.frame["response"]["input"]
+        .as_array()
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item["content"]
+                    .as_array()
+                    .is_some_and(|content| content.iter().any(|part| part["type"] == "input_audio"))
+            })
+        });
+    if has_audio {
+        require_audio_upload(database, principal).await?;
+        if media.is_some_and(|session| !session.is_live()) {
+            return Err(MediaEnded.into());
+        }
+    }
     transport::websocket_dispatch(
         &exchange.network,
         exchange.guard.as_ref(),
@@ -863,22 +1024,11 @@ async fn run_exchange(
         .await?;
     exchange.control.ensure_active()?;
     let interrupt_epoch = media.map_or(0, |s| s.interrupt_epoch.load(Ordering::SeqCst));
-    let mut frame = exchange.frame.clone();
-    let has_audio = frame["response"]["input"].as_array().is_some_and(|items| {
-        items.iter().any(|item| {
-            item["content"]
-                .as_array()
-                .is_some_and(|content| content.iter().any(|part| part["type"] == "input_audio"))
-        })
-    });
+    let mut frame = (*exchange.frame).clone();
     if has_audio {
-        if let Some(media) = media {
-            crate::configuration::media_settings::require_audio_upload(
-                &media.caller.resources().store.database,
-                media.caller.principal().user_id(),
-            )
-            .await?;
-        }
+        require_audio_upload(database, principal)
+            .await
+            .map_err(AudioUploadRefused)?;
     }
     let audible =
         media.is_some_and(|s| s.is_live()) && frame["response"]["output_modalities"][0] == "audio";
@@ -1027,7 +1177,11 @@ async fn run_exchange(
                 if exchange.tx.is_closed() {
                     return Err(AttemptCancelled.into());
                 }
-                exchange.tx.send(usage).await?;
+                exchange
+                    .tx
+                    .send(usage)
+                    .await
+                    .map_err(|_| AttemptCancelled)?;
                 if let Some(media) = media {
                     let _ = media.emit(CallStreamEvent::ResponseAudioDone { response });
                 }
@@ -1056,10 +1210,10 @@ async fn run_exchange(
                     exchange.tx.send(ChatStreamEvent::Done).await?;
                     return Ok(());
                 }
-                if provider_cancelled || cancelled {
-                    if exchange.control.is_cancelled() {
-                        return Err(AttemptCancelled.into());
-                    }
+                if exchange.control.is_cancelled() {
+                    return Err(AttemptCancelled.into());
+                }
+                if cancelled && (completed || provider_cancelled) {
                     if let Some(media) = media.filter(|_| audible) {
                         let capture_deadline = Instant::now()
                             + Duration::from_secs(u64::from(view.capture_limit_seconds) + 5);
@@ -1089,6 +1243,21 @@ async fn run_exchange(
                     exchange.tx.send(ChatStreamEvent::Done).await?;
                     return Ok(());
                 }
+                if provider_cancelled {
+                    exchange
+                        .tx
+                        .send(ChatStreamEvent::Finish {
+                            reason: FinishReason::Error,
+                        })
+                        .await
+                        .map_err(|_| AttemptCancelled)?;
+                    exchange
+                        .tx
+                        .send(ChatStreamEvent::Done)
+                        .await
+                        .map_err(|_| AttemptCancelled)?;
+                    return Ok(());
+                }
                 anyhow::bail!("Realtime response failed or exceeded its context/output bound; no tools were dispatched.");
             }
             _ => {}
@@ -1100,19 +1269,34 @@ impl Session {
     pub(super) async fn transcribe(
         &self,
         turn: u32,
+        run: &str,
+        request: &AdmittedRunRequest,
         guard: Arc<dyn HttpDispatchGuard>,
+        reservation: Arc<Reservation>,
         physical_owner: Box<dyn Send + Sync>,
     ) -> anyhow::Result<(String, Value)> {
+        if !self.is_live() {
+            return Err(MediaEnded.into());
+        }
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command::Transcribe(Transcribe {
+                pcm: self.pcm(turn).map_err(|error| {
+                    if self.is_live() {
+                        error
+                    } else {
+                        MediaEnded.into()
+                    }
+                })?,
+                run: run.to_owned(),
+                request: request.clone(),
+                reservation,
                 _physical_owner: physical_owner,
-                pcm: self.pcm(turn)?,
                 guard,
                 reply,
             }))
             .await
-            .map_err(|_| anyhow::anyhow!("Transcription owner ended."))?;
+            .map_err(|_| MediaEnded)?;
         result
             .await
             .map_err(|_| anyhow::anyhow!("Couldn't confirm the transcription."))?
@@ -1125,10 +1309,9 @@ async fn transcribe(
 ) -> anyhow::Result<(String, Value)> {
     let transport_network = &connection.network;
     let socket = &mut connection.socket;
-    anyhow::ensure!(
-        session.is_live(),
-        "Ended calls cannot start input transcription."
-    );
+    if !session.is_live() {
+        return Err(MediaEnded.into());
+    }
     let view = session.snapshot()?;
     let resources = session.caller.resources();
     let network = network::capture(
@@ -1140,36 +1323,98 @@ async fn transcribe(
         Some(&view.account_id),
     )
     .await?;
-    for chunk in exchange.pcm.chunks(48000) {
+    let database = &resources.store.database;
+    let principal = session.caller.principal().user_id();
+    for (index, chunk) in exchange.pcm.chunks(48000).enumerate() {
         current_origin(transport_network, &session.caller).await?;
         session.caller.verify().await?;
+        if !session.is_live() {
+            return Err(MediaEnded.into());
+        }
         transport::websocket_dispatch(
             &network,
             exchange.guard.as_ref(),
-            HttpDispatchEffect::Generation,
+            HttpDispatchEffect::Current,
         )
         .await?;
-        session.caller.verify().await?;
-        current_origin(transport_network, &session.caller).await?;
-        exchange
-            .guard
-            .authorize_effect(HttpDispatchEffect::Current)
-            .await?;
-        crate::configuration::media_settings::require_audio_upload(
-            &resources.store.database,
-            session.caller.principal().user_id(),
-        )
-        .await?;
-        anyhow::ensure!(session.is_live(), "Call ended before transcription upload.");
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            socket.send(Message::Text(
-                json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(chunk)})
-                    .to_string()
-                    .into(),
-            )),
-        )
-        .await??;
+        let message = Message::Text(
+            json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(chunk)})
+                .to_string()
+                .into(),
+        );
+        if index == 0 {
+            let task = crate::storage::db::queries::tasks::task_for_run(database, &exchange.run)
+                .await?
+                .is_some();
+            let mut tx = database.write_transaction().await?;
+            if !session.is_live() {
+                return Err(MediaEnded.into());
+            }
+            // These transport checks only read the capture; run them after the
+            // writer wait, before making changes in the transaction.
+            current_origin(transport_network, &session.caller).await?;
+            network::dispatch(&network).await?;
+            session.caller.verify_in_transaction(&mut tx).await?;
+            anyhow::ensure!(
+                !resources.handles.lifecycle.is_stopping()
+                    && crate::storage::db::queries::runs::original_authority::current_in(
+                        &mut tx,
+                        &exchange.run,
+                        &exchange.request,
+                    )
+                    .await?,
+                "Original accepted authority changed before transcription."
+            );
+            crate::configuration::media_settings::require_audio_upload_in(&mut tx, principal)
+                .await?;
+            let reserved = dispatch::reserve_model_in(&mut tx, &exchange.run, task)
+                .await
+                .map_err(TranscriptionBudgetRefused)?;
+            if reserved == Some(true) {
+                exchange.reservation.begin_send_in(&mut tx).await?;
+            }
+
+            // Hang Up may win during any of the waits above. If it does,
+            // dropping this writer rolls back both the debit and the marker.
+            let append = session.first_append.lock().await;
+            if !session.is_live() {
+                return Err(MediaEnded.into());
+            }
+            tx.commit().await?;
+            if reserved != Some(true) {
+                drop(append);
+                return Err(TranscriptionBudgetRefused(
+                    dispatch::require_model_reservation(database, &exchange.run, task, reserved)
+                        .await
+                        .err()
+                        .unwrap_or_else(|| {
+                            anyhow::anyhow!("No transcription attempt was reserved.")
+                        }),
+                )
+                .into());
+            }
+            exchange.reservation.mark_dispatching().await;
+
+            // Start the append before releasing Hang Up, without holding it
+            // behind a slow socket flush.
+            let send = tokio::time::timeout(Duration::from_secs(10), socket.send(message));
+            tokio::pin!(send);
+            let polled = futures_util::poll!(&mut send);
+            drop(append);
+            match polled {
+                std::task::Poll::Ready(result) => result??,
+                std::task::Poll::Pending => send.await??,
+            }
+        } else {
+            current_origin(transport_network, &session.caller).await?;
+            exchange
+                .guard
+                .authorize_effect(HttpDispatchEffect::Current)
+                .await?;
+            require_audio_upload(database, principal).await?;
+            anyhow::ensure!(session.is_live(), "Call ended before transcription upload.");
+            tokio::time::timeout(Duration::from_secs(10), socket.send(message)).await??;
+        }
     }
     transport::websocket_dispatch(
         &network,
@@ -1216,7 +1461,6 @@ async fn transcribe(
                         transport::websocket_dispatch(&network,exchange.guard.as_ref(),HttpDispatchEffect::Current).await?;
                         session.caller.verify().await?;
                         exchange.guard.authorize_effect(HttpDispatchEffect::Current).await?;
-                        anyhow::ensure!(matches!(usage["type"].as_str(),Some("tokens"|"duration")),"Transcription usage shape is unavailable.");
                         tokio::time::timeout(Duration::from_secs(5),socket.send(Message::Text(json!({"type":"conversation.item.delete","item_id":id}).to_string().into()))).await??;
                         return Ok((text,usage));
                     },_=>{},

@@ -1,5 +1,5 @@
 use super::*;
-use crate::host::harness_mcp::MCP;
+use crate::host::ENGINE_MCP_PATH;
 mod registered;
 
 #[tokio::test]
@@ -14,7 +14,7 @@ async fn engine_mcp_never_uses_a_login_cookie_or_unauthenticated_body_as_tool_au
         let response = app
             .clone()
             .oneshot(crate::host::tests::request(
-                MCP,
+                ENGINE_MCP_PATH,
                 "POST",
                 token.as_deref(),
                 "not JSON",
@@ -28,7 +28,7 @@ async fn engine_mcp_never_uses_a_login_cookie_or_unauthenticated_body_as_tool_au
         );
     }
     let request = Request::builder()
-        .uri(MCP)
+        .uri(ENGINE_MCP_PATH)
         .method("POST")
         .header("host", "kanto.test")
         .header("origin", "https://kanto.test")
@@ -40,7 +40,7 @@ async fn engine_mcp_never_uses_a_login_cookie_or_unauthenticated_body_as_tool_au
         StatusCode::UNAUTHORIZED
     );
     let request = Request::builder()
-        .uri(MCP)
+        .uri(ENGINE_MCP_PATH)
         .method("POST")
         .header("host", "attacker.test")
         .header("authorization", format!("Bearer {}", "a".repeat(64)))

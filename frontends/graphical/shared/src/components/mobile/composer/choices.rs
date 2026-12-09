@@ -1,10 +1,10 @@
 //! One bounded, IME-safe searchable choice list for phone composer pages.
 use super::drawer::{OPTION, OPTION_SELECTED};
-use crate::features::conversations::composer::parse_model_picker_value;
 use crate::{
     features::conversations::composer::RuntimePickerOption,
     primitives::controls::{Button, Div, Input},
 };
+use crate::{features::provider_catalog::pool_picker::use_composer_pool_models, models::AppState};
 use dioxus::prelude::*;
 
 fn filtered(options: Vec<RuntimePickerOption>, query: &str) -> Vec<RuntimePickerOption> {
@@ -22,56 +22,45 @@ fn filtered(options: Vec<RuntimePickerOption>, query: &str) -> Vec<RuntimePicker
 }
 
 #[component]
-pub(super) fn DrawerChoices(
+pub(crate) fn DrawerChoices(
     label: String,
     options: Vec<RuntimePickerOption>,
     selected: String,
     on_select: EventHandler<String>,
     #[props(default)] disabled: bool,
+    #[props(default)] pool_app: Option<Signal<AppState>>,
+    #[props(default)] on_pool_selected: Option<EventHandler<()>>,
 ) -> Element {
-    let app = try_use_context::<Signal<crate::models::AppState>>();
-    let action_error = (label == "Model")
-        .then(|| {
-            app.and_then(|app| {
-                crate::features::conversations::composer::model_action_error(
-                    app.read().settings.runtime_error.as_deref(),
-                )
-            })
-        })
-        .flatten();
     let mut query = use_signal(String::new);
     let mut composing = use_signal(|| false);
     let mut highlight = use_signal(|| 0_usize);
     let mut nodes = use_signal(std::collections::BTreeMap::<String, MountedEvent>::new);
     let is_model = label == "Model";
-    let mut providers = Vec::<String>::new();
-    if is_model {
-        for (id, _) in options
-            .iter()
-            .filter_map(|o| parse_model_picker_value(&o.value))
-        {
-            if !providers.contains(&id) {
-                providers.push(id);
-            }
+    let (pools, pick_pool) = use_composer_pool_models(pool_app, on_pool_selected);
+    let saved_pool = pool_app.and_then(|app| app.read().runtime.model_selection.clone());
+    let selected = pools
+        .iter()
+        .find(|pool| Some(&pool.selection) == saved_pool.as_ref())
+        .map_or(selected, |pool| pool.key());
+    let pool_options = pools.iter().map(|pool| RuntimePickerOption {
+        group: None,
+        provider_id: None,
+        value: pool.key(),
+        label: pool.label.clone(),
+        detail: pool.pool.clone(),
+        notice: None,
+    });
+    let rows = filtered(pool_options.chain(options).collect(), &query());
+    let keyboard_pools = pools.clone();
+    let choose = use_callback(move |value: String| {
+        if let Some(row) = keyboard_pools.iter().find(|pool| pool.key() == value) {
+            pick_pool.call(row.clone());
+        } else {
+            on_select.call(value);
         }
-    }
-    let mut provider = use_signal(|| parse_model_picker_value(&selected).map(|(id, _)| id));
-    let group = provider().filter(|id| providers.contains(id));
-    let rows = filtered(
-        options
-            .into_iter()
-            .filter(|option| {
-                !is_model
-                    || !query().trim().is_empty()
-                    || group.as_ref().is_none_or(|group| {
-                        parse_model_picker_value(&option.value).is_some_and(|(id, _)| id == *group)
-                    })
-            })
-            .collect(),
-        &query(),
-    );
+    });
     let placeholder = if is_model {
-        "Search models…".to_owned()
+        "Search models".to_owned()
     } else {
         format!("Search {label}…")
     };
@@ -83,24 +72,10 @@ pub(super) fn DrawerChoices(
     let keyboard = rows.clone();
     let list_id = format!("mobile-composer-{label}-choices");
     rsx! {
-        if is_model && !providers.is_empty() {
-            div { class: "flex items-center gap-1 overflow-x-auto px-1 py-1", role: "group", aria_label: "Providers",
-                Button { class: "kanto-button shrink-0 aria-pressed:bg-kanto-selected", r#type: "button",
-                    aria_pressed: group.is_none() && query().is_empty(),
-                    onclick: move |_| { provider.set(None); query.set(String::new()); highlight.set(0); }, "All" }
-                for id in providers {
-                    Button { key: "{id}", class: "kanto-button shrink-0 aria-pressed:bg-kanto-selected", r#type: "button",
-                        aria_pressed: group.as_ref() == Some(&id) && query().is_empty(),
-                        onclick: { let id = id.clone(); move |_| { provider.set(Some(id.clone())); query.set(String::new()); highlight.set(0); } },
-                        {provider_label(&id)}
-                    }
-                }
-            }
-        }
-        Div { class: "composer-drawer-search mx-1 mb-1.5 mt-0.5 flex min-h-11 items-center gap-2 border-b border-kanto-border px-1.5 py-1 text-kanto-muted [&>svg]:size-[15px] [&>svg]:flex-none",
+        Div { class: "runtime-search composer-drawer-search mx-1 mb-1.5 mt-0.5 flex min-h-11 items-center gap-2 border-b border-kanto-border px-1.5 py-1 text-kanto-muted [&>svg]:size-[15px] [&>svg]:flex-none",
             crate::components::shared::icons::MatchIcon { name: "search" }
             Input { class: "composer-drawer-search-input h-6 w-[14ch] min-w-0 flex-1 rounded-none border-0 bg-transparent text-base leading-6 text-kanto-primary outline-none focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-kanto-primary", r#type: "text",
-                aria_label: "Search {label}", placeholder, autofocus: !is_model,
+                aria_label: if is_model { "Search models".to_owned() } else { format!("Search {label}") }, placeholder, autofocus: !is_model,
                 role: "combobox", aria_autocomplete: "list", aria_expanded: "true", aria_controls: list_id.clone(),
                 aria_activedescendant: (!rows.is_empty()).then(|| format!("{list_id}-{active}")),
                 value: "{query}",
@@ -111,7 +86,7 @@ pub(super) fn DrawerChoices(
                     match event.key() {
                         Key::Enter if !disabled && !event.is_auto_repeating() => {
                             event.prevent_default(); event.stop_propagation();
-                            if let Some(option) = keyboard.get(active) { on_select.call(option.value.clone()); }
+                            if let Some(option) = keyboard.get(active) { choose.call(option.value.clone()); }
                         }
                         Key::ArrowDown | Key::ArrowUp => {
                             event.prevent_default(); event.stop_propagation();
@@ -133,28 +108,26 @@ pub(super) fn DrawerChoices(
             for (index, option) in rows.iter().enumerate() {
                 Button { key: "{option.value}", id: "{list_id}-{index}",
                     class: if option.value == selected { OPTION_SELECTED } else { OPTION },
-                    role: "option", tabindex: "-1", aria_selected: (option.value == selected).to_string(), disabled,
+                    role: "option", tabindex: "-1", aria_selected: (option.value == selected).to_string(),
+                    disabled: disabled || pools.iter().any(|pool| pool.disabled && pool.key() == option.value),
                     "data-highlighted": (index == active).to_string(),
                     onmounted: { let value = option.value.clone(); move |node| { nodes.write().insert(value.clone(), node); } },
                     onmouseenter: move |_| highlight.set(index),
-                    onclick: { let value = option.value.clone(); move |_| on_select.call(value.clone()) },
+                    onclick: { let value = option.value.clone(); move |_| choose.call(value.clone()) },
                     span { class: "flex min-w-0 flex-1 flex-col gap-0.5",
                         span { class: "truncate", "{option.label}" }
-                        if !is_model && !option.detail.is_empty() { span { class: "truncate text-[11px] font-normal text-kanto-muted", "{option.detail}" } }
+                        if !option.detail.is_empty() { span { class: "truncate text-[11px] font-normal text-kanto-muted", "{option.detail}" } }
                         if let Some(notice) = &option.notice { span { class: "whitespace-normal text-xs font-normal text-kanto-secondary", "{notice}" } }
                     }
-                    if option.value == selected { span { class: "shrink-0 text-sm", aria_hidden: "true", "✓" } }
+                    if option.value == selected { span { class: "shrink-0", crate::components::shared::icons::LineIcon { size: 16, path { d: "M20 6 9 17l-5-5" } } } }
                 }
-            }
-            if let Some(error) = action_error {
-                p { class: "px-2 py-2 text-xs text-kanto-danger", role: "alert", "{error}" }
             }
             if rows.is_empty() { Div { class: "px-3 py-6 text-center text-[13px] text-kanto-muted", "No results found." } }
         }
     }
 }
 
-pub(super) fn provider_label(id: &str) -> &str {
+pub(crate) fn provider_label(id: &str) -> &str {
     kanto_contracts::providers::inventory::find_provider(id)
         .map_or("Custom Provider", |provider| provider.label)
 }
@@ -166,6 +139,8 @@ mod tests {
     fn every_phone_picker_search_is_bounded_and_keeps_the_option_identity() {
         let options = (0..20)
             .map(|index| RuntimePickerOption {
+                group: None,
+                provider_id: None,
                 value: format!("provider/{index}"),
                 label: format!("Model {index}"),
                 detail: "Provider".into(),

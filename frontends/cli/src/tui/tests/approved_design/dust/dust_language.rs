@@ -236,10 +236,10 @@ fn mounted_dust_language_rejects_wrong_id_scope_revision_operation_and_changed_v
             action(&mut app, 1, "greet_person");
             confirm(&mut app);
             confirm(&mut app);
-            await_text(&mut app, "Couldn't apply the edit. Try again.");
+            await_text(&mut app, "Couldn't apply the edit.");
             assert_eq!(daemon.count(VALIDATE), 1);
         } else {
-            action(&mut app, 0, "Couldn't get suggestions. Try again.");
+            action(&mut app, 0, "Couldn't get suggestions.");
         }
         confirm(&mut app); // a notice must never become a confirmation
         assert_eq!(file(&app).source(), SOURCE);
@@ -264,8 +264,8 @@ fn mounted_dust_unavailable_language_and_cancelled_preview_leave_source_and_undo
         let mut app = fixture(&daemon, &runtime);
         open(&mut app, PATH);
         if matches!(fault, Fault::Unavailable) {
-            action(&mut app, 0, "Couldn't get suggestions. Try again.");
-            assert!(!screen(&mut app, 186, 46).contains("No trusted Rust server"));
+            action(&mut app, 0, "No compatible language server is registered.");
+            assert!(!screen(&mut app, 186, 46).contains("configure an installed server"));
         } else {
             action(&mut app, 1, "greet_person");
             confirm(&mut app);

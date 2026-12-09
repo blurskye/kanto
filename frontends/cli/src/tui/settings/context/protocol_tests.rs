@@ -21,7 +21,7 @@ fn baseline() -> Configuration {
         machine_name: Some("Fixture".into()),
         ..Default::default()
     };
-    value.preferences.custom_instructions = "原文\r\n👩‍💻 e\u{301}\n".into();
+    value.set_primary_agent_prompt_text("原文\r\n👩‍💻 e\u{301}\n".into());
     value.preferences.subagents_enabled = false;
     value
 }
@@ -219,18 +219,41 @@ fn lost_actual_configuration_ack_retains_custody_and_never_replays_on_save_hide_
 fn context_and_editor_saves_reuse_each_returned_revision() {
     let current = std::sync::Arc::new(std::sync::Mutex::new(baseline()));
     let server = current.clone();
+    use kanto_contracts::configuration::operations::{
+        ConfigurationOperationReceipt, ConfigurationOperationStatus, SubmitConfigurationOperation,
+        SUBMIT,
+    };
     let daemon = Loopback::new(move |path, body| {
         let mut config = server.lock().unwrap();
-        if path == "/api/app/configuration/save" {
-            let request: Configuration =
-                serde_json::from_value(body["configuration"].clone()).unwrap();
-            assert_eq!(request.revision, config.revision);
-            *config = request;
-            config.revision += 1;
-        } else {
-            assert_eq!(path, "/api/app/configuration/load");
-        }
-        (200, serde_json::to_vec(&*config).unwrap())
+        let response = match path {
+            "/api/app/configuration/save" => {
+                let request: Configuration =
+                    serde_json::from_value(body["configuration"].clone()).unwrap();
+                assert_eq!(request.revision, config.revision);
+                *config = request;
+                config.revision += 1;
+                serde_json::to_vec(&*config).unwrap()
+            }
+            SUBMIT => {
+                let request: SubmitConfigurationOperation =
+                    serde_json::from_value(body["submitted"].clone()).unwrap();
+                let expected_revision = config.revision;
+                assert_eq!(request.configuration.revision, expected_revision);
+                *config = request.configuration;
+                config.revision += 1;
+                serde_json::to_vec(&ConfigurationOperationStatus::Accepted(
+                    ConfigurationOperationReceipt {
+                        reference: request.reference,
+                        expected_revision,
+                        configuration: config.clone(),
+                    },
+                ))
+                .unwrap()
+            }
+            "/api/app/configuration/load" => serde_json::to_vec(&*config).unwrap(),
+            _ => panic!("unexpected route {path}"),
+        };
+        (200, response)
     });
     let runtime = runtime();
     let mut app = daemon.app(&runtime);

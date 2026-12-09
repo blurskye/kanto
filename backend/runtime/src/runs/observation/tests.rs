@@ -196,6 +196,22 @@ async fn revoked_original_session_cannot_resume_a_slow_reader_through_an_equal_p
         .await
         .unwrap();
     assert!(fresh_reader.next(1).await.unwrap().event.is_none());
+    assert!(
+        crate::runs::cancellation::request_cancellation_by(&fixture.caller, "observed")
+            .await
+            .is_err(),
+        "a revoked caller cannot stop the run under the writer"
+    );
+    assert!(fresh_reader.next(1).await.unwrap().event.is_none());
+    assert!(
+        crate::runs::cancellation::request_cancellation_by(&fresh, "observed")
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        fresh_reader.next(1).await.unwrap().event.unwrap().event,
+        AgentEvent::CancellationRequested
+    ));
     fixture.resources.handles.lifecycle.request_stop();
     assert!(retain(&fixture.resources, &fresh, "observed")
         .await
@@ -210,18 +226,22 @@ async fn another_physical_runtime_or_stored_execution_owner_cannot_observe_the_r
         .await
         .is_err());
     fixture.record("owned", "owner").await;
-    let other = Fixture::new().await;
-    assert!(retain(&fixture.resources, &other.caller, "owned")
+    // Share the database and credentials but compose a separate run lifecycle.
+    let other = RuntimeResources::from_store_and_credential_store(
+        fixture.resources.store.clone(),
+        fixture.resources.credential_store.clone(),
+        &fixture.root,
+    )
+    .unwrap();
+    let other_caller = AuthenticatedCaller::from_session(other.clone(), fixture.token.clone())
         .await
-        .is_err());
+        .unwrap();
     let reader = retain(&fixture.resources, &fixture.caller, "owned")
         .await
         .unwrap();
     assert!(reader.next(-1).await.is_err());
-    assert!(retain(&fixture.resources, &other.caller, "owned")
-        .await
-        .is_err());
-    assert!(retain(&fixture.resources, &fixture.caller, "foreign")
+    assert!(retain(&other, &other_caller, "owned").await.is_ok());
+    assert!(retain(&fixture.resources, &other_caller, "owned")
         .await
         .is_err());
 }
@@ -348,17 +368,25 @@ async fn a_run_is_observable_only_while_its_admitted_workspace_is_held() {
     )
     .await
     .unwrap();
-    let observable = |run: &'static str| async move {
-        let mut tx = database.transaction().await.unwrap();
-        let state =
-            crate::storage::db::queries::runs::observation::scoped_state_in(&mut tx, "owner", run)
-                .await
-                .unwrap();
-        state.is_some()
-    };
-    assert!(observable("held").await, "the owner holds the workspace");
-    assert!(
-        !observable("not-held").await,
-        "a workspace the owner does not hold must hide the run"
-    );
+    let reader = retain(&fixture.resources, &fixture.caller, "held")
+        .await
+        .unwrap();
+    assert!(reader.next(0).await.is_ok());
+    assert!(snapshot(&fixture.resources, &fixture.caller, "held")
+        .await
+        .is_ok());
+    assert!(retain(&fixture.resources, &fixture.caller, "not-held")
+        .await
+        .is_err());
+    assert!(snapshot(&fixture.resources, &fixture.caller, "not-held")
+        .await
+        .is_err());
+
+    queries::projects::fixture_set_workspace_owner(database, &workspace, "another-owner")
+        .await
+        .unwrap();
+    assert!(reader.next(0).await.is_err());
+    assert!(snapshot(&fixture.resources, &fixture.caller, "held")
+        .await
+        .is_err());
 }

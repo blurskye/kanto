@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 
 mod choices;
 mod drawer;
-pub(crate) mod subagent_bar;
+pub(crate) use choices::{provider_label, DrawerChoices};
 pub(crate) use drawer::{page_height, ComposerDrawer, DrawerPage};
 
 #[component]
@@ -18,7 +18,7 @@ pub(crate) fn PhoneAccess(
     let label = preference
         .as_ref()
         .filter(|(_, pending, error)| !pending && error.is_none())
-        .map(|(scope, _, _)| access::label(*scope))
+        .and_then(|(scope, _, _)| scope.map(access::label))
         .unwrap_or("Access");
     rsx! {
         crate::primitives::controls::Button {
@@ -32,63 +32,6 @@ pub(crate) fn PhoneAccess(
             },
             "{label}"
             svg { width: "12", height: "12", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.5", "aria-hidden": "true", path { d: "m6 9 6 6 6-6" } }
-        }
-    }
-}
-
-// Keep the question scrollable without moving the toolbar and its Stop button.
-#[component]
-pub(crate) fn PhoneRequestBar(children: Element) -> Element {
-    rsx! { div { class: "phone-request-slot", {children} } }
-}
-
-#[component]
-pub(crate) fn MobileComposer(
-    app: Signal<AppState>,
-    on_send: EventHandler<()>,
-    height: Signal<f64>,
-    drawer_open: Signal<bool>,
-    drawer_page: Signal<DrawerPage>,
-) -> Element {
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    let ime = use_context::<crate::platform::android::ime::Ime>();
-    let prepare_ime = {
-        #[cfg(all(
-            target_os = "android",
-            feature = "remote-client",
-            not(feature = "server")
-        ))]
-        let (navigation, composer) = (
-            use_context::<super::shell::ClickGate>(),
-            use_context::<super::shell::ComposerGesture>(),
-        );
-        use_callback(move |()| {
-            #[cfg(all(
-                target_os = "android",
-                feature = "remote-client",
-                not(feature = "server")
-            ))]
-            if navigation.allowed() && composer.click_allowed() {
-                ime.prepare();
-            }
-        })
-    };
-    rsx! {
-        crate::components::responsive::RetainedComposer {
-            app, on_send, has_messages: true, shell_sheet: true,
-            phone: Some(crate::components::responsive::PhoneComposer {
-                height, open: drawer_open, page: drawer_page,
-            }),
-            on_editor_pointer: move |_| prepare_ime.call(()),
-            on_editor_focus: move |_| prepare_ime.call(()),
-            on_editor_blur: move |_| {
-                #[cfg(all(target_os = "android", feature = "remote-client", not(feature = "server")))]
-                ime.blur();
-            },
         }
     }
 }

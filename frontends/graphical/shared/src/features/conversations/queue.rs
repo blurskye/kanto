@@ -16,7 +16,7 @@ use kanto_contracts::{
 mod tests;
 
 const MAX_ITEMS: usize = 32;
-const FAILURE: &str = "Couldn't send the queued message. Try again.";
+const FAILURE: &str = "Couldn't send the queued message.";
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Item {
@@ -41,6 +41,7 @@ pub(crate) struct Queue {
     items: Vec<Item>,
     phase: Phase,
     sending: Option<ComposerSubmissionReference>,
+    editing: Option<(ComposerSubmissionReference, String)>,
     failed: bool,
 }
 
@@ -57,7 +58,10 @@ impl Queue {
     }
 
     fn begin(&mut self, reference: &ComposerSubmissionReference) -> bool {
-        if self.sending.is_some() || !self.items.iter().any(|item| item.reference == *reference) {
+        if self.sending.is_some()
+            || self.is_editing(reference)
+            || !self.items.iter().any(|item| item.reference == *reference)
+        {
             return false;
         }
         self.failed = false;
@@ -114,9 +118,16 @@ impl Queue {
         }
     }
 
+    fn is_editing(&self, reference: &ComposerSubmissionReference) -> bool {
+        self.editing.as_ref().is_some_and(|(id, _)| id == reference)
+    }
+
     fn next(&self) -> Option<Item> {
         if self.sending.is_none() && self.phase == Phase::Ready {
-            self.items.first().cloned()
+            self.items
+                .first()
+                .filter(|item| !self.is_editing(&item.reference))
+                .cloned()
         } else {
             None
         }
@@ -158,12 +169,12 @@ pub(crate) fn enqueue(mut app: Signal<AppState>) {
     let Ok(reference) = crate::platform::submission_identity::new_reference(&binding.runtime_id)
     else {
         drop(state);
-        app.write().chat.submission_notice = Some("Couldn't queue the message. Try again.".into());
+        crate::features::notice::show(app, "Couldn't queue the message.");
         return;
     };
     let item = Item {
         reference,
-        text: state.chat.input.trim().into(),
+        text: state.chat.input.clone(),
         files: state.chat.attachments.clone(),
         speed: state.effective_speed(),
         directory: state.projects.selected_id.clone(),
@@ -176,7 +187,6 @@ pub(crate) fn enqueue(mut app: Signal<AppState>) {
         chat_sessions::state::edit(state, owner, String::new());
         // No upload is in flight. Don't change the live run observer's epoch.
         state.chat.attachments.clear();
-        state.chat.attachment_error = None;
     });
 }
 
@@ -199,10 +209,14 @@ fn idle(state: &AppState) -> bool {
         && chat_sessions::active_owner(state).is_some()
 }
 
-fn send_next(app: Signal<AppState>) {
+fn send_next(mut app: Signal<AppState>) {
     let item = app.peek().chat.queue.next();
     if let Some(item) = item {
-        send(app, item);
+        if idle(&app.peek()) && run_view::capture(app).current() {
+            send(app, item);
+        } else {
+            app.write().chat.queue.phase = Phase::Paused;
+        }
     }
 }
 
@@ -228,47 +242,63 @@ fn send(mut app: Signal<AppState>, item: Item) {
     }
 }
 
-fn edit(mut app: Signal<AppState>, reference: &ComposerSubmissionReference, text: &str) {
-    let text = text.trim();
-    if kanto_frontend_shared::commands::goal::parse(text).is_some() {
-        app.write().chat.submission_notice =
-            Some("Couldn't edit the queued message. Try again.".into());
-        return;
-    }
+fn start_edit(mut app: Signal<AppState>, reference: &ComposerSubmissionReference) {
     let queue = &mut app.write().chat.queue;
-    if queue.sending.as_ref() == Some(reference) {
-        return;
+    if queue.sending.as_ref() != Some(reference) && queue.editing.is_none() {
+        if let Some(item) = queue.items.iter().find(|item| item.reference == *reference) {
+            queue.editing = Some((reference.clone(), item.text.clone()));
+        }
     }
-    let Some(index) = queue
-        .items
-        .iter()
-        .position(|item| item.reference == *reference)
-    else {
-        return;
-    };
-    if text.is_empty() && queue.items[index].files.is_empty() {
-        queue.items.remove(index);
-    } else if text != queue.items[index].text {
-        // An edited item is a different admission, just as on native mobile.
-        let Ok(new) = crate::platform::submission_identity::new_reference(&reference.runtime_id)
-        else {
-            return;
+}
+
+fn finish_edit(mut app: Signal<AppState>, reference: &ComposerSubmissionReference, commit: bool) {
+    // Ok(true) finished, Ok(false) nothing to finish, Err keeps editing after a failure.
+    let finished = app.with_mut(|state| {
+        let queue = &mut state.chat.queue;
+        let Some((_, text)) = queue.editing.as_ref().filter(|(id, _)| id == reference) else {
+            return Ok(false);
         };
-        queue.items[index].reference = new;
-        queue.items[index].text = text.into();
+        if commit {
+            if kanto_frontend_shared::commands::goal::parse(text).is_some() {
+                return Err(());
+            }
+            if let Some(index) = queue
+                .items
+                .iter()
+                .position(|item| item.reference == *reference)
+            {
+                if text.trim().is_empty() && queue.items[index].files.is_empty() {
+                    queue.items.remove(index);
+                } else if *text != queue.items[index].text {
+                    let Ok(new) =
+                        crate::platform::submission_identity::new_reference(&reference.runtime_id)
+                    else {
+                        return Err(());
+                    };
+                    queue.items[index].reference = new;
+                    queue.items[index].text = text.clone();
+                }
+            }
+        }
+        queue.editing = None;
+        Ok(true)
+    });
+    match finished {
+        Ok(true) => send_next(app),
+        Ok(false) => {}
+        Err(()) => crate::features::notice::show(app, "Couldn't edit the queued message."),
     }
 }
 
 #[component]
 pub(crate) fn Tray(mut app: Signal<AppState>) -> Element {
     use crate::primitives::controls::{Button, Textarea};
-    let mut edit_id = use_signal(|| None::<ComposerSubmissionReference>);
-    let mut text = use_signal(String::new);
     let state = app.read();
     let queue = state.chat.queue.clone();
     let idle = idle(&state);
     let busy = queue.sending.is_some();
-    let can_send = idle && !busy;
+    let editing = queue.editing.is_some();
+    let can_send = idle && !busy && !editing;
     let inactive = state.chat.loading_chat || state.chat.conversation_pending;
     if queue.is_empty() || chat_sessions::active_owner(&state).is_none() {
         return rsx! {};
@@ -280,7 +310,7 @@ pub(crate) fn Tray(mut app: Signal<AppState>) -> Element {
         style { {include_str!("queue.css")} }
         div { class: "composer-queue",
             div { class: "composer-queue-head",
-                span { if paused { "Paused · {count}" } else { "Queued · {count}" } }
+                span { if paused { "Paused" } else { "Queued" } span { class: "composer-queue-count", "{count}" } }
                 if paused {
                     Button { r#type: "button", disabled: !can_send,
                         onclick: move |_| {
@@ -297,11 +327,12 @@ pub(crate) fn Tray(mut app: Signal<AppState>) -> Element {
                 for (index, item) in queue.items.into_iter().enumerate() {
                     {
                         let id = item.reference.clone();
-                        let is_editing = edit_id.read().as_ref() == Some(&id);
+                        let edit = queue.editing.as_ref().filter(|(reference, _)| *reference == id);
                         let locked = inactive || queue.sending.as_ref() == Some(&id);
-                        let yes = id.clone();
+                        let confirm = id.clone();
                         let change = id.clone();
-                        let cancel = id.clone();
+                        let input = id.clone();
+                        let blur = id.clone();
                         let move_id = id.clone();
                         let remove_id = id.clone();
                         let label = if item.text.is_empty() {
@@ -310,46 +341,41 @@ pub(crate) fn Tray(mut app: Signal<AppState>) -> Element {
                         rsx! {
                             li { key: "{id.nonce}", class: "composer-queue-row",
                                 span { aria_hidden: "true", "{index + 1}" }
-                                if is_editing {
-                                    Textarea { aria_label: "Edit queued message", rows: "2", disabled: locked, value: text(),
+                                if let Some((_, text)) = edit {
+                                    Textarea { aria_label: "Edit queued message", rows: "2", disabled: locked, value: text.clone(),
                                         onmounted: move |event: MountedEvent| {
                                             let node = event.data();
                                             spawn(async move { let _ = node.set_focus(true).await; });
                                         },
-                                        oninput: move |event: FormEvent| text.set(event.value()),
+                                        oninput: move |event: FormEvent| {
+                                            if let Some((_, text)) = app.write().chat.queue.editing.as_mut().filter(|(id, _)| *id == input) {
+                                                *text = event.value();
+                                            }
+                                        },
                                         onkeydown: move |event: KeyboardEvent| {
                                             if !event.is_composing() && event.key() == Key::Enter && event.modifiers().is_empty() {
                                                 event.prevent_default();
                                                 event.stop_propagation();
-                                                edit(app, &yes, &text.peek());
-                                                edit_id.set(None);
+                                                finish_edit(app, &confirm, true);
                                             } else if event.key() == Key::Escape {
                                                 event.prevent_default();
                                                 event.stop_propagation();
-                                                edit_id.set(None);
+                                                finish_edit(app, &confirm, false);
                                             }
                                         },
-                                        onblur: move |_| {
-                                            if edit_id.peek().as_ref() == Some(&cancel) {
-                                                edit(app, &cancel, &text.peek());
-                                                edit_id.set(None);
-                                            }
-                                        }
+                                        onblur: move |_| finish_edit(app, &blur, true),
                                     }
                                 } else {
-                                    Button { class: "composer-queue-text", title: "{label}", r#type: "button", disabled: locked,
-                                        onclick: { let text_value = item.text.clone(); move |_| {
-                                            text.set(text_value.clone());
-                                            edit_id.set(Some(change.clone()));
-                                        } },
+                                    Button { class: "composer-queue-text", title: "{label}", r#type: "button", disabled: locked || editing,
+                                        onclick: move |_| start_edit(app, &change),
                                         "{label}"
                                     }
                                     div { class: "composer-queue-actions",
                                         if index > 0 {
-                                            Button { r#type: "button", title: "Move up", aria_label: "Move up", disabled: locked || busy,
+                                            Button { r#type: "button", title: "Move up", aria_label: "Move up", disabled: locked || busy || editing,
                                                 onclick: move |_| {
                                                     let queue = &mut app.write().chat.queue;
-                                                    if queue.sending.is_none() {
+                                                    if queue.sending.is_none() && queue.editing.is_none() {
                                                         if let Some(index) = queue.items.iter().position(|item| item.reference == move_id).filter(|i| *i > 0) {
                                                             queue.items.swap(index - 1, index);
                                                         }
@@ -358,21 +384,18 @@ pub(crate) fn Tray(mut app: Signal<AppState>) -> Element {
                                                 "↑"
                                             }
                                         }
-                                        Button { r#type: "button", title: "Edit", aria_label: "Edit", disabled: locked,
-                                            onclick: { let original = item.text.clone(); move |_| {
-                                                text.set(original.clone());
-                                                edit_id.set(Some(id.clone()));
-                                            } },
+                                        Button { r#type: "button", title: "Edit", aria_label: "Edit", disabled: locked || editing,
+                                            onclick: move |_| start_edit(app, &id),
                                             "✎"
                                         }
                                         Button { r#type: "button", title: "Send now", aria_label: "Send now", disabled: locked || !can_send,
                                             onclick: move |_| send(app, item.clone()),
                                             crate::components::shared::icons::IconSend {}
                                         }
-                                        Button { r#type: "button", title: "Remove", aria_label: "Remove", disabled: locked,
+                                        Button { r#type: "button", title: "Remove", aria_label: "Remove", disabled: locked || editing,
                                             onclick: move |_| {
                                                 let queue = &mut app.write().chat.queue;
-                                                if queue.sending.as_ref() != Some(&remove_id) {
+                                                if queue.sending.as_ref() != Some(&remove_id) && queue.editing.is_none() {
                                                     queue.items.retain(|item| item.reference != remove_id);
                                                 }
                                             },

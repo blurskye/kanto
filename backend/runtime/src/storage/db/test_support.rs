@@ -6,8 +6,145 @@
 //! `Database`/`Transaction` change adapts one test-support owner instead of
 //! scattering driver access through test files.
 
-use crate::storage::db::Database;
-use std::path::PathBuf;
+use crate::storage::db::{Database, Transaction};
+use rusqlite::ffi;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use std::{
+    ffi::c_void,
+    path::PathBuf,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+
+struct BusyWait {
+    reached: Mutex<Option<oneshot::Sender<()>>>,
+    started: Mutex<Option<Instant>>,
+    bound: Duration,
+}
+
+// SQLx's locked handle excludes its worker during installation. SQLite owns
+// this Arc through a test-only function's destructor until connection close;
+// even a panicking/cancelled fixture cannot leave a dangling busy-handler arg.
+unsafe extern "C" fn busy_wait(arg: *mut c_void, prior: i32) -> i32 {
+    let wait = unsafe { &*arg.cast::<BusyWait>() };
+    if let Ok(mut reached) = wait.reached.lock() {
+        if let Some(reached) = reached.take() {
+            let _ = reached.send(());
+        }
+    }
+    let Ok(mut started) = wait.started.lock() else {
+        return 0;
+    };
+    if prior == 0 {
+        *started = Some(Instant::now());
+    }
+    if started.is_none_or(|started| started.elapsed() >= wait.bound) {
+        return 0;
+    }
+    drop(started);
+    std::thread::sleep(Duration::from_millis(1));
+    1
+}
+
+unsafe extern "C" fn observer_anchor(
+    context: *mut ffi::sqlite3_context,
+    _: i32,
+    _: *mut *mut ffi::sqlite3_value,
+) {
+    unsafe { ffi::sqlite3_result_null(context) };
+}
+
+unsafe extern "C" fn drop_observer(arg: *mut c_void) {
+    drop(unsafe { Arc::from_raw(arg.cast::<BusyWait>()) });
+}
+
+/// A separate SQLite pool with a bounded observation of an actual writer wait.
+pub(crate) async fn writer_waiter(
+    url: &str,
+    mode: SqliteJournalMode,
+    bound: Duration,
+) -> (Database, oneshot::Receiver<()>) {
+    let (reached, observed) = oneshot::channel();
+    let wait = Arc::new(BusyWait {
+        reached: Mutex::new(Some(reached)),
+        started: Mutex::new(None),
+        bound,
+    });
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            let wait = wait.clone();
+            Box::pin(async move {
+                let mut handle = conn.lock_handle().await?;
+                let raw = Arc::into_raw(wait).cast_mut().cast::<c_void>();
+                let rc = unsafe {
+                    ffi::sqlite3_create_function_v2(
+                        handle.as_raw_handle().as_ptr(),
+                        c"kanto_busy_observer".as_ptr(),
+                        0,
+                        ffi::SQLITE_UTF8,
+                        raw,
+                        Some(observer_anchor),
+                        None,
+                        None,
+                        Some(drop_observer),
+                    )
+                };
+                // SQLite invokes the destructor even on registration error.
+                assert_eq!(rc, ffi::SQLITE_OK);
+                assert_eq!(
+                    unsafe {
+                        ffi::sqlite3_busy_handler(
+                            handle.as_raw_handle().as_ptr(),
+                            Some(busy_wait),
+                            raw,
+                        )
+                    },
+                    ffi::SQLITE_OK
+                );
+                Ok(())
+            })
+        })
+        .connect_with(
+            SqliteConnectOptions::from_str(url)
+                .unwrap()
+                .foreign_keys(true)
+                .journal_mode(mode),
+        )
+        .await
+        .unwrap();
+    (Database::from_sqlite_pool(pool), observed)
+}
+
+/// Reserve the real SQLite writer without taking the runtime's writer mutex.
+pub(crate) async fn hold_writer(database: &Database) -> Transaction<'_> {
+    let mut tx = database.transaction().await.unwrap();
+    sqlx::query("update canonical_schema_migrations set version=version where 0")
+        .execute(&mut **tx.transaction_mut())
+        .await
+        .unwrap();
+    tx
+}
+
+/// Wait until the only competing operation has entered the runtime writer
+/// and is blocked by the fixture's SQLite transaction.
+pub(crate) async fn wait_for_writer(database: &Database) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if database.writer.try_lock().is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the competing operation did not take the runtime writer mutex");
+}
 
 /// Whether a provider request body is the app's own chat-title request, which
 /// fixtures that count model calls do not count.
@@ -19,24 +156,51 @@ pub(crate) fn is_title_request(input: &serde_json::Value) -> bool {
         .is_some_and(|content| content.starts_with("Write a title"))
 }
 
-pub(crate) struct TestDirectory(PathBuf);
+pub(crate) struct TestDirectory {
+    root: PathBuf,
+    preserve: AtomicBool,
+}
 impl TestDirectory {
     pub(crate) fn new() -> Self {
         let root = temp_root();
         std::fs::create_dir_all(&root).unwrap();
-        Self(root)
+        Self {
+            root,
+            preserve: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn preserve(&self) {
+        self.preserve.store(true, Ordering::Relaxed);
     }
 }
 impl std::ops::Deref for TestDirectory {
     type Target = std::path::Path;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.root
     }
 }
 impl Drop for TestDirectory {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !self.preserve.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
     }
+}
+
+pub(crate) async fn owner_caller(
+    database: &Database,
+    root: &std::path::Path,
+) -> crate::identity::caller::AuthenticatedCaller {
+    seed_user(database, "owner").await;
+    let store = crate::storage::installed::DurableStore::from_test_database(
+        database.clone(),
+        root.to_owned(),
+    );
+    let resources = crate::resources::RuntimeResources::from_store(store, root).unwrap();
+    crate::identity::caller::test_support::caller(&resources, "owner")
+        .await
+        .unwrap()
 }
 
 pub(crate) struct Fixture {
@@ -239,30 +403,9 @@ pub(crate) async fn force_lifecycle_status(database: &Database, run_id: &str, va
 }
 
 #[tokio::test]
-async fn execution_fixture_has_real_settings_schema_without_fabricated_defaults() {
+async fn execution_fixture_does_not_fabricate_a_chat_runtime() {
     let fixture = Fixture::sqlite().await;
     let database = &fixture.database;
-    let migrations: Vec<(i64, String)> = sqlx::query_as(
-        "select version,name from canonical_schema_migrations where version in (24,25) order by version",
-    )
-    .fetch_all(database.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        migrations,
-        vec![
-            (24, "model_settings".into()),
-            (25, "chat_access_scope".into())
-        ]
-    );
-    let settings: i64 = sqlx::query_scalar("select count(*) from model_settings")
-        .fetch_one(database.pool())
-        .await
-        .unwrap();
-    assert_eq!(
-        settings, 0,
-        "the schema must not invent saved model defaults"
-    );
     assert!(
         crate::storage::db::queries::conversations::load_chat_runtime(database, 1)
             .await

@@ -4,9 +4,9 @@
 //! calculation, semantic command identities and tool/todo projections live
 //! here once; each frontend owns only its layout and input adaptation.
 
-pub mod background_pixels;
 pub mod commands;
 pub mod conversations;
+pub mod device_preferences;
 pub mod editor;
 pub mod memory;
 pub mod presentation;

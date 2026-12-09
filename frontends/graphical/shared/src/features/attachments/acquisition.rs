@@ -38,15 +38,11 @@ pub(super) fn navigation_error(state: &AppState) -> Option<&'static str> {
 pub(super) fn capture(mut app: Signal<AppState>) -> Option<Capture> {
     let error = navigation_error(&app.peek());
     if let Some(error) = error {
-        app.write().chat.attachment_error = Some(error.into());
+        crate::features::notice::show(app, error);
         return None;
     }
     let source = run_view::capture(app);
-    if !source.current()
-        || !source
-            .identity()
-            .is_some_and(crate::features::session::OwnerIdentity::is_valid)
-    {
+    if !source.current() {
         return None;
     }
     let mut state = app.write();
@@ -65,10 +61,6 @@ pub(super) fn capture(mut app: Signal<AppState>) -> Option<Capture> {
 impl Capture {
     pub fn current(&self) -> bool {
         self.source.current()
-            && self
-                .source
-                .identity()
-                .is_some_and(crate::features::session::OwnerIdentity::is_valid)
             && self.source.app.try_peek().is_ok_and(|state| {
                 state.auth.principal_id == self.principal
                     && state.attachment_state.acquisition == self.ticket
@@ -98,9 +90,9 @@ impl Dialog {
         // the renderer. Retire it rather than overwrite the first owner with B.
         if self.opened {
             self.cancel();
-            let mut app = app;
-            app.write().chat.attachment_error = Some(
-                "This file dialog was reopened before returning. Choose the files again.".into(),
+            crate::features::notice::show(
+                app,
+                "This file dialog was reopened before returning. Choose the files again.",
             );
             return false;
         }
@@ -193,6 +185,8 @@ pub(super) fn DialogInput(
     photos: bool,
     onpick: EventHandler<()>,
     onretire: EventHandler<()>,
+    #[props(default)] id: Option<String>,
+    #[props(default)] label: Option<String>,
 ) -> Element {
     // Server output and the first hydration render omit the same name. Assign
     // the native-response nonce only after the client lifecycle starts; never
@@ -219,9 +213,9 @@ pub(super) fn DialogInput(
         // This is a correlation value only. The owning Form deliberately has
         // no submit operation, and no filename/value supplies backend authority.
         input { r#type: "hidden", name: RETURN_TICKET, value: name() }
-        Input { class: "sr-only", r#type: "file", multiple: true, name: name(), disabled: name().is_none(),
+        Input { class: "sr-only", r#type: "file", multiple: true, name: name(), disabled: name().is_none(), id,
             accept: photos.then_some("image/*,video/*"),
-            aria_label: if photos { "Attach photos and videos" } else { "Attach files" },
+            aria_label: label.unwrap_or_else(|| (if photos { "Attach photos and videos" } else { "Attach files" }).to_owned()),
             onclick: move |event: MouseEvent| {
                 // Browser default activation and the native framework's window
                 // click interceptor follow this synchronous typed input handler.
@@ -252,15 +246,18 @@ pub(super) fn DialogInput(
                 onretire.call(());
                 let Some(owner) = owner else {
                     if !changing.borrow().opened && rendered.current() {
-                        let mut app = app;
-                        app.write().chat.attachment_error = Some(
-                            "Could not add that file. Try again.".into(),
-                        );
+                        crate::features::notice::show(app, "Could not add that file.");
                     }
                     return;
                 };
                 if files.is_empty() {
                     owner.invalidate();
+                } else if files.len() > super::available_uploads(&app.peek()) {
+                    owner.invalidate();
+                    crate::features::notice::show(
+                        app,
+                        "Too many files. Choose fewer or wait for uploads to finish.",
+                    );
                 } else {
                     for file in files { super::attach_file(app, &owner, file); }
                 }

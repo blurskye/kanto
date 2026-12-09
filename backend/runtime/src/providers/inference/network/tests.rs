@@ -1,6 +1,8 @@
 //! Real inference reaches only owned loopback listeners. No external DNS or paid
 //! provider; an owned loopback inference address is routed through the proxy.
 use super::*;
+use crate::providers::adapters::{google, ProviderAdapter as _};
+use crate::storage::db::queries::providers::{inference as inference_queries, usage_reporting};
 use kanto_contracts::{
     network_settings::*,
     providers::{accounts::ConnectProviderAccountRequest, wire::*},
@@ -103,8 +105,9 @@ async fn actual_inference_applies_account_proxy_and_shared_password_custody_with
                     id: "proxy-password".into(),
                     expected_revision: None,
                     definition: SecretDefinition {
+                        owner: kanto_contracts::secrets::SecretOwner::You,
+                        metadata: None,
                         name: "Owned proxy".into(),
-                        project_id: None,
                         consumers: vec![SecretConsumer {
                             kind: SecretConsumerKind::ProxyPassword,
                             id: "proxy".into(),
@@ -122,7 +125,7 @@ async fn actual_inference_applies_account_proxy_and_shared_password_custody_with
     let settings = NetworkSettings::new(store.database.clone(), custody.clone());
     settings
         .save(
-            &principal,
+            &caller,
             SaveNetworkSettingsRequest {
                 expected_revision: 0,
                 configuration: NetworkConfiguration {
@@ -141,7 +144,6 @@ async fn actual_inference_applies_account_proxy_and_shared_password_custody_with
                     }],
                 },
             },
-            1,
         )
         .await
         .unwrap();
@@ -153,12 +155,12 @@ async fn actual_inference_applies_account_proxy_and_shared_password_custody_with
             value: "Kanto-owned-account-fixture".into(),
         },
     );
-    crate::configuration::network::user_agent::save(&store.database, &principal, 0, identity, 2)
+    crate::configuration::network::user_agent::save(&caller, 0, identity, 2)
         .await
         .unwrap();
     let exact = "Ω\r\n你好\n\n";
     let request = ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: None,
         realtime_text_only: false,
@@ -175,12 +177,34 @@ async fn actual_inference_applies_account_proxy_and_shared_password_custody_with
     let (accepted, _admission) = crate::providers::inference::admission::accept(
         &resources,
         &caller,
-        "owned-proxy-inference",
-        120,
+        crate::providers::inference::admission::IntentBounds::new("owned-proxy-inference", 120)
+            .unwrap(),
         &request,
     )
     .await
     .unwrap();
+    let mut different = request.clone();
+    different.messages = vec![ChatMessage::text(ChatRole::User, "Different intent")];
+    for (intent, expected) in [
+        (&request, "This provider request was already sent."),
+        (
+            &different,
+            "Provider operation identity has different intent.",
+        ),
+    ] {
+        let result = crate::providers::inference::admission::accept(
+            &resources,
+            &caller,
+            crate::providers::inference::admission::IntentBounds::new("owned-proxy-inference", 120)
+                .unwrap(),
+            intent,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("An existing provider operation must not be accepted again");
+        };
+        assert_eq!(error.to_string(), expected);
+    }
     // Adapter-owned authentication POSTs must check Current without consuming
     // the accepted operation's one generation claim.
     let (auth_url, auth_request) = endpoint("{}".into()).await;
@@ -231,13 +255,80 @@ async fn actual_inference_applies_account_proxy_and_shared_password_custody_with
         "waiting for one account must not hold the global lock"
     );
     drop(account_lock);
-    let response = tokio::time::timeout(std::time::Duration::from_secs(10), &mut sending)
+    let mut response = tokio::time::timeout(std::time::Duration::from_secs(10), &mut sending)
         .await
         .expect("shared credential custody must not deadlock")
         .unwrap();
-    accepted.record_response(&response).await.unwrap();
+    // Gemini parses usage itself, bypassing the shared protocol parsers.
+    let gemini_model = crate::providers::discovery::model_from_metadata(
+        &serde_json::json!({}),
+        "gemini-fixture",
+        "Gemini",
+        "https://test:generateContent",
+        crate::providers::ModelProtocol::OpenAiCompatible,
+    );
+    let mut parser = google::ADAPTER.stream_parser(&gemini_model, Vec::new());
+    let streamed_usage = serde_json::json!({
+        "usageMetadata": {"promptTokenCount": 17, "cachedContentTokenCount": u64::MAX}
+    });
+    let mut frames = parser.push(&format!("data: {streamed_usage}\n\n")).unwrap();
+    let [frame] = frames.as_mut_slice() else {
+        panic!("expected one Gemini usage frame");
+    };
+    accepted.record(frame).await.unwrap();
+    assert!(matches!(
+        frame,
+        ChatStreamEvent::Usage {
+            input_tokens: Some(17),
+            cache_read_tokens: None,
+            ..
+        }
+    ));
+    let gemini = google::ADAPTER
+        .parse_response(
+            &gemini_model,
+            &serde_json::json!({
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": u64::MAX, "candidatesTokenCount": 3}
+            }),
+            &[],
+        )
+        .unwrap();
+    response.usage = gemini.usage;
+    accepted.record_response(&mut response).await.unwrap();
     accepted.settle(true).await.unwrap();
     assert_eq!(response.text, "confirmed");
+
+    let mut tx = store.database.transaction().await.unwrap();
+    let id = inference_queries::usage_attempt_id("owner", "owned-proxy-inference").unwrap();
+    let attempt = usage_reporting::attempt_in(&mut tx, "owner", &id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(attempt.tokens.input, Some(17));
+    assert_eq!(attempt.tokens.output, Some(3));
+    assert_eq!(attempt.tokens.cached_input, None);
+    let evidence =
+        inference_queries::tests::received_events(&store.database, "owned-proxy-inference").await;
+    assert_eq!(
+        evidence.len(),
+        1,
+        "only the cumulative usage sample is retained"
+    );
+    let saved: ChatStreamEvent = serde_json::from_str(evidence.last().unwrap()).unwrap();
+    assert!(matches!(
+        saved,
+        ChatStreamEvent::Usage {
+            input_tokens: Some(17),
+            output_tokens: Some(3),
+            cache_read_tokens: None,
+            ..
+        }
+    ));
+    let usage = response.usage.unwrap();
+    assert_eq!(usage.input_tokens, None);
+    assert_eq!(usage.output_tokens, Some(3));
     let wire = received.await.unwrap();
     assert!(wire.starts_with(&format!("POST {inference} HTTP/1.1\r\n")));
     assert!(wire

@@ -1,6 +1,9 @@
 //! Data & updates on the wide layout, after storage and backup: the version with
 //! its update, diagnostics, and the open-source licences.
-use super::super::kit::{SkCard, SkRow, SkSection};
+use super::{
+    super::kit::{SkCard, SkRow, SkSection},
+    use_update_notices, BUNDLED,
+};
 use crate::{
     features::update_metadata::Updates,
     models::AppState,
@@ -8,30 +11,6 @@ use crate::{
 };
 use dioxus::prelude::*;
 use kanto_contracts::update_metadata::*;
-
-/// Notices shipped inside the app, as (label, text).
-pub(super) const BUNDLED: [(&str, &str); 5] = [
-    (
-        "Inter · OFL-1.1",
-        include_str!("../../../../assets/fonts/Inter-LICENSE.txt"),
-    ),
-    (
-        "JetBrains Mono · OFL-1.1",
-        include_str!("../../../../assets/fonts/JetBrainsMono-LICENSE.txt"),
-    ),
-    (
-        "Feather icons · MIT",
-        include_str!("../../../../../../../licenses/feather.txt"),
-    ),
-    (
-        "QuickJS · MIT",
-        include_str!("../../../../../../../licenses/quickjs.txt"),
-    ),
-    (
-        "Bubblewrap · LGPL-2.0-or-later",
-        include_str!("../../../../../../../licenses/bubblewrap.txt"),
-    ),
-];
 
 #[component]
 pub(super) fn DesktopAbout(app: Signal<AppState>, active: bool) -> Element {
@@ -66,7 +45,7 @@ pub(super) fn DesktopAbout(app: Signal<AppState>, active: bool) -> Element {
                     }
                     if let Some(installed) = installed {
                         for notice in installed.notices {
-                            Licence { key: "{notice.package}", label: format!("{} {} · {}", notice.package, notice.version, notice.expression), text: notice.notice }
+                            Licence { key: "{notice.package}", label: format!("{} {}, {}", notice.package, notice.version, notice.expression), text: notice.notice }
                         }
                     }
                 }
@@ -76,7 +55,7 @@ pub(super) fn DesktopAbout(app: Signal<AppState>, active: bool) -> Element {
 }
 
 #[component]
-fn Licence(label: String, text: String) -> Element {
+pub(super) fn Licence(label: String, text: String) -> Element {
     rsx! {
         details {
             summary { class: "sk-note", "{label}" }
@@ -92,6 +71,7 @@ fn Licence(label: String, text: String) -> Element {
 fn Version(app: Signal<AppState>, owner: Updates, active: bool) -> Element {
     let mut asked = use_signal(|| false);
     let mut updating = use_signal(|| false);
+    use_update_notices(app, owner, asked, updating);
     let mut visible = use_signal(|| active);
     use_effect(use_reactive!(|active| {
         visible.set(active);
@@ -100,7 +80,8 @@ fn Version(app: Signal<AppState>, owner: Updates, active: bool) -> Element {
         if visible()
             && (owner.metadata)().is_none()
             && !(owner.pending)()
-            && (owner.error)().is_none()
+            && !owner.intent_in_flight()
+            && !(owner.current() && (owner.error)().is_some())
         {
             owner.load_while(app, move || visible.try_peek().is_ok_and(|active| *active));
         }
@@ -145,6 +126,8 @@ fn Version(app: Signal<AppState>, owner: Updates, active: bool) -> Element {
     };
     let apply_allowed =
         preview.as_ref().is_some_and(|p| p.can_apply) && !pending && !retained && (owner.ready)();
+    let intent_error = (owner.intent_error)();
+    let confirming = active && updating() && outcome.is_none() && candidate.is_some();
     let server = rsx! {
         if let (Some(metadata), Some(candidate)) = (metadata.as_ref(), candidate.as_ref()) {
             span { class: "sk-value", "{metadata.daemon.version} → {candidate.version}" }
@@ -152,8 +135,8 @@ fn Version(app: Signal<AppState>, owner: Updates, active: bool) -> Element {
                 onclick: move |_| { updating.set(true); owner.preview_now(app); }, "Update" }
         } else if let Some(metadata) = metadata.as_ref() {
             span { class: "sk-value", "{metadata.daemon.version}" }
-        } else if (owner.error)().is_some() {
-            span { class: "sk-value", aria_label: "Server version not available", "—" }
+        } else {
+            span { class: "sk-value", "—" }
         }
     };
     rsx! {
@@ -179,12 +162,13 @@ fn Version(app: Signal<AppState>, owner: Updates, active: bool) -> Element {
                         end: rsx! { Button { r#type: "button", class: "sk-btn", disabled: pending, onclick: move |_| owner.reconcile(app), "Check" } } }
                 }
             }
-            if let Some(status) = status { p { role: "status", class: "sk-note", style: "margin-top:8px", "{status}" } }
-            if asked() && !updating() && (owner.check)().is_none() && (owner.error)().is_some() {
-                p { role: "alert", class: "sk-alert", style: "margin-top:8px", "Couldn't check for updates. Try again." }
+            if intent_error.is_some() && !confirming {
+                Button { r#type: "button", class: "sk-btn", disabled: pending || !active,
+                    onclick: move |_| owner.read_retained_intent(), "Check pending update" }
             }
+            if let Some(status) = status { p { role: "status", class: "sk-note", style: "margin-top:8px", "{status}" } }
         }
-        if active && updating() && outcome.is_none() {
+        if confirming {
             if let Some(candidate) = candidate {
                 crate::features::dialogs::SettingsDialog { title: format!("Update server to {}", candidate.version), desktop: true, blocked: pending,
                     on_close: move |_| updating.set(false),
@@ -195,8 +179,11 @@ fn Version(app: Signal<AppState>, owner: Updates, active: bool) -> Element {
                     },
                     div { class: "sk-form",
                         div { class: "sk-inline", span { "Server restarts. The app reconnects." } }
+                        if intent_error.is_some() {
+                            Button { r#type: "button", class: "sk-btn", disabled: pending,
+                                onclick: move |_| owner.read_retained_intent(), "Check pending update" }
+                        }
                         if let Some(reason) = preview.and_then(|p| p.blocked_reason) { p { role: "status", class: "sk-alert", "{reason}" } }
-                        if let Some(error) = (owner.error)() { p { role: "alert", class: "sk-alert", "{error}" } }
                     }
                 }
             }
@@ -231,7 +218,7 @@ mod tests {
         for text in [
             "Version",
             "Kanto",
-            "Diagnostics",
+            "Help",
             "Copy diagnostics",
             "Open source",
             "Licenses",

@@ -5,9 +5,16 @@ pub mod drafts;
 use crate::connection::ClientError;
 use crate::service::{ServiceConnection, Transport};
 use kanto_contracts::conversations::sessions::*;
+use kanto_contracts::conversations::transcript::TranscriptMessage;
 use kanto_contracts::runs::access::{AccessScope, ChatAccessChoice};
 use serde_json::json;
 use std::future::Future;
+
+/// Client-side placeholder for a transcript row with an unrecognized role.
+pub const UNSUPPORTED_TRANSCRIPT_ROLE: &str = "unsupported";
+/// The text shown instead of interpreting an unrecognized transcript row.
+pub const UNSUPPORTED_TRANSCRIPT_MESSAGE: &str = "Unsupported message.";
+
 #[cfg(any(
     feature = "native-client",
     feature = "browser-client",
@@ -18,11 +25,13 @@ impl<T: Transport> ServiceConnection<T> {
     pub async fn steer_chat(
         &self,
         chat_id: i64,
+        run_id: String,
         text: String,
         attachments: Vec<String>,
         client_id: String,
     ) -> Result<(), SteerChatError> {
         let input = kanto_contracts::conversations::steering::SteerChat {
+            run_id,
             text,
             attachments,
             client_id,
@@ -33,21 +42,22 @@ impl<T: Transport> ServiceConnection<T> {
         self.json(&format!("/api/chats/{chat_id}/steer"), json!(input))
             .await
             .map_err(|error| match error {
-                // This route reserves 409 for NoActiveRun.
-                ClientError::Conflict => SteerChatError::NoActiveRun,
+                // This route reserves 409 for a changed or closed run.
+                ClientError::Conflict => SteerChatError::RunChanged,
                 other => SteerChatError::Request(other),
             })
     }
 
-    pub async fn mark_seen(&self, chat_id: i64, through: i64) -> Result<(), ClientError> {
+    /// Mark the transcript read through a message the client has already received.
+    pub async fn mark_read(&self, chat_id: i64, through: i64) -> Result<(), ClientError> {
         use crate::service::{Deadline, MAX_RESPONSE, UNARY_DEADLINE};
         if chat_id <= 0 || through <= 0 {
             return Err(ClientError::InvalidRequest);
         }
         self.request_json(
             "PUT",
-            &format!("/api/chats/{chat_id}/seen"),
-            json!(MarkChatSeen { through }),
+            &format!("/api/chats/{chat_id}/read"),
+            json!(MarkChatRead { through }),
             Deadline::Unary(UNARY_DEADLINE),
             MAX_RESPONSE,
         )
@@ -68,40 +78,107 @@ impl<T: Transport> ServiceConnection<T> {
             .map_err(|_| ClientError::InvalidResponse)
     }
 
-    /// Read every sidebar page for native clients that display a complete list.
+    /// Read the current comparison values for one chat.
+    pub async fn chat_edit_snapshot(
+        &self,
+        chat_id: i64,
+    ) -> Result<kanto_contracts::conversations::edit::ChatEditSnapshot, ClientError> {
+        if chat_id <= 0 {
+            return Err(ClientError::InvalidRequest);
+        }
+        let snapshot: kanto_contracts::conversations::edit::ChatEditSnapshot = self
+            .json(
+                "/api/conversations/edit-snapshot",
+                json!({"chat_id": chat_id}),
+            )
+            .await?;
+        if snapshot.last_message_id < 0 || snapshot.project_id.is_some_and(|id| id <= 0) {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(snapshot)
+    }
+
+    /// Read summaries for known chat IDs without walking the sidebar.
+    pub async fn chat_summaries(&self, ids: &[i64]) -> Result<Vec<StoredChatSummary>, ClientError> {
+        if ids.len() > 100 || ids.iter().any(|id| *id <= 0) {
+            return Err(ClientError::InvalidRequest);
+        }
+        let chats: Vec<StoredChatSummary> = self
+            .json("/api/app/chats", json!({ "chat_ids": ids }))
+            .await?;
+        if chats.len() > ids.len() || chats.iter().any(|chat| !ids.contains(&chat.id)) {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(chats)
+    }
+
+    /// Read every sidebar page for views that need a complete list.
     pub async fn all_chats(&self) -> Result<Vec<StoredChatSummary>, ClientError> {
         self.all_chats_with_revision().await.map(|(chats, _)| chats)
     }
 
-    /// Keep the ordering revision from the same snapshot as the loaded rows.
+    /// Return the sidebar ordering revision used for the loaded pages.
     pub async fn all_chats_with_revision(
         &self,
     ) -> Result<(Vec<StoredChatSummary>, i64), ClientError> {
+        self.scan_chat_pages(None).await
+    }
+
+    /// Read pages only until the requested chat is found.
+    pub async fn chat_summary(
+        &self,
+        chat_id: i64,
+    ) -> Result<Option<StoredChatSummary>, ClientError> {
+        if chat_id <= 0 {
+            return Err(ClientError::InvalidRequest);
+        }
+        let (chats, _) = self.scan_chat_pages(Some(chat_id)).await?;
+        Ok(chats.into_iter().next())
+    }
+
+    async fn scan_chat_pages(
+        &self,
+        chat_id: Option<i64>,
+    ) -> Result<(Vec<StoredChatSummary>, i64), ClientError> {
+        match self.read_chat_pages(chat_id).await {
+            // A conflict invalidates the cursor and any rows already collected.
+            Err(ClientError::Conflict) => self.read_chat_pages(chat_id).await,
+            result => result,
+        }
+    }
+
+    async fn read_chat_pages(
+        &self,
+        chat_id: Option<i64>,
+    ) -> Result<(Vec<StoredChatSummary>, i64), ClientError> {
         use kanto_contracts::conversations::browse::{ChatGroup, ChatPageRequest};
         let mut chats = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut after = None;
-        let mut revision = None;
         loop {
             let page = self
                 .chat_page(ChatPageRequest {
                     group: ChatGroup::All,
                     query: String::new(),
-                    after: after.clone(),
+                    after,
                     limit: 100,
                 })
                 .await?;
-            if page.revision < 0
-                || revision.is_some_and(|revision| revision != page.revision)
-                || page.next.as_ref().is_some_and(|next| {
-                    next.revision != page.revision || Some(next) == after.as_ref()
-                })
-            {
-                return Err(ClientError::StaleContext);
+            if !page.chats.iter().all(|chat| seen.insert(chat.id)) {
+                return Err(ClientError::InvalidResponse);
             }
-            revision = Some(page.revision);
-            chats.extend(page.chats);
+            if seen.len() > 10_000
+                || (seen.len() == 10_000 && page.next.is_some() && chat_id.is_none())
+            {
+                return Err(ClientError::ResponseTooLarge);
+            }
+            chats.extend(
+                page.chats
+                    .into_iter()
+                    .filter(|chat| chat_id.is_none_or(|id| chat.id == id)),
+            );
             after = page.next;
-            if after.is_none() {
+            if after.is_none() || (chat_id.is_some() && !chats.is_empty()) {
                 return Ok((chats, page.revision));
             }
         }
@@ -110,7 +187,7 @@ impl<T: Transport> ServiceConnection<T> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SteerChatError {
-    NoActiveRun,
+    RunChanged,
     Request(ClientError),
 }
 
@@ -138,25 +215,31 @@ pub trait ConversationConnection {
         &self,
         request: kanto_contracts::conversations::browse::ChatPageRequest,
     ) -> impl Future<Output = Result<kanto_contracts::conversations::browse::ChatPage, ClientError>>;
+    /// Every chat a search matches in a group, for "N matches".
+    fn count_chat_matches(
+        &self,
+        group: kanto_contracts::conversations::browse::ChatGroup,
+        query: String,
+    ) -> impl Future<Output = Result<u64, ClientError>>;
     fn place_chat(
         &self,
         request: kanto_contracts::conversations::browse::ChatPlacement,
     ) -> impl Future<Output = Result<i64, ClientError>>;
-    fn list_chats(&self) -> impl Future<Output = Result<Vec<StoredChatSummary>, ClientError>>;
     fn move_chat(
         &self,
         request: ChatProjectChange,
     ) -> impl Future<Output = Result<(), ClientError>>;
     fn create_chat(&self, title: String) -> impl Future<Output = Result<i64, ClientError>>;
+    fn create_chat_with_bot(
+        &self,
+        title: String,
+        bot_id: String,
+    ) -> impl Future<Output = Result<i64, ClientError>>;
     fn fork_chat(
         &self,
         chat_id: i64,
         through_message_id: i64,
     ) -> impl Future<Output = Result<StoredChatSummary, ClientError>>;
-    fn load_chat(
-        &self,
-        chat_id: i64,
-    ) -> impl Future<Output = Result<Vec<StoredMessage>, ClientError>>;
     fn load_chat_runtime(
         &self,
         chat_id: i64,
@@ -194,6 +277,82 @@ pub trait ConversationConnection {
     feature = "iroh-client",
     feature = "in-process-client"
 ))]
+impl<T: Transport> ServiceConnection<T> {
+    /// Load one more text page and, if promised, the stored tool presentation.
+    pub async fn extend_transcript_entry(
+        &self,
+        chat_id: i64,
+        entry: &mut kanto_contracts::conversations::transcript::TranscriptEntry,
+    ) -> Result<(), ClientError> {
+        let offset = u32::try_from(entry.message.content.chars().count())
+            .map_err(|_| ClientError::InvalidResponse)?;
+        self.extend_transcript_entry_from(chat_id, entry, offset)
+            .await?;
+        Ok(())
+    }
+
+    /// Read a complete entry, advancing the checked scalar offset one page at a time.
+    pub async fn hydrate_transcript_entry(
+        &self,
+        chat_id: i64,
+        entry: &mut kanto_contracts::conversations::transcript::TranscriptEntry,
+    ) -> Result<(), ClientError> {
+        let mut offset = u32::try_from(entry.message.content.chars().count())
+            .map_err(|_| ClientError::InvalidResponse)?;
+        loop {
+            offset = self
+                .extend_transcript_entry_from(chat_id, entry, offset)
+                .await?;
+            if u64::from(offset) == entry.content_chars {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn extend_transcript_entry_from(
+        &self,
+        chat_id: i64,
+        entry: &mut kanto_contracts::conversations::transcript::TranscriptEntry,
+        mut offset: u32,
+    ) -> Result<u32, ClientError> {
+        use kanto_contracts::conversations::transcript::{ContentRequest, CONTENT_CHARS};
+
+        let message = &mut entry.message;
+        if message.chat_id != chat_id || u64::from(offset) > entry.content_chars {
+            return Err(ClientError::InvalidResponse);
+        }
+        if u64::from(offset) < entry.content_chars {
+            let request = ContentRequest {
+                chat_id,
+                message_id: message.id,
+                offset,
+            };
+            if !request.valid() {
+                return Err(ClientError::InvalidResponse);
+            }
+            let page = self.content_page(request).await?;
+            if page.total_chars != entry.content_chars || page.text.is_empty() {
+                return Err(ClientError::InvalidResponse);
+            }
+            message.content.push_str(&page.text);
+            // content_page already checked the scalar count for this range.
+            offset +=
+                (entry.content_chars - u64::from(offset)).min(u64::from(CONTENT_CHARS)) as u32;
+        }
+        if entry.presentation_deferred {
+            if message.tool_presentation_json.is_none() {
+                message.tool_presentation_json = Some(
+                    self.tool_presentation(chat_id, message.id)
+                        .await?
+                        .ok_or(ClientError::InvalidResponse)?,
+                );
+            }
+            entry.presentation_deferred = false;
+        }
+        Ok(offset)
+    }
+}
+
 impl<T: Transport> ConversationConnection for ServiceConnection<T> {
     async fn edit_chat(
         &self,
@@ -212,21 +371,18 @@ impl<T: Transport> ConversationConnection for ServiceConnection<T> {
         if !request.valid() {
             return Err(ClientError::InvalidRequest);
         }
-        let page: kanto_contracts::conversations::transcript::TranscriptPage = self
+        let mut page: kanto_contracts::conversations::transcript::TranscriptPage = self
             .json("/api/conversations/transcript", json!({"request":request}))
             .await?;
-        if page.entries.len() > usize::from(request.limit)
+        if page.seen_through.is_some_and(|seen| seen < 0)
+            || page.entries.len() > usize::from(request.limit)
             || page.entries.iter().any(|e| {
+                let inline_chars = e.message.content.chars().count() as u64;
                 e.message.chat_id != request.chat_id
+                    || inline_chars > e.content_chars
                     || e.message.id <= 0
                     || e.message.id > request.through
                     || e.message.id >= request.before.unwrap_or(i64::MAX)
-                    || e.message.provider_payload_json.is_some()
-                    || e.failed_run.as_ref().is_some_and(|notice| {
-                        e.message.role != "error"
-                            || e.usage_limit.is_some()
-                            || notice.run_id.trim().is_empty()
-                    })
             })
             || page
                 .entries
@@ -244,6 +400,50 @@ impl<T: Transport> ConversationConnection for ServiceConnection<T> {
                     d.id.is_empty() || d.record_id != project.record.as_ref().map(|r| r.id)
                 })
             {
+                return Err(ClientError::InvalidResponse);
+            }
+        }
+        for entry in &mut page.entries {
+            if !matches!(
+                entry.message.role.as_str(),
+                "user"
+                    | "assistant"
+                    | "thinking"
+                    | "tool"
+                    | "compaction"
+                    | "error"
+                    | kanto_contracts::conversations::transcript::PROMPT_REMINDER_ROLE
+            ) {
+                // Keep the canonical position, not content or actions we cannot interpret.
+                entry.message = TranscriptMessage {
+                    created_at: entry.message.created_at,
+                    reminder_prompt_names: Vec::new(),
+                    sender: None,
+                    id: entry.message.id,
+                    chat_id: entry.message.chat_id,
+                    role: UNSUPPORTED_TRANSCRIPT_ROLE.into(),
+                    content: UNSUPPORTED_TRANSCRIPT_MESSAGE.into(),
+                    steered: false,
+                    attachments: Vec::new(),
+                    tool_name: None,
+                    tool_title: None,
+                    tool_target: None,
+                    tool_success: None,
+                    tool_presentation_json: None,
+                    bot_id: None,
+                };
+                entry.content_chars = UNSUPPORTED_TRANSCRIPT_MESSAGE.chars().count() as u64;
+                entry.tool_call_id = None;
+                entry.presentation_deferred = false;
+                entry.usage_limit = None;
+                entry.failed_run = None;
+            } else if entry.usage_limit.as_ref().is_some_and(|notice| {
+                entry.message.role != "error" || notice.run_id.trim().is_empty()
+            }) || entry.failed_run.as_ref().is_some_and(|notice| {
+                entry.message.role != "error"
+                    || entry.usage_limit.is_some()
+                    || notice.run_id.trim().is_empty()
+            }) {
                 return Err(ClientError::InvalidResponse);
             }
         }
@@ -278,6 +478,18 @@ impl<T: Transport> ConversationConnection for ServiceConnection<T> {
         )
         .await
     }
+    async fn count_chat_matches(
+        &self,
+        group: kanto_contracts::conversations::browse::ChatGroup,
+        query: String,
+    ) -> Result<u64, ClientError> {
+        let request = kanto_contracts::conversations::browse::ChatMatchCount { group, query };
+        if !request.valid() {
+            return Err(ClientError::InvalidRequest);
+        }
+        self.json("/api/conversations/page/count", json!({"request":request}))
+            .await
+    }
     async fn chat_page(
         &self,
         request: kanto_contracts::conversations::browse::ChatPageRequest,
@@ -288,8 +500,81 @@ impl<T: Transport> ConversationConnection for ServiceConnection<T> {
         let page: kanto_contracts::conversations::browse::ChatPage = self
             .json("/api/conversations/page", json!({"request":request}))
             .await?;
-        if page.chats.len() > usize::from(request.limit) || page.chats.iter().any(|c| c.id <= 0) {
+        let after = request.after.as_ref();
+        if page.revision < 0
+            || after.is_some_and(|after| after.revision != page.revision)
+            || page
+                .next
+                .as_ref()
+                .is_some_and(|next| next.revision != page.revision)
+        {
+            return Err(ClientError::StaleContext);
+        }
+        use std::{cmp::Reverse, collections::HashSet};
+        if page.chats.len() > usize::from(request.limit) {
             return Err(ClientError::InvalidResponse);
+        }
+        let mut solo_ids = HashSet::new();
+        let mut solo_bots = HashSet::new();
+        if (request.group != kanto_contracts::conversations::browse::ChatGroup::BotThreads
+            && !page.solo_threads.is_empty())
+            || page.solo_threads.iter().any(|chat| {
+                chat.id <= 0
+                    || chat.bot_ids.len() != 1
+                    || !solo_ids.insert(chat.id)
+                    || !solo_bots.insert(chat.bot_ids[0].as_str())
+            })
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        fn cursor_key(
+            cursor: &kanto_contracts::conversations::browse::ChatCursor,
+        ) -> (i64, i64, Reverse<&str>, Reverse<i64>) {
+            (
+                cursor.bucket,
+                cursor.position,
+                Reverse(cursor.updated_at.as_str()),
+                Reverse(cursor.id),
+            )
+        }
+        let mut previous = after.map(cursor_key);
+        let mut seen = HashSet::new();
+        for chat in &page.chats {
+            let Some(order) = chat.order else {
+                return Err(ClientError::InvalidResponse);
+            };
+            let key = (
+                order.bucket,
+                order.position,
+                Reverse(chat.updated_at.as_str()),
+                Reverse(chat.id),
+            );
+            if !(0..=2).contains(&order.bucket)
+                || order.position < 0
+                || chat.updated_at.len() > 128
+                || chat.id <= 0
+                || after.is_some_and(|after| chat.id == after.id)
+                || solo_ids.contains(&chat.id)
+                || !seen.insert(chat.id)
+                || previous.is_some_and(|previous| key <= previous)
+            {
+                return Err(ClientError::InvalidResponse);
+            }
+            previous = Some(key);
+        }
+        if page.next.as_ref().is_some_and(|next| {
+            page.chats.is_empty()
+                || !next.valid()
+                || after.is_some_and(|after| !next.follows(after))
+                || Some(cursor_key(next)) != previous
+        }) {
+            return Err(ClientError::InvalidResponse);
+        }
+        if request.after.as_ref().is_some_and(|after| {
+            after.revision != page.revision
+                || page.next.as_ref().is_some_and(|next| !next.follows(after))
+        }) {
+            return Err(ClientError::StaleContext);
         }
         Ok(page)
     }
@@ -312,9 +597,6 @@ impl<T: Transport> ConversationConnection for ServiceConnection<T> {
         }
         Ok(revision)
     }
-    async fn list_chats(&self) -> Result<Vec<StoredChatSummary>, ClientError> {
-        self.json("/api/app/chats", json!({})).await
-    }
     async fn move_chat(&self, request: ChatProjectChange) -> Result<(), ClientError> {
         if !request.valid() {
             return Err(ClientError::InvalidRequest);
@@ -325,6 +607,25 @@ impl<T: Transport> ConversationConnection for ServiceConnection<T> {
     async fn create_chat(&self, title: String) -> Result<i64, ClientError> {
         let id = self
             .json("/api/app/chat/create", json!({"title":title}))
+            .await?;
+        if id <= 0 {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(id)
+    }
+    async fn create_chat_with_bot(
+        &self,
+        title: String,
+        bot_id: String,
+    ) -> Result<i64, ClientError> {
+        if bot_id.is_empty() || bot_id.len() > 256 {
+            return Err(ClientError::InvalidRequest);
+        }
+        let id = self
+            .json(
+                "/api/app/chat/create",
+                json!({"title":title,"bot_id":bot_id}),
+            )
             .await?;
         if id <= 0 {
             return Err(ClientError::InvalidResponse);
@@ -349,18 +650,6 @@ impl<T: Transport> ConversationConnection for ServiceConnection<T> {
             return Err(ClientError::InvalidResponse);
         }
         Ok(fork)
-    }
-    async fn load_chat(&self, chat_id: i64) -> Result<Vec<StoredMessage>, ClientError> {
-        if chat_id <= 0 {
-            return Err(ClientError::InvalidRequest);
-        }
-        let rows: Vec<StoredMessage> = self
-            .json("/api/app/chat/load", json!({"chat_id":chat_id}))
-            .await?;
-        if rows.iter().any(|m| m.chat_id != chat_id) {
-            return Err(ClientError::InvalidResponse);
-        }
-        Ok(rows)
     }
     async fn load_default_runtime(&self) -> Result<Option<DefaultRuntimeSelection>, ClientError> {
         self.json("/api/app/runtime/default/load", json!({})).await
@@ -437,11 +726,6 @@ impl<T: Transport> ConversationConnection for ServiceConnection<T> {
     feature = "in-process-client"
 ))]
 impl<T: Transport> ServiceConnection<T> {
-    pub async fn load_app_preferences(
-        &self,
-    ) -> Result<kanto_contracts::configuration::AppPreferences, ClientError> {
-        self.json("/api/app/preferences/load", json!({})).await
-    }
     pub async fn list_agents(
         &self,
     ) -> Result<Vec<kanto_contracts::configuration::StoredAgent>, ClientError> {
@@ -456,21 +740,45 @@ mod transcript_tests {
     use kanto_contracts::conversations::transcript::{ContentPage, ContentRequest};
 
     #[tokio::test]
-    async fn complete_native_listing_follows_the_cursor_past_one_hundred_chats() {
+    async fn chat_summary_stops_early_and_full_listing_restarts_on_conflict() {
         use kanto_contracts::conversations::browse::{ChatCursor, ChatPage, ChatPageRequest};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = calls.clone();
         let connection = InProcessConnection::from_dispatch(move |path, body, _| {
             assert_eq!(path, "/api/conversations/page");
             let request: ChatPageRequest = serde_json::from_value(body["request"].clone()).unwrap();
+            let call = requests.fetch_add(1, Ordering::Relaxed);
             let first = request.after.is_none();
+            assert_eq!(first, matches!(call, 0 | 1 | 3));
+            let revision = if call < 3 { 4 } else { 5 };
             if let Some(cursor) = request.after {
                 assert_eq!(cursor.id, 100);
+                assert_eq!(cursor.revision, revision);
+            }
+            if call == 2 {
+                return Box::pin(async { Err(ClientError::Conflict) });
             }
             let page = ChatPage {
+                project_count: None,
+                solo_threads: Vec::new(),
                 chats: (if first { 1..=100 } else { 101..=101 })
                     .map(|id| StoredChatSummary {
+                        started_by: None,
+                        running_since: None,
+                        queued: false,
+                        unread: 0,
                         id,
                         title: format!("Chat {id}"),
                         updated_at: "today".into(),
+                        order: Some(kanto_contracts::conversations::browse::ChatOrder {
+                            bucket: 1,
+                            position: id,
+                        }),
                         seen_through: None,
                         last_message_id: None,
                         project_id: Some(id % 2 + 1),
@@ -481,21 +789,50 @@ mod transcript_tests {
                     })
                     .collect(),
                 next: first.then(|| ChatCursor {
-                    bucket: 0,
+                    bucket: 1,
                     position: 100,
                     updated_at: "today".into(),
                     id: 100,
-                    revision: 4,
+                    revision,
                 }),
-                revision: 4,
+                revision,
             };
             let bytes = serde_json::to_vec(&page).unwrap();
             Box::pin(async move { Ok(InProcessBody::from_bytes(bytes)) })
         });
+        assert_eq!(connection.chat_summary(7).await.unwrap().unwrap().id, 7);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
         let (chats, revision) = connection.all_chats_with_revision().await.unwrap();
-        assert_eq!(revision, 4);
+        assert_eq!(revision, 5);
         assert_eq!(chats.len(), 101);
         assert_eq!(chats.last().unwrap().id, 101);
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+    }
+
+    #[tokio::test]
+    async fn match_count_posts_the_group_and_query() {
+        use kanto_contracts::conversations::browse::{ChatGroup, ChatMatchCount};
+        let connection = InProcessConnection::from_dispatch(move |path, body, _| {
+            assert_eq!(path, "/api/conversations/page/count");
+            let request: ChatMatchCount = serde_json::from_value(body["request"].clone()).unwrap();
+            assert_eq!(request.group, ChatGroup::Project(3));
+            assert_eq!(request.query, "plan");
+            Box::pin(async { Ok(InProcessBody::from_bytes(b"42".to_vec())) })
+        });
+        assert_eq!(
+            connection
+                .count_chat_matches(ChatGroup::Project(3), "plan".into())
+                .await
+                .unwrap(),
+            42
+        );
+        assert_eq!(
+            connection
+                .count_chat_matches(ChatGroup::Project(0), String::new())
+                .await,
+            Err(ClientError::InvalidRequest)
+        );
     }
 
     #[tokio::test]
@@ -561,7 +898,7 @@ mod transcript_tests {
                     "message": {"id": id, "chat_id": 7, "role": "error", "content": "Failed."},
                     "content_chars": 7,
                     "presentation_deferred": false,
-                    "failed_run": {"run_id": format!("run-{id}"), "retry_allowed": retry_allowed},
+                    "failed_run": {"run_id": format!("run-{id}"), "retry_allowed": retry_allowed, "reason": "Failed."},
                 })
             };
             let reply = json!({"entries": [entry(9, false), entry(11, true)]}).to_string();
@@ -587,9 +924,61 @@ mod transcript_tests {
                 Some(FailedRunNotice {
                     run_id: id.into(),
                     retry_allowed,
+                    reason: "Failed.".into(),
                 })
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unsupported_transcript_row_keeps_its_pagination_boundary() {
+        use kanto_contracts::conversations::transcript::TranscriptRequest;
+
+        let connection = InProcessConnection::from_dispatch(move |path, body, _| {
+            assert_eq!(path, "/api/conversations/transcript");
+            let entry = |id, role| {
+                json!({
+                    "message": {"id": id, "chat_id": 7, "role": role, "content": "body"},
+                    "content_chars": 4,
+                    "presentation_deferred": false,
+                })
+            };
+            let reply = match body["request"]["before"].as_i64() {
+                None => {
+                    let mut unknown = entry(9, "new_role");
+                    unknown["presentation_deferred"] = json!(true);
+                    unknown["tool_call_id"] = json!("tool");
+                    unknown["failed_run"] =
+                        json!({"run_id":"run-9","retry_allowed":true,"reason":"Failed."});
+                    json!({"entries": [unknown, entry(11, "assistant")], "next_before": 9})
+                }
+                Some(9) => json!({"entries": [entry(8, "user")]}),
+                other => panic!("unexpected cursor: {other:?}"),
+            };
+            Box::pin(async move { Ok(InProcessBody::from_bytes(reply.to_string().into_bytes())) })
+        });
+        let mut request = TranscriptRequest {
+            chat_id: 7,
+            before: None,
+            through: 11,
+            limit: 2,
+        };
+        let page = connection.transcript_page(request.clone()).await.unwrap();
+        let [unknown, assistant] = page.entries.as_slice() else {
+            panic!("expected a mixed page, got {page:?}");
+        };
+        assert_eq!((unknown.message.id, page.next_before), (9, Some(9)));
+        assert_eq!(unknown.message.role, UNSUPPORTED_TRANSCRIPT_ROLE);
+        assert_eq!(unknown.message.content, UNSUPPORTED_TRANSCRIPT_MESSAGE);
+        assert!(unknown.failed_run.is_none() && unknown.tool_call_id.is_none());
+        assert!(!unknown.presentation_deferred);
+        assert_eq!(assistant.message.role, "assistant");
+        assert_eq!(assistant.message.content, "body");
+
+        request.before = page.next_before;
+        let older = connection.transcript_page(request).await.unwrap();
+        assert_eq!(older.entries.len(), 1);
+        assert_eq!(older.entries[0].message.id, 8);
     }
 
     #[tokio::test]

@@ -4,7 +4,6 @@
 //! redirecting custody to a new local root.
 
 use crate::credentials::store::CredentialStore;
-use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,7 +11,11 @@ use std::{
 
 #[cfg(unix)]
 pub mod files;
+#[cfg(windows)]
+#[path = "blob_store/files/windows.rs"]
+pub mod files;
 mod payloads;
+pub(super) use payloads::compressed_bound;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobLocation {
@@ -29,25 +32,19 @@ pub struct BlobLocation {
 pub struct BlobStore {
     root: PathBuf,
     payloads: Arc<payloads::Payloads>,
-    #[cfg(unix)]
-    directory: Arc<std::fs::File>,
+    directory: Arc<files::Root>,
 }
 
 impl BlobStore {
     /// Opens (and creates) the local payload root with owner-only custody.
     pub fn new(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
         let root = root.into();
-        #[cfg(unix)]
-        {
-            let directory = Arc::new(files::root(&root)?);
-            Ok(Self {
-                root,
-                directory,
-                payloads: Default::default(),
-            })
-        }
-        #[cfg(not(unix))]
-        anyhow::bail!("Protected local blob storage is unavailable on this platform.")
+        let directory = Arc::new(files::root(&root)?);
+        Ok(Self {
+            root,
+            directory,
+            payloads: Default::default(),
+        })
     }
 
     /// Resolves the configured local payload root. A configured external
@@ -59,13 +56,13 @@ impl BlobStore {
         credential_store: &CredentialStore,
     ) -> anyhow::Result<Self> {
         let kind = credential_store
-            .effective_setting("KANTO_STORAGE_KIND", "storage.kind", "embedded")?
+            .effective_setting("KANTO_STORAGE_KIND", "embedded")?
             .value;
         match kind.trim() {
             "embedded" | "" => {
                 let default = data_dir.join("blobs").display().to_string();
                 let root = credential_store
-                    .effective_setting("KANTO_STORAGE_PATH", "storage.path", &default)?
+                    .effective_setting("KANTO_STORAGE_PATH", &default)?
                     .value;
                 Self::new(root)
             }
@@ -77,6 +74,84 @@ impl BlobStore {
         }
     }
 
+    /// Called under the canonical database lease, before serving attachments.
+    /// An operator can confirm the original directory once on upgrade if
+    /// retained objects are already missing and cannot be restored.
+    pub(crate) async fn accept_root(
+        &self,
+        database: &crate::storage::db::Database,
+        credential_store: &CredentialStore,
+        recover_root: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        use crate::storage::db::queries::attachments::retained_local_object_keys;
+        use anyhow::Context as _;
+        use futures_util::{StreamExt, TryStreamExt};
+        use std::time::UNIX_EPOCH;
+
+        const LAST_ROOT: &str = "storage.last_blob_root";
+        let root = self
+            .root()
+            .to_str()
+            .context("Blob directory is not UTF-8.")?;
+        // Check the opened directory, not the path on disk. Include creation
+        // time when available so a recycled inode doesn't look unchanged.
+        #[cfg(unix)]
+        let (device, inode, metadata) = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = self.directory.metadata()?;
+            (metadata.dev(), metadata.ino(), metadata)
+        };
+        #[cfg(windows)]
+        let (device, inode, metadata) = self.directory.identity()?;
+        let created = metadata
+            .created()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        let identity = serde_json::to_string(&(root, device, inode, created))?;
+        let previous = credential_store.credential(LAST_ROOT)?;
+        if previous.as_deref() == Some(identity.as_str()) {
+            return Ok(());
+        }
+        if previous.is_none() && recover_root == Some(self.root()) {
+            return credential_store.set_credential(LAST_ROOT, &identity);
+        }
+
+        let recovery = if previous.is_none() {
+            " If objects cannot be restored, verify this is your original blob directory and set KANTO_RECOVER_BLOB_ROOT to its absolute path for one start."
+        } else {
+            ""
+        };
+        let batches = retained_local_object_keys(database).try_chunks(128);
+        futures_util::pin_mut!(batches);
+        while let Some(batch) = batches.next().await {
+            let keys = batch.map_err(|error| error.1)?;
+            let store = self.clone();
+            // Dropping startup also closes the receiver, stopping the worker.
+            let (cancel, keep_running) = tokio::sync::oneshot::channel::<()>();
+            let checked = tokio::task::spawn_blocking(move || {
+                for key in keys {
+                    if cancel.is_closed() {
+                        break;
+                    }
+                    store
+                        .resolve_key(&key)
+                        .and_then(|_| files::open(&store.directory, &key))
+                        .with_context(|| {
+                            format!(
+                                "Retained attachment object {key:?} could not be opened in {}. Select the original blob directory or move all retained objects before starting Kanto.{recovery}",
+                                store.root.display()
+                            )
+                        })?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            drop(keep_running);
+            checked??;
+        }
+        credential_store.set_credential(LAST_ROOT, &identity)
+    }
+
     pub(super) async fn attachment_file(
         &self,
         data_dir: &Path,
@@ -84,9 +159,10 @@ impl BlobStore {
         inline: Vec<u8>,
         sha256: &str,
         size: u64,
+        permit: tokio::sync::SemaphorePermit<'static>,
     ) -> anyhow::Result<Arc<std::fs::File>> {
         self.payloads
-            .get(self, data_dir, key, inline, sha256, size)
+            .get(self, data_dir, key, inline, sha256, size, permit)
             .await
     }
 
@@ -94,88 +170,41 @@ impl BlobStore {
     pub async fn put_file(
         &self,
         sha256: &str,
-        mut file: std::fs::File,
+        file: std::fs::File,
     ) -> anyhow::Result<BlobLocation> {
-        use std::io::Seek;
+        let (location, staged) = self.stage_file(sha256, file).await?;
+        if let Some(staged) = staged {
+            tokio::task::spawn_blocking(move || staged.publish()).await??;
+        }
+        Ok(location)
+    }
+
+    pub(super) async fn stage_file(
+        &self,
+        sha256: &str,
+        mut file: std::fs::File,
+    ) -> anyhow::Result<(BlobLocation, Option<files::StagedFile>)> {
         validate_sha256(sha256)?;
-        file.rewind()?;
         let stored_size = file.metadata()?.len();
         let object_key = object_key(sha256);
-        self.resolve_key(&object_key)?;
         let root = self.directory.clone();
         let key = object_key.clone();
-        tokio::task::spawn_blocking(move || files::put_reader(&root, &key, &mut file)).await??;
-        Ok(BlobLocation {
-            backend_id: "embedded".into(),
-            object_key,
-            stored_size,
-        })
-    }
-
-    pub async fn put(&self, sha256: &str, bytes: Vec<u8>) -> anyhow::Result<BlobLocation> {
-        validate_sha256(sha256)?;
-        let store = self.clone();
-        let hash = sha256.to_owned();
-        tokio::task::spawn_blocking(move || store.put_blocking(&hash, &bytes)).await?
-    }
-
-    pub async fn get(&self, object_key: &str) -> anyhow::Result<Vec<u8>> {
-        self.get_bounded(object_key, 64 * 1024 * 1024).await
-    }
-
-    pub async fn get_bounded(&self, object_key: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
-        self.resolve_key(object_key)?;
-        #[cfg(unix)]
-        {
-            let root = self.directory.clone();
-            let key = object_key.to_owned();
-            tokio::task::spawn_blocking(move || files::read(&root, &key, limit)).await?
-        }
-        #[cfg(not(unix))]
-        anyhow::bail!("Protected blob reads unavailable.")
+        let staged =
+            tokio::task::spawn_blocking(move || files::stage_reader(&root, &key, &mut file))
+                .await??;
+        Ok((
+            BlobLocation {
+                backend_id: "embedded".into(),
+                object_key,
+                stored_size,
+            },
+            staged,
+        ))
     }
 
     /// The directory retained by this storage owner, including external local storage.
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    pub async fn delete(&self, object_key: &str) -> anyhow::Result<()> {
-        self.resolve_key(object_key)?;
-        #[cfg(unix)]
-        {
-            let root = self.directory.clone();
-            let key = object_key.to_owned();
-            tokio::task::spawn_blocking(move || files::delete(&root, &key)).await?
-        }
-        #[cfg(not(unix))]
-        anyhow::bail!("Protected blob deletion unavailable.")
-    }
-
-    pub async fn health_check(&self) -> anyhow::Result<()> {
-        let bytes = format!("kanto-storage-health-{}", std::process::id()).into_bytes();
-        let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes));
-        let location = self.put(&hash, bytes.clone()).await?;
-        let loaded = self.get(&location.object_key).await?;
-        self.delete(&location.object_key).await?;
-        if loaded != bytes {
-            anyhow::bail!("local object storage returned different bytes")
-        }
-        Ok(())
-    }
-
-    fn put_blocking(&self, sha256: &str, bytes: &[u8]) -> anyhow::Result<BlobLocation> {
-        let object_key = object_key(sha256);
-        self.resolve_key(&object_key)?;
-        #[cfg(unix)]
-        files::put(&self.directory, &object_key, bytes)?;
-        #[cfg(not(unix))]
-        anyhow::bail!("Protected blob writes unavailable.");
-        Ok(BlobLocation {
-            backend_id: "embedded".into(),
-            object_key,
-            stored_size: bytes.len() as u64,
-        })
     }
 
     fn resolve_key(&self, key: &str) -> anyhow::Result<PathBuf> {
@@ -211,6 +240,7 @@ fn validate_sha256(value: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn temporary_root(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("kanto-blob-{name}-{:032x}", rand::random::<u128>()))
@@ -248,14 +278,32 @@ mod tests {
     #[tokio::test]
     async fn embedded_store_round_trips_and_deduplicates() {
         let store = temporary_store("round-trip");
-        let bytes = b"stored once".to_vec();
-        let hash = digest(&bytes);
-        let first = store.put(&hash, bytes.clone()).await.unwrap();
-        let second = store.put(&hash, bytes.clone()).await.unwrap();
+        let bytes = b"stored once";
+        let hash = digest(bytes);
+        let first = store.put_file(&hash, compressed_file(bytes)).await.unwrap();
+        let second = store.put_file(&hash, compressed_file(bytes)).await.unwrap();
 
         assert_eq!(first, second);
         assert_eq!(first.backend_id, "embedded");
-        assert_eq!(store.get(&first.object_key).await.unwrap(), bytes);
+        let data_dir = store.root().to_owned();
+        let file = store
+            .attachment_file(
+                &data_dir,
+                Some(first.object_key),
+                Vec::new(),
+                &hash,
+                bytes.len() as u64,
+                crate::attachments::service::WORKERS
+                    .acquire()
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut loaded = [0; b"stored once".len()];
+        files::read_exact_at(&file, &mut loaded, 0).unwrap();
+        assert_eq!(&loaded, bytes);
+        std::fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[test]
@@ -266,11 +314,6 @@ mod tests {
         assert!(validate_sha256(hash).is_ok());
         assert!(validate_sha256("../../secret").is_err());
         assert!(validate_sha256(&hash.to_uppercase()).is_err());
-    }
-
-    #[tokio::test]
-    async fn embedded_health_check_writes_reads_and_deletes() {
-        temporary_store("health").health_check().await.unwrap();
     }
 
     /// A key recorded by an external backend is never reinterpreted as a
@@ -285,14 +328,130 @@ mod tests {
         let hash = "ab".repeat(32);
         let remote_key = format!("kanto/{}", object_key(&hash));
 
-        assert!(store.get(&remote_key).await.is_err());
-        assert!(store.delete(&remote_key).await.is_err());
         assert!(store
-            .attachment_file(&root, Some(remote_key.clone()), Vec::new(), &hash, 0)
+            .attachment_file(
+                &root,
+                Some(remote_key.clone()),
+                Vec::new(),
+                &hash,
+                0,
+                crate::attachments::service::WORKERS
+                    .acquire()
+                    .await
+                    .unwrap(),
+            )
             .await
             .is_err());
         assert!(!root.join(&remote_key).exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn seed_local_attachment(
+        database: &crate::storage::db::Database,
+        store: &BlobStore,
+        bytes: &[u8],
+    ) -> String {
+        use crate::storage::db::test_support::seed_attachment;
+
+        let hash = digest(bytes);
+        let location = store.put_file(&hash, compressed_file(bytes)).await.unwrap();
+        seed_attachment(
+            database,
+            &hash,
+            "file",
+            "text/plain",
+            bytes.len() as i64,
+            &[],
+            &location.backend_id,
+            &location.object_key,
+            location.stored_size as i64,
+        )
+        .await
+        .unwrap();
+        location.object_key
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_blob_root_move_requires_all_objects_but_restart_does_not() {
+        use crate::storage::db::test_support::Fixture;
+
+        let fixture = Fixture::sqlite().await;
+        let credentials = CredentialStore::open(fixture.root.join("fixture.sqlite3")).unwrap();
+        let root = fixture.root.canonicalize().unwrap();
+        let original = BlobStore::new(root.join("original")).unwrap();
+        let candidate = BlobStore::new(root.join("candidate")).unwrap();
+        let first_key = seed_local_attachment(&fixture.database, &original, b"one").await;
+        let second_key = seed_local_attachment(&fixture.database, &original, b"two").await;
+        original
+            .accept_root(&fixture.database, &credentials, None)
+            .await
+            .unwrap();
+        let first = candidate.root().join(&first_key);
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::copy(original.root().join(&first_key), &first).unwrap();
+
+        let error = candidate
+            .accept_root(&fixture.database, &credentials, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(second_key.as_str()));
+        assert!(first.is_file());
+        assert!(original.root().join(&second_key).is_file());
+
+        std::fs::remove_file(original.root().join(&second_key)).unwrap();
+        let restarted = BlobStore::new(original.root()).unwrap();
+        restarted
+            .accept_root(&fixture.database, &credentials, None)
+            .await
+            .unwrap();
+
+        // A matching path must not accept a different directory (e.g. an
+        // empty mount point). Even an old recovery setting cannot override it.
+        std::fs::rename(original.root(), root.join("moved")).unwrap();
+        let replacement = BlobStore::new(original.root()).unwrap();
+        let error = replacement
+            .accept_root(&fixture.database, &credentials, Some(original.root()))
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(first_key.as_str()) || message.contains(second_key.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upgrade_with_a_missing_object_can_confirm_the_original_root() {
+        use crate::storage::db::test_support::Fixture;
+
+        let fixture = Fixture::sqlite().await;
+        let credentials = CredentialStore::open(fixture.root.join("fixture.sqlite3")).unwrap();
+        let root = fixture.root.canonicalize().unwrap();
+        let original = BlobStore::new(root.join("original")).unwrap();
+        let missing = seed_local_attachment(&fixture.database, &original, b"missing").await;
+        std::fs::remove_file(original.root().join(&missing)).unwrap();
+
+        let error = original
+            .accept_root(&fixture.database, &credentials, None)
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(missing.as_str()));
+        assert!(message.contains("KANTO_RECOVER_BLOB_ROOT"));
+        let other = root.join("other");
+        assert!(original
+            .accept_root(&fixture.database, &credentials, Some(&other))
+            .await
+            .is_err());
+        original
+            .accept_root(&fixture.database, &credentials, Some(original.root()))
+            .await
+            .unwrap();
+        BlobStore::new(original.root())
+            .unwrap()
+            .accept_root(&fixture.database, &credentials, None)
+            .await
+            .unwrap();
     }
 
     /// A published attachment keeps its identity across a store restart; ranged
@@ -301,16 +460,15 @@ mod tests {
     #[tokio::test]
     async fn restart_rereads_retained_payloads_and_deletes_one_object() {
         use std::io::Read;
-        use std::os::unix::fs::FileExt;
 
         let installation = temporary_root("restart");
-        let credential_store = CredentialStore::open_in(&installation).unwrap();
+        let root = installation.join("blobs");
         let bytes: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
         let hash = digest(&bytes);
         let second: Vec<u8> = b"second attachment".to_vec();
         let second_hash = digest(&second);
 
-        let store = BlobStore::from_effective_config(&installation, &credential_store).unwrap();
+        let store = BlobStore::new(&root).unwrap();
         let location = store
             .put_file(&hash, compressed_file(&bytes))
             .await
@@ -322,7 +480,7 @@ mod tests {
         drop(store);
 
         // A restart composes a fresh store over the retained local root.
-        let reopened = BlobStore::from_effective_config(&installation, &credential_store).unwrap();
+        let reopened = BlobStore::new(&root).unwrap();
         let file = reopened
             .attachment_file(
                 &installation,
@@ -330,6 +488,10 @@ mod tests {
                 Vec::new(),
                 &hash,
                 bytes.len() as u64,
+                crate::attachments::service::WORKERS
+                    .acquire()
+                    .await
+                    .unwrap(),
             )
             .await
             .unwrap();
@@ -338,11 +500,11 @@ mod tests {
         assert_eq!(whole, bytes, "restart rereads the verified payload");
 
         let mut head = [0u8; 4096];
-        file.read_exact_at(&mut head, 0).unwrap();
+        files::read_exact_at(&file, &mut head, 0).unwrap();
         assert_eq!(&head[..], &bytes[..4096]);
         let offset = 100_000u64;
         let mut window = [0u8; 32 * 1024];
-        file.read_exact_at(&mut window, offset).unwrap();
+        files::read_exact_at(&file, &mut window, offset).unwrap();
         assert_eq!(
             &window[..],
             &bytes[offset as usize..offset as usize + window.len()]
@@ -356,12 +518,29 @@ mod tests {
                 Vec::new(),
                 &second_hash,
                 bytes.len() as u64,
+                crate::attachments::service::WORKERS
+                    .acquire()
+                    .await
+                    .unwrap(),
             )
             .await
             .is_err());
 
-        reopened.delete(&location.object_key).await.unwrap();
-        assert!(reopened.get(&location.object_key).await.is_err());
+        std::fs::remove_file(root.join(&location.object_key)).unwrap();
+        assert!(reopened
+            .attachment_file(
+                &installation,
+                Some(location.object_key),
+                Vec::new(),
+                &hash,
+                bytes.len() as u64,
+                crate::attachments::service::WORKERS
+                    .acquire()
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .is_err());
         let retained = reopened
             .attachment_file(
                 &installation,
@@ -369,6 +548,10 @@ mod tests {
                 Vec::new(),
                 &second_hash,
                 second.len() as u64,
+                crate::attachments::service::WORKERS
+                    .acquire()
+                    .await
+                    .unwrap(),
             )
             .await
             .unwrap();

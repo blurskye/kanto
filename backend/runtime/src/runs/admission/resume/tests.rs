@@ -3,6 +3,7 @@ use crate::runs::{
     admission::original_authority::tests::{fixture, terminal, Fixture},
     lifecycle,
 };
+use kanto_contracts::runs::ResumedRun;
 use kanto_contracts::runs::RunLifecycleState;
 
 async fn stopped(f: &Fixture, resets_at: i64) -> StartedAgentRun {
@@ -72,17 +73,19 @@ async fn resume_at_reset_requires_opt_in_and_admits_once_at_the_reset() {
     let reset = unix_timestamp().unwrap() as i64 + 3;
     let old = stopped(&f, reset).await;
     let c = f.context();
-    tick_at(&c, reset).await.unwrap();
+    let mut after = 0;
+    tick_at(&c, reset, &mut after).await.unwrap();
     assert!(service::inspect(c.database, &old.run_id)
         .await
         .unwrap()
         .unwrap()
         .latest_continuation_run_id
         .is_none());
-    set_at_reset(&c, f.caller.principal(), &old.run_id, true)
+    let armed = set_at_reset(&c, f.caller.principal(), &old.run_id, true)
         .await
         .unwrap();
-    tick_at(&c, reset - 1).await.unwrap();
+    assert!(armed.can_resume);
+    tick_at(&c, reset - 1, &mut after).await.unwrap();
     assert!(service::inspect(c.database, &old.run_id)
         .await
         .unwrap()
@@ -92,7 +95,9 @@ async fn resume_at_reset_requires_opt_in_and_admits_once_at_the_reset() {
     set_at_reset(&c, f.caller.principal(), &old.run_id, false)
         .await
         .unwrap();
-    tick_at(&f.resources.run_context(), reset).await.unwrap();
+    tick_at(&f.resources.run_context(), reset, &mut after)
+        .await
+        .unwrap();
     assert!(service::inspect(c.database, &old.run_id)
         .await
         .unwrap()
@@ -102,8 +107,10 @@ async fn resume_at_reset_requires_opt_in_and_admits_once_at_the_reset() {
     set_at_reset(&c, f.caller.principal(), &old.run_id, true)
         .await
         .unwrap();
-    tick_at(&f.resources.run_context(), reset).await.unwrap();
-    tick_at(&f.resources.run_context(), reset + 1)
+    tick_at(&f.resources.run_context(), reset, &mut after)
+        .await
+        .unwrap();
+    tick_at(&f.resources.run_context(), reset + 1, &mut after)
         .await
         .unwrap();
     let read = service::inspect(c.database, &old.run_id)
@@ -113,21 +120,59 @@ async fn resume_at_reset_requires_opt_in_and_admits_once_at_the_reset() {
     assert_eq!(
         read.usage_limit.unwrap().resumed.unwrap(),
         ResumedRun {
-            at: reset,
-            account_label: "Disposable original authority".into(),
-            trigger: kanto_contracts::runs::ResumeTrigger::AtReset,
+            at: Some(reset),
+            account_label: Some("Disposable original authority".into()),
+            trigger: Some(kanto_contracts::runs::ResumeTrigger::AtReset),
         }
     );
     let next = read.latest_continuation_run_id.unwrap();
     terminal(c.database, &next).await;
-    let (_, request, _, _, _) = service::load_execution(c.database, &next)
+    let (status, request, _, _, _) = service::load_execution(c.database, &next)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(status, RunLifecycleState::Completed);
+    let bodies = f.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["model"], "original-model");
+    drop(bodies);
+    let continuations: i64 =
+        sqlx::query_scalar("select count(*) from agent_runs where chat_id=$1 and id<>$2")
+            .bind(old.chat_id)
+            .bind(&old.run_id)
+            .fetch_one(c.database.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(continuations, 1);
     assert_eq!(
         (request.chat_id, request.preferred_account_id.as_deref()),
         (old.chat_id, Some("original-account"))
     );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn cancelling_an_armed_usage_stop_prevents_reset_continuation() {
+    let f = fixture().await;
+    // The fixture's chat budget is 60 seconds; arm a reset within it.
+    let reset = unix_timestamp().unwrap() as i64 + 10;
+    let old = stopped(&f, reset).await;
+    let context = f.context();
+    set_at_reset(&context, f.caller.principal(), &old.run_id, true)
+        .await
+        .unwrap();
+    crate::runs::cancellation::request_cancellation(context.database, &old.run_id)
+        .await
+        .unwrap();
+    let mut after = 0;
+    tick_at(&context, reset, &mut after).await.unwrap();
+    let run = service::inspect(context.database, &old.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status, RunLifecycleState::Failed);
+    assert!(!run.usage_limit.unwrap().resume_at_reset);
+    assert!(run.latest_continuation_run_id.is_none());
     f.close().await;
 }
 
@@ -182,11 +227,12 @@ async fn resume_on_another_account_continues_the_same_chat_and_records_the_accou
         .find_map(|entry| entry.usage_limit)
         .unwrap();
     assert_eq!(notice.run_id, old.run_id);
+    assert!(!notice.state.can_resume);
     let resumed = notice.state.resumed.unwrap();
-    assert_eq!(resumed.account_label, "Other");
+    assert_eq!(resumed.account_label.as_deref(), Some("Other"));
     assert_eq!(
         resumed.trigger,
-        kanto_contracts::runs::ResumeTrigger::OtherAccount
+        Some(kanto_contracts::runs::ResumeTrigger::OtherAccount)
     );
     f.close().await;
 }

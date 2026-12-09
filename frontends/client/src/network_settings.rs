@@ -96,6 +96,12 @@ impl<T: crate::service::Transport> NetworkSettingsConnection
         Ok(check)
     }
 }
+#[cfg(any(
+    feature = "native-client",
+    feature = "browser-client",
+    feature = "iroh-client",
+    feature = "in-process-client"
+))]
 fn validate(view: &NetworkSettingsView) -> Result<(), ClientError> {
     if view.revision < 0
         || view.configuration.proxies.len() > 32
@@ -104,11 +110,10 @@ fn validate(view: &NetworkSettingsView) -> Result<(), ClientError> {
     {
         return Err(ClientError::InvalidResponse);
     }
-    // Refuse a compromised peer's credential-bearing URL even in ordinary views.
+    // The text guard excludes credentials, queries and fragments. The same
+    // HTTP(S) parser used by the runtime requires a host; only the root path is allowed.
     if view.configuration.proxies.iter().any(|p| {
-        p.url
-            .split_once("://")
-            .is_none_or(|(_, r)| r.contains('@') || r.contains('?') || r.contains('#'))
+        !safe_proxy_url_text(&p.url) || !url::Url::parse(&p.url).is_ok_and(|url| url.path() == "/")
     }) {
         return Err(ClientError::InvalidResponse);
     }
@@ -135,8 +140,8 @@ mod tests {
         assert_eq!(c.check_network_settings(4).await.unwrap().revision, 4);
     }
     #[test]
-    fn ordinary_view_refuses_credential_url() {
-        let view = NetworkSettingsView {
+    fn ordinary_view_accepts_proxy_origins_but_refuses_credentials() {
+        let mut view = NetworkSettingsView {
             revision: 1,
             configuration: NetworkConfiguration {
                 default_egress: EgressBinding::Direct,
@@ -153,5 +158,11 @@ mod tests {
             applicability: vec![],
         };
         assert_eq!(validate(&view), Err(ClientError::InvalidResponse));
+        for malformed in ["https:/", "https:/proxy.example/path"] {
+            view.configuration.proxies[0].url = malformed.into();
+            assert_eq!(validate(&view), Err(ClientError::InvalidResponse));
+        }
+        view.configuration.proxies[0].url = "https:/proxy.example".into();
+        assert_eq!(validate(&view), Ok(()));
     }
 }

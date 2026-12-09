@@ -1,7 +1,7 @@
 use super::*;
 
-#[tokio::test(flavor = "current_thread")]
-async fn metadata_safety_scan_yields_to_an_unrelated_async_timer() {
+#[tokio::test]
+async fn metadata_safety_scan_runs_off_thread_and_rejects_unsafe_metadata_entries() {
     let parent = std::env::temp_dir().join(format!(
         "kanto-metadata-scan-{:032x}",
         rand::random::<u128>()
@@ -19,26 +19,20 @@ async fn metadata_safety_scan_yields_to_an_unrelated_async_timer() {
     for index in 0..8192 {
         File::create(metadata.join("objects").join(format!("entry-{index}"))).unwrap();
     }
-    let bound = || BoundDirectory {
-        grant_id: "fixture".into(),
-        grant: Directory::at(&fixture.0).unwrap(),
-        relative: ".git".into(),
-        file: Directory::at(&fixture.0)
-            .unwrap()
-            .listing_directory(".git")
-            .unwrap(),
-        path: metadata.clone(),
-    };
-    let repository = std::sync::Arc::new(Repository {
-        git: bound(),
-        common: bound(),
-        layout: GitRepositoryLayout::Ordinary,
-        gitfile: None,
-        commondir: None,
-    });
-    let directory = Directory::at(&fixture.0).unwrap();
+    let root = fixture.0.canonicalize().unwrap();
+    let (resources, owner, scope) = fixture.backend(&root).await;
+    let projects = Projects::new(resources.store.database.clone());
+    let directory = projects
+        .open_frozen(owner.user_id(), &scope.project_directory_id)
+        .await
+        .unwrap();
     let lease = directory.mutation_lease().unwrap();
-    let scan = repository.safety(&fixture.0, &lease);
+    let repository = std::sync::Arc::new(
+        Repository::resolve(&projects, &owner, &root, &lease)
+            .await
+            .unwrap(),
+    );
+    let scan = repository.safety(&root, &lease, LayoutCheck::Inspection);
     tokio::pin!(scan);
     assert!(
         futures_util::poll!(&mut scan).is_pending(),
@@ -50,18 +44,26 @@ async fn metadata_safety_scan_yields_to_an_unrelated_async_timer() {
     assert!(!scan.await.unwrap().bare);
 
     std::os::unix::fs::symlink("/outside", metadata.join("objects/escape")).unwrap();
-    assert!(repository.safety(&fixture.0, &lease).await.is_err());
+    assert!(repository
+        .safety(&root, &lease, LayoutCheck::Inspection)
+        .await
+        .is_err());
     std::fs::remove_file(metadata.join("objects/escape")).unwrap();
     std::fs::hard_link(
         metadata.join("objects/entry-0"),
         metadata.join("objects/alias"),
     )
     .unwrap();
-    assert!(repository.safety(&fixture.0, &lease).await.is_err());
+    assert!(repository
+        .safety(&root, &lease, LayoutCheck::Inspection)
+        .await
+        .is_err());
 }
 
 #[test]
 fn locations_are_lexical_candidates_not_implicit_authority() {
+    use crate::execution::git::repository::{gitfile_location, location};
+
     assert_eq!(
         gitfile_location(
             Path::new("/owned/checkout"),
@@ -175,8 +177,8 @@ fn each_read_only_config_extension_is_named_and_executable_or_redirecting_config
     }
     assert!(parse_config("[extensions]\nworktreeConfig=true", true).is_err());
     // Read policy deliberately does not replace the original standalone writer policy.
-    assert!(super::super::validate_config("[core]\nbare=true\n").is_err());
-    assert!(super::super::validate_config("[extensions]\npartialClone=Origin\n").is_err());
+    assert!(validate_standalone_config("[core]\nbare=true\n").is_err());
+    assert!(validate_standalone_config("[extensions]\npartialClone=Origin\n").is_err());
 }
 #[test]
 fn availability_separates_bare_linked_sparse_partial_and_unimplemented_effects() {

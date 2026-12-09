@@ -33,21 +33,18 @@ async fn mutation_replies_are_bounded_and_recent_retries_still_match() {
 
 pub(crate) async fn fixture() -> Database {
     let database = Database::connect("sqlite::memory:").await.unwrap();
-    for sql in [
-        "create table users(id text primary key,enabled integer,role text)",
-        "create table workspaces(id text primary key,principal_id text)",
-        "create table bots(id text primary key,principal_id text)",
-        "create table agent_runs(id text primary key,root_run_id text)",
-        "create table run_original_authority_bindings(run_id text primary key,principal_id text,bot_id text)",
-        "insert into users values('owner',1,'admin'),('other',1,'admin')",
-        "insert into workspaces values('directory','owner')",
-        "insert into bots values('bot','owner')",
-        "create table preserved(id text primary key,text_bytes blob,memory_enabled integer)",
-        "insert into preserved values('seed',cast('日本'||char(13)||char(10)||'é'||char(10) as blob),0)",
-    ] { sqlx::query(sql).execute(database.pool()).await.unwrap(); }
-    crate::storage::db::migrations::hooks::migrate(&database)
+    crate::storage::db::migrations::canonical::migrate(&database)
         .await
         .unwrap();
+    for sql in [
+        "insert into users(id,username,role,enabled,created_at,updated_at) values('owner','owner','admin',true,1,1),('other','other','admin',true,1,1)",
+        "insert into workspaces(id,principal_id,label,path,device,inode) values('directory','owner','Project','/fixture','0','0')",
+        "insert into bots(id,principal_id,name,icon,agent_id,created_at) values('bot','owner','Fixture','','fixture',1)",
+        "create table preserved(id text primary key,text_bytes blob,memory_enabled integer)",
+        "insert into preserved values('seed',cast('日本'||char(13)||char(10)||'é'||char(10) as blob),0)",
+    ] {
+        sqlx::query(sql).execute(database.pool()).await.unwrap();
+    }
     database
 }
 pub(crate) async fn attach_work_budget(database: &Database, run: &str, limit: i64) {
@@ -73,23 +70,23 @@ pub(crate) async fn used_budget(database: &Database) -> i64 {
         .unwrap()
 }
 pub(crate) async fn saved(database: &Database, id: &str, enabled: bool) -> HookDefinition {
-    let principal = crate::identity::Principal::verified("owner".into(), "admin".into());
+    let (_root, caller) =
+        crate::identity::caller::test_support::caller_for_database(database, "owner").await;
     let value = crate::hooks::save(
-        database,
-        &principal,
+        &caller,
         HookSaveRequest {
             id: id.into(),
             expected_revision: 0,
             mutation_id: format!("save-{id}"),
             draft: crate::hooks::tests::draft(HookEventKind::BeforeRun),
         },
+        &Default::default(),
     )
     .await
     .unwrap();
     if enabled {
         crate::hooks::enable(
-            database,
-            &principal,
+            &caller,
             HookEnableRequest {
                 id: id.into(),
                 expected_revision: 1,
@@ -110,7 +107,8 @@ pub(crate) async fn saved(database: &Database, id: &str, enabled: bool) -> HookD
 #[tokio::test]
 async fn additive_repeat_migration_disabled_new_cas_and_current_revoke() {
     let database = fixture().await;
-    let principal = crate::identity::Principal::verified("owner".into(), "admin".into());
+    let (_root, caller) =
+        crate::identity::caller::test_support::caller_for_database(&database, "owner").await;
     let value = saved(&database, "hook", false).await;
     assert!(!value.enabled);
     crate::storage::db::migrations::hooks::migrate(&database)
@@ -129,61 +127,70 @@ async fn additive_repeat_migration_disabled_new_cas_and_current_revoke() {
         mutation_id: "next".into(),
         draft: value.draft.clone(),
     };
-    let first = crate::hooks::save(&database, &principal, request.clone())
+    let first = crate::hooks::save(&caller, request.clone(), &Default::default())
         .await
         .unwrap();
     assert_eq!(first.revision, 2);
     assert_eq!(
-        crate::hooks::save(&database, &principal, request.clone())
+        crate::hooks::save(&caller, request.clone(), &Default::default())
             .await
             .unwrap(),
         first
     );
     let mut stale = request.clone();
     stale.mutation_id = "stale".into();
-    assert!(crate::hooks::save(&database, &principal, stale)
+    assert!(crate::hooks::save(&caller, stale, &Default::default())
         .await
         .is_err());
     let mut reused = request;
     reused.draft.name = "different".into();
-    assert!(crate::hooks::save(&database, &principal, reused)
+    assert!(crate::hooks::save(&caller, reused, &Default::default())
         .await
         .is_err());
     sqlx::query("update users set enabled=0 where id='owner'")
         .execute(database.pool())
         .await
         .unwrap();
-    assert!(crate::hooks::list(&database, &principal).await.is_err());
+    assert!(crate::hooks::list(&database, caller.principal(), None)
+        .await
+        .is_err());
 }
 #[tokio::test]
 async fn disable_enable_a_b_a_revokes_the_captured_activation_but_config_edit_is_frozen() {
     let database = fixture().await;
-    let principal = crate::identity::Principal::verified("owner".into(), "admin".into());
+    let (_root, caller) =
+        crate::identity::caller::test_support::caller_for_database(&database, "owner").await;
     let value = saved(&database, "hook", true).await;
     let mut tx = database.write_transaction().await.unwrap();
-    let capture = capture(
-        &mut tx,
-        "owner",
-        "capture",
-        Some("run".into()),
-        Some("directory".into()),
-        None,
-        vec![],
-    )
-    .await
-    .unwrap();
+    let capture = CaptureRecord {
+        id: "capture".into(),
+        principal_id: "owner".into(),
+        run_id: Some("run".into()),
+        is_test: false,
+        directory_id: Some("directory".into()),
+        bot_id: None,
+        connectors: vec![],
+        hooks: applicable(&mut tx, "owner", Some("directory"), None, Some("run"))
+            .await
+            .unwrap(),
+    };
+    insert_capture(&mut tx, &capture).await.unwrap();
     tx.commit().await.unwrap();
     let mut draft = value.draft;
     draft.name = "New name".into();
+    let installation = crate::hooks::HookInstallation {
+        events: vec![HookEventKind::BeforeRun],
+        ..Default::default()
+    };
     crate::hooks::save(
-        &database,
-        &principal,
+        &caller,
         HookSaveRequest {
             id: "hook".into(),
             expected_revision: 2,
             mutation_id: "edit".into(),
             draft,
         },
+        &installation,
     )
     .await
     .unwrap();
@@ -191,13 +198,8 @@ async fn disable_enable_a_b_a_revokes_the_captured_activation_but_config_edit_is
         .await
         .unwrap());
     assert_eq!(capture.hooks[0].definition.draft.name, "Fixture hook");
-    let installation = crate::hooks::HookInstallation {
-        events: vec![HookEventKind::BeforeRun],
-        ..Default::default()
-    };
     crate::hooks::enable(
-        &database,
-        &principal,
+        &caller,
         HookEnableRequest {
             id: "hook".into(),
             expected_revision: 3,
@@ -209,8 +211,7 @@ async fn disable_enable_a_b_a_revokes_the_captured_activation_but_config_edit_is
     .await
     .unwrap();
     crate::hooks::enable(
-        &database,
-        &principal,
+        &caller,
         HookEnableRequest {
             id: "hook".into(),
             expected_revision: 4,
@@ -228,7 +229,8 @@ async fn disable_enable_a_b_a_revokes_the_captured_activation_but_config_edit_is
 #[tokio::test]
 async fn imported_batch_rolls_back_on_foreign_project_and_duplicates_remain_disabled() {
     let database = fixture().await;
-    let principal = crate::identity::Principal::verified("owner".into(), "admin".into());
+    let (_root, caller) =
+        crate::identity::caller::test_support::caller_for_database(&database, "owner").await;
     let mut first = crate::hooks::tests::draft(HookEventKind::BeforeRun);
     let mut second = first.clone();
     second.scope = HookScope::Bot {
@@ -241,19 +243,17 @@ async fn imported_batch_rolls_back_on_foreign_project_and_duplicates_remain_disa
         draft,
     };
     assert!(crate::hooks::import(
-        &database,
-        &principal,
+        &caller,
         HookImportRequest {
             definitions: vec![request("one", first.clone()), request("two", second)]
         }
     )
     .await
     .is_err());
-    assert!(list(&database, "owner").await.unwrap().is_empty());
+    assert!(list(&database, "owner", "").await.unwrap().is_empty());
     first.order = -1;
     let rows = crate::hooks::import(
-        &database,
-        &principal,
+        &caller,
         HookImportRequest {
             definitions: vec![request("one", first)],
         },
@@ -262,8 +262,7 @@ async fn imported_batch_rolls_back_on_foreign_project_and_duplicates_remain_disa
     .unwrap();
     assert!(!rows[0].enabled);
     let duplicate = crate::hooks::duplicate(
-        &database,
-        &principal,
+        &caller,
         HookDuplicateRequest {
             source_id: "one".into(),
             expected_revision: 1,
@@ -274,5 +273,5 @@ async fn imported_batch_rolls_back_on_foreign_project_and_duplicates_remain_disa
     .await
     .unwrap();
     assert!(!duplicate.enabled);
-    assert!(list(&database, "other").await.unwrap().is_empty());
+    assert!(list(&database, "other", "").await.unwrap().is_empty());
 }

@@ -40,6 +40,7 @@ fn unconfirmed_planning_admission_keeps_the_goal_but_fails_the_command() {
     let result = runtime
         .block_on(run_goal(
             &session,
+            &local_target(),
             None,
             false,
             vec!["Ship".into(), "safely".into()],
@@ -130,6 +131,7 @@ fn lost_start_response_is_unconfirmed_and_never_called_unsubmitted() {
     let result = runtime
         .block_on(run_goal(
             &session,
+            &local_target(),
             None,
             false,
             vec!["Ship".into(), "safely".into()],
@@ -189,6 +191,7 @@ fn rejected_goal_save_still_fails_without_starting_a_plan() {
     let result = runtime
         .block_on(run_goal(
             &session,
+            &local_target(),
             None,
             false,
             vec!["unstoreable".into()],
@@ -225,7 +228,14 @@ fn acknowledged_planning_run_is_still_consumed() {
         ),
         "/api/app/runtime/default/load" => ScriptReply::Json(200, serde_json::Value::Null),
         "/api/v3/agent/composer/submit" => composer_ack(body, "run-plan"),
-        "/api/app/chat/runtime/load" => ScriptReply::Json(200, serde_json::Value::Null),
+        "/api/app/chat/runtime/load" => ScriptReply::Json(
+            200,
+            serde_json::json!({
+                "chat_id": 7, "agent_id": "a", "provider_id": "p", "model_id": "m",
+                "thinking_variant": kanto_contracts::providers::ThinkingVariant::Default,
+                "worktree": "linked-checkout"
+            }),
+        ),
         kanto_contracts::daemon::observation::RUN_EVENTS => {
             let payload = stream_frame(serde_json::json!({
                 "sequence": 1,
@@ -258,6 +268,7 @@ fn acknowledged_planning_run_is_still_consumed() {
     runtime
         .block_on(run_goal(
             &session,
+            &local_target(),
             None,
             false,
             vec!["Ship".into(), "safely".into()],
@@ -276,11 +287,15 @@ fn acknowledged_planning_run_is_still_consumed() {
         "the acknowledged run receipt must be preserved: {stderr}"
     );
     let requests = daemon.requests();
-    let starts = requests
+    let starts: Vec<_> = requests
         .iter()
         .filter(|(path, _)| path == "/api/v3/agent/composer/submit")
-        .count();
-    assert_eq!(starts, 1);
+        .collect();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0].1["submitted"]["intent"]["worktree"],
+        "linked-checkout"
+    );
     let streams: Vec<_> = requests
         .iter()
         .filter(|(path, _)| path == kanto_contracts::daemon::observation::RUN_EVENTS)
@@ -322,6 +337,7 @@ fn acknowledged_run_stream_failure_still_fails_and_keeps_the_receipt() {
     let result = runtime
         .block_on(run_goal(
             &session,
+            &local_target(),
             None,
             false,
             vec!["Ship".into(), "safely".into()],

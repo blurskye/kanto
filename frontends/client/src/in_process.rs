@@ -9,6 +9,7 @@
 
 use crate::connection::ClientError;
 use crate::service::{Body, Deadline, ServiceConnection, Transport};
+use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -19,7 +20,7 @@ use std::sync::Arc;
 pub type InProcessConnection = ServiceConnection<InProcessTransport>;
 
 type DispatchFuture = InProcessDispatchFuture;
-type Dispatch = dyn Fn(&str, &str, Value, bool) -> DispatchFuture + 'static;
+type Dispatch = dyn Fn(&str, &str, Value, Deadline) -> DispatchFuture + 'static;
 
 /// Boxed dispatch result produced by the daemon's authenticated adapter.
 pub type InProcessDispatchFuture =
@@ -28,6 +29,7 @@ pub type InProcessDispatchFuture =
 #[derive(Clone)]
 pub struct InProcessTransport {
     dispatch: Arc<Dispatch>,
+    principal_id: Option<String>,
 }
 impl InProcessConnection {
     /// Construct from the daemon's authenticated dispatcher. The dispatcher is
@@ -36,9 +38,9 @@ impl InProcessConnection {
     pub fn from_dispatch(
         dispatch: impl Fn(&str, Value, bool) -> InProcessDispatchFuture + 'static,
     ) -> Self {
-        Self::from_http_dispatch(move |method, path, body, streaming| {
+        Self::from_http_dispatch(None, move |method, path, body, deadline| {
             if method == "POST" {
-                dispatch(path, body, streaming)
+                dispatch(path, body, matches!(deadline, Deadline::Stream))
             } else {
                 Box::pin(async { Err(ClientError::Incompatible) })
             }
@@ -46,15 +48,22 @@ impl InProcessConnection {
     }
 
     pub fn from_http_dispatch(
-        dispatch: impl Fn(&str, &str, Value, bool) -> InProcessDispatchFuture + 'static,
+        principal_id: Option<String>,
+        dispatch: impl Fn(&str, &str, Value, Deadline) -> InProcessDispatchFuture + 'static,
     ) -> Self {
         ServiceConnection(InProcessTransport {
             dispatch: Arc::new(dispatch),
+            principal_id,
         })
     }
 }
 impl Transport for InProcessTransport {
     type Body = InProcessBody;
+
+    fn expected_principal(&self) -> Option<&str> {
+        self.principal_id.as_deref()
+    }
+
     fn post(
         &self,
         path: &str,
@@ -71,24 +80,32 @@ impl Transport for InProcessTransport {
         body: Value,
         deadline: Deadline,
     ) -> impl Future<Output = Result<Self::Body, ClientError>> {
-        // Dispatch stays in process, so no deadline applies.
-        (self.dispatch)(method, path, body, matches!(deadline, Deadline::Stream))
+        (self.dispatch)(method, path, body, deadline)
     }
 }
 
-/// Response body for in-process dispatch. Non-streaming replies can be handed
-/// over whole; streaming replies arrive through the paired sender.
+/// Response body for in-process dispatch, read only as the caller needs it.
 pub struct InProcessBody {
     chunks: VecDeque<Vec<u8>>,
-    receiver: Option<futures_channel::mpsc::Receiver<Result<Vec<u8>, ClientError>>>,
+    stream: Option<Pin<Box<dyn Stream<Item = Result<Vec<u8>, ClientError>> + Send>>>,
 }
 impl InProcessBody {
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
             chunks: VecDeque::from([bytes]),
-            receiver: None,
+            stream: None,
         }
     }
+
+    pub fn from_stream(
+        stream: impl Stream<Item = Result<Vec<u8>, ClientError>> + Send + 'static,
+    ) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            stream: Some(Box::pin(stream)),
+        }
+    }
+
     /// Stream chunks in order; the sender reports transport failures instead of
     /// silently ending the stream.
     pub fn channel(
@@ -98,13 +115,7 @@ impl InProcessBody {
         Self,
     ) {
         let (sender, receiver) = futures_channel::mpsc::channel(capacity.max(1));
-        (
-            sender,
-            Self {
-                chunks: VecDeque::new(),
-                receiver: Some(receiver),
-            },
-        )
+        (sender, Self::from_stream(receiver))
     }
 }
 impl Body for InProcessBody {
@@ -112,15 +123,14 @@ impl Body for InProcessBody {
         if let Some(bytes) = self.chunks.pop_front() {
             return Ok(Some(bytes));
         }
-        match self.receiver.as_mut() {
-            Some(receiver) => match receiver.recv().await {
-                Ok(Ok(bytes)) => Ok(Some(bytes)),
-                Ok(Err(error)) => Err(error),
-                // A closed channel is the end of the body, not a transport error.
-                Err(_) => Ok(None),
-            },
-            None => Ok(None),
+        let Some(stream) = &mut self.stream else {
+            return Ok(None);
+        };
+        let chunk = stream.next().await;
+        if chunk.is_none() {
+            self.stream = None;
         }
+        chunk.transpose()
     }
 }
 

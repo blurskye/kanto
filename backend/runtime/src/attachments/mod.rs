@@ -1,6 +1,5 @@
 //! Owns attachment access checks, uploads, previews and the files attached to a run.
-//! `service::upload`, `service::read`, `service::claim` and `Uploads` in `uploads`
-//! are the main entry points.
+//! The main entry points are `service::read_bytes`, `service::claim` and `uploads::Uploads`.
 //! HTTP routes and response mapping belong to the API; database queries belong to
 //! `storage::db::queries::attachments`.
 
@@ -11,7 +10,7 @@ pub mod service;
 pub mod uploads;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Typed failure markers the API ingress maps onto HTTP status codes. They live
 /// here so repository errors and their transport mapping stay one type.

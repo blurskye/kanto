@@ -8,13 +8,15 @@ use crate::{
 use dioxus::prelude::*;
 use kanto_client::{connection::ClientError, project_files::ProjectFilesConnection};
 use kanto_contracts::projects::file_tree::{
-    DirectoryCursor, DirectoryEntry, DirectoryListing, DirectoryTarget, EntryKind, ListDirectory,
-    MAX_PAGE_ENTRIES,
+    DirectoryCursor, DirectoryEntry, DirectoryListing, DirectoryPage, DirectoryTarget, EntryKind,
+    ListDirectory, MAX_PAGE_ENTRIES,
 };
 use std::collections::BTreeMap;
 
 /// Names the Explorer leaves out, as the desktop tree does.
 const HIDDEN_NAMES: &[&str] = &[".git"];
+const SEARCH_FOLDERS: usize = 128;
+const SEARCH_ENTRIES: usize = 4096;
 
 /// Folders by project-relative path. The project root is the empty path.
 #[derive(Clone, Default)]
@@ -65,6 +67,11 @@ pub(super) enum Row {
         text: String,
         depth: usize,
     },
+    /// The folder's entries are on their way: the spinner in their place.
+    Loading {
+        path: String,
+        depth: usize,
+    },
     Retry {
         path: String,
         depth: usize,
@@ -109,20 +116,18 @@ impl Explorer {
     pub(super) fn files(&self) -> Vec<String> {
         self.folders
             .iter()
-            .flat_map(|(parent, folder)| {
-                folder
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.kind == EntryKind::File)
-                    .map(move |entry| child_path(parent, &entry.name))
-            })
+            .take(SEARCH_FOLDERS)
+            .flat_map(|(parent, folder)| folder.entries.iter().map(move |entry| (parent, entry)))
+            .take(SEARCH_ENTRIES)
+            .filter(|(_, entry)| entry.kind == EntryKind::File)
+            .map(|(parent, entry)| child_path(parent, &entry.name))
             .collect()
     }
 
     /// Next page for project-wide quick open, including collapsed folders.
     /// One request at a time keeps a large project from flooding the runtime.
     pub(super) fn search_load(&self) -> Option<(String, Option<DirectoryCursor>)> {
-        if self.folders.values().any(|folder| folder.loading.is_some()) {
+        if self.search_limited() || self.folders.values().any(|folder| folder.loading.is_some()) {
             return None;
         }
         if self.folder("").is_none_or(Folder::needs_load) {
@@ -150,12 +155,71 @@ impl Explorer {
     }
 
     pub(super) fn searching(&self) -> bool {
-        self.folders.values().any(|folder| folder.loading.is_some()) || self.search_load().is_some()
+        !self.search_limited()
+            && (self.folders.values().any(|folder| folder.loading.is_some())
+                || self.search_load().is_some())
+    }
+
+    /// The Explorer still opens any folder explicitly, even after this search stops.
+    pub(super) fn search_limited(&self) -> bool {
+        self.folders.len() >= SEARCH_FOLDERS
+            || self
+                .folders
+                .values()
+                .map(|folder| folder.entries.len())
+                .sum::<usize>()
+                >= SEARCH_ENTRIES
+    }
+
+    #[cfg(test)]
+    fn loading(&self) -> bool {
+        self.folders.values().any(|folder| folder.loading.is_some())
+    }
+
+    fn apply_page(&mut self, parent: &str, after: Option<&str>, page: DirectoryPage) {
+        let through = page
+            .next_cursor
+            .as_ref()
+            .map(|cursor| cursor.after.as_str());
+        let prefix = child_path(parent, "");
+        let removed: Vec<_> = self
+            .folders
+            .range(prefix.clone()..)
+            .map_while(|(path, _)| path.strip_prefix(prefix.as_str()).map(|rest| (path, rest)))
+            .filter_map(|(path, rest)| {
+                let child = rest.split('/').next()?;
+                if child.is_empty() || after.is_some_and(|after| child <= after) {
+                    return None;
+                }
+                let absent = match page
+                    .entries
+                    .binary_search_by(|entry| entry.name.as_str().cmp(child))
+                {
+                    Ok(index) => page.entries[index].kind != EntryKind::Directory,
+                    // A truncated scan cannot prove absence even within the page's name range.
+                    Err(_) => !page.scan_truncated && through.is_none_or(|end| child <= end),
+                };
+                absent.then(|| path.clone())
+            })
+            .collect();
+        for path in removed {
+            self.folders.remove(&path);
+        }
+        let folder = self.folder_mut(parent);
+        if after.is_none() {
+            folder.entries = page.entries;
+        } else {
+            folder.entries.extend(page.entries);
+        }
+        folder.next = page.next_cursor;
+        folder.truncated = page.scan_truncated;
+        folder.loaded = true;
     }
 
     pub(super) fn search_problems(&self) -> Vec<(String, String)> {
         self.folders
             .iter()
+            .take(SEARCH_FOLDERS)
             .filter_map(|(path, folder)| {
                 folder
                     .error
@@ -207,9 +271,8 @@ pub(super) fn rows(explorer: &Explorer) -> Vec<Row> {
 
 fn push_folder(explorer: &Explorer, path: &str, depth: usize, rows: &mut Vec<Row>) {
     let Some(folder) = explorer.folder(path) else {
-        rows.push(Row::Note {
+        rows.push(Row::Loading {
             path: path.into(),
-            text: "Loading…".into(),
             depth,
         });
         return;
@@ -225,9 +288,8 @@ fn push_folder(explorer: &Explorer, path: &str, depth: usize, rows: &mut Vec<Row
             depth,
         });
     } else if !folder.loaded {
-        rows.push(Row::Note {
+        rows.push(Row::Loading {
             path: path.into(),
-            text: "Loading…".into(),
             depth,
         });
     }
@@ -331,7 +393,9 @@ pub(super) fn list(
         let Some(workspace) = state.view_mut(&scope) else {
             return;
         };
-        let folder = workspace.explorer.folder_mut(&path);
+        let Some(folder) = workspace.explorer.folders.get_mut(&path) else {
+            return;
+        };
         if folder.loading.as_ref() != Some(&ticket) {
             return;
         }
@@ -341,17 +405,14 @@ pub(super) fn list(
         }
         match result {
             Ok(DirectoryListing::Page(page)) => {
-                if cursor.is_some() {
-                    folder.entries.extend(page.entries);
-                } else {
-                    folder.entries = page.entries;
-                }
-                folder.next = page.next_cursor;
-                folder.truncated = page.scan_truncated;
-                folder.loaded = true;
+                workspace.explorer.apply_page(
+                    &path,
+                    cursor.as_ref().map(|cursor| cursor.after.as_str()),
+                    page,
+                );
             }
             Ok(DirectoryListing::StaleCursor) => {
-                folder.error = Some("The folder changed while loading. Try again.".into());
+                folder.error = Some("The folder changed while loading.".into());
             }
             Err(error) => {
                 folder.error = Some(format!("Couldn't load this folder: {error}"));
@@ -461,9 +522,8 @@ mod tests {
         let expanded = rows(&explorer);
         assert_eq!(
             expanded[1],
-            Row::Note {
+            Row::Loading {
                 path: "src".into(),
-                text: "Loading…".into(),
                 depth: 1,
             }
         );
@@ -533,7 +593,7 @@ mod tests {
         assert_eq!(explorer.search_load(), Some(("src".into(), None)));
         let folder = explorer.folder_mut("src");
         folder.loading = Some(Edit::default());
-        assert!(explorer.searching());
+        assert!(explorer.loading());
         assert_eq!(explorer.search_load(), None);
         let folder = explorer.folder_mut("src");
         folder.loading = None;
@@ -541,7 +601,8 @@ mod tests {
         folder.entries = vec![entry("main.rs", EntryKind::File)];
         assert_eq!(explorer.files(), ["src/main.rs"]);
         assert!(!explorer.folder("src").unwrap().expanded);
-        assert!(!explorer.searching());
+        assert!(!explorer.loading());
+        assert_eq!(explorer.search_load(), None);
     }
 
     #[test]
@@ -560,7 +621,8 @@ mod tests {
         explorer.folder_mut("").next = None;
         explorer.folder_mut("src").error = Some("Permission denied".into());
         explorer.folder_mut("").truncated = true;
-        assert!(!explorer.searching());
+        assert!(!explorer.loading());
+        assert_eq!(explorer.search_load(), None);
         assert_eq!(explorer.search_problems().len(), 2);
         assert_eq!(
             explorer.search_problems()[1],

@@ -16,7 +16,7 @@ fn validates_commands_without_accepting_authority_or_environment_arguments() {
         json!({"command":"x".repeat(16385)}),
     ] {
         let request: RunCommand = serde_json::from_value(input).unwrap();
-        assert!(validate(&request).is_err());
+        assert!(CheckedCommand::new(request).is_err());
     }
     for key in ["project", "principal", "env", "network", "sandbox", "pid"] {
         assert!(
@@ -28,7 +28,7 @@ fn validates_commands_without_accepting_authority_or_environment_arguments() {
         serde_json::from_value(json!({"command":"printf 'hello\n'"})).unwrap();
     assert_eq!(request.timeout_seconds(), 120);
     assert_eq!(request.cwd, ".");
-    validate(&request).unwrap();
+    CheckedCommand::new(request).unwrap();
 }
 
 #[tokio::test]
@@ -57,6 +57,131 @@ async fn user_scope_available() -> bool {
     let mut command = supervisor(&systemd_run);
     command.args(["--user", "--scope", "--quiet", "--collect", "--", "true"]);
     command.status().await.is_ok_and(|status| status.success())
+}
+
+#[tokio::test]
+async fn background_host_masks_split_saved_secret_in_log_and_final_report() {
+    use crate::{
+        credentials::named::NamedSecrets,
+        identity::Principal,
+        resources::RuntimeResources,
+        storage::{db::test_support, installed::DurableStore},
+    };
+    use kanto_contracts::secrets::{
+        SaveSecretRequest, SecretConsumer, SecretDefinition, SecretInput,
+    };
+
+    if std::env::var_os("KANTO_TEST_USER_SCOPE").is_none() {
+        eprintln!("UNVERIFIED GATE background host output: set KANTO_TEST_USER_SCOPE=1 to exercise user scope capture");
+        return;
+    }
+    assert!(
+        user_scope_available().await,
+        "A working user scope is required"
+    );
+    let fixture = test_support::Fixture::sqlite().await;
+    let database = &fixture.database;
+    test_support::seed_user(database, "owner").await;
+    crate::storage::db::queries::runs::submissions::fixture::insert_agent_run(
+        database, "run", 1, "{}",
+    )
+    .await
+    .unwrap();
+    let store = DurableStore::from_test_database(database.clone(), fixture.root.clone());
+    let resources = RuntimeResources::from_store(store, &fixture.root).unwrap();
+    let secrets = NamedSecrets::new(database.clone(), resources.credentials.clone());
+    let principal = Principal::verified("owner".into(), "admin".into());
+    // Longer than a pipe read, so the runner must mask it across chunks.
+    let value = "a".repeat(4096) + &"b".repeat(4097);
+    let secret = secrets
+        .save(
+            &principal,
+            SaveSecretRequest {
+                id: "fixture-token".into(),
+                expected_revision: None,
+                definition: SecretDefinition {
+                    owner: kanto_contracts::secrets::SecretOwner::You,
+                    metadata: None,
+                    name: "FIXTURE_TOKEN".into(),
+                    expires_at: None,
+                    consumers: vec![SecretConsumer::shell()],
+                },
+                replacement: Some(SecretInput::new(value)),
+            },
+            1,
+        )
+        .await
+        .unwrap()
+        .reference;
+    let lease = File::open(&fixture.root).unwrap();
+    let request = CheckedCommand::new(RunCommand {
+        command: r#"printf 'before '; printf '%s' "${FIXTURE_TOKEN%%b*}"; printf '%s after\n' "${FIXTURE_TOKEN##*a}""#.into(),
+        cwd: ".".into(),
+        background: true,
+        timeout_seconds: Some(15),
+        notify: None,
+    })
+    .unwrap();
+    let lifecycle = resources.handles.lifecycle.clone();
+    let invoke = request.clone();
+    let id = jobs::start(
+        database,
+        &resources.handles,
+        1,
+        "run",
+        "owner",
+        request.request(),
+        move |mut stopped| async move {
+            let names = ["FIXTURE_TOKEN".to_owned()];
+            let resolver = secrets.clone();
+            let report = run_authorized_with_secrets(
+                &lifecycle,
+                lease,
+                &invoke,
+                async move {
+                    resolver
+                        .command_environment("owner", None, &names, None)
+                        .await
+                },
+                Arc::new(|| Box::pin(std::future::ready(Ok(())))),
+                engine::host(),
+                async move {
+                    stopped.wait_for(|stop| *stop).await?;
+                    Ok(())
+                },
+            )
+            .await?;
+            // The job owner cannot publish the exit until this callback returns.
+            secrets.revoke(&principal, &secret, 2).await?;
+            Ok(report)
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        jobs::settle_subtree(database, &resources.handles, "run", false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let log = fixture
+        .root
+        .join("background-jobs")
+        .join(format!("{id}.log"));
+    assert_eq!(
+        tokio::fs::read(log).await.unwrap(),
+        b"before [REDACTED] after\n"
+    );
+    let report: String = sqlx::query_scalar(
+        "select content from root_reports where job_id=$1 and outcome='completed'",
+    )
+    .bind(&id)
+    .fetch_one(database.sqlite_pool().unwrap())
+    .await
+    .unwrap();
+    assert!(report.ends_with("\nbefore [REDACTED] after"));
 }
 
 /// Runtime shutdown must stop an in-flight project command through its own

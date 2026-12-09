@@ -5,6 +5,7 @@ pub mod daemon;
 mod inbound;
 mod network;
 mod outbound;
+mod pairing;
 #[cfg(test)]
 pub use network::CapturedConnectorHttp;
 pub use network::{ConnectorRequest, ConnectorTransport, SettingsConnectorHttp};
@@ -21,15 +22,29 @@ pub(crate) use tests::UnavailableAdmission;
 pub use crate::identity::connector_delegation::{
     ConnectorRestrictions, ConnectorTool, ExactInference, GrantSession,
 };
+pub use crate::storage::db::queries::connectors::ConnectorRefused;
 use crate::{
     credentials::CredentialCustody,
-    identity::Principal,
-    storage::db::{queries::connectors as db, Database},
+    identity::{caller::AuthenticatedCaller, Principal},
+    storage::db::{
+        queries::{connectors as db, credentials::values},
+        Database,
+    },
 };
 pub(crate) use inbound::{digest as event_digest, verified_input};
 use kanto_contracts::connectors::*;
 use serde::{Deserialize, Serialize};
 use std::{future::Future, pin::Pin, sync::Arc};
+
+#[derive(Debug)]
+pub struct ConnectorRevisionConflict;
+
+impl std::fmt::Display for ConnectorRevisionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Connector changed; your draft is retained.")
+    }
+}
+impl std::error::Error for ConnectorRevisionConflict {}
 
 pub type AdmissionFuture<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 /// Actual hook owner validates its captured current notification permission,
@@ -113,8 +128,9 @@ pub struct ConnectorRuntime {
     pub(crate) notification_gate: Option<NotificationEffectGate>,
     pub(crate) notification_claim_gate: Option<NotificationClaimGate>,
     pub(crate) wake: Arc<tokio::sync::Notify>,
+    pairs: Arc<std::sync::Mutex<pairing::Pairs>>,
     pub(crate) inbound_after: Arc<tokio::sync::Mutex<String>>,
-    pub(crate) delivery_position: Arc<tokio::sync::Mutex<Option<(i64, String)>>>,
+    pub(crate) delivery_worker: Arc<tokio::sync::Mutex<()>>,
     pub(crate) lifecycle: Arc<crate::resources::RuntimeLifecycle>,
     pub(crate) running: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) owner_stopping: Arc<std::sync::atomic::AtomicBool>,
@@ -138,8 +154,9 @@ impl ConnectorRuntime {
             notification_claim_gate: None,
             lifecycle,
             wake: Arc::new(tokio::sync::Notify::new()),
+            pairs: Arc::new(std::sync::Mutex::new(pairing::Pairs::default())),
             inbound_after: Arc::new(tokio::sync::Mutex::new(String::new())),
-            delivery_position: Arc::new(tokio::sync::Mutex::new(None)),
+            delivery_worker: Arc::new(tokio::sync::Mutex::new(())),
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             owner_stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -243,26 +260,31 @@ impl ConnectorRuntime {
         let mut tx = self.database.transaction().await?;
         db::authority(&mut tx, principal.user_id(), None).await?;
         let records = db::list(&mut tx, principal.user_id()).await?;
-        let mut views = vec![];
-        for record in records {
-            views.push(self.view(&mut tx, record).await?);
-        }
+        let bindings = db::list_bindings(&mut tx, principal.user_id()).await?;
         tx.commit().await?;
-        Ok(views)
+        Ok(records
+            .into_iter()
+            .map(|record| {
+                let bot = &record.definition.draft.bot_id;
+                let binding = bindings
+                    .get(bot)
+                    .cloned()
+                    .unwrap_or_else(|| BotConnectorBinding {
+                        bot_id: bot.clone(),
+                        revision: 0,
+                        connection_id: None,
+                    });
+                self.view(record, binding)
+            })
+            .collect())
     }
-    async fn view(
-        &self,
-        tx: &mut crate::storage::db::Transaction<'_>,
-        record: db::ConnectionRecord,
-    ) -> anyhow::Result<ConnectorView> {
-        let binding =
-            db::binding(tx, &record.principal_id, &record.definition.draft.bot_id).await?;
+    fn view(&self, record: db::ConnectionRecord, binding: BotConnectorBinding) -> ConnectorView {
         let mut explanation = record.explanation;
         if let Err(reason) = self.admission.support() {
             explanation.push(' ');
             explanation.push_str(reason);
         }
-        Ok(ConnectorView {
+        ConnectorView {
             definition: record.definition,
             status: record.status,
             binding,
@@ -270,13 +292,24 @@ impl ConnectorRuntime {
             platform_identity: record.identity,
             last_activity_at: record.last_activity_at,
             explanation,
-        })
+        }
     }
+
+    fn require_caller(&self, caller: &AuthenticatedCaller) -> anyhow::Result<()> {
+        caller.require_resources(
+            &self.database,
+            caller.principal().user_id(),
+            &self.credentials,
+        )
+    }
+
     pub async fn save(
         &self,
-        principal: &Principal,
+        caller: &AuthenticatedCaller,
         request: SaveConnector,
     ) -> anyhow::Result<ConnectorView> {
+        self.require_caller(caller)?;
+        let principal = caller.principal();
         validate_draft(&request.draft)?;
         validate_id(&request.operation_id)?;
         let intent_hash = inbound::digest(&serde_json::to_vec(&request)?);
@@ -299,7 +332,7 @@ impl ConnectorRuntime {
         // accepted credential. No network operation occurs under either lock.
         let _custody = self.credentials.operations().lock().await;
         let mut tx = self.database.write_transaction().await?;
-        db::authority(&mut tx, principal.user_id(), Some(&request.draft.bot_id)).await?;
+        caller.verify_in_transaction(&mut tx).await?;
         if let Some(accepted) = db::mutation(
             &mut tx,
             principal.user_id(),
@@ -308,19 +341,56 @@ impl ConnectorRuntime {
         )
         .await?
         {
+            db::authority(&mut tx, principal.user_id(), Some(&request.draft.bot_id)).await?;
             tx.commit().await?;
+            drop(_custody);
+            self.wake.notify_one();
+            if self
+                .credentials
+                .sweep_unreferenced(&self.database)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Could not remove unused connector credentials.");
+            }
             return Ok(accepted);
         }
+        db::authority(&mut tx, principal.user_id(), Some(&request.draft.bot_id)).await?;
         let old = db::get(&mut tx, principal.user_id(), &id).await?;
         if let Some(expected) = request.expected_revision {
-            anyhow::ensure!(
-                old.as_ref()
-                    .is_some_and(|r| r.definition.revision == expected
-                        && r.definition.draft.service == request.draft.service),
-                "Connector changed; your draft is retained."
-            );
+            if !old.as_ref().is_some_and(|record| {
+                record.definition.revision == expected
+                    && record.definition.draft.service == request.draft.service
+                    && record.status != ConnectorStatus::Retired
+            }) {
+                return Err(ConnectorRevisionConflict.into());
+            }
         }
         let replacement = request.replacement.filter(|w| !w.bot_token.is_empty());
+        if replacement.is_none() && request.expected_revision.is_some() {
+            if let Some(record) = old.as_ref().filter(|record| {
+                record.status != ConnectorStatus::Retired
+                    && record.definition.draft == request.draft
+            }) {
+                let binding = db::binding(
+                    &mut tx,
+                    principal.user_id(),
+                    &record.definition.draft.bot_id,
+                )
+                .await?;
+                let view = self.view(record.clone(), binding);
+                db::record_mutation(
+                    &mut tx,
+                    principal.user_id(),
+                    &request.operation_id,
+                    &intent_hash,
+                    &view,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(view);
+            }
+        }
         let refs = if let Some(write) = &replacement {
             validate_credentials(request.draft.service, write)?;
             let generation = uuid::Uuid::new_v4().simple().to_string();
@@ -336,64 +406,57 @@ impl ConnectorRuntime {
                 anyhow::anyhow!("Enter the bot credentials to create a connector.")
             })?
         };
-        let mut additions = vec![];
         if let Some(write) = replacement {
             let mut secrets = vec![(refs.bot.clone(), write.bot_token)];
             if let (Some(key), Some(value)) = (&refs.app, write.app_token) {
                 secrets.push((key.clone(), value));
             }
-            additions = self.credentials.insert_credentials(&secrets)?;
+            values::insert_credentials(&mut tx, &secrets).await?;
         }
-        let mut committing = false;
-        let result = async {
-            db::save(
-                &mut tx,
-                principal.user_id(),
-                &id,
-                request.expected_revision,
-                &request.draft,
-                &refs,
-                now()?,
-            )
-            .await?;
-            let record = db::get(&mut tx, principal.user_id(), &id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("Saved connector is unavailable."))?;
-            let view = self.view(&mut tx, record).await?;
-            db::record_mutation(
-                &mut tx,
-                principal.user_id(),
-                &request.operation_id,
-                &intent_hash,
-                &view,
-            )
-            .await?;
-            committing = true;
-            tx.commit().await?;
-            Ok::<_, anyhow::Error>(view)
-        }
-        .await;
-        // A commit error is not proof of rollback; retain immutable custody
-        // additions for reconciliation rather than deleting accepted secrets.
-        if result.is_err() && !committing {
-            self.credentials.remove_credentials(&additions)?;
-        }
-        let view = result?;
-        // Old immutable keys are no longer authoritative after commit. Remove
-        // only this connector's own keys; unrelated provider/config bytes stay.
+        db::save(
+            &mut tx,
+            principal.user_id(),
+            &id,
+            request.expected_revision,
+            &request.draft,
+            &refs,
+            now()?,
+        )
+        .await?;
+        let record = db::get(&mut tx, principal.user_id(), &id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Saved connector is unavailable."))?;
+        let binding = db::binding(
+            &mut tx,
+            principal.user_id(),
+            &record.definition.draft.bot_id,
+        )
+        .await?;
+        let view = self.view(record, binding);
+        db::record_mutation(
+            &mut tx,
+            principal.user_id(),
+            &request.operation_id,
+            &intent_hash,
+            &view,
+        )
+        .await?;
         if let Some(old) = old.filter(|old| old.credentials.bot != refs.bot) {
             let mut keys = vec![old.credentials.bot];
             keys.extend(old.credentials.app);
-            self.credentials.remove_credentials(&keys)?;
+            values::remove_credentials(&mut tx, &keys).await?;
         }
+        tx.commit().await?;
         self.wake.notify_one();
         Ok(view)
     }
     pub async fn switch(
         &self,
-        principal: &Principal,
+        caller: &AuthenticatedCaller,
         request: SwitchConnector,
     ) -> anyhow::Result<BotConnectorBinding> {
+        self.require_caller(caller)?;
+        let principal = caller.principal();
         validate_id(&request.bot_id)?;
         anyhow::ensure!(
             request.expected_binding_revision >= 0
@@ -401,6 +464,7 @@ impl ConnectorRuntime {
             "Invalid binding revision."
         );
         let mut tx = self.database.write_transaction().await?;
+        caller.verify_in_transaction(&mut tx).await?;
         let binding = db::switch(&mut tx, principal.user_id(), &request, now()?).await?;
         tx.commit().await?;
         self.wake.notify_one();
@@ -408,13 +472,15 @@ impl ConnectorRuntime {
     }
     pub async fn lifecycle(
         &self,
-        principal: &Principal,
+        caller: &AuthenticatedCaller,
         request: ConnectorLifecycle,
     ) -> anyhow::Result<()> {
+        self.require_caller(caller)?;
+        let principal = caller.principal();
         validate_id(&request.id)?;
         if request.action == LifecycleAction::Reconnect {
             self.check(
-                principal,
+                caller,
                 ConnectorRevision {
                     id: request.id.clone(),
                     expected_revision: request.expected_revision,
@@ -441,7 +507,7 @@ impl ConnectorRuntime {
             tx.commit().await?;
             return self
                 .switch(
-                    principal,
+                    caller,
                     SwitchConnector {
                         bot_id: record.definition.draft.bot_id,
                         expected_binding_revision: binding.revision,
@@ -455,76 +521,89 @@ impl ConnectorRuntime {
         }
         let _custody = self.credentials.operations().lock().await;
         let mut tx = self.database.write_transaction().await?;
+        caller.verify_in_transaction(&mut tx).await?;
         let old = db::get(&mut tx, principal.user_id(), &request.id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Connector is unavailable."))?;
         db::lifecycle(&mut tx, principal.user_id(), &request, now()?).await?;
-        tx.commit().await?;
         if request.action == LifecycleAction::Remove {
             let mut keys = vec![old.credentials.bot];
             keys.extend(old.credentials.app);
-            self.credentials.remove_credentials(&keys)?;
+            values::remove_credentials(&mut tx, &keys).await?;
         }
+        tx.commit().await?;
         self.wake.notify_one();
         Ok(())
     }
     pub async fn check(
         &self,
-        principal: &Principal,
+        caller: &AuthenticatedCaller,
         request: ConnectorRevision,
     ) -> anyhow::Result<CredentialCheck> {
+        self.require_caller(caller)?;
+        let principal = caller.principal();
+        let admit_by = tokio::time::Instant::now() + CONNECTOR_CHECK_ADMISSION;
         validate_id(&request.id)?;
         let _admission = self.lifecycle.try_admit().ok_or_else(|| {
             anyhow::anyhow!("Runtime is stopping; credential metadata check was not started.")
         })?;
-        let mut tx = self.database.transaction().await?;
-        let record = db::get(&mut tx, principal.user_id(), &request.id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Connector is unavailable."))?;
-        db::authority(
-            &mut tx,
-            principal.user_id(),
-            Some(&record.definition.draft.bot_id),
-        )
-        .await?;
-        anyhow::ensure!(
-            record.definition.revision == request.expected_revision
-                && record.status != ConnectorStatus::Retired,
-            "Connector revision conflict."
-        );
-        tx.commit().await?;
-        let guard = network::CurrentConnector::capture(self, &record, None, None, None).await?;
-        let credentials = self.resolve(&record).await?;
-        let http = self
-            .http
-            .capture(&record.principal_id, &record.definition.id, guard)
+        let (check, tx) = tokio::time::timeout_at(admit_by, async {
+            let mut tx = self.database.transaction().await?;
+            let record = db::get(&mut tx, principal.user_id(), &request.id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Connector is unavailable."))?;
+            db::authority(
+                &mut tx,
+                principal.user_id(),
+                Some(&record.definition.draft.bot_id),
+            )
             .await?;
-        let metadata =
-            adapters::credential_check(&http, record.definition.draft.service, &credentials)
+            anyhow::ensure!(
+                record.definition.revision == request.expected_revision
+                    && record.status != ConnectorStatus::Retired,
+                "Connector revision conflict."
+            );
+            tx.commit().await?;
+            let guard = network::CurrentConnector::capture(self, &record, None, None, None).await?;
+            let credentials = self.resolve(&record).await?;
+            let http = self
+                .http
+                .capture(&record.principal_id, &record.definition.id, guard)
                 .await?;
-        let check = CredentialCheck {
-            connection_id: request.id.clone(),
-            revision: request.expected_revision,
-            identity: metadata.identity,
-            checked_at: now()?,
-            scopes: metadata.scopes,
-            explanation: metadata.explanation,
-        };
-        let mut tx = self.database.write_transaction().await?;
-        db::authority(
-            &mut tx,
-            principal.user_id(),
-            Some(&record.definition.draft.bot_id),
-        )
-        .await?;
-        db::checked(
-            &mut tx,
-            principal.user_id(),
-            &request.id,
-            request.expected_revision,
-            &check,
-        )
-        .await?;
+            let metadata =
+                adapters::credential_check(&http, record.definition.draft.service, &credentials)
+                    .await?;
+            let check = CredentialCheck {
+                connection_id: request.id.clone(),
+                revision: request.expected_revision,
+                identity: metadata.identity,
+                checked_at: now()?,
+                scopes: metadata.scopes,
+                explanation: metadata.explanation,
+            };
+            let mut tx = self.database.write_transaction().await?;
+            caller.verify_in_transaction(&mut tx).await?;
+            db::authority(
+                &mut tx,
+                principal.user_id(),
+                Some(&record.definition.draft.bot_id),
+            )
+            .await?;
+            db::checked(
+                &mut tx,
+                principal.user_id(),
+                &request.id,
+                request.expected_revision,
+                &check,
+            )
+            .await?;
+            Ok::<_, anyhow::Error>((check, tx))
+        })
+        .await??;
+        anyhow::ensure!(
+            tokio::time::Instant::now() < admit_by,
+            "Timed out waiting to save the credential check."
+        );
         tx.commit().await?;
         Ok(check)
     }
@@ -545,20 +624,20 @@ impl ConnectorRuntime {
         record: &db::ConnectionRecord,
     ) -> anyhow::Result<adapters::Credentials> {
         let _custody = self.credentials.operations().lock().await;
-        let bot = self
-            .credentials
-            .credential(&record.credentials.bot)?
+        let bot = values::credential(&self.database, &record.credentials.bot)
+            .await?
             .ok_or_else(|| anyhow::anyhow!("Bot credential was revoked; replace it."))?;
-        let app = record
-            .credentials
-            .app
-            .as_ref()
-            .map(|key| {
-                self.credentials
-                    .credential(key)?
-                    .ok_or_else(|| anyhow::anyhow!("Slack app credential was revoked; replace it."))
-            })
-            .transpose()?;
+        let app = if let Some(key) = &record.credentials.app {
+            Some(
+                values::credential(&self.database, key)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Slack app credential was revoked; replace it.")
+                    })?,
+            )
+        } else {
+            None
+        };
         Ok(adapters::Credentials { bot, app })
     }
 }
@@ -639,7 +718,7 @@ fn validate_draft(draft: &ConnectorDraft) -> anyhow::Result<()> {
             "Use exact sender IDs, not names or wildcards."
         );
     }
-    anyhow::ensure!(draft.service != ConnectorService::Discord || draft.access.response_mode == ResponseMode::MentionOrDirect,
+    anyhow::ensure!(draft.service.supports_response_mode(draft.access.response_mode),
         "Discord unrestricted content requires privileged MESSAGE_CONTENT support; this adapter supports mentions/DMs only.");
     anyhow::ensure!(!draft.access.actions.contains(&ConnectorAction::Attachments), "Attachment custody/import is not integrated; text connectors cannot grant attachment actions.");
     Ok(())

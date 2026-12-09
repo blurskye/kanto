@@ -238,16 +238,23 @@ impl Zoom {
         self.y = self.y.clamp(-y, y);
     }
     pub fn around(&mut self, scale: f64, x: f64, y: f64) {
+        if self.scale_around(scale, x, y) {
+            self.bound();
+        }
+    }
+
+    fn scale_around(&mut self, scale: f64, x: f64, y: f64) -> bool {
         if ![scale, x, y].iter().all(|v| v.is_finite()) {
-            return;
+            return false;
         }
         let next = scale.clamp(1.0, 8.0);
         let ratio = next / self.scale;
         self.x = x + (self.x - x) * ratio;
         self.y = y + (self.y - y) * ratio;
         self.scale = next;
-        self.bound();
+        true
     }
+
     pub fn down(&mut self, id: i32, x: f64, y: f64) {
         if self.points.is_empty() {
             self.dragged = false;
@@ -283,7 +290,7 @@ impl Zoom {
             let (cx, cy) = center(&before);
             let (nx, ny) = center(&self.points);
             if d > 1.0 {
-                self.around(self.scale * distance(&self.points) / d, cx, cy);
+                self.scale_around(self.scale * distance(&self.points) / d, cx, cy);
             }
             self.x += nx - cx;
             self.y += ny - cy;

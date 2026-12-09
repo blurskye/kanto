@@ -12,7 +12,7 @@
 --line-strong: rgb(255 255 255 / .13);
 --text: #ededed;
 --secondary: #a1a1a1;
---muted: #6e6e6e;
+--muted: #9b9b9b;
 --accent: var(--kanto-accent);
 --link: var(--kanto-link);
 --red: var(--kanto-danger);
@@ -76,6 +76,18 @@ font-feature-settings: "cv11", "ss01";
 -webkit-font-smoothing: antialiased;
 -moz-osx-font-smoothing: grayscale;
 --kind-chat: #3987e5;
+/* The spinner and finished-ring track; a light page needs more of the muted colour. */
+--mark-track: color-mix(in srgb, var(--muted) 40%, transparent);
 --kind-subagent: #008300;
 --kind-bot: #c98500;
 --kind-workflow: #d55181;
+--mark: 12px;
+--needs: var(--accent);
+--row-hover: rgb(255 255 255 / .03);
+--row-press: rgb(255 255 255 / .07);
+--row-card: #232327;
+--row-card-edge: inset 0 0 0 1px rgb(255 255 255 / .1), 0 1px 2px rgb(0 0 0 / .5);
+--face-badge: #2a2a2d;
+--face-ring-hover: color-mix(in srgb, var(--chrome), #fff 3%);
+--face-ring-press: color-mix(in srgb, var(--chrome), #fff 7%);
+--panel-edge: color-mix(in srgb, var(--text) 13%, var(--bg));

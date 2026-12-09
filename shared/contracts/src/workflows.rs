@@ -13,6 +13,26 @@ pub struct Definition {
     pub code: String,
 }
 
+impl Definition {
+    /// Intrinsic limits for both local editing and daemon validation.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.title.trim().is_empty() || self.title.len() > 256 {
+            return Err("Give the workflow a title of up to 256 bytes.");
+        }
+        if self.description.len() > 8192 {
+            return Err("Keep the description to 8192 bytes or fewer.");
+        }
+        if self.code.trim().is_empty() || self.code.len() > 128 * 1024 || self.code.contains('\0') {
+            return Err("Write a JavaScript script of up to 128 KiB, without NUL characters.");
+        }
+        let encoded = serde_json::to_vec(self).map_err(|_| "Invalid workflow definition.")?;
+        if encoded.len() > 256 * 1024 {
+            return Err("The workflow exceeds 256 KiB when encoded.");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Reference {

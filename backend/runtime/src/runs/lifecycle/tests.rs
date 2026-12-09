@@ -28,7 +28,7 @@ async fn run_in_state(database: &Database, id: &str, state: RunLifecycleState) {
         }
         RunLifecycleState::Cancelling => {
             mark_running(database, id).await.unwrap();
-            repo::request_agent_run_cancellation(database, id, "{}")
+            crate::runs::cancellation::request_cancellation(database, id)
                 .await
                 .unwrap();
         }
@@ -57,9 +57,14 @@ async fn goal_completion_commits_only_with_winning_success() {
     ] {
         let f = Fixture::sqlite().await;
         let db = &f.database;
-        let goal = crate::conversations::goals::save_chat_goal(db, 1, 0, Some("Finish the parser"))
+        use crate::storage::db::queries::conversations::goals::save_chat_goal;
+
+        let mut tx = db.write_transaction().await.unwrap();
+        let goal = save_chat_goal(&mut tx, 1, 0, Some("Finish the parser"))
             .await
+            .unwrap()
             .unwrap();
+        tx.commit().await.unwrap();
         run_in_state(db, id, RunLifecycleState::Running).await;
         if cancel {
             crate::runs::cancellation::request_cancellation(db, id)
@@ -67,9 +72,12 @@ async fn goal_completion_commits_only_with_winning_success() {
                 .unwrap();
         }
         if changed {
-            crate::conversations::goals::save_chat_goal(db, 1, goal.revision, Some("New goal"))
+            let mut tx = db.write_transaction().await.unwrap();
+            save_chat_goal(&mut tx, 1, goal.revision, Some("New goal"))
                 .await
+                .unwrap()
                 .unwrap();
+            tx.commit().await.unwrap();
         }
         assert!(settle_with_goal(db, id, terminal, None, Some(&goal))
             .await
@@ -283,10 +291,24 @@ async fn a_started_run_refuses_a_second_start_or_a_requeue_on_sqlite() {
 /// writes key on `lifecycle_status`, and every write re-derives legacy data.
 async fn legacy_column_is_derived_not_authority(fixture: &Fixture) {
     let database = &fixture.database;
-    repo::submissions::fixture::insert_agent_run(database, "legacy", 1, "{}")
+    test_support::seed_user(database, "owner").await;
+    let provisional = r#"{"execution_principal":"owner","chat_id":1}"#;
+    let captured = r#"{"execution_principal":"owner","chat_id":1,"mode":"build"}"#;
+    repo::submissions::fixture::insert_agent_run(database, "legacy", 1, provisional)
         .await
         .unwrap();
     test_support::force_legacy_status(database, "legacy", "completed").await;
+    let mut tx = database.write_transaction().await.unwrap();
+    assert!(repo::chat_admission::freeze_queued_request(
+        &mut tx,
+        "legacy",
+        "owner",
+        provisional,
+        captured,
+    )
+    .await
+    .unwrap());
+    tx.commit().await.unwrap();
     assert_eq!(
         status(database, "legacy").await.unwrap(),
         Some(RunLifecycleState::Queued),

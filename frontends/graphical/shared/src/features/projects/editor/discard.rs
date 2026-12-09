@@ -13,7 +13,6 @@ pub(crate) fn DiscardHost(
     suspended: bool,
     phone: bool,
 ) -> Element {
-    let mut error = use_signal(|| None::<String>);
     let form = store.read().discard.clone();
     let shown = !suspended
         && form.as_ref().is_some_and(|f| {
@@ -57,18 +56,25 @@ pub(crate) fn DiscardHost(
                 p { class: "break-all", "{form.path}" }
                 p { class: "text-kanto-secondary", if form.close { "The file closes at its last saved version. Undo still works if you reopen it." } else { "Go back to the last saved version? Undo still works." } }
                 if !current { p { role: "alert", "The text changed. Review again." } }
-                if let Some(error) = error() { p { role: "alert", "{error}" } }
                 Div { class: "flex justify-end gap-2",
                     Button { r#type: "button", class: "min-h-11 px-3", autofocus: true,
-                        onclick: move |_| { store.write().discard = None; error.set(None); }, "Cancel" }
+                        onclick: move |_| { store.write().discard = None; }, "Cancel" }
                     Button { r#type: "button", class: "min-h-11 px-3 text-kanto-danger", disabled: !current,
                         onclick: move |_| {
                             if !form.scope.current(&app.peek()) { return; }
                             let mut state = store.write();
                             if state.discard(&form.scope, form.index, form.revision) {
-                                if form.close { state.close_document(&form.scope, form.index); }
-                                state.discard = None; error.set(None);
-                            } else { error.set(Some("Couldn't discard. Newer edits were kept.".into())); }
+                                let retired = if form.close {
+                                    state.close_document(&form.scope, form.index)
+                                } else {
+                                    None
+                                };
+                                state.discard = None;
+                                drop(state);
+                                if let Some(version) = retired {
+                                    super::language::close_server_copy(app, version);
+                                }
+                            } else { crate::features::notice::show(app, "Couldn't discard. Newer edits were kept."); }
                         }, if form.close { "Discard and close" } else { "Discard this buffer" } }
                 }
             }

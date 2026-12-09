@@ -6,13 +6,17 @@ use std::{cell::Cell, collections::BTreeMap};
 const MAX_DIRECTORIES: usize = 256;
 const MAX_DEPTH: usize = 32;
 const MAX_CACHED_ENTRIES: usize = MAX_SCAN_ENTRIES;
+const CACHE_FULL: &str = "File limit reached. Collapse or refresh another folder.";
 
 #[derive(Default)]
 struct Directory {
     entries: Vec<DirectoryEntry>,
     revision: Option<DirectoryRevision>,
     next_cursor: Option<DirectoryCursor>,
-    complete: bool,
+    scan_truncated: bool,
+    omitted: u32,
+    stale: bool,
+    cache_full: bool,
     pending: Option<(u64, ListDirectory)>,
     expanded: bool,
     retry: Option<(ListDirectory, std::time::Instant)>,
@@ -29,6 +33,8 @@ pub(super) struct Row {
 pub(super) struct Browser {
     pub target: Option<DirectoryTarget>,
     directories: BTreeMap<String, Directory>,
+    rows: Vec<Row>,
+    row_indices: BTreeMap<String, usize>,
     pub selected: String,
     pub focused: bool,
     pub error: Option<String>,
@@ -41,6 +47,8 @@ impl Default for Browser {
         Self {
             target: None,
             directories: BTreeMap::new(),
+            rows: vec![root_row()],
+            row_indices: BTreeMap::from([(String::new(), 0)]),
             selected: String::new(),
             focused: true,
             error: None,
@@ -74,6 +82,7 @@ impl Browser {
         self.selected.clear();
         self.error = None;
         self.scroll.set(0);
+        self.rebuild_rows();
     }
     /// Revoke presentation only; unsaved buffers and unknown-save custody remain
     /// with Files and the parent workbench's original session owner.
@@ -82,17 +91,21 @@ impl Browser {
         self.directories.insert(String::new(), Directory::default());
         self.selected.clear();
         self.scroll.set(0);
+        self.rebuild_rows();
     }
-    pub fn rows(&self) -> Vec<Row> {
-        let mut rows = vec![Row {
-            path: String::new(),
-            name: "/".into(),
-            depth: 0,
-            kind: Some(EntryKind::Directory),
-            guides: String::new(),
-        }];
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+    fn rebuild_rows(&mut self) {
+        let mut rows = vec![root_row()];
         self.children("", 1, "", &mut rows);
-        rows
+        self.row_indices = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.kind.is_some())
+            .map(|(index, row)| (row.path.clone(), index))
+            .collect();
+        self.rows = rows;
     }
     fn children(&self, path: &str, depth: usize, guides: &str, rows: &mut Vec<Row>) {
         let Some(node) = self.directories.get(path).filter(|n| n.expanded) else {
@@ -105,9 +118,24 @@ impl Browser {
             (a.kind != EntryKind::Directory, &a.name)
                 .cmp(&(b.kind != EntryKind::Directory, &b.name))
         });
+        let notice = if node.cache_full {
+            Some(CACHE_FULL.into())
+        } else if node.stale {
+            Some("Listing not current · r refresh".into())
+        } else if node.next_cursor.is_some() {
+            Some("m next page".into())
+        } else if node.revision.is_some()
+            && node.entries.is_empty()
+            && !node.scan_truncated
+            && node.omitted == 0
+        {
+            Some("Empty directory".into())
+        } else {
+            None
+        };
         for (index, entry) in entries.iter().enumerate() {
             let child = child_path(path, &entry.name);
-            let last = index + 1 == entries.len() && node.next_cursor.is_none();
+            let last = index + 1 == entries.len() && notice.is_none();
             rows.push(Row {
                 path: child.clone(),
                 name: entry.name.clone(),
@@ -120,57 +148,68 @@ impl Browser {
                 self.children(&child, depth + 1, &guides, rows);
             }
         }
-        let notice = if node.next_cursor.is_some() {
-            Some("m next page")
-        } else if node.complete && node.entries.is_empty() {
-            Some("Empty directory")
-        } else {
-            None
-        };
         if let Some(name) = notice {
             rows.push(Row {
                 path: path.into(),
-                name: name.into(),
+                name,
                 depth,
                 kind: None,
                 guides: format!("{guides}└─"),
             });
         }
     }
-    pub fn selected_row(&self) -> Option<Row> {
-        self.rows()
-            .into_iter()
-            .find(|r| r.kind.is_some() && r.path == self.selected)
+    pub fn selected_row(&self) -> Option<&Row> {
+        self.row_indices
+            .get(&self.selected)
+            .map(|&index| &self.rows[index])
     }
-    pub fn selected_directory(&self) -> String {
+    pub fn selected_directory(&self) -> &str {
         match self.selected_row() {
-            Some(row) if row.kind == Some(EntryKind::Directory) => row.path,
-            _ => parent_path(&self.selected).into(),
+            Some(row) if row.kind == Some(EntryKind::Directory) => &row.path,
+            _ => parent_path(&self.selected),
+        }
+    }
+    pub fn listing_summary(&self) -> Option<String> {
+        let node = self.directories.get(self.selected_directory())?;
+        if !node.expanded || node.stale || node.cache_full || node.next_cursor.is_some() {
+            return None;
+        }
+        match (node.scan_truncated, node.omitted) {
+            (true, 0) => Some("Listing truncated".into()),
+            (true, omitted) => Some(format!("Truncated · {omitted} skipped")),
+            (false, 0) => None,
+            (false, 1) => Some("1 name skipped".into()),
+            (false, omitted) => Some(format!("{omitted} names skipped")),
         }
     }
     pub fn has_next_page(&self) -> bool {
         self.directories
-            .get(&self.selected_directory())
-            .is_some_and(|node| node.next_cursor.is_some())
+            .get(self.selected_directory())
+            .is_some_and(|node| !node.cache_full && !node.stale && node.next_cursor.is_some())
     }
     pub fn expanded(&self, path: &str) -> bool {
         self.directories.get(path).is_some_and(|node| node.expanded)
     }
     pub fn navigate(&mut self, delta: isize) {
-        let rows: Vec<_> = self
-            .rows()
-            .into_iter()
-            .filter(|r| r.kind.is_some())
-            .collect();
-        let index = rows
-            .iter()
-            .position(|r| r.path == self.selected)
-            .unwrap_or(0);
-        let index = index
-            .saturating_add_signed(delta)
-            .min(rows.len().saturating_sub(1));
-        if let Some(row) = rows.get(index) {
-            self.selected = row.path.clone();
+        let index = self.row_indices.get(&self.selected).copied().unwrap_or(0);
+        let selectable = |row: &&Row| row.kind.is_some();
+        let steps = delta.unsigned_abs() + 1;
+        let row = if delta < 0 {
+            self.rows[..=index]
+                .iter()
+                .rev()
+                .filter(selectable)
+                .take(steps)
+                .last()
+        } else {
+            self.rows[index..]
+                .iter()
+                .filter(selectable)
+                .take(steps)
+                .last()
+        };
+        if let Some(row) = row {
+            self.selected.clone_from(&row.path);
         }
         self.error = None;
     }
@@ -183,8 +222,8 @@ impl Browser {
         self.scroll.set(0);
     }
     pub fn end(&mut self) {
-        if let Some(row) = self.rows().into_iter().rev().find(|r| r.kind.is_some()) {
-            self.selected = row.path;
+        if let Some(row) = self.rows.iter().rev().find(|r| r.kind.is_some()) {
+            self.selected.clone_from(&row.path);
         }
     }
     pub fn parent(&mut self) {
@@ -201,6 +240,7 @@ impl Browser {
                 node.pending = None;
                 node.retry = None;
             }
+            node.cache_full = false;
         }
         if let Some(node) = self.directories.get_mut(path) {
             node.expanded = false;
@@ -208,6 +248,23 @@ impl Browser {
         if descendant(&self.selected, path) {
             self.selected = path.into();
         }
+        self.error = None;
+        self.rebuild_rows();
+    }
+    fn evict_collapsed(&mut self, keep: &str) {
+        let collapsed: Vec<_> = self
+            .directories
+            .iter()
+            .filter(|(path, node)| {
+                !node.expanded && path.as_str() != keep && !descendant(keep, path)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        self.directories.retain(|path, _| {
+            !collapsed
+                .iter()
+                .any(|root| path == root || descendant(path, root))
+        });
     }
     /// Expanding a loaded node is entirely local. Only the explicitly opened
     /// directory may issue a request; descendants never recursively preload.
@@ -216,22 +273,36 @@ impl Browser {
             return false;
         }
         if !self.directories.contains_key(path) {
-            if self.directories.len() >= MAX_DIRECTORIES || path.split('/').count() > MAX_DEPTH {
+            if path.split('/').count() > MAX_DEPTH {
+                self.error = Some("Folder depth limit reached.".into());
                 return false;
+            }
+            if self.directories.len() >= MAX_DIRECTORIES {
+                self.evict_collapsed(path);
+                if self.directories.len() >= MAX_DIRECTORIES {
+                    self.error =
+                        Some("Folder limit reached. Collapse a folder, then retry.".into());
+                    return false;
+                }
             }
             self.directories.insert(path.into(), Directory::default());
         }
         let node = self.directories.get_mut(path).expect("directory inserted");
+        let changed = !node.expanded;
         node.expanded = true;
-        node.revision.is_none() && node.pending.is_none()
+        let load = (node.revision.is_none() || node.stale) && node.pending.is_none();
+        if changed {
+            self.rebuild_rows();
+        }
+        load
     }
     pub fn first_child(&mut self, path: &str) {
         if let Some(row) = self
-            .rows()
-            .into_iter()
+            .rows
+            .iter()
             .find(|r| r.kind.is_some() && r.path != path && parent_path(&r.path) == path)
         {
-            self.selected = row.path;
+            self.selected.clone_from(&row.path);
         }
     }
     fn ancestor_refreshing(&self, path: &str) -> bool {
@@ -264,9 +335,9 @@ impl Browser {
         // Requests must originate from a current directory row, not arbitrary
         // string concatenation or a stale selected name.
         if !self
-            .rows()
-            .iter()
-            .any(|r| r.path == path && r.kind == Some(EntryKind::Directory))
+            .row_indices
+            .get(&path)
+            .is_some_and(|&index| self.rows[index].kind == Some(EntryKind::Directory))
         {
             return None;
         }
@@ -275,7 +346,7 @@ impl Browser {
         }
         let node = self.directories.get(&path)?;
         let cursor = if more {
-            if node.pending.is_some() {
+            if node.pending.is_some() || node.retry.is_some() || node.stale {
                 return None;
             }
             Some(node.next_cursor.clone()?)
@@ -300,11 +371,15 @@ impl Browser {
             }
         }
         let node = self.directories.get_mut(&path)?;
+        let changed = !node.expanded;
         node.expanded = true;
         node.pending = Some((id, request.clone()));
         node.retry = None;
         node.retried = false;
         self.error = None;
+        if changed {
+            self.rebuild_rows();
+        }
         Some(FileRequest::List { id, request })
     }
     pub fn retry(&mut self, id: u64) -> Option<FileRequest> {
@@ -333,7 +408,8 @@ impl Browser {
             || self
                 .directories
                 .get(path)
-                .is_none_or(|n| n.pending.as_ref() != Some(&(id, request.clone())))
+                .and_then(|node| node.pending.as_ref())
+                .is_none_or(|(pending_id, pending)| *pending_id != id || pending != &request)
         {
             return Err(ClientError::StaleContext);
         }
@@ -351,9 +427,9 @@ impl Browser {
         }
         match result {
             Ok(DirectoryListing::StaleCursor) => {
-                if request.cursor.is_some() {
-                    let node = self.directories.get_mut(path).expect("matched node");
-                    node.next_cursor = None;
+                let node = self.directories.get_mut(path).expect("matched node");
+                node.next_cursor = None;
+                if !node.retried {
                     node.retry = Some((
                         ListDirectory {
                             cursor: None,
@@ -361,39 +437,59 @@ impl Browser {
                         },
                         std::time::Instant::now(),
                     ));
+                } else {
+                    self.read_failed(path);
                 }
             }
             Ok(DirectoryListing::Page(page)) => {
+                // ServiceConnection::list_directory already validates the page.
+                // Check the request identity and consistency with retained rows.
                 let node = self.directories.get(path).expect("matched node");
-                let invalid = validate_listing(&DirectoryListing::Page(page.clone()), &request)
-                    .is_err()
-                    || request.cursor.is_some()
-                        && (node.revision.as_ref() != Some(&page.revision)
-                            || node.entries.last().is_some_and(|e| {
-                                page.entries.first().is_some_and(|n| n.name <= e.name)
-                            }));
+                let invalid = request.cursor.is_some()
+                    && (node.revision.as_ref() != Some(&page.revision)
+                        || node.entries.last().is_some_and(|e| {
+                            page.entries.first().is_some_and(|n| n.name <= e.name)
+                        }));
                 if invalid {
                     return Err(ClientError::InvalidResponse);
                 }
-                let count: usize = self.directories.values().map(|n| n.entries.len()).sum();
-                let replaced = if request.cursor.is_none() {
-                    node.entries.len()
-                } else {
-                    0
+                let keep = |key: &str| {
+                    if request.cursor.is_some() || !descendant(key, path) {
+                        return true;
+                    }
+                    let relative = if path.is_empty() {
+                        key
+                    } else {
+                        &key[path.len() + 1..]
+                    };
+                    let name = relative.split('/').next().unwrap_or_default();
+                    page.entries
+                        .binary_search_by(|entry| entry.name.as_str().cmp(name))
+                        .is_ok_and(|index| page.entries[index].kind == EntryKind::Directory)
                 };
-                if count - replaced + page.entries.len() > MAX_CACHED_ENTRIES {
-                    return Ok(());
+                let count = |directories: &BTreeMap<String, Directory>| {
+                    directories
+                        .iter()
+                        .filter(|(key, _)| {
+                            keep(key) && (key.as_str() != path || request.cursor.is_some())
+                        })
+                        .map(|(_, node)| node.entries.len())
+                        .sum::<usize>()
+                        + page.entries.len()
+                };
+                if count(&self.directories) > MAX_CACHED_ENTRIES {
+                    self.evict_collapsed(path);
+                    if count(&self.directories) > MAX_CACHED_ENTRIES {
+                        self.directories
+                            .get_mut(path)
+                            .expect("matched node")
+                            .cache_full = true;
+                        self.error = Some(CACHE_FULL.into());
+                        self.rebuild_rows();
+                        return Ok(());
+                    }
                 }
-                if request.cursor.is_none() {
-                    self.directories.retain(|key, _| {
-                        !descendant(key, path)
-                            || page.entries.iter().any(|entry| {
-                                let child = child_path(path, &entry.name);
-                                entry.kind == EntryKind::Directory
-                                    && (key == &child || descendant(key, &child))
-                            })
-                    });
-                }
+                self.directories.retain(|key, _| keep(key));
                 let node = self.directories.get_mut(path).expect("matched node");
                 if request.cursor.is_none() {
                     node.entries = page.entries;
@@ -401,44 +497,47 @@ impl Browser {
                     node.entries.extend(page.entries);
                 }
                 node.revision = Some(page.revision);
-                node.complete = page.next_cursor.is_none()
-                    && !page.scan_truncated
-                    && page.skipped_non_utf8 == 0
-                    && page.skipped_unsafe_names == 0;
+                node.scan_truncated = page.scan_truncated;
+                node.omitted = page.skipped_non_utf8 + page.skipped_unsafe_names;
+                node.stale = false;
+                node.cache_full = false;
                 node.next_cursor = page.next_cursor;
             }
-            Err(_) => {
+            Err(error) => {
                 let node = self.directories.get_mut(path).expect("matched node");
-                if !node.retried {
+                if !node.retried && !matches!(error, ClientError::InvalidResponse) {
                     node.retry = Some((
-                        request,
+                        request.clone(),
                         std::time::Instant::now() + std::time::Duration::from_millis(200),
                     ));
+                    return Ok(());
                 }
+                self.read_failed(path);
             }
         }
+        self.rebuild_rows();
         self.repair_selection();
         Ok(())
     }
+    fn read_failed(&mut self, path: &str) {
+        self.directories.get_mut(path).expect("matched node").stale = true;
+        self.error = Some("Couldn't read the folder. Press r to refresh.".into());
+    }
     fn repair_selection(&mut self) {
-        let rows = self.rows();
-        while !rows
-            .iter()
-            .any(|r| r.kind.is_some() && r.path == self.selected)
-        {
-            if self.selected.is_empty() {
-                break;
-            }
+        while !self.row_indices.contains_key(&self.selected) {
             self.selected = parent_path(&self.selected).into();
         }
     }
-    pub fn viewport_top(&self, rows: &[Row], height: usize) -> usize {
+    pub fn viewport_top(&self, height: usize) -> usize {
         self.height.set(height.max(1));
-        let selected = rows
-            .iter()
-            .position(|r| r.kind.is_some() && r.path == self.selected)
-            .unwrap_or(0);
-        let mut top = self.scroll.get().min(rows.len().saturating_sub(height));
+        let selected = self
+            .row_indices
+            .get(&self.selected)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        let rows = self.rows.len().saturating_sub(1);
+        let mut top = self.scroll.get().min(rows.saturating_sub(height));
         if selected < top {
             top = selected;
         } else if selected >= top.saturating_add(height) {
@@ -446,6 +545,15 @@ impl Browser {
         }
         self.scroll.set(top);
         top
+    }
+}
+fn root_row() -> Row {
+    Row {
+        path: String::new(),
+        name: "/".into(),
+        depth: 0,
+        kind: Some(EntryKind::Directory),
+        guides: String::new(),
     }
 }
 fn descendant(path: &str, parent: &str) -> bool {

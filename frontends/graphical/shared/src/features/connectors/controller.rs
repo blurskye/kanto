@@ -1,12 +1,24 @@
 use super::*;
 use crate::features::run_view;
-use kanto_client::{bots::BotConnection, connectors::ConnectorConnection};
+use kanto_client::{bots::BotConnection, connection::ClientError, connectors::ConnectorConnection};
 
-pub(super) fn refresh(app: Signal<AppState>, mut panel: Signal<PanelState>) {
+pub(super) fn refresh(app: Signal<AppState>, panel: Signal<PanelState>) {
     if panel.peek().loading {
         return;
     }
-    let source = run_view::capture(app);
+    load_roster(run_view::capture(app), panel);
+}
+
+fn refresh_after_change(source: run_view::Source, mut panel: Signal<PanelState>) {
+    if panel.peek().loading {
+        // Its connector rows may predate the mutation, even if the bot read hasn't finished.
+        panel.write().refresh_again = true;
+    } else {
+        load_roster(source, panel);
+    }
+}
+
+fn load_roster(source: run_view::Source, mut panel: Signal<PanelState>) {
     let Ok(endpoint) = source.connection.endpoint.clone() else {
         panel.write().error =
             Some("Connect to the selected machine first. Your connector drafts were kept.".into());
@@ -28,6 +40,11 @@ pub(super) fn refresh(app: Signal<AppState>, mut panel: Signal<PanelState>) {
             return;
         };
         state.loading = false;
+        if std::mem::take(&mut state.refresh_again) {
+            drop(state);
+            load_roster(source, panel);
+            return;
+        }
         match result {
             Ok((items, bots)) => state.publish_snapshot(items, bots),
             Err(error) => state.error = Some(error.to_string()),
@@ -56,7 +73,8 @@ pub(super) fn save(
     };
     if let Err(error) = validate_replacement(editor.draft.service, &token.peek(), &app_token.peek())
     {
-        panel.write().error = Some(error.into());
+        panel.write().save_failed = true;
+        crate::features::notice::show(app, error);
         return;
     }
     let replacement = if token.peek().is_empty() {
@@ -69,30 +87,38 @@ pub(super) fn save(
         })
     };
     if editor.id.is_none() && replacement.is_none() {
-        panel.write().error = Some("Enter the credentials to add this connector.".into());
+        panel.write().save_failed = true;
+        crate::features::notice::show(app, "Enter the credentials to add this connector.");
         return;
     }
     let draft = editor.request_draft();
-    let operation_id = panel
+    let previous_id = panel
         .peek()
         .save_operation
         .as_ref()
         .filter(|(old, _)| old == &edit)
-        .map(|(_, id)| id.clone())
-        .unwrap_or_else(|| {
-            format!(
-                "save_{}_{}",
-                generation,
-                crate::platform::clock::now_nanos()
-            )
-        });
-    panel.write().save_operation = Some((edit.clone(), operation_id.clone()));
+        .map(|(_, id)| id.clone());
+    let id = previous_id.map_or_else(crate::platform::submission_identity::nonce, Ok);
+    let Ok(operation_id) = id else {
+        panel.write().save_failed = true;
+        crate::features::notice::show(app, "Couldn't start the save.");
+        return;
+    };
+    panel.with_mut(|state| {
+        state.save_operation = Some((edit.clone(), operation_id.clone()));
+        state.save_failed = false;
+    });
     let request = SaveConnector {
         operation_id,
-        id: editor.id,
+        id: editor.id.clone(),
         expected_revision: editor.revision,
         draft,
-        replacement,
+        replacement: replacement
+            .as_ref()
+            .map(|credentials| ConnectorCredentialWrite {
+                bot_token: credentials.bot_token.clone(),
+                app_token: credentials.app_token.clone(),
+            }),
     };
     panel.write().pending = true;
     source.clone().spawn(async move {
@@ -107,26 +133,104 @@ pub(super) fn save(
             return;
         }
         state.pending = false;
+        let needs_refresh = matches!(
+            &result,
+            Ok(_) | Err(kanto_client::connection::ClientError::Conflict)
+        );
         match result {
             Ok(view) => {
-                // Matching ACK updates metadata, not mounted input values.
-                // It cannot roll back a newer saved definition/binding fact.
-                if state.acknowledge_saved(&view, generation, &edit) {
-                    if let Ok(mut value) = token.try_write() {
-                        value.clear();
-                    }
-                    if let Ok(mut value) = app_token.try_write() {
-                        value.clear();
+                state.acknowledge_saved(&view, &editor, &edit);
+                if let Some(sent) = replacement {
+                    let unchanged = token.try_peek().is_ok_and(|value| *value == sent.bot_token)
+                        && sent.app_token.as_ref().is_none_or(|sent| {
+                            app_token.try_peek().is_ok_and(|value| &*value == sent)
+                        });
+                    if unchanged {
+                        if let Ok(mut value) = token.try_write() {
+                            value.clear();
+                        }
+                        if let Ok(mut value) = app_token.try_write() {
+                            value.clear();
+                        }
                     }
                 }
             }
             Err(error) => {
-                state.error = Some(format!(
-                    "{error} Your draft was kept. Check the saved state before trying again."
-                ))
+                state.save_failed = true;
+                crate::features::notice::show(
+                    app,
+                    format!(
+                        "{error} Your draft was kept. Check the saved state before trying again."
+                    ),
+                );
             }
         }
+        drop(state);
+        if needs_refresh {
+            refresh_after_change(source, panel);
+        }
     });
+}
+/// Ask for the saved connection's pairing code and, until it expires, add each
+/// person who sends it, with that chat. Spawned in the caller's scope, so it
+/// stops when Add connection moves on.
+pub(super) fn pair(
+    app: Signal<AppState>,
+    mut panel: Signal<PanelState>,
+    request: ConnectorRevision,
+    mut pairing: Signal<Pairing>,
+) -> dioxus::core::Task {
+    let source = run_view::capture(app);
+    spawn(async move {
+        let Ok(endpoint) = source.connection.endpoint.clone() else {
+            pairing.write().failed = true;
+            return;
+        };
+        let issued = endpoint.issue_connector_pair_code(request.clone()).await;
+        if !source.runtime_current() {
+            return;
+        }
+        let expires_at = match issued {
+            Ok(code) => {
+                pairing.write().code = Some(code.code);
+                code.expires_at
+            }
+            Err(_) => {
+                pairing.write().failed = true;
+                return;
+            }
+        };
+        while crate::platform::clock::now_seconds() < expires_at {
+            futures_timer::Delay::new(std::time::Duration::from_secs(2)).await;
+            let found = endpoint.connector_pair_candidates(request.clone()).await;
+            if !source.runtime_current() {
+                return;
+            }
+            let (Ok(found), false) = (found, panel.peek().pending) else {
+                continue;
+            };
+            let fresh = {
+                let seen = pairing.peek();
+                found
+                    .into_iter()
+                    .filter(|candidate| {
+                        !seen.removed.contains(&candidate.sender_id)
+                            && !seen.found.contains(candidate)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if fresh.is_empty() {
+                continue;
+            }
+            panel.write().edit(|editor| {
+                fresh
+                    .iter()
+                    .for_each(|candidate| editor.add_pair(candidate))
+            });
+            pairing.write().found.extend(fresh);
+        }
+        pairing.write().expired = true;
+    })
 }
 fn validate_replacement(
     service: ConnectorService,
@@ -142,6 +246,51 @@ fn validate_replacement(
 #[cfg(test)]
 mod credential_tests {
     use super::*;
+    #[test]
+    fn test_confirmation_keeps_the_displayed_destination_text_and_revisions() {
+        let destination = ExternalDestination {
+            source_id: "workspace".into(),
+            conversation_id: "original".into(),
+            thread_id: Some("thread".into()),
+            direct: false,
+        };
+        let mut view = ConnectorView {
+            definition: ConnectorDefinition {
+                id: "connection".into(),
+                revision: 4,
+                draft: ConnectorDraft {
+                    service: ConnectorService::Slack,
+                    label: "Support".into(),
+                    bot_id: "bot".into(),
+                    access: ConnectorAccess {
+                        destinations: vec![destination.clone()],
+                        ..Default::default()
+                    },
+                },
+            },
+            binding: BotConnectorBinding {
+                bot_id: "bot".into(),
+                revision: 7,
+                connection_id: Some("connection".into()),
+            },
+            status: ConnectorStatus::Connected,
+            credential_configured: true,
+            platform_identity: None,
+            last_activity_at: None,
+            explanation: String::new(),
+        };
+        let request = test_request(&view, 0, "exact\nmessage", "test-id".into()).unwrap();
+        view.definition.draft.access.destinations[0].conversation_id = "new".into();
+        view.definition.revision += 1;
+        view.binding.revision += 1;
+        let refreshed = test_request(&view, 0, "different", "new-id".into()).unwrap();
+        assert_eq!(request.destination, destination);
+        assert_ne!(request.destination, refreshed.destination);
+        assert_eq!(request.text, "exact\nmessage");
+        assert_eq!(request.connection.expected_revision, 4);
+        assert_eq!(request.expected_binding_revision, 7);
+    }
+
     #[test]
     fn incomplete_slack_rotation_is_refused_before_metadata_save() {
         assert!(validate_replacement(ConnectorService::Slack, "", "xapp-new").is_err());
@@ -190,19 +339,92 @@ pub(super) fn check(app: Signal<AppState>, mut panel: Signal<PanelState>, view: 
                     }
                 ))
             }
-            Err(error) => state.error = Some(error.to_string()),
+            Err(error) => crate::features::notice::show(app, error.to_string()),
         }
         drop(state);
-        refresh(app, panel);
+        refresh_after_change(source, panel);
     });
 }
+pub(super) fn review_test(
+    app: Signal<AppState>,
+    mut panel: Signal<PanelState>,
+    view: &ConnectorView,
+    selected: usize,
+    text: &str,
+) {
+    if panel.peek().pending
+        || panel.peek().activity.composing
+        || !panel.peek().editor_current()
+        || panel.peek().test_operation.is_some()
+        || panel.peek().confirmation.is_some()
+    {
+        return;
+    }
+    let Ok(operation_id) = crate::platform::submission_identity::nonce() else {
+        crate::features::notice::show(app, "Couldn't prepare the test message.");
+        return;
+    };
+    if let Some(request) = test_request(view, selected, text, operation_id) {
+        panel.write().confirmation = Some(Confirm::Test(request));
+    }
+}
+
+fn test_request(
+    view: &ConnectorView,
+    selected: usize,
+    text: &str,
+    operation_id: String,
+) -> Option<TestConnectorMessage> {
+    if text.trim().is_empty() || view.binding.connection_id.as_ref() != Some(&view.definition.id) {
+        return None;
+    }
+    Some(TestConnectorMessage {
+        operation_id,
+        connection: ConnectorRevision {
+            id: view.definition.id.clone(),
+            expected_revision: view.definition.revision,
+        },
+        expected_binding_revision: view.binding.revision,
+        destination: view
+            .definition
+            .draft
+            .access
+            .destinations
+            .get(selected)?
+            .clone(),
+        text: text.to_owned(),
+    })
+}
+
+fn test_request_current(view: &ConnectorView, request: &TestConnectorMessage) -> bool {
+    view.definition.revision == request.connection.expected_revision
+        && view.binding.revision == request.expected_binding_revision
+        && view.binding.connection_id.as_ref() == Some(&request.connection.id)
+        && view
+            .definition
+            .draft
+            .access
+            .destinations
+            .contains(&request.destination)
+}
+
 pub(super) fn confirm(
     app: Signal<AppState>,
     mut panel: Signal<PanelState>,
     mut token: Signal<String>,
     mut app_token: Signal<String>,
+    reviewed_test: Option<&str>,
 ) {
     if panel.peek().pending || panel.peek().activity.composing {
+        return;
+    }
+    if panel
+        .peek()
+        .confirmation
+        .as_ref()
+        .and_then(Confirm::test_id)
+        != reviewed_test
+    {
         return;
     }
     let Some(action) = panel.write().confirmation.take() else {
@@ -237,60 +459,23 @@ pub(super) fn confirm(
         return;
     };
     let generation = panel.peek().generation;
-    let test_request = if matches!(action, Confirm::Test) {
-        let state = panel.peek();
-        let Some(editor) = &state.editor else {
-            return;
-        };
-        let Some(view) = state
-            .items
-            .iter()
-            .find(|v| Some(&v.definition.id) == editor.id.as_ref())
-            .cloned()
-        else {
-            return;
-        };
-        let Some(destination) = view
-            .definition
-            .draft
-            .access
-            .destinations
-            .get(state.selected_destination)
-            .cloned()
-        else {
-            return;
-        };
-        if state.test_operation.is_some() {
-            drop(state);
-            panel.write().error = Some(
-                "The last test message may have been sent. Check activity before sending another."
-                    .into(),
+    let testing = if let Confirm::Test(request) = &action {
+        let mut state = panel.write();
+        let current = state
+            .saved_connection(&request.connection.id)
+            .is_some_and(|view| test_request_current(view, request));
+        if !current {
+            crate::features::notice::show(
+                app,
+                "The connection changed. Review a new test message.",
             );
             return;
         }
-        let text = state.test_text.clone();
-        drop(state);
-        // Randomness is not required for effect identity: stable per-mounted
-        // source session + edit generation/time creates a bounded opaque ID.
-        let operation_id = format!(
-            "test_{}_{}",
-            generation,
-            crate::platform::clock::now_nanos()
-        );
-        panel.write().test_operation = Some(operation_id.clone());
-        panel.write().test_source = Some(source.clone());
-        Some(TestConnectorMessage {
-            operation_id,
-            connection: ConnectorRevision {
-                id: view.definition.id,
-                expected_revision: view.definition.revision,
-            },
-            expected_binding_revision: view.binding.revision,
-            destination,
-            text,
-        })
+        state.test_operation = Some(request.operation_id.clone());
+        state.test_source = Some(source.clone());
+        true
     } else {
-        None
+        false
     };
     panel.write().pending = true;
     source.clone().spawn(async move {
@@ -325,13 +510,10 @@ pub(super) fn confirm(
                         None,
                     )
                 }),
-            Confirm::Test => match test_request {
-                Some(request) => endpoint
-                    .test_connector_message(request)
-                    .await
-                    .map(|view| (view.explanation.clone(), Some(view))),
-                None => return,
-            },
+            Confirm::Test(request) => endpoint
+                .test_connector_message(request)
+                .await
+                .map(|view| (view.explanation.clone(), Some(view))),
             Confirm::Select(_) | Confirm::New(_) | Confirm::Resolve(_) => return,
         };
         if !source.runtime_current() {
@@ -351,14 +533,20 @@ pub(super) fn confirm(
                     state.test_delivery = Some(delivery);
                 }
             }
+            Err(ClientError::Conflict) if testing => {
+                state.test_operation = None;
+                state.test_source = None;
+                state.test_delivery = None;
+                crate::features::notice::show(app, "The connection changed. Review a new test message.");
+            }
             Err(error) => {
-                state.error = Some(format!(
+                crate::features::notice::show(app, format!(
                     "{error} Check the saved state and activity before trying again; nothing is resent automatically."
                 ))
             }
         }
         drop(state);
-        refresh(app, panel);
+        refresh_after_change(source, panel);
     });
 }
 pub(super) fn inspect_test(app: Signal<AppState>, mut panel: Signal<PanelState>) {
@@ -402,7 +590,7 @@ pub(super) fn inspect_test(app: Signal<AppState>, mut panel: Signal<PanelState>)
             Ok(None) => {
                 state.notice = Some("No record of this message was found.".into());
             }
-            Err(error) => state.error = Some(error.to_string()),
+            Err(error) => crate::features::notice::show(app, error.to_string()),
         }
     });
 }
@@ -441,7 +629,7 @@ pub(super) fn activity(app: Signal<AppState>, mut panel: Signal<PanelState>, id:
                 state.cursor = page.next;
                 state.has_more = page.has_more;
             }
-            Err(error) => state.error = Some(error.to_string()),
+            Err(error) => crate::features::notice::show(app, error.to_string()),
         }
     });
 }
@@ -477,9 +665,9 @@ pub(super) fn lifecycle(
         };
         state.pending = false;
         if let Err(error) = result {
-            state.error = Some(error.to_string());
+            crate::features::notice::show(app, error.to_string());
         }
         drop(state);
-        refresh(app, panel);
+        refresh_after_change(source, panel);
     });
 }

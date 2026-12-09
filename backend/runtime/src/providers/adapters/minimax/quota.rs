@@ -75,8 +75,8 @@ fn parse_window(entry: &Value, scope: WindowScope) -> Option<Window> {
     let status = entry.get(status_key).and_then(Value::as_i64);
     let remaining_percent = number(entry.get(remaining_percent_key));
     let (used, limit, remaining, used_percent) = match (total, remaining_count) {
-        (Some(total), Some(remaining)) if total > 0.0 => {
-            let used = (total - remaining).max(0.0);
+        (Some(total), Some(remaining)) if total > 0.0 && (0.0..=total).contains(&remaining) => {
+            let used = total - remaining;
             (
                 Some(used),
                 Some(total),

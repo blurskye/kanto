@@ -1,9 +1,10 @@
 //! Quiet reserved rail / opaque narrow navigation. Never a modal or a dimmer.
 use crate::tui::theme::{self, style, ACCENT, INPUT, LINE, MUTED, SECONDARY, SIDEBAR, TEXT};
 use crate::tui::{
-    sidebar::{RailGeometry, Sidebar, SECTIONS, SECTION_LABELS},
+    sidebar::{local_date, RailGeometry, Sidebar, SECTIONS, SECTION_LABELS},
     widgets,
 };
+use kanto_frontend_shared::presentation::relative_time::{parse_timestamp, relative_time};
 use ratatui::{
     layout::{Alignment, Rect},
     style::Modifier,
@@ -21,7 +22,15 @@ pub(in crate::tui) fn draw(
     no_color: bool,
     focused: bool,
 ) {
-    draw_at(frame, area, sidebar, no_color, focused, sidebar.draw_time);
+    draw_at(
+        frame,
+        area,
+        sidebar,
+        no_color,
+        focused,
+        sidebar.draw_time,
+        &jiff::tz::TimeZone::system(),
+    );
 }
 
 pub(in crate::tui) fn draw_at(
@@ -31,6 +40,7 @@ pub(in crate::tui) fn draw_at(
     no_color: bool,
     focused: bool,
     now: i64,
+    zone: &jiff::tz::TimeZone,
 ) {
     if area.is_empty() {
         return;
@@ -98,7 +108,7 @@ pub(in crate::tui) fn draw_at(
             u16::from(g.rows.y > g.sections[0].bottom()),
         );
         frame.render_widget(
-            Paragraph::new(row_label(
+            Paragraph::new(widgets::fit_text(
                 &format!("Projects / {}", crate::render::display_text(title)),
                 crumb.width as usize,
             ))
@@ -128,7 +138,7 @@ pub(in crate::tui) fn draw_at(
     let bots = sidebar.scope == crate::tui::palette::PickerScope::Bots;
     let row_height = if bots { 2 } else { 1 };
     let mut notice_y = g.rows.y;
-    for (offset, day, index) in sidebar.row_slots(g.rows.height, now) {
+    for (offset, day, index) in sidebar.row_slots_in(g.rows.height, now, zone) {
         if let Some(day) = day {
             let area = Rect::new(
                 g.rows.x + 1,
@@ -136,7 +146,7 @@ pub(in crate::tui) fn draw_at(
                 g.rows.width.saturating_sub(2),
                 1,
             );
-            let label = row_label(day, area.width as usize);
+            let label = widgets::fit_text(day, area.width as usize);
             let rule = (area.width as usize).saturating_sub(label.width() + 1);
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
@@ -154,7 +164,6 @@ pub(in crate::tui) fn draw_at(
         let row = &rows[index];
         let selected = projection.as_ref().is_some_and(|p| p.selected == index);
         let prefix = if selected { "▌ " } else { "  " };
-        use kanto_frontend_shared::presentation::relative_time::{parse_timestamp, relative_time};
         let chat_id = sidebar.palette.sidebar_chat_id(index).or_else(|| {
             sidebar
                 .palette
@@ -168,16 +177,17 @@ pub(in crate::tui) fn draw_at(
         let when = metadata
             .filter(|_| status != RowStatus::Working)
             .map_or_else(String::new, |chat| {
-                relative_time(parse_timestamp(&chat.summary.updated_at), now)
+                let at = parse_timestamp(&chat.summary.updated_at);
+                if let Some(date) = at
+                    .filter(|&at| at > 0 && now.saturating_sub(at) >= 7 * 86_400)
+                    .and_then(|at| local_date(at, zone))
+                {
+                    date.strftime("%b %-d").to_string()
+                } else {
+                    relative_time(at, now)
+                }
             });
-        let indent = if sidebar.scope == crate::tui::projection::PickerKind::Projects.into()
-            && sidebar.palette.sidebar_chat_id(index).is_some()
-        {
-            "  "
-        } else {
-            ""
-        };
-        let width = g.rows.width.saturating_sub(2 + indent.len() as u16) as usize;
+        let width = g.rows.width.saturating_sub(2) as usize;
         let mark = if glyph != ' ' && width >= 3 {
             glyph.to_string()
         } else {
@@ -190,7 +200,7 @@ pub(in crate::tui) fn draw_at(
         };
         let suffix = mark.width() + when.width() + usize::from(!when.is_empty());
         let title_width = width.saturating_sub(suffix + usize::from(suffix > 0));
-        let label = row_label(&crate::render::display_text(row.label), title_width);
+        let label = widgets::fit_text(&crate::render::display_text(row.label), title_width);
         let padding = if suffix == 0 {
             0
         } else {
@@ -206,7 +216,6 @@ pub(in crate::tui) fn draw_at(
                         if selected { theme::SELECTED } else { SIDEBAR },
                     ),
                 ),
-                Span::raw(indent),
                 Span::raw(label),
                 Span::raw(" ".repeat(padding)),
                 Span::styled(
@@ -237,7 +246,7 @@ pub(in crate::tui) fn draw_at(
             frame.render_widget(
                 Paragraph::new(format!(
                     "  {}",
-                    row_label(
+                    widgets::fit_text(
                         &crate::render::display_text(metadata.map_or("No chats yet", |chat| {
                             match status {
                                 RowStatus::Idle | RowStatus::Done => chat.summary.title.as_str(),
@@ -309,7 +318,7 @@ pub(in crate::tui) fn draw_at(
 fn action_line(label: &str, key: &str, width: u16, no_color: bool) -> Line<'static> {
     let width = usize::from(width);
     if label.width() + key.width() + 2 > width {
-        return Line::raw(row_label(label, width));
+        return Line::raw(widgets::fit_text(label, width));
     }
     Line::from(vec![
         Span::raw(label.to_owned()),
@@ -321,28 +330,6 @@ fn action_line(label: &str, key: &str, width: u16, no_color: bool) -> Line<'stat
             style(no_color, MUTED, SIDEBAR),
         ),
     ])
-}
-
-// Only the label projection is elided; the original captured pick/name remains
-// Palette-owned. Never split a wide glyph, combining sequence or emoji cluster.
-fn row_label(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.into();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut result = String::new();
-    let mut used = 0;
-    for cluster in text.graphemes(true) {
-        if used + cluster.width() > width - 1 {
-            break;
-        }
-        result.push_str(cluster);
-        used += cluster.width();
-    }
-    result.push('…');
-    result
 }
 
 fn query_tail(text: &str, width: usize) -> String {

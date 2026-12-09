@@ -6,10 +6,13 @@ use super::RuntimeEvent;
 use crate::connection::Session;
 use kanto_client::connection::{RunEvents, Subscription};
 use kanto_client::conversations::ConversationConnection;
-use kanto_contracts::conversations::transcript::{TranscriptRequest, PAGE_SIZE};
-use kanto_contracts::runs::SequencedAgentEvent;
+use kanto_contracts::runs::questions::QuestionStatus;
+use kanto_contracts::runs::{AgentEvent, SequencedAgentEvent};
 use kanto_frontend_shared::conversations::ending::{ending_from_event, RunEnding};
-use kanto_frontend_shared::conversations::replay::{unsettled_replay_frames, ReplayWindow};
+use kanto_frontend_shared::conversations::replay::{
+    unsettled_replay_frames, ReplayLimit, ReplayWindow,
+};
+use std::collections::HashMap;
 use std::sync::mpsc::{SyncSender, TrySendError};
 
 pub(super) async fn forward_stream(
@@ -25,33 +28,9 @@ pub(super) async fn forward_stream(
         .run_snapshot(&ticket.run_id)
         .await
         .into_current(session)?;
-    anyhow::ensure!(
-        run.run_id == ticket.run_id
-            && run.chat_id == ticket.chat_id
-            && ticket.accepted_sequence >= 0
-            && applied_cursor >= ticket.accepted_sequence
-            && run.snapshot_sequence >= applied_cursor,
-        "Couldn't load the run. Nothing was sent again."
-    );
-    let request = TranscriptRequest {
-        chat_id: ticket.chat_id,
-        before: None,
-        through: run.transcript_message_id,
-        limit: PAGE_SIZE,
-    };
+    let request = RunSnapshot::transcript_request(&ticket, applied_cursor, &run)?;
     let history = session.connection().transcript_page(request).await?;
-    let todos = session.connection().load_todos(ticket.chat_id).await?;
-    let snapshot = RunSnapshot {
-        todos,
-        ticket,
-        applied_cursor,
-        run,
-        history,
-    };
-    anyhow::ensure!(
-        snapshot.valid(),
-        "Couldn't load the run. Nothing was sent again."
-    );
+    let snapshot = RunSnapshot::new(ticket, applied_cursor, run, history)?;
     let expected = snapshot.run.clone();
     let (installed, ready) = tokio::sync::oneshot::channel();
     publish(
@@ -71,11 +50,7 @@ pub(super) async fn forward_stream(
         .map_err(|_| anyhow::anyhow!("Stopped following the run. Nothing was sent again."))?
         .map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
-        resume.ticket.run_id == expected.run_id
-            && resume.ticket.chat_id == expected.chat_id
-            && resume.ticket.accepted_sequence == expected.snapshot_sequence
-            && resume.after_sequence == expected.replay_after
-            && resume.replay_through == expected.snapshot_sequence,
+        resume.valid_for(&expected),
         "The run's updates were out of order. Reconnect to continue."
     );
     let events = session
@@ -132,13 +107,58 @@ pub(super) async fn publish(
     }
 }
 
+// Only outstanding prompts need to survive losing the bulk replay window.
+#[derive(Default)]
+struct ReplayPrompts {
+    questions: HashMap<String, SequencedAgentEvent>,
+    approvals: HashMap<String, SequencedAgentEvent>,
+}
+
+impl ReplayPrompts {
+    fn observe(&mut self, frame: &SequencedAgentEvent) {
+        match &frame.event {
+            AgentEvent::QuestionUpdated { question } => {
+                if question.status == QuestionStatus::Pending {
+                    self.questions.insert(question.id.clone(), frame.clone());
+                } else {
+                    self.questions.remove(&question.id);
+                }
+            }
+            AgentEvent::BotAskUpdated { ask, .. } => {
+                if ask.answer.is_none() {
+                    self.approvals.insert(ask.id.clone(), frame.clone());
+                } else {
+                    self.approvals.remove(&ask.id);
+                }
+            }
+            AgentEvent::ToolResult { call_id, .. } => {
+                self.questions.retain(|_, frame| {
+                    !matches!(&frame.event, AgentEvent::QuestionUpdated { question }
+                        if &question.tool_call_id == call_id)
+                });
+                self.approvals.retain(|_, frame| {
+                    !matches!(&frame.event, AgentEvent::BotAskUpdated { ask, .. }
+                        if ask.call_id.as_ref() == Some(call_id))
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn forward_replay(
-    replay: Vec<SequencedAgentEvent>,
+    replay: Option<ReplayWindow>,
+    prompts: ReplayPrompts,
     sender: &SyncSender<RuntimeEvent>,
     generation: u64,
     ticket: &RunTicket,
 ) -> anyhow::Result<()> {
-    for frame in unsettled_replay_frames(&replay) {
+    let mut frames = replay.map_or_else(Vec::new, ReplayWindow::into_frames);
+    frames.extend(prompts.questions.into_values());
+    frames.extend(prompts.approvals.into_values());
+    frames.sort_unstable_by_key(|frame| frame.sequence);
+    frames.dedup_by_key(|frame| frame.sequence);
+    for frame in unsettled_replay_frames(&frames) {
         publish(
             sender,
             RuntimeEvent::SequencedAgent(generation, ticket.clone(), frame),
@@ -159,12 +179,15 @@ async fn forward_events(
         after_sequence >= 0 && after_sequence <= ticket.accepted_sequence,
         "Couldn't replay the run. Reconnect to continue."
     );
-    let mut replay = ReplayWindow::default();
+    let mut replay = Some(ReplayWindow::default());
+    let mut prompts = ReplayPrompts::default();
+    let mut in_reasoning = false;
+    let mut skipped_reasoning = false;
     let mut cursor = after_sequence;
     let mut replaying = ticket.accepted_sequence > after_sequence;
-    while let Some(envelope) = stream.next_event().await? {
-        // Subscription validates monotonicity; additionally reject missing facts
-        // before projecting a sparse replay. Never renumber a gap away.
+    while let Some(mut envelope) = stream.next_event().await? {
+        // The wire already rejects gaps. Keep this projection check for
+        // other RunStream implementations before projecting a replay.
         anyhow::ensure!(
             cursor.checked_add(1) == Some(envelope.sequence),
             "Missed updates after {} (got {}). Reconnect to continue.",
@@ -173,14 +196,47 @@ async fn forward_events(
         );
         cursor = envelope.sequence;
         let ending = ending_from_event(&envelope.event);
-        if replaying {
-            replay.push(envelope)?;
-            // Runtime may persist cosmetic Done AFTER its durable terminal.
-            // The exact terminal sequence wins without reading later cosmetics
-            // or inventing an event at snapshot_sequence.
-            if cursor >= ticket.accepted_sequence || ending.is_some() {
+        let skip = match &mut envelope.event {
+            AgentEvent::AssistantMessageCompleted
+            | AgentEvent::ThinkingCompleted
+            | AgentEvent::ThinkingPromotedToAnswer => {
+                in_reasoning = false;
+                skipped_reasoning = false;
+                false
+            }
+            AgentEvent::ThinkingDelta { text } => {
+                in_reasoning = true;
+                skipped_reasoning |= replaying && replay.is_none();
+                if skipped_reasoning {
+                    // Preserve live sequence and thinking activity, not a partial thought.
+                    text.clear();
+                }
+                skipped_reasoning
+            }
+            _ => false,
+        };
+        if replaying && ending.is_none() {
+            prompts.observe(&envelope);
+            if replay.is_none() && matches!(&envelope.event, AgentEvent::AssistantMessageCompleted)
+            {
+                replay = Some(ReplayWindow::default());
+            }
+            if let (false, Some(window)) = (skip, &mut replay) {
+                if let Err(error) = window.push(envelope) {
+                    log::debug!("{error} (replaying the run)");
+                    match error {
+                        ReplayLimit::Reasoning => skipped_reasoning = true,
+                        ReplayLimit::Window => {
+                            replay = None;
+                            skipped_reasoning |= in_reasoning;
+                        }
+                    }
+                }
+            }
+            if cursor >= ticket.accepted_sequence {
                 forward_replay(
-                    std::mem::take(&mut replay).into_frames(),
+                    replay.take(),
+                    std::mem::take(&mut prompts),
                     sender,
                     generation,
                     &ticket,
@@ -188,13 +244,25 @@ async fn forward_events(
                 .await?;
                 replaying = false;
             }
-        } else {
-            publish(
+            continue;
+        }
+        // Saved history was already installed. An over-budget replay must not
+        // prevent the separately observed durable ending from reaching it.
+        if replaying {
+            forward_replay(
+                replay.take(),
+                std::mem::take(&mut prompts),
                 sender,
-                RuntimeEvent::SequencedAgent(generation, ticket.clone(), envelope),
+                generation,
+                &ticket,
             )
             .await?;
         }
+        publish(
+            sender,
+            RuntimeEvent::SequencedAgent(generation, ticket.clone(), envelope),
+        )
+        .await?;
         // Terminal is already durable. Do not await EOF/Done or let a later read
         // error downgrade it to RuntimeEvent::Failed/Disconnected.
         if ending.is_some() {

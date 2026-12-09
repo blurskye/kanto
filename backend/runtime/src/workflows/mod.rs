@@ -6,8 +6,12 @@ pub(crate) mod tools;
 mod validation;
 mod workers;
 use crate::{
-    identity::Principal,
-    storage::db::{queries::workflows as queries, Database},
+    identity::{caller::AuthenticatedCaller, Principal},
+    resources::RuntimeLifecycle,
+    storage::db::{
+        queries::{runs::original_authority, workflows as queries},
+        Database,
+    },
 };
 pub(crate) use execution::{check_dispatch, run};
 
@@ -15,18 +19,21 @@ static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 use kanto_contracts::workflows::*;
 pub(crate) use runs::{
     cleanup, launch_from_tool, prepare_child, prepare_scheduled, require_capture_in, settle_owned,
-    validate_pin, Capture,
+    validate_pin, Capture, StoredCapture,
 };
 pub use runs::{inspect, list_runs, set_paused, start, stop};
 pub use validation::validate;
+pub(crate) use validation::validate_fields;
 
 pub const PAGE_SIZE: usize = 32;
-pub const MAX_DEFINITION_BYTES: usize = 262144;
+pub const MAX_DEFINITION_BYTES: usize = 256 * 1024;
 
 #[derive(Debug)]
 pub enum Failure {
     Invalid(&'static str),
+    InvalidTask(String),
     Forbidden,
+    NotFound,
     Conflict,
     Unavailable,
 }
@@ -35,7 +42,9 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Invalid(message) => message,
+            Self::InvalidTask(message) => message,
             Self::Forbidden => "Workflow is unavailable to this user.",
+            Self::NotFound => "Workflow not found.",
             Self::Conflict => "The workflow changed. Reload its saved version before editing.",
             Self::Unavailable => "Workflow storage is unavailable. Try again when connected.",
         })
@@ -64,8 +73,29 @@ async fn authorize(
 }
 
 pub async fn save(
+    caller: &AuthenticatedCaller,
+    request: SaveWorkflow,
+) -> Result<WorkflowView, Failure> {
+    save_definition(
+        &caller.resources().store.database,
+        SaveCaller::Api(caller),
+        request,
+    )
+    .await
+}
+
+enum SaveCaller<'a> {
+    Api(&'a AuthenticatedCaller),
+    Run {
+        principal: &'a Principal,
+        lifecycle: &'a RuntimeLifecycle,
+        run: &'a str,
+    },
+}
+
+async fn save_definition(
     database: &Database,
-    principal: &Principal,
+    caller: SaveCaller<'_>,
     request: SaveWorkflow,
 ) -> Result<WorkflowView, Failure> {
     if !valid_id(&request.id)
@@ -81,7 +111,29 @@ pub async fn save(
         .write_transaction()
         .await
         .map_err(|_| Failure::Unavailable)?;
-    authorize(&mut tx, principal).await?;
+    let principal = match caller {
+        SaveCaller::Api(caller) => {
+            caller
+                .verify_in_transaction(&mut tx)
+                .await
+                .map_err(|_| Failure::Forbidden)?;
+            caller.principal()
+        }
+        SaveCaller::Run {
+            principal,
+            lifecycle,
+            run,
+        } => {
+            authorize(&mut tx, principal).await?;
+            original_authority::require_current_run_in(&mut tx, run)
+                .await
+                .map_err(|_| Failure::Forbidden)?;
+            if lifecycle.is_stopping() {
+                return Err(Failure::Forbidden);
+            }
+            principal
+        }
+    };
     let next = Reference {
         id: request.id.clone(),
         revision: request.expected_revision + 1,
@@ -118,6 +170,16 @@ pub async fn load(
     principal: &Principal,
     reference: Reference,
 ) -> Result<WorkflowView, Failure> {
+    find_version(database, principal, reference)
+        .await?
+        .ok_or(Failure::NotFound)
+}
+
+async fn find_version(
+    database: &Database,
+    principal: &Principal,
+    reference: Reference,
+) -> Result<Option<WorkflowView>, Failure> {
     if !valid_id(&reference.id) || reference.revision < 1 {
         return Err(Failure::Invalid("Choose a saved workflow version."));
     }
@@ -128,8 +190,7 @@ pub async fn load(
     authorize(&mut tx, principal).await?;
     let view = queries::load(&mut tx, principal.user_id(), &reference)
         .await
-        .map_err(|_| Failure::Unavailable)?
-        .ok_or(Failure::Forbidden)?;
+        .map_err(|_| Failure::Unavailable)?;
     tx.commit().await.map_err(|_| Failure::Unavailable)?;
     Ok(view)
 }
@@ -180,10 +241,11 @@ pub async fn list(
 }
 
 pub async fn retire(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     reference: Reference,
 ) -> Result<WorkflowView, Failure> {
+    let database = &caller.resources().store.database;
+    let principal = caller.principal();
     if !valid_id(&reference.id) || reference.revision < 1 {
         return Err(Failure::Invalid(
             "Choose the current saved workflow version.",
@@ -193,7 +255,10 @@ pub async fn retire(
         .write_transaction()
         .await
         .map_err(|_| Failure::Unavailable)?;
-    authorize(&mut tx, principal).await?;
+    caller
+        .verify_in_transaction(&mut tx)
+        .await
+        .map_err(|_| Failure::Forbidden)?;
     let mut view = queries::current(&mut tx, principal.user_id(), &reference.id)
         .await
         .map_err(|_| Failure::Unavailable)?

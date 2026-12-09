@@ -49,9 +49,10 @@ fn seed(store: &mut EditorStore, scope: &EditorScope) {
         pending_save: None,
         pending_inspect: None,
         observed: None,
-        error: None,
+        save_conflict: false,
         closed: false,
     });
+    store.reopen(scope, 0);
     store.workspace(scope).selected = Some(0);
 }
 
@@ -387,6 +388,64 @@ async fn paired_actual_open_rejects_mount_aba_reply_and_does_not_overwrite_newer
     );
     assert!(store.peek().documents[0].buffer.can_undo());
     assert!(app.peek().auth.binding.is_none());
+}
+
+#[tokio::test]
+async fn selecting_a_worktree_during_editor_save_validation_keeps_the_edits() {
+    let runtime = "a".repeat(32);
+    let status = serde_json::to_vec(&fixtures::paired_status(&runtime, "alice")).unwrap();
+    let validation = Rc::new(RefCell::new(None::<futures_channel::oneshot::Receiver<()>>));
+    let pending = validation.clone();
+    let saves = Rc::new(std::cell::Cell::new(0));
+    let seen = saves.clone();
+    let endpoint = InProcessConnection::from_dispatch(move |path, _, _| {
+        let wait = if path == "/api/auth/status" {
+            pending.borrow_mut().take()
+        } else {
+            if path == "/api/projects/editor/save" {
+                seen.set(seen.get() + 1);
+            }
+            return Box::pin(async { Err(ClientError::Incompatible) });
+        };
+        let status = status.clone();
+        Box::pin(async move {
+            if let Some(wait) = wait {
+                wait.await.map_err(|_| ClientError::Offline)?;
+            }
+            Ok(InProcessBody::from_bytes(status))
+        })
+    });
+    let owner = verify_paired_owner(fixtures::session(endpoint, &runtime, "alice"))
+        .await
+        .unwrap();
+    let probe = Rc::new(RefCell::new(paired_fixtures::Probe::default()));
+    let mut dom = VirtualDom::new_with_props(paired_fixtures::root, (owner, probe.clone()));
+    dom.rebuild_in_place();
+    let mut app = probe.borrow().app.unwrap();
+    let mut store = probe.borrow().editor.unwrap();
+    let scope = probe.borrow().scope.clone().unwrap();
+    seed(&mut store.write(), &scope);
+    paired_fixtures::settle(&mut dom).await;
+
+    let (finish, wait) = futures_channel::oneshot::channel();
+    *validation.borrow_mut() = Some(wait);
+    dom.in_scope(
+        probe.borrow().source.as_ref().unwrap().connection.owner,
+        || controller::save(app, store, scope.clone(), 0),
+    );
+    paired_fixtures::settle(&mut dom).await;
+    assert!(validation.borrow().is_none());
+    assert!(store.peek().documents[0].pending_save.is_some());
+
+    app.with_mut(|state| state.chat.worktree = Some(".kanto/worktrees/topic".into()));
+    finish.send(()).unwrap();
+    paired_fixtures::settle(&mut dom).await;
+    assert_eq!(saves.get(), 0);
+    let state = store.peek();
+    let document = &state.documents[0];
+    assert!(document.pending_save.is_none());
+    assert!(document.buffer.dirty() && document.buffer.can_undo());
+    assert_eq!(document.buffer.source(), format!("newer {EXACT}"));
 }
 
 #[tokio::test]

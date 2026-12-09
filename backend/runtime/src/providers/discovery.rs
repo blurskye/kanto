@@ -3,6 +3,7 @@
 //! Model IDs and capabilities are data returned by providers. This module does
 //! not contain a model allowlist or a guessed fallback catalog.
 
+use super::inference::network::read_bounded_bytes;
 use kanto_contracts::providers::catalog::{
     CapabilityStatus, ModelCapabilities, ModelLifecycleStatus, ModelProtocol,
     ReasoningCapabilities, ReasoningWireFormat,
@@ -82,12 +83,7 @@ pub async fn discover_openai_catalog(
         .get(models_endpoint)
         .header("accept", "application/json");
     if !credential.is_empty() {
-        request = match protocol {
-            ModelProtocol::AnthropicMessages => request
-                .header("x-api-key", credential)
-                .header("anthropic-version", "2023-06-01"),
-            _ => request.header("authorization", format!("Bearer {credential}")),
-        };
+        request = request.header("authorization", format!("Bearer {credential}"));
     }
     let response = request.send().await?;
     let raw = read_catalog_response(response, models_endpoint, &[credential]).await?;
@@ -349,6 +345,20 @@ pub(crate) fn advertises_conversation(entry: &Value, capabilities: &ModelCapabil
 }
 
 pub fn capabilities_from_metadata(raw: &Value, protocol: ModelProtocol) -> ModelCapabilities {
+    let (mut capabilities, invalid_ceiling) = parse_capabilities(raw, protocol, None);
+    if invalid_ceiling {
+        capabilities.lifecycle_status =
+            CapabilityStatus::available(ModelLifecycleStatus::Unavailable);
+    }
+    capabilities
+}
+
+/// Report an oversized ceiling only if no authoritative primary ceiling covers it.
+fn parse_capabilities(
+    raw: &Value,
+    protocol: ModelProtocol,
+    primary: Option<&ModelCapabilities>,
+) -> (ModelCapabilities, bool) {
     let input_modalities = string_array(raw.pointer("/modalities/input"))
         .or_else(|| string_array(raw.pointer("/architecture/input_modalities")));
     let output_modalities = string_array(raw.pointer("/modalities/output"))
@@ -379,6 +389,20 @@ pub fn capabilities_from_metadata(raw: &Value, protocol: ModelProtocol) -> Model
             "/top_provider/max_completion_tokens",
             "/metadata/output_budget",
         ],
+    );
+    const MAX_CATALOG_TOKENS: u64 = 1_000_000_000_000;
+    let oversized = |reported: Option<u64>, existing: Option<&u64>| {
+        existing.is_none() && reported.is_some_and(|value| value > MAX_CATALOG_TOKENS)
+    };
+    let invalid_ceiling = oversized(
+        context_window,
+        primary.and_then(|p| p.context_window.value()),
+    ) || oversized(
+        max_input_tokens,
+        primary.and_then(|p| p.max_input_tokens.value()),
+    ) || oversized(
+        max_output_tokens,
+        primary.and_then(|p| p.max_output_tokens.value()),
     );
     let lifecycle_status = lifecycle_status(raw);
 
@@ -462,7 +486,7 @@ pub fn capabilities_from_metadata(raw: &Value, protocol: ModelProtocol) -> Model
         CapabilityStatus::Unavailable
     };
 
-    ModelCapabilities {
+    let capabilities = ModelCapabilities {
         input_modalities: input_modalities
             .map(CapabilityStatus::available)
             .unwrap_or_default(),
@@ -470,12 +494,15 @@ pub fn capabilities_from_metadata(raw: &Value, protocol: ModelProtocol) -> Model
             .map(CapabilityStatus::available)
             .unwrap_or_default(),
         context_window: context_window
+            .filter(|value| *value <= MAX_CATALOG_TOKENS)
             .map(CapabilityStatus::available)
             .unwrap_or_default(),
         max_input_tokens: max_input_tokens
+            .filter(|value| *value <= MAX_CATALOG_TOKENS)
             .map(CapabilityStatus::available)
             .unwrap_or_default(),
         max_output_tokens: max_output_tokens
+            .filter(|value| *value <= MAX_CATALOG_TOKENS)
             .map(CapabilityStatus::available)
             .unwrap_or_default(),
         reasoning,
@@ -483,21 +510,38 @@ pub fn capabilities_from_metadata(raw: &Value, protocol: ModelProtocol) -> Model
         lifecycle_status: lifecycle_status
             .map(CapabilityStatus::available)
             .unwrap_or_default(),
-    }
+    };
+    (capabilities, invalid_ceiling)
 }
 
-pub fn set_reasoning_wire_format(
-    capabilities: &mut ModelCapabilities,
-    wire_format: ReasoningWireFormat,
-) {
-    if let CapabilityStatus::Available { value: reasoning } = &mut capabilities.reasoning {
+pub fn set_reasoning_wire_format(model: &mut Model, wire_format: ReasoningWireFormat) {
+    if let CapabilityStatus::Available { value: reasoning } = &mut model.capabilities.reasoning {
+        if wire_format == ReasoningWireFormat::AnthropicAdaptiveEffort {
+            reasoning.variants.retain(|variant| {
+                matches!(
+                    variant,
+                    ThinkingVariant::None
+                        | ThinkingVariant::Low
+                        | ThinkingVariant::Medium
+                        | ThinkingVariant::High
+                        | ThinkingVariant::XHigh
+                        | ThinkingVariant::Max
+                )
+            });
+            model.thinking_variants.retain(|variant| {
+                *variant == ThinkingVariant::Default || reasoning.variants.contains(variant)
+            });
+        }
         if reasoning.supported && !reasoning.variants.is_empty() {
             reasoning.wire_format = CapabilityStatus::available(wire_format);
+        } else if wire_format == ReasoningWireFormat::AnthropicAdaptiveEffort {
+            reasoning.wire_format = CapabilityStatus::Unavailable;
         }
     }
 }
 
-pub fn merge_capabilities(target: &mut ModelCapabilities, discovered: ModelCapabilities) {
+pub fn merge_capabilities(target: &mut ModelCapabilities, raw: &Value, protocol: ModelProtocol) {
+    let (discovered, invalid_ceiling) = parse_capabilities(raw, protocol, Some(target));
     macro_rules! fill_unavailable {
         ($field:ident) => {
             if matches!(target.$field, CapabilityStatus::Unavailable)
@@ -513,6 +557,10 @@ pub fn merge_capabilities(target: &mut ModelCapabilities, discovered: ModelCapab
     fill_unavailable!(max_input_tokens);
     fill_unavailable!(max_output_tokens);
     fill_unavailable!(lifecycle_status);
+    // Do not fall back to context for a ceiling present but out of bounds.
+    if invalid_ceiling {
+        target.lifecycle_status = CapabilityStatus::available(ModelLifecycleStatus::Unavailable);
+    }
 
     match (&mut target.reasoning, discovered.reasoning) {
         (
@@ -669,14 +717,21 @@ pub(crate) async fn read_catalog_response(
     if status.is_success() {
         return read_bounded_json(response).await;
     }
-    let bytes = read_bounded_bytes(response, MAX_CATALOG_BYTES).await?;
+    let rejected = matches!(status.as_u16(), 401 | 403);
+    let bytes = match read_bounded_bytes(response, MAX_CATALOG_BYTES, None).await {
+        Ok(bytes) => bytes,
+        Err(_) if rejected => {
+            return Err(CredentialRejected("The provider rejected the key.".into()).into());
+        }
+        Err(error) => return Err(error),
+    };
     let raw: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let message = ["/error/message", "/error", "/message", "/detail"]
         .into_iter()
         .find_map(|path| raw.pointer(path).and_then(Value::as_str))
         .unwrap_or("The request failed");
     let message = scrub_provider_message(message, secrets);
-    if matches!(status.as_u16(), 401 | 403) {
+    if rejected {
         return Err(CredentialRejected(format!("The provider rejected the key: {message}")).into());
     }
     let reason = if status.as_u16() == 404 {
@@ -733,28 +788,8 @@ fn scrub_provider_message(message: &str, secrets: &[&str]) -> String {
 
 pub async fn read_bounded_json(response: reqwest::Response) -> anyhow::Result<Value> {
     Ok(serde_json::from_slice(
-        &read_bounded_bytes(response, MAX_CATALOG_BYTES).await?,
+        &read_bounded_bytes(response, MAX_CATALOG_BYTES, None).await?,
     )?)
-}
-
-pub(crate) async fn read_bounded_bytes(
-    mut response: reqwest::Response,
-    limit: usize,
-) -> anyhow::Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        anyhow::bail!("Provider response exceeds {limit} bytes")
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if chunk.len() > limit - bytes.len() {
-            anyhow::bail!("Provider response exceeds {limit} bytes")
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1033,15 +1068,16 @@ mod tests {
             &json!({"reasoning":true,"limit":{"context":100000}}),
             ModelProtocol::OpenAiCompatible,
         );
-        let supplemental = capabilities_from_metadata(
+        merge_capabilities(
+            &mut provider,
             &json!({
                 "reasoning":true,
                 "reasoning_options":[{"type":"effort","values":["low","high"]}],
-                "limit":{"context":200000,"output":32000}
+                "limit":{"context":2000000000000u64,"output":32000}
             }),
             ModelProtocol::OpenAiCompatible,
         );
-        merge_capabilities(&mut provider, supplemental);
+        assert_eq!(provider.lifecycle_status.value(), None);
         assert_eq!(provider.context_window.value(), Some(&100000));
         assert_eq!(provider.max_output_tokens.value(), Some(&32000));
         assert_eq!(

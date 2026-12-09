@@ -53,19 +53,7 @@ fn known_png_and_jpeg_decode_all_pixels_without_ui_initialization() {
 }
 
 #[test]
-fn accepts_edge_budget_and_static_interlaced_and_16_bit_png() {
-    for format in [ImageFormat::Png, ImageFormat::Jpeg] {
-        let mut bytes = Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(EDGE, EDGE)
-            .write_to(&mut bytes, format)
-            .unwrap();
-        let mime = if format == ImageFormat::Png {
-            "png"
-        } else {
-            "jpeg"
-        };
-        validate_saved(&url(mime, &bytes.into_inner())).unwrap();
-    }
+fn accepts_static_interlaced_and_16_bit_png() {
     // 8x8 Adam7 RGB pass rows: 4+4+7+14+26+52+100 = 207 bytes.
     let interlaced = png_rows(8, 8, 8, 2, 1, &vec![0; 207]);
     validate_saved(&url("png", &interlaced)).unwrap();
@@ -143,7 +131,8 @@ fn accepts_edge_budget_and_rejects_larger_dimensions() {
 }
 
 #[test]
-fn jpeg_completeness_uses_the_same_pinned_decoder_as_other_profiles() {
+fn saved_avatars_accept_the_pinned_jpeg_decoders_incomplete_scan_recovery() {
+    // Expanding only the frame leaves the second block without entropy data.
     let mut bytes = pixels(JPEG);
     let frame = bytes
         .windows(2)

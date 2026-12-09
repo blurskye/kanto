@@ -1,4 +1,4 @@
-//! In-memory sends; uncertain acknowledgements use read-only original observation.
+//! In-memory sends with observation and explicit retry of the same submission.
 use super::{shared_draft::SendDraft, EditorOwner};
 use crate::{
     features::{
@@ -35,8 +35,14 @@ struct PendingSend {
     send: Rc<Send>,
     prepared: bool,
     dispatched: bool,
-    /// An attempt got no answer; the next one reuses the same reference.
-    failed: bool,
+    retry: Retry,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Retry {
+    #[default]
+    Observe,
+    Available,
+    Requested,
 }
 impl PartialEq for PendingSend {
     fn eq(&self, other: &Self) -> bool {
@@ -44,7 +50,7 @@ impl PartialEq for PendingSend {
             && self.submitted == other.submitted
             && self.prepared == other.prepared
             && self.dispatched == other.dispatched
-            && self.failed == other.failed
+            && self.retry == other.retry
             && Rc::ptr_eq(&self.send, &other.send)
     }
 }
@@ -148,7 +154,7 @@ pub(crate) fn start(
             send: Rc::new(send),
             prepared: false,
             dispatched: false,
-            failed: false,
+            retry: Retry::Observe,
         });
     });
 }
@@ -172,21 +178,35 @@ fn rejected(mut app: Signal<AppState>, item: &PendingSend, error: ClientError) {
     if let Some(ticket) = &item.send.composer {
         super::shared_draft::rejected_send(app, ticket);
     }
-    if error == MODEL_UNAVAILABLE {
+    let intent = &item.submitted.intent;
+    let unavailable = (error == MODEL_UNAVAILABLE).then(|| {
+        (
+            intent.preferred_provider_id.clone().unwrap_or_default(),
+            intent.preferred_model_id.clone().unwrap_or_default(),
+        )
+    });
+    // A signed-out account: a kept message shows in its chat with its sign-in
+    // line, never a toast; one the composer keeps gets that line as a toast.
+    if let ClientError::ProviderSignInRequired(refusal) = &error {
         app.with_mut(|state| {
-            state.chat.model_unavailable =
-                Some((state.effective_provider(), state.effective_model()));
+            super::state::refuse_signed_out(state, &item.send, &refusal.account_id, refusal.saved);
+            if refusal.saved.is_none() {
+                let line = crate::features::provider_catalog::state::SignIn::from(refusal).line();
+                state.ui.notice.show(line);
+            }
         });
+        if let Some(saved) = refusal.saved {
+            crate::features::conversations::run::show_unsent(&item.send.source, saved);
+        }
         return;
     }
+    let model_gone = unavailable.is_some();
     app.with_mut(|state| {
-        super::state::send_notice(
-            state,
-            item.send.owner,
-            &item.send.ticket,
-            Some("Couldn't send the message. Try again."),
-            true,
-        )
+        super::state::refuse_send(state, item.send.owner, &item.send.ticket, unavailable);
+        // A gone model opens the picker instead.
+        if !model_gone {
+            state.ui.notice.show("Couldn't send the message.".into());
+        }
     });
 }
 async fn dispatch_once<C: RunSubmissionConnection>(
@@ -204,6 +224,7 @@ fn refused_before_acceptance(error: &ClientError) -> bool {
     matches!(
         error,
         ClientError::InvalidRequest
+            | ClientError::ProviderSignInRequired(_)
             | ClientError::Unauthorized
             | ClientError::Forbidden
             | ClientError::StaleContext
@@ -296,10 +317,15 @@ async fn retry(mut app: Signal<AppState>, source: &Source, mut item: PendingSend
         return;
     }
     if item.dispatched {
-        if let Ok(ComposerSubmissionStatus::Accepted(receipt)) =
-            bounded(endpoint.original_composer_status(item.submitted.reference.clone())).await
-        {
-            if source.authority_current() && matches_receipt(&item.submitted, &receipt) {
+        let status =
+            bounded(endpoint.original_composer_status(item.submitted.reference.clone())).await;
+        if !source.authority_current() {
+            return;
+        }
+        match status {
+            Ok(ComposerSubmissionStatus::Accepted(receipt))
+                if matches_receipt(&item.submitted, &receipt) =>
+            {
                 remove(app, &item.submitted.reference, &item.principal);
                 crate::features::conversations::run::message_sent(
                     (*item.send).clone(),
@@ -310,6 +336,25 @@ async fn retry(mut app: Signal<AppState>, source: &Source, mut item: PendingSend
                 )
                 .await;
             }
+            Ok(ComposerSubmissionStatus::NotObserved) if item.retry == Retry::Requested => {
+                if !source.root_current() || !set_retry(app, &item, Retry::Observe) {
+                    return;
+                }
+                // A previous attempt may still be racing this one. Only a matching
+                // acceptance settles the original after an uncertain dispatch.
+                if let Ok(admission) = dispatch_once(&endpoint, item.submitted.clone()).await {
+                    remove(app, &item.submitted.reference, &item.principal);
+                    crate::features::conversations::run::message_sent(
+                        (*item.send).clone(),
+                        admission,
+                    )
+                    .await;
+                }
+            }
+            Ok(ComposerSubmissionStatus::NotObserved) if item.retry == Retry::Observe => {
+                set_retry(app, &item, Retry::Available);
+            }
+            _ => {}
         }
         return;
     }
@@ -374,22 +419,8 @@ async fn retry(mut app: Signal<AppState>, source: &Source, mut item: PendingSend
             item.dispatched = false;
             rejected(app, &item, error);
         }
-        // A lost reply permits only read-only observation of this reference.
-        Err(_) => app.with_mut(|state| {
-            if let Some(pending) =
-                state
-                    .chat_sessions
-                    .pending_sends
-                    .items
-                    .iter_mut()
-                    .find(|pending| {
-                        pending.principal == item.principal
-                            && pending.submitted.reference == item.submitted.reference
-                    })
-            {
-                pending.failed = true;
-            }
-        }),
+        // Observe a lost reply before letting the user retry the same request.
+        Err(_) => {}
     }
 }
 pub(crate) fn pending_message(
@@ -413,20 +444,59 @@ pub(crate) fn pending_message(
         attachments: item.send.retained.attachments.clone(),
         tool: None,
         persisted: false,
+        reminder_names: Vec::new(),
     })
 }
+fn set_retry(mut app: Signal<AppState>, item: &PendingSend, retry: Retry) -> bool {
+    app.with_mut(|state| {
+        let pending = state
+            .chat_sessions
+            .pending_sends
+            .items
+            .iter_mut()
+            .find(|pending| {
+                pending.principal == item.principal
+                    && pending.submitted.reference == item.submitted.reference
+                    && pending.retry == item.retry
+            });
+        let Some(pending) = pending else {
+            return false;
+        };
+        pending.retry = retry;
+        true
+    })
+}
+
 #[component]
 pub(crate) fn SendNotice(app: Signal<AppState>) -> Element {
-    // Unknown acknowledgements are observed quietly, never treated as refusals.
-    let _ = app;
-    rsx! {}
+    let item = {
+        let state = app.read();
+        state.auth.owner_identity().and_then(|binding| {
+            state
+                .chat_sessions
+                .pending_sends
+                .items
+                .iter()
+                .find(|item| belongs(item, &binding) && item.retry == Retry::Available)
+                .cloned()
+        })
+    };
+    let Some(item) = item else {
+        return VNode::empty();
+    };
+    let source = crate::features::run_view::capture(app);
+    rsx! {
+        crate::primitives::controls::Button { r#type: "button", class: "text-xs",
+            onclick: move |_| {
+                if source.root_current() && source.authority_current() {
+                    set_retry(app, &item, Retry::Requested);
+                }
+            },
+            "Retry last message"
+        }
+    }
 }
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod continuation_tests;
 #[cfg(test)]
 mod tests;

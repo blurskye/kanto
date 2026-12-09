@@ -33,7 +33,7 @@ impl Document {
     }
 }
 
-/// None when the text does not start with a `---` header.
+/// None when the text has no complete, valid `---` header.
 pub fn parse(text: &str) -> Option<Document> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.split_inclusive('\n');
@@ -54,7 +54,10 @@ pub fn parse(text: &str) -> Option<Document> {
     }
     let body = body?;
     let mut fields: Vec<(String, Vec<String>)> = Vec::new();
+    let mut keys = std::collections::BTreeSet::new();
     let mut block: Option<(bool, Vec<String>)> = None;
+    let mut dash_list = false;
+    let mut plain_description = false;
     for line in header {
         if line.trim().is_empty() {
             if let Some((_, lines)) = block.as_mut() {
@@ -63,15 +66,45 @@ pub fn parse(text: &str) -> Option<Document> {
             continue;
         }
         let indented = line.starts_with([' ', '\t']);
-        if indented || line.trim_start().starts_with("- ") {
-            let item = line.trim();
-            let Some((_, values)) = fields.last_mut() else {
-                continue;
-            };
+        let item = line.trim();
+        if item.starts_with('#') && !(indented && block.is_some()) {
+            continue;
+        }
+        if indented || item.starts_with("- ") {
+            let (key, values) = fields.last_mut()?;
             if let Some((_, lines)) = block.as_mut() {
+                if !indented {
+                    return None;
+                }
                 lines.push(item.to_owned());
-            } else if let Some(item) = item.strip_prefix("- ") {
-                values.push(unquote(item.trim()));
+            } else if dash_list && item.starts_with("- ") {
+                let item = item.strip_prefix("- ")?.trim();
+                let item = if key == "tools" {
+                    let item = strip_comment(item);
+                    if !valid_tool_item(item) {
+                        return None;
+                    }
+                    item
+                } else {
+                    item
+                };
+                values.push(unquote(item));
+            } else if indented && plain_description {
+                let item = strip_comment(item);
+                // A leading dash is text in an indented plain continuation.
+                if item.match_indices(':').any(|(index, _)| {
+                    item[index + 1..]
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_whitespace)
+                }) {
+                    return None;
+                }
+                let description = values.last_mut()?;
+                description.push(' ');
+                description.push_str(item);
+            } else if matches!(key.as_str(), "tools" | "model" | "name" | "description") {
+                return None;
             }
             continue;
         }
@@ -80,17 +113,47 @@ pub fn parse(text: &str) -> Option<Document> {
                 *values = vec![lines.join(if folded { " " } else { "\n" })];
             }
         }
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
+        let (key, value) = line.split_once(':')?;
+        let key = unquote(key.trim());
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            || !keys.insert(key.clone())
+        {
+            return None;
+        }
         let value = value.trim();
-        if matches!(value, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
-            block = Some((value.starts_with('>'), Vec::new()));
-            fields.push((key.trim().to_owned(), Vec::new()));
-        } else if value.is_empty() {
-            fields.push((key.trim().to_owned(), Vec::new()));
+        let value = if matches!(key.as_str(), "tools" | "description") {
+            strip_comment(value)
         } else {
-            fields.push((key.trim().to_owned(), vec![unquote(value)]));
+            value
+        };
+        let scalar = unquote(value);
+        let block_marker = matches!(value, ">" | ">-" | ">+" | "|" | "|-" | "|+");
+        plain_description = key == "description"
+            && !value.is_empty()
+            && !block_marker
+            && !value.starts_with(['"', '\'', '[', '{']);
+        if key == "tools" && !valid_tool_list(&scalar) {
+            return None;
+        }
+        if key == "model"
+            && (scalar.trim().is_empty()
+                || block_marker
+                || value.starts_with(['[', '{'])
+                || (value.starts_with(['"', '\'']) && scalar == value))
+        {
+            return None;
+        }
+        dash_list = value.is_empty() && !matches!(key.as_str(), "name" | "description" | "model");
+        if block_marker {
+            block = Some((value.starts_with('>'), Vec::new()));
+            fields.push((key, Vec::new()));
+        } else if value.is_empty() {
+            fields.push((key, Vec::new()));
+        } else {
+            fields.push((key, vec![scalar]));
         }
     }
     if let Some((folded, lines)) = block {
@@ -99,6 +162,47 @@ pub fn parse(text: &str) -> Option<Document> {
         }
     }
     Some(Document { fields, body })
+}
+
+fn valid_tool_list(value: &str) -> bool {
+    let items = if let Some(inner) = value.strip_prefix('[') {
+        let Some(inner) = inner.strip_suffix(']') else {
+            return false;
+        };
+        let inner = inner.trim();
+        inner.strip_suffix(',').unwrap_or(inner).trim_end()
+    } else {
+        value
+    };
+    items.is_empty() || items.split(',').all(|item| valid_tool_item(item.trim()))
+}
+
+fn valid_tool_item(item: &str) -> bool {
+    crate::providers::validate_tool_name(&unquote(item)).is_ok()
+}
+
+fn strip_comment(value: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut previous = None;
+    for (index, ch) in value.char_indices() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if ch == '\\' => escaped = true,
+            Some(delimiter) if ch == delimiter => quote = None,
+            None if ch == '#' && previous.is_none_or(char::is_whitespace) => {
+                return value[..index].trim_end();
+            }
+            None if matches!(ch, '"' | '\'')
+                && previous.is_none_or(|c: char| c.is_whitespace() || matches!(c, '[' | ',')) =>
+            {
+                quote = Some(ch);
+            }
+            _ => {}
+        }
+        previous = Some(ch);
+    }
+    value
 }
 
 fn unquote(value: &str) -> String {
@@ -151,14 +255,20 @@ mod tests {
 
     #[test]
     fn reads_inline_lists() {
-        let doc = parse("---\ntools: [Read, \"Grep\"]\n---\n").unwrap();
+        let doc = parse("---\ntools: [Read, \"Grep\"] # search tools\n---\n").unwrap();
         assert_eq!(doc.list("tools").unwrap(), ["Read", "Grep"]);
     }
 
     #[test]
     fn reads_dash_lists_and_crlf_files() {
-        let doc = parse("---\r\nname: a\r\ntools:\r\n  - Read\r\n  - \"Edit\"\r\n---\r\nBody\r\n")
-            .unwrap();
+        let doc = parse(
+            "---\r\nname: a\r\ndescription: Reviews code\r\n  and suggests fixes\r\n  - especially for migrations.\r\ntools: # allowed tools\r\n  - Read # inspect\r\n  - \"Edit\" # fix\r\n---\r\nBody\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            doc.text("description").as_deref(),
+            Some("Reviews code and suggests fixes - especially for migrations.")
+        );
         assert_eq!(doc.list("tools").unwrap(), ["Read", "Edit"]);
         assert_eq!(doc.body, "Body\r\n");
     }

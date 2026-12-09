@@ -89,10 +89,13 @@ pub(crate) fn usage_delta(
 ) -> Result<(kanto_contracts::providers::usage::reporting::Tokens, Vec<kanto_contracts::providers::usage::reporting::Cost>)> {
     use kanto_contracts::providers::usage::reporting::{Cost, CostBasis, Subset, Tokens};
     let delta = |key: &str| {
-        current[key].as_u64()?.checked_sub(match previous {
-            Some(previous) => previous[key].as_u64()?,
-            None => 0,
-        })
+        current[key]
+            .as_u64()?
+            .checked_sub(match previous {
+                Some(previous) => previous[key].as_u64()?,
+                None => 0,
+            })
+            .and_then(crate::providers::usage_reporting::bounded_token_count)
     };
     let source = current["source"].as_str().unwrap_or("Claude Agent SDK result");
     let tokens = Tokens {
@@ -164,7 +167,8 @@ mod usage_tests {
 }
 
 pub(crate) fn result_metadata(prompt: usize, result: &crate::providers::session::SessionCompletion) -> Value {
-    json!({"source":format!("claude-agent-sdk/{} result; CLI/{}", super::packaging::SDK_VERSION, super::packaging::CLI_VERSION),"prompt":prompt,
+    let (sdk, cli) = super::packaging::versions();
+    json!({"source":format!("claude-agent-sdk/{sdk} result; CLI/{cli}"),"prompt":prompt,
         "sdk_turns_reported":result.turns,"terminal":result.code,"success":result.success,
         "input_tokens":result.input_tokens,"output_tokens":result.output_tokens,
         "cache_read_tokens":result.cache_read_tokens,"cache_write_tokens":result.cache_write_tokens,

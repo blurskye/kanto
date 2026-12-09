@@ -76,6 +76,6 @@ insert into memory_settings(id,mode) values(1,'off');
 
 insert into memory_versions(id,version,scope_kind,scope_id,owner_id,title,kind,content,lifecycle,provenance_json,sources_json) values('memory',1,'user',0,'owner','Saved memory','fact','Exact memory bytes','active','"fixture"','[]');
 
-insert into media_operations values('media','owner','folder',1,'fingerprint','{}','completed',null,1);
+insert into media_operations values('media','owner','folder',1,'fingerprint','{"operation_id":"media","revision":1,"kind":"speech","state":"completed","attachments":[],"usage":{},"selection":{"kind":"pool_alias","pool_id":"pool","alias_id":"speech","revision":1},"provider_id":"fixture","account_id":"account","model_id":"speech"}','completed',null,1);
 
 insert into provider_reset_operations(operation_id,principal_id,provider_id,account_id,subject_key,quota_revision,benefit_id,state,updated_at) values('reset','owner','fixture','account','subject',1,'benefit','dispatching',1);

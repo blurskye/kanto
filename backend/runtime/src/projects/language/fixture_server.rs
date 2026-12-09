@@ -1,6 +1,5 @@
 //! Registers the disposable fake language server for tests of the agent's code tools.
 use super::{cleanup, Document, LanguageService};
-use crate::identity::Principal;
 use kanto_contracts::lsp::LspServerConfig;
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
@@ -37,6 +36,25 @@ pub(super) async fn receipt(root: &Path, name: &str) {
     .await
     .expect("fake server protocol handshake");
 }
+pub(crate) fn process_receipts(project: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(project)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("processes-") && name.ends_with(".json"))
+        })
+        .collect()
+}
+#[cfg(target_os = "linux")]
+pub(super) fn single_processes(project: &Path) -> Vec<i32> {
+    let receipts = process_receipts(project);
+    let [receipt] = receipts.as_slice() else {
+        panic!("expected exactly one fake server process observation, got {receipts:?}");
+    };
+    serde_json::from_str(&std::fs::read_to_string(receipt).unwrap()).unwrap()
+}
 pub(super) async fn assert_stopped(pids: &[i32]) {
     // The direct child must be reaped; descendants may await host init reaping.
     for (index, pid) in pids.iter().enumerate() {
@@ -63,7 +81,7 @@ pub(super) async fn assert_stopped(pids: &[i32]) {
 }
 
 /// Registers the fake server for `.rs` files. `flags` choose what it can do.
-pub(crate) fn register(data_dir: &Path, principal: &Principal, flags: &[&str]) {
+pub(crate) fn register(data_dir: &Path, flags: &[&str]) {
     let script = data_dir.join("fake-server.py");
     std::fs::write(&script, include_str!("fake_server.py")).unwrap();
     // Nix builders have no /usr/bin/python3; production needs an absolute path anyway.
@@ -76,18 +94,16 @@ pub(crate) fn register(data_dir: &Path, principal: &Principal, flags: &[&str]) {
         .unwrap();
     let mut args = vec![script.to_str().unwrap().to_owned()];
     args.extend(flags.iter().map(|flag| (*flag).to_owned()));
-    crate::integrations::lsp::register_server(
+    crate::integrations::lsp::write_registry(
         data_dir,
-        principal,
-        LspServerConfig {
+        &[LspServerConfig {
             id: "fixture".into(),
             language_id: "rust".into(),
             command: python.to_str().unwrap().into(),
             args,
             env: Default::default(),
             file_extensions: vec!["rs".into()],
-            working_dir: None,
-        },
+        }],
     )
     .unwrap();
 }

@@ -2,13 +2,13 @@
 use crate::components::shared::command_picker::remember_command_focus;
 use crate::features::conversations::start_new_chat;
 use crate::features::conversations::state::MessageRole;
+use crate::features::notice::Notices;
 use crate::features::provider_catalog::state::RuntimePickerView;
 use crate::models::AppState;
 use crate::models::CommandSurface;
-use crate::models::ModalView;
 use crate::routes::AppRoute;
-use kanto_client::shortcut_bindings as bindings;
 use kanto_contracts::device_preferences::{ThinkingView, ToolCallView};
+use kanto_frontend_shared::commands::shortcut_bindings as bindings;
 pub(crate) mod selection;
 mod settings;
 #[cfg(test)]
@@ -67,7 +67,7 @@ pub(crate) fn hint(action: ShortcutAction, title: &str) -> String {
         None => title.into(),
     }
 }
-const SAVE_ERROR: &str = "Couldn't save shortcuts. Try again.";
+const SAVE_ERROR: &str = "Couldn't save shortcuts.";
 
 impl Shortcuts {
     fn reload(self) {
@@ -93,11 +93,12 @@ impl Shortcuts {
         self,
         next: Bindings,
         platform: ShortcutPlatform,
-        feedback: Signal<Option<String>>,
+        notices: Notices,
+        failed: Signal<bool>,
     ) -> bool {
         let encoded =
             serde_json::to_string(&next).map_err(|_| "Could not encode shortcuts.".to_owned());
-        self.persist(next, platform, feedback, async move {
+        self.persist(next, platform, notices, failed, async move {
             preferences::save(Preference::Shortcuts, encoded?).await
         })
     }
@@ -105,32 +106,42 @@ impl Shortcuts {
         mut self,
         next: Bindings,
         platform: ShortcutPlatform,
-        mut feedback: Signal<Option<String>>,
+        notices: Notices,
+        mut failed: Signal<bool>,
         write: impl std::future::Future<Output = Result<(), String>> + 'static,
     ) -> bool {
         if !*self.ready.peek() || *self.saving.peek() {
             return false;
         }
         if let Err(error) = next.validate(platform) {
-            feedback.set(Some(error));
+            failed.set(true);
+            notices.show(error);
             return false;
         }
         self.saving.set(true);
-        feedback.set(None);
+        failed.set(false);
+        notices.withdraw(SAVE_ERROR);
         Runtime::current().spawn(self.owner, async move {
             // Do not publish unacknowledged changes or tie a disk write to an editor.
+            // Storage wording stays out of the notice.
             match write.await {
                 Ok(()) => self.value.set(next),
                 Err(_) => {
-                    if let Ok(mut feedback) = feedback.try_write() {
-                        *feedback = Some(SAVE_ERROR.into());
+                    // The editor stays open when it is still there.
+                    if let Ok(mut failed) = failed.try_write() {
+                        *failed = true;
                     }
+                    notices.show(SAVE_ERROR);
                 }
             }
             self.saving.set(false);
         });
         true
     }
+}
+
+pub(crate) fn selection_supported(mobile: bool) -> bool {
+    !mobile
 }
 
 pub(crate) fn dispatch_app_action(
@@ -178,28 +189,36 @@ pub(crate) fn dispatch_app_action(
             start_new_chat(app);
             focus_composer();
         }
+        ShortcutAction::OpenDashboard if !mobile => {
+            dismiss_navigation_surfaces(app, false);
+            navigator.push(AppRoute::Chat {});
+            crate::features::workspace::tabs::open_dashboard(app);
+        }
         ShortcutAction::FocusComposer => {
             dismiss_navigation_surfaces(app, true);
+            front_chat(app);
             navigator.push(AppRoute::Chat {});
             focus_composer();
         }
-        ShortcutAction::AddSelection =>
-        {
+        ShortcutAction::AddSelection => {
             #[cfg(target_arch = "wasm32")]
-            if !mobile && !selection::import_focused(app) {
-                app.write().ui.shortcut_status = Some("Select some text first.".into());
-                clear_shortcut_status(app);
+            {
+                if selection_supported(mobile) {
+                    if let Err(message) = selection::import_focused(app) {
+                        crate::features::notice::show(app, message);
+                    }
+                }
             }
         }
         ShortcutAction::SearchChats => {
             dismiss_navigation_surfaces(app, true);
             navigator.push(AppRoute::Chat {});
-            app.write().ui.active_modal = Some(ModalView::Search);
+            crate::components::shared::modals::open_search(app);
         }
-        ShortcutAction::SearchProjects => {
+        ShortcutAction::AddProject => {
             dismiss_navigation_surfaces(app, true);
             navigator.push(AppRoute::Chat {});
-            crate::features::projects::open_catalog(app);
+            crate::features::projects::open_create(app);
         }
         ShortcutAction::ToggleSidebar => {
             dismiss_navigation_surfaces(app, false);
@@ -214,16 +233,19 @@ pub(crate) fn dispatch_app_action(
         }
         ShortcutAction::SelectModel => {
             dismiss_navigation_surfaces(app, true);
+            front_chat(app);
             navigator.push(AppRoute::Chat {});
             app.write().runtime.picker = Some(RuntimePickerView::Model);
         }
         ShortcutAction::SelectMainAgent => {
             dismiss_navigation_surfaces(app, true);
+            front_chat(app);
             navigator.push(AppRoute::Chat {});
             app.write().runtime.picker = Some(RuntimePickerView::Agent);
         }
         ShortcutAction::SelectThinking => {
             dismiss_navigation_surfaces(app, true);
+            front_chat(app);
             navigator.push(AppRoute::Chat {});
             app.write().runtime.picker = Some(RuntimePickerView::Variant);
         }
@@ -239,48 +261,41 @@ pub(crate) fn dispatch_app_action(
             });
         }
         ShortcutAction::ToggleTools => {
-            let view = app.with_mut(|state| {
-                let view = match state.chat.tool_calls {
-                    ToolCallView::Full => ToolCallView::Minimal,
-                    ToolCallView::Minimal => ToolCallView::Compressed,
-                    ToolCallView::Compressed => ToolCallView::Full,
-                };
-                state.chat.tool_calls = view;
-                crate::features::device_preferences::reset_tool_disclosure(&mut state.chat);
-                state.ui.shortcut_status = Some(format!("Tool view: {}", tool_view_label(view)));
-                view
+            use crate::features::device_preferences::{Change, DeviceExperience};
+            let Some(device) = try_consume_context::<DeviceExperience>() else {
+                return;
+            };
+            let (mut next, revision) = {
+                let saved = device.value.peek();
+                (saved.chat, saved.revision)
+            };
+            next.tool_calls = match next.tool_calls {
+                ToolCallView::Full => ToolCallView::Minimal,
+                ToolCallView::Minimal => ToolCallView::Compressed,
+                ToolCallView::Compressed => ToolCallView::Full,
+            };
+            let view = next.tool_calls;
+            device.change_after_save(app, revision, Change::Chat(next), move || {
+                crate::features::notice::show(app, format!("Tool view: {}", tool_view_label(view)));
             });
-            // The cycle is the saved choice, as if picked in Settings.
-            if let Some(device) =
-                try_consume_context::<crate::features::device_preferences::DeviceExperience>()
-            {
-                let mut next = device.value.peek().chat;
-                next.tool_calls = view;
-                device.change(
-                    app,
-                    device.value.peek().revision,
-                    crate::features::device_preferences::Change::Chat(next),
-                );
-            }
-            clear_shortcut_status(app);
         }
         ShortcutAction::ToggleReasoning => {
-            app.with_mut(|state| {
+            let shown = app.with_mut(|state| {
                 state.chat.thinking = if state.chat.thinking == ThinkingView::Full {
                     ThinkingView::Compressed
                 } else {
                     ThinkingView::Full
                 };
-                state.ui.shortcut_status = Some(
-                    if state.chat.thinking == ThinkingView::Full {
-                        "Reasoning shown"
-                    } else {
-                        "Reasoning hidden"
-                    }
-                    .to_owned(),
-                );
+                state.chat.thinking == ThinkingView::Full
             });
-            clear_shortcut_status(app);
+            crate::features::notice::show(
+                app,
+                if shown {
+                    "Reasoning shown"
+                } else {
+                    "Reasoning hidden"
+                },
+            );
         }
         ShortcutAction::CopyLastResponse => {
             let response = app
@@ -326,12 +341,10 @@ pub(crate) fn dispatch_app_action(
                         Ok(()) => "Last response copied".to_owned(),
                         Err(error) => error,
                     };
-                    app.write().ui.shortcut_status = Some(status);
-                    clear_shortcut_status(app);
+                    crate::features::notice::show(app, status);
                 });
             } else {
-                app.write().ui.shortcut_status = Some("No completed response to copy".to_owned());
-                clear_shortcut_status(app);
+                crate::features::notice::show(app, "No completed response to copy");
             }
         }
         // Feature-specific navigation is dispatched by its focused owner.
@@ -339,52 +352,24 @@ pub(crate) fn dispatch_app_action(
     }
 }
 
+/// Composer keys act on the chat, so a page tab in front gives way to it.
+fn front_chat(mut app: Signal<AppState>) {
+    app.with_mut(|state| {
+        crate::features::workspace::tabs::show_chat(state);
+        state.ui.desktop_scheduled = false;
+    });
+}
+
 pub(crate) fn dismiss_navigation_surfaces(mut app: Signal<AppState>, close_sidebar: bool) {
     app.with_mut(|state| {
         state.ui.command_surface = None;
         state.ui.command_query.clear();
-        state.ui.desktop_scheduled = false;
         state.runtime.picker = None;
         state.ui.active_modal = None;
         if close_sidebar {
             state.ui.sidebar_open = false;
         }
     });
-}
-pub(crate) fn clear_shortcut_status(mut app: Signal<AppState>) {
-    let (generation, status) = app.with_mut(|state| {
-        let generation = next_shortcut_status_generation(&mut state.ui);
-        (generation, state.ui.shortcut_status.clone())
-    });
-    spawn(async move {
-        futures_timer::Delay::new(std::time::Duration::from_millis(1800)).await;
-        app.with_mut(|state| expire_shortcut_status(&mut state.ui, generation, status.as_deref()));
-    });
-}
-
-fn next_shortcut_status_generation(ui: &mut crate::models::UiState) -> u64 {
-    ui.shortcut_status_generation = ui.shortcut_status_generation.wrapping_add(1);
-    ui.shortcut_status_generation
-}
-
-fn expire_shortcut_status(ui: &mut crate::models::UiState, generation: u64, status: Option<&str>) {
-    if ui.shortcut_status_generation == generation && ui.shortcut_status.as_deref() == status {
-        ui.shortcut_status = None;
-    }
-}
-
-#[test]
-fn an_older_timeout_cannot_clear_a_newer_toast_with_the_same_text() {
-    let mut ui = crate::models::UiState::default();
-    let text = tool_view_label(ToolCallView::Full);
-    ui.shortcut_status = Some(text.into());
-    let first = next_shortcut_status_generation(&mut ui);
-    ui.shortcut_status = Some(text.into());
-    let second = next_shortcut_status_generation(&mut ui);
-    expire_shortcut_status(&mut ui, first, Some(text));
-    assert_eq!(ui.shortcut_status.as_deref(), Some(text));
-    expire_shortcut_status(&mut ui, second, Some(text));
-    assert!(ui.shortcut_status.is_none());
 }
 pub(crate) fn focus_composer() {
     crate::primitives::focus::request("Message Kanto Bot");

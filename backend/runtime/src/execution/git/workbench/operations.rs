@@ -2,8 +2,7 @@
 use super::*;
 use crate::storage::db::git_operations as journal;
 
-/// Sibling effect leaves may report only a state they actually observed (including
-/// conflict/wait, abort and quit). A nonzero process exit by itself is NOT one.
+/// A nonzero process exit does not prove the checkout was left untouched.
 #[derive(Debug)]
 struct ObservedOutcome {
     state: GitOperationState,
@@ -15,23 +14,28 @@ impl std::fmt::Display for ObservedOutcome {
     }
 }
 impl std::error::Error for ObservedOutcome {}
-pub(super) fn observed_outcome(
-    state: GitOperationState,
-    message: impl Into<String>,
-) -> anyhow::Error {
+fn observed_outcome(cancelled: bool, message: impl Into<String>) -> anyhow::Error {
     ObservedOutcome {
-        state,
+        state: if cancelled {
+            GitOperationState::Cancelled
+        } else {
+            GitOperationState::Unknown
+        },
         message: message.into(),
     }
     .into()
 }
-fn settlement(result: &Result<()>) -> (GitOperationState, String) {
+fn settlement(result: &Result<Option<&'static str>>) -> (GitOperationState, String) {
     match result {
-        Ok(()) => (GitOperationState::Succeeded, "Effect owner observed successful completion. This does not imply a clean checkout or an atomic Git/database transaction.".into()),
+        Ok(notice) => (
+            GitOperationState::Succeeded,
+            notice
+                .unwrap_or("Git completed. Refresh to see the current checkout.")
+                .into(),
+        ),
         Err(error) => match error.downcast_ref::<ObservedOutcome>() {
-            Some(observed) if !matches!(observed.state, GitOperationState::EffectInFlight | GitOperationState::Succeeded) =>
-                (observed.state.clone(), observed.message.clone()),
-            _ => (GitOperationState::Unknown, "Git operation failed. Partial changes may remain; inspect the repository before retrying.".into()),
+            Some(observed) => (observed.state.clone(), observed.message.clone()),
+            None => (GitOperationState::Unknown, "Git operation failed. Partial changes may remain; inspect the repository before retrying.".into()),
         },
     }
 }
@@ -43,7 +47,10 @@ pub(super) fn checked_command(result: crate::execution::command::CommandResult) 
         && !result.outcome.output_lossy
         && !result.outcome.output_truncated
     {
-        return Err(observed_outcome(GitOperationState::Cancelled, "Owned process cancellation was observed. Earlier Git/file effects may remain; this is not Git abort or rollback."));
+        return Err(observed_outcome(
+            true,
+            "Git was stopped. Changes made before it stopped may remain.",
+        ));
     }
     if !result.ok() || result.outcome.output_lossy || result.outcome.output_truncated {
         // Git diagnostics can contain configured URLs, paths or file contents.
@@ -51,6 +58,10 @@ pub(super) fn checked_command(result: crate::execution::command::CommandResult) 
         let stderr = result.stderr.to_ascii_lowercase();
         let reason = if stderr.contains("index.lock") {
             "Git could not write the index: check .git/index.lock and any other running Git process."
+        } else if stderr.contains("would be overwritten by checkout") {
+            "Git reported that local changes would be overwritten."
+        } else if stderr.contains("branch tip changed since preview") {
+            "Branch tip changed since preview; refresh before switching."
         } else if stderr.contains("permission denied") {
             "Git could not access repository data: permission denied."
         } else if stderr.contains("no space left on device") {
@@ -61,11 +72,11 @@ pub(super) fn checked_command(result: crate::execution::command::CommandResult) 
             "Git failed or returned incomplete output."
         };
         return Err(observed_outcome(
-            GitOperationState::Unknown,
+            false,
             format!(
-            "{reason} Status {:?}, exit {:?}. Partial changes may remain; inspect before retrying.",
-            result.outcome.status, result.outcome.exit_code
-        ),
+                "{reason} Status {:?}, exit {:?}. Partial changes may remain; inspect before retrying.",
+                result.outcome.status, result.outcome.exit_code
+            ),
         ));
     }
     Ok(result.stdout)
@@ -95,7 +106,6 @@ where
     A: Fn() -> F,
     F: Future<Output = Result<()>>,
 {
-    authority().await?;
     ensure!(
         !resources.handles.lifecycle.is_stopping(),
         "Runtime is stopping."
@@ -129,7 +139,7 @@ where
     // verified principal/project. A moved/deleted chat must not hide lost-ACK
     // facts. NEW effects still enter Workbench::open/authorize below, which
     // requires today's chat selection to match the captured project.
-    Ok(())
+    authority().await
 }
 pub(super) async fn query<A, F>(
     resources: &RuntimeResources,
@@ -225,8 +235,12 @@ where
     // effect, its cleanup and the final database update together.
     let owned_resources = resources.clone();
     let owned_principal = principal.clone();
-    let runtime = runtime.to_owned();
-    let task = resources
+    let owned_runtime = runtime.to_owned();
+    let scope = request.scope.clone();
+    let authority = std::sync::Arc::new(authority);
+    let effect_authority = authority.clone();
+    let (settlement_failed, settlement_failure) = tokio::sync::oneshot::channel();
+    let mut task = resources
         .handles
         .lifecycle
         .spawn(crate::resources::OwnedWork::Effect, None, async move {
@@ -235,10 +249,10 @@ where
             let db = &resources.store.database;
             let mut bench = Workbench::open(
                 resources,
-                &runtime,
+                &owned_runtime,
                 principal,
                 request.scope.clone(),
-                authority,
+                move || effect_authority(),
             )
             .await?;
             bench.git_gate = hook.as_ref().map(|(_, permit)| permit.clone());
@@ -278,55 +292,125 @@ where
                 bench.effect(&preview).await
             }
             .await;
-            let result = finish(db, principal.user_id(), &request, &effect, bench.snapshot()).await;
-            let original = if effect.is_ok() {
-                kanto_contracts::hooks::HookOriginalOutcome::Succeeded
-            } else {
-                match settlement(&effect).0 {
-                    GitOperationState::Cancelled => {
-                        kanto_contracts::hooks::HookOriginalOutcome::Cancelled
+            let mut switch_mismatch = false;
+            let result = finish(
+                db,
+                principal.user_id(),
+                &request,
+                &effect,
+                bench.snapshot(),
+                &mut switch_mismatch,
+            )
+            .await;
+            let (state, message) = settlement(&effect);
+            let original = match state {
+                GitOperationState::Succeeded => {
+                    kanto_contracts::hooks::HookOriginalOutcome::Succeeded
+                }
+                GitOperationState::Cancelled => {
+                    kanto_contracts::hooks::HookOriginalOutcome::Cancelled
+                }
+                _ => kanto_contracts::hooks::HookOriginalOutcome::Unknown,
+            };
+            drop(bench); // Do not hold the mutation lease while retrying storage or running hooks.
+            let result = match result {
+                Ok(result) => result,
+                Err(mut error) => {
+                    let message_for_caller = if switch_mismatch {
+                        format!("{SWITCH_MISMATCH} The warning could not be saved.")
+                    } else {
+                        format!(
+                            "Git outcome could not be saved for request {}. Check Operations before retrying.",
+                            request.request_id
+                        )
+                    };
+                    let uncertain = GitApplyResult::Uncertain {
+                        message: message_for_caller,
+                    };
+                    let _ = settlement_failed.send(uncertain.clone());
+                    while error.chain().any(crate::storage::db::is_driver_fault)
+                        || error.is::<tokio::time::error::Elapsed>()
+                    {
+                        tokio::select! {
+                            _ = resources.handles.lifecycle.wait_for_stop() => break,
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                        }
+                        let saved = if switch_mismatch {
+                            journal::note_switch_mismatch(
+                                db,
+                                principal.user_id(),
+                                &request,
+                                SWITCH_MISMATCH,
+                            )
+                            .await
+                        } else {
+                            journal::settle(db, principal.user_id(), &request, &state, &message)
+                                .await
+                        };
+                        match saved {
+                            Ok(_) => break,
+                            Err(next) => error = next,
+                        }
                     }
-                    GitOperationState::Failed => {
-                        kanto_contracts::hooks::HookOriginalOutcome::Failed
-                    }
-                    _ => kanto_contracts::hooks::HookOriginalOutcome::Unknown,
+                    uncertain
                 }
             };
-            drop(bench); // Post actions must not recursively acquire our mutation lease.
             if let Some((hooks, _)) = hook {
                 let _ = hooks
                     .observe(hooks.git_after_event(&request.request_id, original))
                     .await;
             }
-            result
+            Ok(result)
         })
         .context("Runtime stopped before Git operation started.")?;
-    task.await
-        .context("Git operation owner failed; inspect its retained request ID without replay.")?
+    let result = tokio::select! {
+        joined = &mut task => joined,
+        failure = settlement_failure => match failure {
+            Ok(uncertain) => Ok(Ok(uncertain)),
+            Err(_) => task.await,
+        },
+    };
+    authorize_scope(resources, runtime, principal, &scope, &*authority).await?;
+    result.context("Git operation owner failed; inspect its retained request ID without replay.")?
 }
 
 async fn finish(
     db: &crate::storage::db::Database,
     principal: &str,
     request: &GitApplyRequest,
-    effect: &Result<()>,
+    effect: &Result<Option<&'static str>>,
     after: impl Future<Output = Result<GitSnapshot>>,
+    switch_mismatch: &mut bool,
 ) -> Result<GitApplyResult> {
     let (state, message) = settlement(effect);
-    // Persist BEFORE polling the fallible after-snapshot; losing inspection must
-    // never erase an observed success, conflict, cancellation, abort or quit.
-    let operation = match journal::settle(db, principal, request, &state, &message).await {
-        Ok(operation) => operation,
-        Err(_) => return Ok(GitApplyResult::Uncertain { message: format!("Git outcome could not be durably settled for request {}. Admission is retained; look it up in Operations. Do not replay.", request.request_id) }),
-    };
-    if operation.state != GitOperationState::Succeeded {
+    // A failed refresh must not erase a confirmed checkout. A known follow-up
+    // problem is returned with the durable result rather than hidden by a snapshot.
+    let operation = journal::settle(db, principal, request, &state, &message).await?;
+    if operation.state != GitOperationState::Succeeded || matches!(effect, Ok(Some(_))) {
         return Ok(GitApplyResult::Recorded { operation });
     }
     match after.await {
-        Ok(snapshot) => Ok(GitApplyResult::Applied {
-            previous_state: request.expected_state.clone(),
-            snapshot,
-        }),
+        Ok(snapshot) => {
+            if let GitOperation::SwitchBranch { branch, object_id }
+            | GitOperation::SwitchBranchWithStash { branch, object_id } = &request.operation
+            {
+                let reference = format!("refs/heads/{branch}");
+                if snapshot.head_ref.as_deref() != Some(reference.as_str())
+                    || snapshot.head.as_ref() != Some(object_id)
+                {
+                    *switch_mismatch = true;
+                    let operation =
+                        journal::note_switch_mismatch(db, principal, request, SWITCH_MISMATCH)
+                            .await?;
+                    return Ok(GitApplyResult::Recorded { operation });
+                }
+            }
+            Ok(GitApplyResult::Applied {
+                request_id: operation.request_id,
+                previous_state: request.expected_state.clone(),
+                snapshot,
+            })
+        }
         Err(_) => Ok(GitApplyResult::Recorded { operation }),
     }
 }
@@ -335,20 +419,17 @@ async fn finish(
 mod tests {
     use super::*;
     #[test]
-    fn nonzero_or_generic_errors_never_fabricate_conflict_or_cancellation() {
-        let unknown: Result<()> = Err(anyhow::anyhow!("exit 1"));
+    fn generic_errors_do_not_imply_a_known_exit_or_cancellation() {
+        let unknown = Err(anyhow::anyhow!("exit 1"));
         assert_eq!(settlement(&unknown).0, GitOperationState::Unknown);
-        for state in [
-            GitOperationState::Waiting(GitWaitReason::Conflicts),
-            GitOperationState::Cancelled,
-            GitOperationState::Aborted,
-            GitOperationState::Quit,
-            GitOperationState::Failed,
+        for (cancelled, state) in [
+            (true, GitOperationState::Cancelled),
+            (false, GitOperationState::Unknown),
         ] {
-            let result = Err(observed_outcome(state.clone(), "actual observation"));
+            let result = Err(observed_outcome(cancelled, "actual observation"));
             assert_eq!(settlement(&result), (state, "actual observation".into()));
         }
-        assert_eq!(settlement(&Ok(())).0, GitOperationState::Succeeded);
+        assert_eq!(settlement(&Ok(None)).0, GitOperationState::Succeeded);
     }
     #[test]
     fn invalid_identity_cannot_silently_mint_a_new_effect() {
@@ -381,7 +462,7 @@ mod tests {
         let mut cancelled = outcome.clone();
         cancelled.status = CommandStatus::Cancelled;
         cancelled.exit_code = None;
-        let error = checked_command(result(cancelled.clone())).map(|_| ());
+        let error = checked_command(result(cancelled.clone())).map(|_| None);
         assert_eq!(settlement(&error).0, GitOperationState::Cancelled);
         for n in 0..4 {
             let mut uncertain = cancelled.clone();
@@ -395,14 +476,14 @@ mod tests {
                 }
             }
             assert_eq!(
-                settlement(&checked_command(result(uncertain)).map(|_| ())).0,
+                settlement(&checked_command(result(uncertain)).map(|_| None)).0,
                 GitOperationState::Unknown
             );
         }
         let mut locked = result(outcome.clone());
         locked.outcome.exit_code = Some(128);
         locked.stderr = "fatal: Unable to create '/private/secret-token/.git/index.lock': File exists. credential=do-not-persist".into();
-        let failure = checked_command(locked).map(|_| ());
+        let failure = checked_command(locked).map(|_| None);
         let (state, message) = settlement(&failure);
         assert_eq!(state, GitOperationState::Unknown);
         assert!(message.contains(".git/index.lock"));
@@ -425,7 +506,6 @@ mod tests {
                 object_id: "a".repeat(40),
             },
             expected_state: "exact-preview".into(),
-            confirmation: None,
         }
     }
     #[tokio::test]
@@ -440,16 +520,24 @@ mod tests {
         journal::admit(&db, "owner", &request, "Switch to topic")
             .await
             .unwrap();
-        let result = finish(&db, "owner", &request, &Ok(()), async {
-            assert_eq!(
-                journal::get(&db, "owner", &request.scope, &request.request_id)
-                    .await?
-                    .unwrap()
-                    .state,
-                GitOperationState::Succeeded
-            );
-            bail!("after-snapshot unavailable")
-        })
+        let mut switch_mismatch = false;
+        let result = finish(
+            &db,
+            "owner",
+            &request,
+            &Ok(None),
+            async {
+                assert_eq!(
+                    journal::get(&db, "owner", &request.scope, &request.request_id)
+                        .await?
+                        .unwrap()
+                        .state,
+                    GitOperationState::Succeeded
+                );
+                bail!("after-snapshot unavailable")
+            },
+            &mut switch_mismatch,
+        )
         .await
         .unwrap();
         let GitApplyResult::Recorded { operation } = result else {
@@ -460,37 +548,6 @@ mod tests {
             journal::reconcile(&db, "owner", &request).await.unwrap(),
             Some(operation)
         );
-    }
-    #[tokio::test]
-    async fn known_conflict_is_durable_without_polling_unavailable_snapshot() {
-        let db = crate::storage::db::Database::connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::storage::db::migrations::canonical::migrate(&db)
-            .await
-            .unwrap();
-        let request = request();
-        journal::admit(&db, "owner", &request, "sequence")
-            .await
-            .unwrap();
-        let effect = Err(observed_outcome(
-            GitOperationState::Waiting(GitWaitReason::Conflicts),
-            "Observed unmerged stages",
-        ));
-        let result = finish(&db, "owner", &request, &effect, async {
-            panic!("must not inspect before conflict settlement")
-        })
-        .await
-        .unwrap();
-        assert!(matches!(
-            result,
-            GitApplyResult::Recorded {
-                operation: GitOperationRecord {
-                    state: GitOperationState::Waiting(GitWaitReason::Conflicts),
-                    ..
-                }
-            }
-        ));
     }
     #[tokio::test]
     async fn authorized_lookup_needs_no_git_and_duplicate_never_reopens_a_repository() {

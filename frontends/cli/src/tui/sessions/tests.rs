@@ -3,8 +3,8 @@ use super::*;
 use kanto_client::{connection::ResourceContext, http::HttpConnection};
 use kanto_contracts::{
     conversations::{
-        sessions::{ChatRuntimeSelection, StoredMessage},
-        transcript::{TranscriptEntry, TranscriptPage},
+        sessions::ChatRuntimeSelection,
+        transcript::{TranscriptEntry, TranscriptMessage, TranscriptPage},
     },
     projects::{ProjectDirectory, ProjectSelection},
     runs::{ActiveAgentRun, AgentEvent, RunLifecycleState, SequencedAgentEvent},
@@ -89,38 +89,43 @@ fn project(id: &str) -> ProjectSelection {
         }),
     }
 }
-fn snapshot(owner: &RequestOwner, active: Option<ActiveAgentRun>) -> ChatSnapshot {
-    ChatSnapshot {
-        owner: owner.clone(),
-        active,
-        runtime: None,
-        todos: Vec::new(),
-        history: TranscriptPage {
-            project: Some(project("historical-project")),
-            entries: vec![TranscriptEntry {
-                message: StoredMessage {
-                    steered: false,
-                    bot_id: None,
-                    id: 4,
-                    chat_id: owner.source_chat,
-                    role: "assistant".into(),
-                    content: "historical answer".into(),
-                    attachments: Vec::new(),
-                    tool_name: None,
-                    tool_title: None,
-                    tool_target: None,
-                    tool_success: None,
-                    tool_presentation_json: None,
-                    provider_payload_json: None,
-                },
-                content_chars: 17,
-                tool_call_id: None,
-                presentation_deferred: false,
-                usage_limit: None,
-                failed_run: None,
-            }],
-            next_before: None,
-        },
+fn snapshot(owner: &RequestOwner, active: Option<ActiveAgentRun>) -> ValidatedChatSnapshot {
+    ChatSnapshot::new(owner.clone(), None, active, Vec::new(), history(owner)).unwrap()
+}
+
+fn history(owner: &RequestOwner) -> TranscriptPage {
+    TranscriptPage {
+        started_by: None,
+        bot_ids: Vec::new(),
+        running_since: None,
+        project: Some(project("historical-project")),
+        entries: vec![TranscriptEntry {
+            signed_out: None,
+            message: TranscriptMessage {
+                created_at: None,
+                reminder_prompt_names: Vec::new(),
+                sender: None,
+                steered: false,
+                bot_id: None,
+                id: 4,
+                chat_id: owner.source_chat,
+                role: "assistant".into(),
+                content: "historical answer".into(),
+                attachments: Vec::new(),
+                tool_name: None,
+                tool_title: None,
+                tool_target: None,
+                tool_success: None,
+                tool_presentation_json: None,
+            },
+            content_chars: 17,
+            tool_call_id: None,
+            presentation_deferred: false,
+            usage_limit: None,
+            failed_run: None,
+        }],
+        next_before: None,
+        seen_through: None,
     }
 }
 fn active(chat: i64) -> ActiveAgentRun {
@@ -903,8 +908,7 @@ fn settled_history_opens_without_active_run_and_saved_access_is_only_next_send_p
         .editor
         .insert("unsent in historical chat");
     let owner = registry.capture_request(tab, RequestKind::View).unwrap();
-    let mut data = snapshot(&owner, None);
-    data.runtime = Some(ChatRuntimeSelection {
+    let runtime = ChatRuntimeSelection {
         chat_id: 10,
         model_selection: None,
         access_scope: Some(AccessScope::FullAccess),
@@ -913,11 +917,19 @@ fn settled_history_opens_without_active_run_and_saved_access_is_only_next_send_p
         model_id: "saved-model".into(),
         thinking_variant: kanto_contracts::providers::ThinkingVariant::Default,
         worktree: None,
-    });
+    };
+    let data = ChatSnapshot::new(
+        owner.clone(),
+        Some(runtime),
+        None,
+        Vec::new(),
+        history(&owner),
+    )
+    .unwrap();
     registry
         .install_snapshot(data, |transcript, data| {
             transcript.extend(
-                data.history
+                data.history()
                     .entries
                     .iter()
                     .map(|entry| entry.message.content.clone()),
@@ -950,48 +962,42 @@ fn active_snapshot_installs_actual_ticket_floor_and_cannot_replace_new_run_custo
     assert_eq!(state.run().unwrap().cursor, 12);
     let refresh = registry.capture_request(tab, RequestKind::View).unwrap();
     assert_eq!(
-        registry.install_snapshot(snapshot(&refresh, None), |_, _| panic!(
-            "live custody overwritten"
-        )),
+        registry.install_snapshot(snapshot(&refresh, None), |_, _| {
+            panic!("live custody overwritten")
+        }),
         Err(SessionError::RunUnresolved)
     );
 }
 
 #[test]
-fn snapshots_reject_aba_wrong_chat_private_payload_and_invalid_active_run() {
+fn snapshots_reject_aba_wrong_chat_and_invalid_active_run() {
     let (mut registry, connection, _) = fixture();
     let tab = registry.open_chat(&connection, 10, owners).unwrap();
     let old = registry.capture_request(tab, RequestKind::View).unwrap();
     let other = registry.open_chat(&connection, 11, owners).unwrap();
     registry.activate(tab, &connection).unwrap();
     assert_eq!(
-        registry.install_snapshot(snapshot(&old, None), |_, _| panic!("stale snapshot")),
+        registry.install_snapshot(snapshot(&old, None), |_, _| { panic!("stale snapshot") }),
         Err(SessionError::StaleOwner)
     );
     let current = registry.capture_request(tab, RequestKind::View).unwrap();
-    let mut invalid = snapshot(&current, None);
-    invalid.history.entries[0].message.chat_id = 11;
-    assert_eq!(
-        registry.install_snapshot(invalid, |_, _| panic!("wrong chat")),
-        Err(SessionError::InvalidSnapshot)
-    );
-    let mut invalid = snapshot(&current, None);
-    invalid.history.entries[0].message.provider_payload_json = Some("private replay".into());
-    assert_eq!(
-        registry.install_snapshot(invalid, |_, _| panic!("private history")),
-        Err(SessionError::InvalidSnapshot)
-    );
-    let mut invalid = snapshot(&current, Some(active(11)));
-    assert_eq!(
-        registry.install_snapshot(invalid, |_, _| panic!("wrong run")),
-        Err(SessionError::InvalidSnapshot)
-    );
-    invalid = snapshot(&current, Some(active(10)));
-    invalid.active.as_mut().unwrap().status = RunLifecycleState::Completed;
-    assert_eq!(
-        registry.install_snapshot(invalid, |_, _| panic!("invented active run")),
-        Err(SessionError::InvalidSnapshot)
-    );
+    let validate = |active, page| ChatSnapshot::new(current.clone(), None, active, vec![], page);
+    let mut wrong_chat = history(&current);
+    wrong_chat.entries[0].message.chat_id = 11;
+    assert!(matches!(
+        validate(None, wrong_chat),
+        Err(ClientError::InvalidResponse)
+    ));
+    assert!(matches!(
+        validate(Some(active(11)), history(&current)),
+        Err(ClientError::InvalidResponse)
+    ));
+    let mut stopped = active(10);
+    stopped.status = RunLifecycleState::Completed;
+    assert!(matches!(
+        validate(Some(stopped), history(&current)),
+        Err(ClientError::InvalidResponse)
+    ));
     assert!(registry.get(other).unwrap().transcript.is_empty());
 }
 
@@ -1001,12 +1007,15 @@ fn chat_collision_and_request_exhaustion_leave_existing_state_intact() {
     let b = registry.open_chat(&connection, 7, owners).unwrap();
     registry.get_mut(a).unwrap().editor.insert("draft");
     let owner = registry.begin_submission(a, "draft".into()).unwrap();
-    assert!(matches!(
-        registry.admit(&owner, ticket(7, "collision", 0)),
-        Err(SessionError::ChatAlreadyRetained)
-    ));
-    assert!(registry.get(a).unwrap().pending().is_some());
-    assert_eq!(registry.get(a).unwrap().chat_id(), 0);
+    registry.get_mut(a).unwrap().editor.insert(" newer");
+    let admission = registry.admit(&owner, ticket(7, "collision", 0)).unwrap();
+    assert_eq!(admission.existing_tab, Some(b));
+    let draft = registry.get(a).unwrap();
+    assert!(draft.pending().is_none());
+    assert!(!draft.blockers(ResourceBlockers::default()).pending_effect);
+    assert_eq!(draft.chat_id(), 0);
+    assert!(draft.run().is_none());
+    assert_eq!(draft.editor.text(), "draft newer");
     registry.get_mut(b).unwrap().request_generation = u64::MAX;
     assert!(matches!(
         registry.capture_request(b, RequestKind::View),
@@ -1077,6 +1086,21 @@ fn one_preparation_capture_freezes_actual_public_intent_without_following_select
     assert_eq!(
         registry.get(a).unwrap().context.model.as_deref(),
         Some("next-model")
+    );
+}
+
+#[test]
+fn unpinned_send_freezes_the_displayed_access() {
+    let (mut registry, connection, _) = fixture();
+    let tab = registry.open_chat(&connection, 7, owners).unwrap();
+    registry.get_mut(tab).unwrap().saved_next_access = Some(AccessScope::ReadOnly);
+    let shown = registry.get(tab).unwrap().next_run_access();
+    assert_eq!(shown, AccessScope::ReadOnly);
+    let owner = registry.begin_submission(tab, "request".into()).unwrap();
+    registry.get_mut(tab).unwrap().saved_next_access = Some(AccessScope::FullAccess);
+    assert_eq!(
+        registry.capture_preparation(&owner).unwrap().access(),
+        shown
     );
 }
 

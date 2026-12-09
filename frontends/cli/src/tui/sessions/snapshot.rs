@@ -11,16 +11,70 @@ use kanto_contracts::{
 };
 
 pub(crate) struct ChatSnapshot {
-    pub owner: RequestOwner,
-    pub runtime: Option<ChatRuntimeSelection>,
-    pub active: Option<ActiveAgentRun>,
-    pub todos: Vec<kanto_contracts::todos::Todo>,
+    pub(crate) owner: RequestOwner,
+    pub(crate) runtime: Option<ChatRuntimeSelection>,
+    pub(crate) active: Option<ActiveAgentRun>,
+    pub(crate) todos: Vec<kanto_contracts::todos::Todo>,
     /// Includes the actual chat project. There is no chat_project client method
     /// in this source; do not substitute selected_project() or invocation cwd.
-    pub history: TranscriptPage,
+    pub(crate) history: TranscriptPage,
 }
+pub(crate) struct ValidatedChatSnapshot(ChatSnapshot);
+
+impl ValidatedChatSnapshot {
+    pub(crate) fn snapshot(&self) -> &ChatSnapshot {
+        &self.0
+    }
+}
+
 impl ChatSnapshot {
-    pub(super) fn valid(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn new(
+        owner: RequestOwner,
+        runtime: Option<ChatRuntimeSelection>,
+        active: Option<ActiveAgentRun>,
+        todos: Vec<kanto_contracts::todos::Todo>,
+        history: TranscriptPage,
+    ) -> Result<ValidatedChatSnapshot, ClientError> {
+        Self {
+            owner,
+            runtime,
+            active,
+            todos,
+            history,
+        }
+        .validate()
+    }
+
+    pub(super) fn owner(&self) -> &RequestOwner {
+        &self.owner
+    }
+
+    pub(super) fn runtime(&self) -> Option<&ChatRuntimeSelection> {
+        self.runtime.as_ref()
+    }
+
+    pub(crate) fn active(&self) -> Option<&ActiveAgentRun> {
+        self.active.as_ref()
+    }
+
+    pub(crate) fn todos(&self) -> &[kanto_contracts::todos::Todo] {
+        &self.todos
+    }
+
+    pub(crate) fn history(&self) -> &TranscriptPage {
+        &self.history
+    }
+
+    pub(crate) fn validate(self) -> Result<ValidatedChatSnapshot, ClientError> {
+        if self.valid() {
+            Ok(ValidatedChatSnapshot(self))
+        } else {
+            Err(ClientError::InvalidResponse)
+        }
+    }
+
+    fn valid(&self) -> bool {
         let chat = self.owner.source_chat;
         chat > 0
             && self.runtime.as_ref().is_none_or(|row| row.chat_id == chat)
@@ -60,7 +114,6 @@ pub(crate) fn valid_transcript_page(request: &TranscriptRequest, page: &Transcri
                 && message.id > 0
                 && message.id <= request.through
                 && request.before.is_none_or(|before| message.id < before)
-                && message.provider_payload_json.is_none()
                 && message.role != "provider_context"
                 && chars <= entry.content_chars
                 && chars
@@ -91,7 +144,9 @@ pub(crate) fn valid_transcript_page(request: &TranscriptRequest, page: &Transcri
 /// Capture RequestOwner before spawn. install_snapshot must check this against
 /// the retained owner's current actual epoch; comparing a capture with itself
 /// here cannot establish that navigation/re-authentication has not occurred.
-pub(crate) async fn load_chat_snapshot(owner: RequestOwner) -> Result<ChatSnapshot, ClientError> {
+pub(crate) async fn load_chat_snapshot(
+    owner: RequestOwner,
+) -> Result<ValidatedChatSnapshot, ClientError> {
     if owner.source_chat <= 0 {
         return Err(ClientError::InvalidRequest);
     }
@@ -117,15 +172,12 @@ pub(crate) async fn load_chat_snapshot(owner: RequestOwner) -> Result<ChatSnapsh
         })
         .await?;
     let todos = session.connection().load_todos(owner.source_chat).await?;
-    let snapshot = ChatSnapshot {
+    ChatSnapshot {
         owner,
         runtime,
         active,
         todos,
         history,
-    };
-    if !snapshot.valid() {
-        return Err(ClientError::InvalidResponse);
     }
-    Ok(snapshot)
+    .validate()
 }

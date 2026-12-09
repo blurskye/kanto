@@ -1,17 +1,15 @@
 //! Machine configuration drafts live at the application root. Explicit saves,
 //! not per-keystroke autosave, carry the revision the user actually observed.
-use crate::features::agents::state::AgentConfig;
 use crate::models::AppState;
 use crate::primitives::controls::{Button, Div};
 use dioxus::prelude::*;
 use kanto_client::{configuration::ConfigurationConnection, connection::ClientError};
-use kanto_contracts::configuration::{Configuration, StoredAgent};
+use kanto_contracts::configuration::Configuration;
 mod instructions;
 pub(crate) mod operations;
 pub(crate) mod state;
 #[cfg(test)]
 mod tests;
-pub(crate) use instructions::InstructionMigration;
 
 pub(crate) fn edited(mut app: Signal<AppState>) {
     app.with_mut(|state| {
@@ -21,23 +19,6 @@ pub(crate) fn edited(mut app: Signal<AppState>) {
 }
 pub(crate) fn composition(mut app: Signal<AppState>, active: bool) {
     app.write().configuration_edit.composition(active);
-}
-fn agent(a: AgentConfig) -> StoredAgent {
-    StoredAgent {
-        id: a.id,
-        name: a.name,
-        is_main_agent: a.is_main_agent,
-        is_subagent: a.is_subagent,
-        description: a.description,
-        icon: a.icon,
-        provider: a.provider,
-        model: a.model,
-        model_selection: a.model_selection,
-        default_thinking_variant: a.default_thinking_variant.label().into(),
-        prompt: a.prompt,
-        tail: a.tail,
-        tools: a.tools,
-    }
 }
 #[derive(Clone, Copy)]
 pub(crate) enum PreferenceFlag {
@@ -71,19 +52,33 @@ pub(crate) fn set_flag(mut app: Signal<AppState>, flag: PreferenceFlag, value: b
 /// The name the agents call you. Empty falls back to the sign-in name.
 pub(crate) fn set_display_name(mut app: Signal<AppState>, name: &str) {
     let name = name.trim().to_owned();
-    if app.peek().configuration_pending
-        || app.peek().settings.original.blocked()
-        || app.peek().configuration_edit.composing
-        || app.peek().configuration.is_none()
-        || app.peek().preferences.display_name == name
+    let state = app.peek();
+    let Some(saved) = state.configuration.as_ref() else {
+        return;
+    };
+    if state.configuration_pending
+        || state.settings.original.blocked()
+        || state.configuration_edit.composing
     {
         return;
     }
-    app.with_mut(|state| {
-        state.preferences.display_name = name.clone();
-        state.configuration_edit.edited();
-        state.configuration_status = "Unsaved changes".into();
-    });
+    let already_saved = saved.preferences.display_name == name;
+    let changed = state.preferences.display_name != name;
+    drop(state);
+    if changed {
+        app.with_mut(|state| {
+            state.preferences.display_name = name.clone();
+            state.configuration_edit.edited();
+            state.configuration_status = if draft_changed(state) {
+                "Unsaved changes".into()
+            } else {
+                String::new()
+            };
+        });
+    }
+    if already_saved {
+        return;
+    }
     let receipt = submit(app, Change::DisplayName(name));
     spawn(async move {
         let _ = receipt.await;
@@ -101,7 +96,7 @@ pub(crate) fn set_compaction(
         return;
     }
     app.with_mut(|state| {
-        state.preferences.compaction = mode;
+        state.preferences.model_rules.all.compaction = Some(mode);
         state.configuration_edit.edited();
         state.configuration_status = "Unsaved changes".into();
     });
@@ -123,7 +118,7 @@ pub(crate) fn set_codemode(
         return;
     }
     app.with_mut(|state| {
-        state.preferences.codemode = mode;
+        state.preferences.model_rules.all.codemode = Some(mode);
         state.configuration_edit.edited();
         state.configuration_status = "Unsaved changes".into();
     });
@@ -133,35 +128,43 @@ pub(crate) fn set_codemode(
     });
 }
 
-/// Bot defaults › Project copies: how a bot's own copy of a project is made.
-pub(crate) fn set_bot_copy_method(
+/// AI › Models › one rule (every model, a provider's or a model's): shows at
+/// once and saves through the machine configuration. The receipt says whether
+/// it went through; a blocked save changes nothing.
+pub(crate) fn set_model_rule(
     mut app: Signal<AppState>,
-    method: kanto_contracts::bots::CopyMethod,
-) {
-    if app.peek().configuration_pending
+    scope: super::model_rules::ModelScope,
+    rule: kanto_contracts::providers::model_rules::ModelRule,
+) -> impl std::future::Future<Output = Result<(), ClientError>> {
+    let blocked = app.peek().configuration_pending
         || app.peek().settings.original.blocked()
         || app.peek().configuration_edit.composing
         || app.peek().configuration.is_none()
-        || app.peek().preferences.bots.copy_method == method
-    {
-        return;
+        || !rule.valid();
+    let receipt = (!blocked).then(|| {
+        app.with_mut(|state| {
+            scope.put(&mut state.preferences.model_rules, rule.clone());
+            state.configuration_edit.edited();
+            state.configuration_status = "Unsaved changes".into();
+        });
+        submit(app, Change::ModelRule(scope, rule))
+    });
+    async move {
+        match receipt {
+            Some(receipt) => receipt.await,
+            None => Err(ClientError::Conflict),
+        }
     }
-    app.with_mut(|state| {
-        state.preferences.bots.copy_method = method;
-        state.configuration_edit.edited();
-        state.configuration_status = "Unsaved changes".into();
-    });
-    let receipt = submit(app, Change::BotCopy(method));
-    spawn(async move {
-        let _ = receipt.await;
-    });
 }
 
 enum Change {
     MoveInstructions(instructions::InstructionMove, super::draft::Edit),
     ToolCalling(kanto_contracts::configuration::Codemode),
     Compaction(kanto_contracts::configuration::CompactionMode),
-    BotCopy(kanto_contracts::bots::CopyMethod),
+    ModelRule(
+        super::model_rules::ModelScope,
+        kanto_contracts::providers::model_rules::ModelRule,
+    ),
     DisplayName(String),
     MachineName,
     Flag(PreferenceFlag, bool),
@@ -193,7 +196,10 @@ fn submit(
     let (send, receive) = futures_channel::oneshot::channel();
     let source = super::run_view::capture(app);
     let mut configuration = app.peek().configuration.clone();
-    if app.peek().configuration_pending
+    let agent_change = matches!(&change, Change::Agents);
+    if agent_change && app.peek().agents.save_conflict.is_some() {
+        let _ = send.send(Err(ClientError::Conflict));
+    } else if app.peek().configuration_pending
         || app.peek().settings.original.blocked()
         || app.peek().configuration_edit.composing
         || configuration.is_none()
@@ -204,8 +210,12 @@ fn submit(
     } else {
         let mut configuration = configuration.take().unwrap();
         let default_change = matches!(&change, Change::Default(_));
-        let name_change = matches!(&change, Change::MachineName);
-        if name_change {
+        let name_change = match &change {
+            Change::MachineName => Some(operations::NameChange::Machine),
+            Change::DisplayName(_) => Some(operations::NameChange::Display),
+            _ => None,
+        };
+        if name_change == Some(operations::NameChange::Machine) {
             let name = app.peek().machine_name.clone();
             if !kanto_contracts::configuration::valid_machine_name(&name) {
                 app.write().configuration_status =
@@ -231,13 +241,13 @@ fn submit(
             None
         };
         if let Change::ToolCalling(mode) = &change {
-            configuration.preferences.codemode = *mode;
+            configuration.preferences.model_rules.all.codemode = Some(*mode);
         }
         if let Change::Compaction(mode) = &change {
-            configuration.preferences.compaction = *mode;
+            configuration.preferences.model_rules.all.compaction = Some(*mode);
         }
-        if let Change::BotCopy(method) = &change {
-            configuration.preferences.bots.copy_method = *method;
+        if let Change::ModelRule(scope, rule) = &change {
+            scope.put(&mut configuration.preferences.model_rules, rule.clone());
         }
         if let Change::DisplayName(name) = &change {
             configuration.preferences.display_name = name.clone();
@@ -245,28 +255,9 @@ fn submit(
         if let Change::Flag(flag, value) = &change {
             flag.apply(&mut configuration.preferences, *value);
         }
-        if matches!(&change, Change::Agents) {
-            configuration.agents = app
-                .peek()
-                .agents
-                .items
-                .clone()
-                .into_iter()
-                .map(|a| {
-                    let mut value = agent(a);
-                    if let Some(old) = configuration.agents.iter().find(|old| old.id == value.id) {
-                        if kanto_contracts::providers::ThinkingVariant::from_label(
-                            &old.default_thinking_variant,
-                        )
-                        .label()
-                            == value.default_thinking_variant
-                        {
-                            value.default_thinking_variant = old.default_thinking_variant.clone();
-                        }
-                    }
-                    value
-                })
-                .collect();
+        let agent_base = agent_change.then(|| configuration.agents.clone());
+        if agent_base.is_some() {
+            configuration.agents = super::agents::saving::projection(&app.peek().agents.items);
         }
         if let Change::Default(default) = change {
             configuration.default_runtime = Some(default);
@@ -281,6 +272,7 @@ fn submit(
             default_edit,
             default_change,
             name_change,
+            agent_base,
             instruction_move,
         ) {
             Ok(flight) => operations::dispatch(app, flight, send),
@@ -307,22 +299,43 @@ async fn save_receipt(
 /// save says why. Failures belong to Settings.
 #[component]
 pub(crate) fn ConfigurationPending(app: Signal<AppState>) -> Element {
+    let state = app.read();
+    let original = &state.settings.original;
+    let name_dirty = display_name_dirty(&state);
+    let idle = !state.configuration_pending && !original.blocked();
+    let can_review = if name_dirty {
+        super::run_view::capture(app).owner_endpoint().is_ok()
+    } else {
+        original.read_current()
+    };
     rsx! {
-        if app.read().configuration_pending || app.read().settings.original.blocked() {
-            if app.read().settings.original.blocked() {
-                p { class: "mb-0 mt-3 text-xs text-kanto-secondary", role: "status", "{app.read().configuration_status}" }
-            }
+        if original.blocked() && !state.configuration_pending {
+            p { class: "mb-0 mt-3 text-xs text-kanto-secondary", role: "status", "{state.configuration_status}" }
             operations::Reconciliation { app }
         }
-        if app.read().settings.original.name_conflict() && !app.read().configuration_pending {
-            Button { r#type: "button", class: "min-h-11 px-3 text-xs", disabled: app.read().configuration_edit.composing || !app.read().settings.original.read_current(),
+        if idle && (name_dirty || original.name_conflict().is_some()) {
+            Button { r#type: "button", class: "min-h-11 px-3 text-xs", disabled: state.configuration_edit.composing || !can_review,
                 onclick: move |_| reload(app), "Read saved configuration for review" }
-            if !app.read().settings.original.read_current() {
+            if !can_review {
                 p { class: "text-xs text-kanto-secondary", "The sign-in for this machine ended. Your edits were kept; sign in again to save them." }
             }
             operations::ReviewedChanges { app, agents: false }
+            if name_dirty {
+                Button { r#type: "button", class: "min-h-11 px-3 text-xs", disabled: state.configuration_edit.composing || !can_review,
+                    onclick: move |_| {
+                        let name = app.peek().preferences.display_name.clone();
+                        set_display_name(app, &name);
+                    }, "Retry saving your name" }
+            }
         }
     }
+}
+
+fn display_name_dirty(state: &AppState) -> bool {
+    state
+        .configuration
+        .as_ref()
+        .is_some_and(|saved| state.preferences.display_name != saved.preferences.display_name)
 }
 
 #[component]
@@ -330,24 +343,22 @@ pub(crate) fn ConfigurationActions(
     app: Signal<AppState>,
     #[props(default)] agents: bool,
 ) -> Element {
-    let mut failed = use_signal(|| None::<super::run_view::Source>);
     rsx! {
         Div { class:"grid min-w-0 gap-1", title:"Selected machine · admin settings",
             Div { class:"flex flex-wrap gap-2",
             Button { r#type:"button", class:"min-h-11 rounded-md border border-kanto-border bg-kanto-raised px-3 text-xs", aria_label:"Save configuration", disabled:app.read().configuration_pending || app.read().settings.original.blocked() || app.read().configuration_edit.composing || app.read().configuration.is_none() || (!agents && !kanto_contracts::configuration::valid_machine_name(&app.read().machine_name)),
                 onclick:move |_| {
-                    failed.set(None);
                     let source = super::run_view::capture(app);
                     let receipt = submit(app, if agents { Change::Agents } else { Change::MachineName });
                     spawn(async move {
                         if receipt.await.is_err() && source.runtime_current() {
-                            failed.set(Some(source));
+                            crate::features::notice::show(app, "Couldn't confirm the save.");
                         }
                     });
                 }, "Save" }
             Button { r#type: "button", class: "min-h-11 rounded-md border border-kanto-border px-3 text-xs", aria_label: "Discard configuration changes",
                 disabled: app.read().configuration_pending || app.read().settings.original.blocked() || app.read().configuration_edit.composing || app.read().configuration.is_none(),
-                onclick: move |_| { failed.set(None); discard(app, agents); }, "Discard changes" }
+                onclick: move |_| discard(app, agents), "Discard changes" }
             }
             operations::Reconciliation { app }
             if draft_changed(&app.read()) && !app.read().settings.original.blocked() {
@@ -355,9 +366,7 @@ pub(crate) fn ConfigurationActions(
                     onclick: move |_| reload(app), "Read saved configuration for review" }
             }
             operations::ReviewedChanges { app, agents }
-            if !app.read().configuration_pending && !app.read().settings.original.blocked() && failed.read().as_ref().is_some_and(|source| source.runtime_current()) {
-                span { class:"max-w-xs break-words text-xs text-kanto-danger", role:"alert", "Couldn't confirm the save. Try again." }
-            } else if !app.read().configuration_status.is_empty() && (app.read().configuration_pending || app.read().settings.error.is_none()) {
+            if !app.read().configuration_status.is_empty() && (app.read().configuration_pending || app.read().settings.error.is_none()) {
                 span { class:"max-w-xs break-words text-xs text-kanto-secondary", role:"status", "{app.read().configuration_status}" }
             }
         }
@@ -410,6 +419,13 @@ pub(crate) fn MachineNameSettings(
     rsx! { super::identity::Profile { target: super::identity::Target::Machine, name, active, compact } }
 }
 
+// A new base should not make an untouched name look like a local edit.
+pub(super) fn adopt_display_name(state: &mut AppState, saved: &Configuration) {
+    if !display_name_dirty(state) {
+        state.preferences.display_name = saved.preferences.display_name.clone();
+    }
+}
+
 /// Unsaved machine name, preferences or agent edits. The new-chat model
 /// (`empty_runtime`) is not a draft: it is derived at startup and saved at once
 /// when chosen, so it never counts as an unsaved change here.
@@ -445,11 +461,10 @@ pub(crate) fn reload(mut app: Signal<AppState>) {
         .as_ref()
         .map(|configuration| configuration.revision);
     let source = super::run_view::capture(app);
-    let owner = super::settings_services::RequestOwner::runtime(source.clone());
     app.write().configuration_pending = true;
     app.write().configuration_status = "Loading machine configuration…".into();
     source.clone().spawn(async move {
-        let preflight = owner.revalidate().await;
+        let preflight = source.revalidate_retained().await;
         let current = || {
             app.try_peek().is_ok_and(|state| {
                 state.settings.original.loading.as_ref() == Some(&loading)
@@ -466,11 +481,11 @@ pub(crate) fn reload(mut app: Signal<AppState>) {
             settle_load_refusal(app, &loading);
             return;
         }
-        let result = match owner.endpoint() {
+        let result = match source.owner_endpoint() {
             Ok(endpoint) => endpoint.load_configuration().await,
             Err(e) => Err(e),
         };
-        if owner.revalidate().await.is_err() || !source.runtime_current() || !current() {
+        if source.revalidate_retained().await.is_err() || !source.root_current() || !current() {
             settle_load_refusal(app, &loading);
             return;
         }
@@ -523,6 +538,66 @@ fn settle_load_refusal(mut app: Signal<AppState>, loading: &super::draft::Edit) 
 }
 
 // Called only after the captured authority, view and edit checks in reload.
+/// A newer saved configuration whose agents are the ones this draft started
+/// from (a prompt stack save moved the revision): take it and keep the agent
+/// draft, so the next agent save is made against it. False when the agents
+/// changed elsewhere; that save then meets the usual conflict.
+pub(crate) fn adopt_newer(state: &mut AppState, latest: Configuration) -> bool {
+    let Some(known) = state.configuration.as_ref() else {
+        return false;
+    };
+    if latest.revision <= known.revision || latest.agents != known.agents {
+        return false;
+    }
+    if state.preferences == known.preferences {
+        state.preferences = latest.preferences.clone();
+    }
+    if state.machine_name == known.machine_name.clone().unwrap_or_default() {
+        state.machine_name = latest.machine_name.clone().unwrap_or_default();
+    }
+    if state.empty_runtime == known.default_runtime {
+        state.empty_runtime = latest.default_runtime.clone();
+    }
+    state.configuration = Some(latest);
+    true
+}
+
+/// The machine deleted an agent: its saved roster replaces the draft, and a
+/// composer that had it picked moves to the agent that took over.
+pub(crate) fn adopt_deleted(
+    state: &mut AppState,
+    id: &str,
+    deleted: kanto_contracts::configuration::DeletedAgent,
+) {
+    let latest = deleted.configuration;
+    if state
+        .configuration
+        .as_ref()
+        .is_some_and(|known| state.preferences == known.preferences)
+    {
+        state.preferences = latest.preferences.clone();
+    }
+    state.agents.items = latest
+        .agents
+        .iter()
+        .cloned()
+        .map(crate::features::agents::state::agent_from_store)
+        .collect();
+    state.agents.save_conflict = None;
+    state.empty_runtime = latest.default_runtime.clone();
+    if state.runtime.selected_agent_id == id {
+        state.runtime.selected_agent_id = deleted
+            .deletion
+            .successor
+            .map(|successor| successor.id)
+            .unwrap_or_default();
+    }
+    state.configuration = Some(latest);
+    state.configuration_edit.edited();
+    state.configuration_status.clear();
+    state.settings.error = None;
+}
+
 fn accept_loaded(state: &mut AppState, saved: Configuration) {
     state.machine_name = saved.machine_name.clone().unwrap_or_default();
     state.preferences = saved.preferences.clone();

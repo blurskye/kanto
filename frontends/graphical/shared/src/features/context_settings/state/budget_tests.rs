@@ -16,7 +16,7 @@ fn base(policy: Option<OrdinaryChatBudget>) -> Configuration {
         ..Default::default()
     };
     value.preferences.chat_budget = policy;
-    value.preferences.custom_instructions = "  日本語 e\u{301}\r\nlast\n".into();
+    value.set_primary_agent_prompt_text("  日本語 e\u{301}\r\nlast\n".into());
     value.preferences.display_name = "Unrelated identity".into();
     value.preferences.composer_motion = false;
     value.preferences.subagents_enabled = false;
@@ -84,7 +84,7 @@ fn historical_absence_stays_absent_until_explicit_complete_choices() {
     choose(&mut draft);
     let request = draft.request().unwrap();
     let mut expected = original;
-    expected.preferences.custom_instructions = draft.common.clone();
+    expected.set_primary_agent_prompt_text(draft.common.clone());
     expected.preferences.chat_budget = Some(limits());
     assert_eq!(
         request, expected,
@@ -123,7 +123,7 @@ fn exact_invalid_numbers_never_trim_clamp_or_become_unlimited() {
             let retained = draft.chat_budget.clone();
             let mut saved = draft.base.clone();
             saved.revision += 1;
-            saved.preferences.compaction = CompactionMode::Native;
+            saved.preferences.model_rules.all.compaction = Some(CompactionMode::Provider);
             draft.acknowledge(saved, draft.edit, false);
             assert!(draft.chat_budget == retained);
         }
@@ -288,7 +288,7 @@ fn immediate_compaction_ack_keeps_invalid_budget_and_all_other_draft_bits() {
     draft.edited();
     let before = draft.clone();
     let mut saved = draft.base.clone();
-    saved.preferences.compaction = CompactionMode::Native;
+    saved.preferences.model_rules.all.compaction = Some(CompactionMode::Provider);
     assert_eq!(
         saved.preferences.chat_budget,
         Some(limits()),
@@ -319,10 +319,12 @@ fn review_rebases_only_untouched_budget_and_preserves_unsaved_raw_choices() {
     let mut saved = draft.base.clone();
     saved.revision += 1;
     saved.preferences.chat_budget = Some(limits());
+    saved.set_primary_agent_prompt_text("Updated on another machine".into());
     assert!(draft.review(&comparison(&draft, saved.clone())));
+    assert_eq!(draft.common, saved.primary_agent_prompt_text());
     assert!(draft.chat_budget.selected);
     assert_eq!(draft.chat_budget.model_attempts, "13");
-    assert!(!draft.budget_dirty());
+    assert!(!draft.dirty());
     draft.chat_budget.elapsed_seconds = " 71\r\n".into();
     draft.edited();
     draft.common.push_str("local e\u{301}\r\n");
@@ -340,7 +342,7 @@ fn review_rebases_only_untouched_budget_and_preserves_unsaved_raw_choices() {
     draft.discard();
     assert!(!draft.chat_budget.selected);
     assert!(draft.chat_budget.elapsed_seconds.is_empty());
-    assert_eq!(draft.common, saved.preferences.custom_instructions);
+    assert_eq!(draft.common, saved.primary_agent_prompt_text());
 }
 
 #[test]
@@ -359,7 +361,7 @@ fn save_review_discard_generations_reject_aba_and_old_equal_revision_callbacks()
     let before_save = comparison(&draft, draft.base.clone());
     let first = draft.begin_save();
     assert!(!draft.review(&before_save));
-    draft.rejected(first);
+    draft.rejected(first, false);
     assert!(!draft.pending);
     assert!(draft.dirty());
     let second = draft.begin_save();
@@ -448,80 +450,4 @@ fn captured_runtime_principal_and_session_aba_cannot_ack_or_review_budget() {
         rsx! {}
     });
     dom.rebuild_in_place();
-}
-
-#[test]
-fn budget_inputs_stay_mounted_through_presence_invalid_draft_and_compaction_ack() {
-    use dioxus::prelude::*;
-    use std::{cell::RefCell, rc::Rc};
-    fn fixture(capture: Rc<RefCell<Option<Signal<Option<Draft>>>>>) -> Element {
-        let draft = use_signal(|| Some(Draft::new(base(None))));
-        use_hook(move || *capture.borrow_mut() = Some(draft));
-        rsx! { crate::features::context_settings::budget::ChatBudgetFields { draft, allowed: true } }
-    }
-    let capture = Rc::new(RefCell::new(None));
-    let mut dom = VirtualDom::new_with_props(fixture, capture.clone());
-    let initial = dom.rebuild_to_vec();
-    let inputs: Vec<_> = initial
-        .edits
-        .iter()
-        .filter_map(|edit| match edit {
-            dioxus::core::Mutation::NewEventListener { name, id } if name == "input" => Some(*id),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(inputs.len(), 3);
-    let mut draft = capture.borrow().unwrap();
-    for step in 0..4 {
-        draft.with_mut(|d| {
-            let d = d.as_mut().unwrap();
-            match step {
-                0 => {
-                    choose(d);
-                    d.chat_budget.model_attempts = "00013".into();
-                    d.edited();
-                }
-                1 => {
-                    d.chat_budget.model_attempts = "日本 e\u{301}\r\n".into();
-                    d.composing = true;
-                    d.edited();
-                }
-                2 => {
-                    let mut saved = d.base.clone();
-                    saved.revision += 1;
-                    saved.preferences.compaction = CompactionMode::Native;
-                    d.acknowledge(saved, d.edit, false);
-                }
-                _ => {
-                    d.composing = false;
-                    d.chat_budget.selected = false;
-                    d.edited();
-                }
-            }
-        });
-        for _ in 0..16 {
-            let mutations = dom.render_immediate_to_vec();
-            for edit in &mutations.edits {
-                match edit {
-                    dioxus::core::Mutation::Remove { id } => {
-                        assert!(!inputs.contains(id), "numeric input remounted")
-                    }
-                    dioxus::core::Mutation::NewEventListener { name, id } if name == "input" => {
-                        assert!(inputs.contains(id), "new numeric input owner")
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    assert_eq!(
-        draft
-            .peek()
-            .as_ref()
-            .unwrap()
-            .chat_budget
-            .model_attempts
-            .as_bytes(),
-        "日本 e\u{301}\r\n".as_bytes()
-    );
 }

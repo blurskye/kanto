@@ -28,12 +28,19 @@ impl Swipe {
             ..Self::default()
         };
     }
-    fn moved(&mut self, pointer: i32, y: f64) {
+    /// Returns true when this move starts a downward drag.
+    fn moved(&mut self, pointer: i32, y: f64) -> bool {
         let Some((_, start)) = self.pointer.filter(|(id, _)| *id == pointer) else {
-            return;
+            return false;
         };
         self.travel = (y - start).max(0.0);
-        self.dragging |= self.travel > DRAG_SLOP;
+        let started = !self.dragging && self.travel > DRAG_SLOP;
+        self.dragging |= started;
+        started
+    }
+    /// Cancellation returns the sheet to its resting position.
+    fn cancel(&mut self, pointer: i32) {
+        self.up(pointer);
     }
     /// The finger lifted: true when the drag went far enough to close.
     fn up(&mut self, pointer: i32) -> bool {
@@ -93,6 +100,19 @@ pub(crate) fn Sheet(
         })
     });
     let mut swipe = gate.0;
+    #[cfg(target_arch = "wasm32")]
+    let mut listener = use_signal(|| None::<LostCapture>);
+    let capture_listener = {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let cancel = use_callback(move |pointer| swipe.write().cancel(pointer));
+            Some(EventHandler::new(move |event| {
+                listener.set(LostCapture::attach(event, cancel));
+            }))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        None::<EventHandler<MountedEvent>>
+    };
     let travel = swipe.read().dragging.then(|| swipe.read().travel);
     rsx! {
         style { dangerous_inner_html: include_str!("sheet.css") }
@@ -106,24 +126,99 @@ pub(crate) fn Sheet(
             },
             Div { id, class: "chat-actions-panel chat-actions-popup", role: "dialog", aria_modal: "true", aria_label: label,
                 "data-ready": ready().to_string(),
-                onclick: move |event: MouseEvent| event.stop_propagation(),
+                onclick: move |event: MouseEvent| {
+                    // A captured drag can click the surface instead of an option.
+                    if swipe.peek().swallow { let _ = gate.swallowed(); }
+                    event.stop_propagation();
+                },
                 Div { class: "chat-actions-surface", "data-swipe": (!held).then_some("all"),
                     "data-swiping": travel.is_some().to_string(),
                     style: travel.map(|travel| format!("transform:translateY({travel}px)")),
+                    onmounted: capture_listener,
                     onpointerdown: move |event: PointerEvent| {
                         event.stop_propagation();
-                        if !held && event.is_primary() {
+                        if !held && event.is_primary()
+                            && event.trigger_button() == Some(dioxus::html::input_data::MouseButton::Primary)
+                            && swipe.peek().pointer.is_none()
+                        {
+                            #[cfg(target_arch = "wasm32")]
+                            release_implicit_capture(&event);
                             swipe.write().down(event.pointer_id(), event.client_coordinates().y);
                         }
                     },
-                    onpointermove: move |event: PointerEvent| swipe.write().moved(event.pointer_id(), event.client_coordinates().y),
+                    onpointermove: move |event: PointerEvent| {
+                        let _started = swipe.write().moved(event.pointer_id(), event.client_coordinates().y);
+                        #[cfg(target_arch = "wasm32")]
+                        if _started {
+                            if let Some(listener) = listener.peek().as_ref() {
+                                let _ = listener.surface.set_pointer_capture(event.pointer_id());
+                            }
+                        }
+                    },
                     onpointerup: move |event: PointerEvent| if swipe.write().up(event.pointer_id()) { on_close.call(()) },
-                    onpointercancel: move |event: PointerEvent| { swipe.write().up(event.pointer_id()); },
+                    onpointercancel: move |event: PointerEvent| swipe.write().cancel(event.pointer_id()),
+                    onpointerleave: move |event: PointerEvent| swipe.write().cancel(event.pointer_id()),
                     span { class: "sheet-grabber", aria_hidden: "true" }
                     {children}
                 }
             }
         }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn release_implicit_capture(event: &PointerEvent) {
+    use dioxus::web::WebEventExt;
+    use wasm_bindgen::JsCast;
+
+    // Touch can implicitly capture on the pressed option. Use normal hit testing
+    // until a downward drag actually starts.
+    if let Some(target) = event
+        .try_as_web_event()
+        .and_then(|event| event.target())
+        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+    {
+        if target.has_pointer_capture(event.pointer_id()) {
+            let _ = target.release_pointer_capture(event.pointer_id());
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct LostCapture {
+    surface: web_sys::Element,
+    callback: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::PointerEvent)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl LostCapture {
+    fn attach(event: MountedEvent, cancel: Callback<i32>) -> Option<Self> {
+        use wasm_bindgen::{closure::Closure, JsCast};
+        let surface = event.downcast::<web_sys::Element>()?.clone();
+        let callback: Closure<dyn FnMut(web_sys::PointerEvent)> =
+            Closure::new(move |event: web_sys::PointerEvent| {
+                if event.target() == event.current_target() {
+                    cancel.call(event.pointer_id());
+                }
+            });
+        surface
+            .add_event_listener_with_callback(
+                "lostpointercapture",
+                callback.as_ref().unchecked_ref(),
+            )
+            .ok()?;
+        Some(Self { surface, callback })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for LostCapture {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+        let _ = self.surface.remove_event_listener_with_callback(
+            "lostpointercapture",
+            self.callback.as_ref().unchecked_ref(),
+        );
     }
 }
 
@@ -135,21 +230,21 @@ mod tests {
     fn a_long_drag_closes_a_short_one_springs_back_and_taps_still_land() {
         let mut swipe = Swipe::default();
         swipe.down(1, 100.0);
-        swipe.moved(1, 190.0);
+        assert!(swipe.moved(1, 190.0), "a downward drag starts");
         assert!(swipe.up(1), "past 80px closes");
         assert!(swipe.swallow, "the click that ends a drag is swallowed");
 
         swipe.down(1, 100.0);
-        swipe.moved(1, 140.0);
+        assert!(swipe.moved(1, 140.0), "a short downward drag still starts");
         assert!(!swipe.up(1), "a short drag springs back");
 
         swipe.down(1, 100.0);
-        swipe.moved(1, 104.0);
+        assert!(!swipe.moved(1, 104.0), "a tap never starts a drag");
         assert!(!swipe.up(1));
         assert!(!swipe.swallow, "a tap presses the option under it");
 
         swipe.down(1, 100.0);
-        swipe.moved(1, 20.0);
+        assert!(!swipe.moved(1, 20.0), "upward motion never starts a drag");
         assert_eq!(swipe.travel, 0.0, "it never drags up");
         assert!(!swipe.up(2), "another finger does not end it");
     }

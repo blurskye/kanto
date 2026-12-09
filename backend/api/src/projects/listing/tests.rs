@@ -1,66 +1,37 @@
 //! Real registered router, disposable SQLite/project state; no provider/PTY/Git.
 use super::*;
-use crate::{auth::http::HttpState, host, resources::RuntimeResources};
+use crate::{
+    auth::http::HttpState,
+    projects::tests::{project_fixture, Root},
+};
 use dioxus::server::axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
     Router,
 };
 use kanto_contracts::projects::file_tree::*;
-use kanto_runtime::{projects::Projects, storage::installed::DurableStore};
+use kanto_runtime::storage::installed::DurableStore;
 use serde_json::json;
 use tower::ServiceExt;
-struct Root(std::path::PathBuf);
-impl Drop for Root {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 async fn fixture() -> (Root, DurableStore, Router, String, ListDirectory) {
     fixture_at("https://files.test").await
 }
 async fn fixture_at(origin: &str) -> (Root, DurableStore, Router, String, ListDirectory) {
-    let root = Root(
-        std::env::temp_dir().join(format!("kanto-file-list-ingress-{}", uuid::Uuid::new_v4())),
-    );
-    std::fs::create_dir(&root.0).unwrap();
+    let (root, store, app, _resources, token, project_directory_id) =
+        project_fixture("file-list-ingress", origin).await;
     let project = root.0.join("project");
-    std::fs::create_dir(&project).unwrap();
     std::fs::create_dir(project.join("src")).unwrap();
     std::fs::write(project.join(".hidden"), "").unwrap();
     std::fs::write(project.join("unchanged"), "saved").unwrap();
-    let store = DurableStore::connect("sqlite::memory:").await.unwrap();
-    store.migrate().await.unwrap();
-    store
-        .identity()
-        .create_initial_admin("owner", "Owner", "fixture-hash", 1)
-        .await
-        .unwrap();
-    let now = crate::auth::http::now().unwrap();
-    let session = store.identity().issue_session("owner", now).await.unwrap();
-    let owner = store
-        .identity()
-        .authenticate(&session.token, now)
-        .await
-        .unwrap()
-        .unwrap();
-    let grant = Projects::new(store.database.clone())
-        .register(&owner, project.to_str().unwrap())
-        .await
-        .unwrap();
-    let resources =
-        RuntimeResources::from_store(store.clone(), &root.0.join("installation")).unwrap();
-    let state = HttpState::new(&store, resources.data_dir.clone(), origin).unwrap();
-    let app = host::router(host::headless_frontend(), resources, state);
     let req = ListDirectory {
         target: DirectoryTarget {
-            project_directory_id: grant.id,
+            project_directory_id,
             path: "".into(),
         },
         cursor: None,
         limit: 2,
     };
-    (root, store, app, session.token, req)
+    (root, store, app, token, req)
 }
 fn request(token: Option<&str>, req: &ListDirectory) -> Request<Body> {
     let mut builder = Request::builder()
@@ -163,7 +134,15 @@ async fn files_route_lists_root_hidden_and_unchanged_files_with_revision_bound_p
     let DirectoryListing::Page(last) = listed(&app, &token, &req).await else {
         panic!("page")
     };
-    assert_eq!(last.entries[0].name, "unchanged");
+    assert_eq!(
+        last.entries,
+        [DirectoryEntry {
+            name: "unchanged".into(),
+            kind: EntryKind::File,
+        }]
+    );
+    assert_eq!(last.target, req.target);
+    assert_eq!(last.revision, first.revision);
     assert!(last.next_cursor.is_none());
     assert!(!last.scan_truncated);
     std::fs::write(root.0.join("project/new"), "").unwrap();
@@ -307,20 +286,15 @@ async fn iroh_dispatch_uses_registered_listing_and_rechecks_paired_device_author
         ControlRequest, SecretKey, PROTOCOL_VERSION,
     };
     use std::sync::{Arc, OnceLock};
-    let (_root, store, app, token, req) = fixture().await;
+    let (_root, store, app, _token, req) = fixture().await;
     let now = crate::auth::http::now().unwrap();
-    let owner = store
-        .identity()
-        .authenticate(&token, now)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_pairing_root, pairing_caller) = crate::test_directory::pairing_caller(&store).await;
     let peer = SecretKey::from_bytes(&[9; 32]).public();
-    let id = "device_AAAAAAAAAAAAAAAAAAAA";
+    let id = "dev_AAAAAAAAAAAAAAAAAAAA";
     store
         .machines()
         .create_pairing_invitation(
-            &owner,
+            &pairing_caller,
             "invite_AAAAAAAAAAAAAAAAAAAA",
             &kanto_runtime::machines::secret_hash(&[1; 32]),
             now + 60,
@@ -373,8 +347,8 @@ async fn iroh_dispatch_uses_registered_listing_and_rechecks_paired_device_author
     assert_eq!(page.target, req.target);
     store
         .machines()
-        .revoke_device(&owner, id, now)
+        .revoke_device(&pairing_caller, id)
         .await
         .unwrap();
-    assert_eq!(rpc.handle(peer, call()).await.head.status, 403);
+    assert_eq!(rpc.handle(peer, call()).await.head.status, 401);
 }

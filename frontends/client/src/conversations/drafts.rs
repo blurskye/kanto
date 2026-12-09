@@ -3,7 +3,9 @@ use crate::{
     connection::ClientError,
     service::{Body, FramedJson, ServiceConnection, Transport},
 };
-use kanto_contracts::conversations::drafts::{ComposerDraft, SaveComposerDraft};
+use kanto_contracts::conversations::drafts::{
+    ComposerDraft, RecoveredDraftPage, SaveComposerDraft, RECOVERED_DRAFT_PAGE,
+};
 use serde_json::json;
 use std::future::Future;
 
@@ -32,6 +34,14 @@ pub trait ComposerDraftConnection {
         chat_id: i64,
         after_revision: u64,
     ) -> impl Future<Output = Result<Self::Drafts, ClientError>>;
+    /// Texts that lost to a newer draft, newest first. Pass the previous
+    /// page's `next` as `before` for the following page.
+    fn recovered_drafts(
+        &self,
+        before: Option<i64>,
+    ) -> impl Future<Output = Result<RecoveredDraftPage, ClientError>>;
+    /// Drop one recovered draft, after restoring it or on Discard.
+    fn discard_recovered_draft(&self, id: i64) -> impl Future<Output = Result<(), ClientError>>;
 }
 
 pub fn valid_snapshot(draft: &ComposerDraft, chat_id: i64) -> bool {
@@ -95,6 +105,53 @@ impl<T: Transport> ComposerDraftConnection for ServiceConnection<T> {
             )
             .await?;
         Ok(DraftSnapshots::new(body, chat_id, after_revision))
+    }
+    async fn recovered_drafts(
+        &self,
+        before: Option<i64>,
+    ) -> Result<RecoveredDraftPage, ClientError> {
+        if before.is_some_and(|id| id <= 0) {
+            return Err(ClientError::InvalidRequest);
+        }
+        let page: RecoveredDraftPage = self
+            .json(
+                "/api/conversations/draft/recovered",
+                json!({"before":before}),
+            )
+            .await?;
+        // Strictly newer-first ids below the cursor, and `next` only on a full page.
+        let mut above = before.unwrap_or(i64::MAX);
+        for draft in &page.drafts {
+            if draft.id <= 0
+                || draft.id >= above
+                || draft.chat_id < 0
+                || draft.text.is_empty()
+                || draft.text.len() > MAX_COMPOSER_DRAFT_BYTES
+            {
+                return Err(ClientError::InvalidResponse);
+            }
+            above = draft.id;
+        }
+        let last = page.drafts.last().map(|draft| draft.id);
+        if page.drafts.len() > RECOVERED_DRAFT_PAGE
+            || page.total < page.drafts.len() as u64
+            || page
+                .next
+                .is_some_and(|next| page.drafts.len() != RECOVERED_DRAFT_PAGE || Some(next) != last)
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(page)
+    }
+    async fn discard_recovered_draft(&self, id: i64) -> Result<(), ClientError> {
+        if id <= 0 {
+            return Err(ClientError::InvalidRequest);
+        }
+        self.json(
+            "/api/conversations/draft/recovered/discard",
+            json!({"id":id}),
+        )
+        .await
     }
 }
 

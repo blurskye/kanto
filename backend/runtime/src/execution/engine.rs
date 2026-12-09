@@ -1,11 +1,11 @@
 //! Where a run's shell commands and file tools execute. The admitted run keeps
 //! its bot engine or its chat access level. The command supervisor and the file
 //! tools only ask the run's engine what to launch and where to read. Host is
-//! this computer as the signed-in user; restricted chat engines use bubblewrap
-//! or Seatbelt. Engines that have not landed yet refuse their runs rather than
-//! moving them to this computer.
+//! this computer as the signed-in user; restricted chat engines use Bubblewrap
+//! on Linux and Seatbelt on macOS. Engines that have not landed yet refuse
+//! their runs rather than moving them to this computer.
 use super::command_platform::{self, CommandLane, Platform};
-use crate::runs::context::AdmittedRunRequest;
+use crate::{projects::scratch::is_scratch_root, runs::context::AdmittedRunRequest};
 use anyhow::{bail, ensure, Context, Result};
 use kanto_contracts::{bots::EngineConfig, runs::access::AccessScope};
 use std::{
@@ -15,6 +15,8 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) mod podman;
 #[cfg(any(target_os = "macos", test))]
 mod seatbelt;
 
@@ -118,6 +120,9 @@ pub(crate) enum SecretDelivery {
     ArgsFile,
     /// The engine cannot receive them safely, so such a command is refused.
     Unsupported,
+    /// The container shell reads a private prelude from stdin, not the Podman client environment.
+    #[cfg(target_os = "linux")]
+    ContainerStdin,
 }
 
 /// The descriptor number that carries a sandbox's secret pairs.
@@ -129,6 +134,13 @@ pub(crate) trait Engine: Send + Sync {
     fn describe(&self) -> Description;
     /// Ready to run now, or the plain reason it cannot be.
     fn health(&self) -> Result<()>;
+    fn uses_sandbox_agent(&self) -> bool {
+        false
+    }
+    #[cfg(target_os = "linux")]
+    fn container(&self) -> Option<&podman::Container> {
+        None
+    }
     /// The argv that runs `command` with `/bin/sh -c` inside `place`.
     fn shell_argv(&self, place: &Place, command: &str) -> Result<Vec<OsString>>;
     /// How saved secrets reach this engine's commands.
@@ -175,7 +187,7 @@ impl Engine for Host {
     }
 }
 
-/// This computer inside bubblewrap. Chat commands get a read-only home;
+/// This computer inside bubblewrap. Chat commands get a separate home;
 /// bots keep their own separate writable home.
 struct Sandbox {
     network: bool,
@@ -184,7 +196,11 @@ struct Sandbox {
 
 enum SandboxHome {
     Private(PathBuf),
-    Chat { data_dir: PathBuf, writable: bool },
+    Chat {
+        data_dir: PathBuf,
+        database: Option<PathBuf>,
+        writable: bool,
+    },
 }
 
 impl Engine for Sandbox {
@@ -192,6 +208,9 @@ impl Engine for Sandbox {
         describe_config(&EngineConfig::Sandbox {
             network: self.network,
         })
+    }
+    fn uses_sandbox_agent(&self) -> bool {
+        cfg!(target_os = "linux")
     }
     fn health(&self) -> Result<()> {
         self.require_bubblewrap(bubblewrap()).map(|_| ())
@@ -253,26 +272,21 @@ impl Sandbox {
     fn options(&self, place: &Place) -> Result<Vec<OsString>> {
         ensure!(
             !place.granted_roots.is_empty()
-                && place.granted_roots.iter().all(|root| root.is_absolute()
-                    && (!matches!(self.home, SandboxHome::Private(_))
-                        || !root.starts_with(SANDBOX_HOME)))
+                && place.granted_roots.iter().all(|root| root.is_absolute())
                 && place
                     .granted_roots
                     .iter()
                     .any(|root| place.cwd.starts_with(root)),
             "Sandbox commands must run inside their granted project folder."
         );
-        let home = match &self.home {
-            SandboxHome::Private(_) => PathBuf::from(SANDBOX_HOME),
-            SandboxHome::Chat { .. } => dirs::home_dir()
-                .context("Set your home folder before running commands.")?
-                .canonicalize()
-                .context("Check that your home folder is available.")?,
-        };
-        self.mount_options(place, &home)
+        let owner_home = dirs::home_dir()
+            .context("Set your home folder before running commands.")?
+            .canonicalize()
+            .context("Check that your home folder is available.")?;
+        self.mount_options(place, &owner_home)
     }
 
-    fn mount_options(&self, place: &Place, home: &Path) -> Result<Vec<OsString>> {
+    fn mount_options(&self, place: &Place, owner_home: &Path) -> Result<Vec<OsString>> {
         let text = OsString::from;
         let path = |value: &Path| value.as_os_str().to_owned();
         let mut args = vec![
@@ -299,37 +313,86 @@ impl Sandbox {
         if let Ok(current) = std::fs::canonicalize(CURRENT_SYSTEM) {
             args.extend([text("--ro-bind"), path(&current), text(CURRENT_SYSTEM)]);
         }
-        let writable = match &self.home {
+        let (home, writable) = match &self.home {
             SandboxHome::Private(source) => {
-                args.extend([text("--bind"), path(source), path(home)]);
-                true
+                let home = PathBuf::from(SANDBOX_HOME);
+                ensure!(
+                    !place
+                        .granted_roots
+                        .iter()
+                        .any(|root| paths_overlap(root, &home)),
+                    "Sandbox commands must run inside their granted project folder."
+                );
+                args.extend([text("--bind"), path(source), path(&home)]);
+                (home, true)
             }
             SandboxHome::Chat { writable, .. } => {
                 ensure!(
-                    home.parent().is_some()
-                        && !mount_conflict(home)
-                        && place.granted_roots.iter().all(|root| !mount_conflict(root)),
-                    "Choose a project and home folder away from system folders."
+                    place.granted_roots.iter().all(|root| !mount_conflict(root)),
+                    "Choose a project folder away from system folders."
                 );
-                args.extend([text("--ro-bind"), path(home), path(home)]);
-                *writable
+                let home = chat_home(place)?;
+                args.extend([text("--dir"), path(&home)]);
+                // Cargo gets a private writable cache and a read-only bin mount.
+                args.extend([text("--tmpfs"), path(&home.join(".cargo"))]);
+                (home, *writable)
             }
         };
         for root in &place.granted_roots {
             mount_project(&mut args, root, writable);
         }
-        if let SandboxHome::Chat { data_dir, .. } = &self.home {
-            protect_chat_paths(&mut args, place, home, data_dir, writable)?;
+        #[cfg(target_os = "linux")]
+        protect_vault_paths(&mut args, place, self.network)?;
+        if let SandboxHome::Chat {
+            data_dir, database, ..
+        } = &self.home
+        {
+            protect_chat_paths(
+                &mut args,
+                place,
+                owner_home,
+                &home,
+                data_dir,
+                database.as_deref(),
+                writable,
+            )?;
+        }
+        #[cfg(unix)]
+        if let Some(socket) = ssh_agent::sandbox_mount() {
+            ensure!(
+                !place.granted_roots.iter().any(|root| {
+                    paths_overlap(root, Path::new(ssh_agent::SOCKET_IN_SANDBOX))
+                        || paths_overlap(root, &socket)
+                }),
+                "Project overlaps the run's private SSH agent."
+            );
+            args.extend([
+                text("--ro-bind"),
+                path(&socket),
+                text(ssh_agent::SOCKET_IN_SANDBOX),
+            ]);
+        }
+        if matches!(self.home, SandboxHome::Chat { .. }) {
             args.extend([
                 text("--remount-ro"),
                 text("/dev"),
                 text("--remount-ro"),
                 text("/"),
             ]);
+        } else if let Some(ssh) = ssh_directory(owner_home)? {
+            mask_ssh(&mut args, place, &ssh, visible(&ssh, place))?;
         }
         args.extend([text("--chdir"), path(&place.cwd)]);
         args.push(text("--clearenv"));
-        args.extend([text("--setenv"), text("HOME"), path(home)]);
+        args.extend([text("--setenv"), text("HOME"), path(&home)]);
+        #[cfg(unix)]
+        if ssh_agent::sandbox_mount().is_some() {
+            args.extend([
+                text("--setenv"),
+                text("SSH_AUTH_SOCK"),
+                text(ssh_agent::SOCKET_IN_SANDBOX),
+            ]);
+        }
         let mut search = path(&home.join(".cargo/bin"));
         search.push(":");
         search.push(home.join(".local/bin"));
@@ -338,6 +401,24 @@ impl Sandbox {
         args.extend([text("--setenv"), text("PATH"), search]);
         Ok(args)
     }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn chat_home(place: &Place) -> Result<PathBuf> {
+    // Each fallback is a distinct top-level path, so each project can cover
+    // at most one of them. A project at "/" is already refused.
+    std::iter::once(PathBuf::from(SANDBOX_HOME))
+        .chain((0..=place.granted_roots.len()).map(|n| PathBuf::from(format!("/kanto-home-{n}"))))
+        .find(|home| {
+            !place
+                .granted_roots
+                .iter()
+                .any(|root| paths_overlap(home, root))
+        })
+        .context("Choose a project folder that leaves room for the sandbox home.")
 }
 
 // Never cover the sandbox's own mounts with a host directory.
@@ -369,87 +450,106 @@ fn existing_directory(path: &Path) -> Result<Option<PathBuf>> {
 fn protect_chat_paths(
     args: &mut Vec<OsString>,
     place: &Place,
-    home: &Path,
+    owner_home: &Path,
+    sandbox_home: &Path,
     data_dir: &Path,
+    database: Option<&Path>,
     writable: bool,
 ) -> Result<()> {
     const BROWSERS: [&str; 4] = [".mozilla", "google-chrome", "chromium", "BraveSoftware"];
-    let mut private = vec![home.join(BROWSERS[0])];
-    private.extend(
+    let mut browsers = vec![owner_home.join(BROWSERS[0])];
+    browsers.extend(
         BROWSERS[1..]
             .iter()
-            .map(|name| home.join(".config").join(name)),
+            .map(|name| owner_home.join(".config").join(name)),
     );
-    let flatpak = home.join(".var/app");
+    let flatpak = owner_home.join(".var/app");
     if let Some(flatpak) = existing_directory(&flatpak)? {
         for app in std::fs::read_dir(flatpak)? {
             let app = app?.path();
-            private.push(app.join(BROWSERS[0]));
-            private.extend(
+            browsers.push(app.join(BROWSERS[0]));
+            browsers.extend(
                 BROWSERS[1..]
                     .iter()
                     .map(|name| app.join("config").join(name)),
             );
         }
     }
-    for name in [".ssh", ".gnupg"] {
-        if let Some(target) = existing_directory(&home.join(name))? {
-            if place
-                .granted_roots
-                .iter()
-                .any(|root| target.starts_with(root))
-            {
-                let target = target.into_os_string();
-                args.extend(["--ro-bind".into(), target.clone(), target]);
-            }
+    let mut private = Vec::new();
+    let ssh = ssh_directory(owner_home)?;
+    if let Some(ssh) = &ssh {
+        private.push(ssh.clone());
+    }
+    if let Some(target) = existing_directory(&owner_home.join(".gnupg"))? {
+        private.push(target.clone());
+        if visible(&target, place) {
+            let target = target.into_os_string();
+            args.extend(["--ro-bind".into(), target.clone(), target]);
         }
     }
-    if let Some(data) = existing_directory(data_dir)? {
-        ensure!(
-            !home.starts_with(&data),
-            "Move your home folder outside Kanto's data folder."
-        );
-        let path = data.as_os_str().to_owned();
-        // Scratch projects live inside the data folder. Mask the parent and
-        // then restore only this chat's granted scratch project, not its neighbors.
-        let scratch_parent = data.join("scratch");
-        let mut scratch = Vec::new();
-        for root in &place.granted_roots {
-            if root.starts_with(&data) {
-                ensure!(
-                    root.parent() == Some(scratch_parent.as_path())
-                        && root
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(
-                                |name| name.len() == 32 && uuid::Uuid::parse_str(name).is_ok()
-                            ),
-                    "Choose a project outside Kanto's data folder."
-                );
-                scratch.push(root);
-            }
+    let data = existing_directory(data_dir)?;
+    // Chats with no project work in their own folder under Kanto's temp folder,
+    // which tests keep inside the data folder.
+    let temp = existing_directory(&crate::projects::scratch::parent(data_dir))?
+        .filter(|temp| data.as_ref().is_none_or(|data| !temp.starts_with(data)));
+    let kanto_folders: Vec<&PathBuf> = data.iter().chain(temp.iter()).collect();
+    let mut scratch = Vec::new();
+    for root in &place.granted_roots {
+        if kanto_folders.iter().any(|mask| root.starts_with(mask)) {
+            ensure!(
+                is_scratch_root(root, data.as_deref().unwrap_or(data_dir)),
+                "Choose a project outside Kanto's own folders."
+            );
+            scratch.push(root);
         }
-        if visible(&data, place, home) || !scratch.is_empty() {
+    }
+    // Mask each folder and then restore only this chat's granted temp folder, not its neighbors.
+    for mask in &kanto_folders {
+        if visible(mask, place) {
+            let path = mask.as_os_str().to_owned();
             args.extend(["--tmpfs".into(), path.clone()]);
-            for root in scratch {
+            for root in scratch.iter().filter(|root| root.starts_with(mask)) {
                 mount_project(args, root, writable);
             }
             args.extend(["--remount-ro".into(), path]);
         }
     }
-    let mut hidden = Vec::new();
-    for candidate in private {
-        if let Some(target) = existing_directory(&candidate)? {
-            ensure!(
-                !home.starts_with(&target)
-                    && !place
+    let visible_after_data_mask = |path: &Path| {
+        visible(path, place)
+            && kanto_folders.iter().all(|mask| {
+                !path.starts_with(mask)
+                    || place
                         .granted_roots
                         .iter()
-                        .any(|root| root.starts_with(&target)),
-                "Choose a project and home folder outside browser folders."
+                        .any(|root| root.starts_with(mask) && path.starts_with(root))
+            })
+    };
+    if let Some(database) = database {
+        // SQLite can create sidecars after launch; refusing an exposed parent
+        // also protects those names without relying on any file's existence.
+        ensure!(
+            database
+                .parent()
+                .is_some_and(|parent| !visible_after_data_mask(parent)),
+            "Choose a project that does not expose Kanto's database folder."
+        );
+    }
+    if let Some(ssh) = ssh {
+        mask_ssh(args, place, &ssh, visible_after_data_mask(&ssh))?;
+    }
+    let mut hidden = Vec::new();
+    for candidate in browsers {
+        if let Some(target) = existing_directory(&candidate)? {
+            private.push(target.clone());
+            ensure!(
+                !place
+                    .granted_roots
+                    .iter()
+                    .any(|root| root.starts_with(&target)),
+                "Choose a project folder outside browser folders."
             );
             // Folders outside all host mounts are already hidden.
-            if visible(&target, place, home) {
+            if visible_after_data_mask(&target) {
                 hidden.push(target);
             }
         }
@@ -463,15 +563,205 @@ fn protect_chat_paths(
             masks.push(target);
         }
     }
+    private.extend(data);
+    mount_chat_tools(args, owner_home, sandbox_home, &private, database);
     Ok(())
 }
 
-fn visible(path: &Path, place: &Place, home: &Path) -> bool {
-    path.starts_with(home)
-        || place
-            .granted_roots
-            .iter()
-            .any(|root| path.starts_with(root))
+fn ssh_directory(owner_home: &Path) -> Result<Option<PathBuf>> {
+    existing_directory(&owner_home.join(".ssh"))
+}
+
+fn mask_ssh(args: &mut Vec<OsString>, place: &Place, ssh: &Path, visible: bool) -> Result<()> {
+    ensure!(
+        !place.granted_roots.iter().any(|root| root.starts_with(ssh)),
+        "Choose a project outside the private SSH folder."
+    );
+    if visible {
+        let path = ssh.as_os_str().to_owned();
+        args.extend(["--tmpfs".into(), path.clone(), "--remount-ro".into(), path]);
+    }
+    Ok(())
+}
+
+/// File tools are descriptor-relative but are not subject to shell sandbox mounts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn require_project_outside_ssh(root: &Path) -> Result<()> {
+    if let Some(home) = dirs::home_dir() {
+        if let Some(ssh) = ssh_directory(&home)? {
+            ensure!(
+                !paths_overlap(root, &ssh),
+                "Choose a project outside the private SSH folder."
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn vault_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    paths.extend(crate::credentials::vault::fallback_directory());
+    paths.push(PathBuf::from(format!(
+        "/run/user/{}/bus",
+        rustix::process::getuid().as_raw()
+    )));
+    if let Some(runtime) = dirs::runtime_dir() {
+        paths.push(runtime.join("bus"));
+    }
+    if let Ok(az) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        for address in az.split(';') {
+            if let Some(fields) = address.strip_prefix("unix:") {
+                for field in fields.split(',') {
+                    if let Some(path) = field.strip_prefix("path=") {
+                        let encoded = path.replace('+', "%2B");
+                        if let Some((path, _)) =
+                            url::form_urlencoded::parse(encoded.as_bytes()).next()
+                        {
+                            paths.push(PathBuf::from(path.into_owned()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// The descriptor-relative file tools do not run inside the shell's mounts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn require_project_outside_vault(root: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let private = vault_paths();
+    #[cfg(target_os = "macos")]
+    let private = crate::credentials::vault::fallback_directory()
+        .into_iter()
+        .chain(dirs::home_dir().map(|home| home.join("Library/Keychains")))
+        .chain([
+            PathBuf::from("/Library/Keychains"),
+            PathBuf::from("/System/Library/Keychains"),
+        ]);
+    for candidate in private {
+        let target = match candidate.canonicalize() {
+            Ok(target) => target,
+            Err(error) if unavailable_protected_path(&error) => continue,
+            Err(_) => bail!("Couldn't isolate the credential vault."),
+        };
+        ensure!(
+            !paths_overlap(root, &target),
+            "Choose a project outside the credential vault."
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unavailable_protected_path(error: &std::io::Error) -> bool {
+    // Linux file tools and bubblewrap run with the daemon's filesystem access.
+    // An unsearchable XDG runtime directory can't expose its keyring socket.
+    error.kind() == std::io::ErrorKind::NotFound
+        || (cfg!(target_os = "linux")
+            && error.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error()))
+}
+
+#[cfg(target_os = "linux")]
+fn protect_vault_paths(args: &mut Vec<OsString>, place: &Place, shared_net: bool) -> Result<()> {
+    if shared_net {
+        if let Ok(bus) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+            ensure!(
+                bus.split(';')
+                    .all(|address| address.starts_with("unix:path=")),
+                "Couldn't isolate the credential keyring in this sandbox."
+            );
+        }
+    }
+    mask_vault_paths(args, place, vault_paths())
+}
+
+#[cfg(target_os = "linux")]
+fn mask_vault_paths(
+    args: &mut Vec<OsString>,
+    place: &Place,
+    candidates: impl IntoIterator<Item = PathBuf>,
+) -> Result<()> {
+    for candidate in candidates {
+        let target = match candidate.canonicalize() {
+            Ok(target) => target,
+            Err(error) if unavailable_protected_path(&error) => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Couldn't check protected sandbox path {}.",
+                        candidate.display()
+                    )
+                });
+            }
+        };
+        ensure!(
+            !place
+                .granted_roots
+                .iter()
+                .any(|root| root.starts_with(&target)),
+            "Choose a project outside the credential keyring."
+        );
+        if visible(&target, place)
+            || READ_ONLY_SYSTEM_PATHS
+                .iter()
+                .any(|root| target.starts_with(root))
+        {
+            let path = target.as_os_str().to_owned();
+            if target.is_dir() {
+                args.extend(["--tmpfs".into(), path.clone(), "--remount-ro".into(), path]);
+            } else {
+                args.extend(["--ro-bind".into(), "/dev/null".into(), path]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mount_chat_tools(
+    args: &mut Vec<OsString>,
+    owner_home: &Path,
+    sandbox_home: &Path,
+    private: &[PathBuf],
+    database: Option<&Path>,
+) {
+    // Share executables and installed Rust toolchains, not Cargo config,
+    // registry credentials, or arbitrary targets of symlinked directories.
+    for relative in [
+        ".cargo/bin",
+        ".local/bin",
+        ".rustup/toolchains",
+        ".rustup/settings.toml",
+    ] {
+        let source = owner_home.join(relative);
+        if !source.canonicalize().is_ok_and(|target| target == source)
+            || private.iter().any(|path| paths_overlap(&source, path))
+            || database.is_some_and(|path| path.starts_with(&source))
+        {
+            continue;
+        }
+        let allowed_type = if relative == ".rustup/settings.toml" {
+            source.is_file()
+        } else {
+            source.is_dir()
+        };
+        if allowed_type {
+            args.extend([
+                "--ro-bind".into(),
+                source.into_os_string(),
+                sandbox_home.join(relative).into_os_string(),
+            ]);
+        }
+    }
+}
+
+fn visible(path: &Path, place: &Place) -> bool {
+    place
+        .granted_roots
+        .iter()
+        .any(|root| path.starts_with(root))
         || READ_ONLY_SYSTEM_PATHS
             .iter()
             .any(|root| path.starts_with(root))
@@ -540,6 +830,16 @@ pub(crate) fn for_engine(
                 home: SandboxHome::Private(private_home(data_dir, bot)?),
             })
         }
+        #[cfg(target_os = "linux")]
+        EngineConfig::Container { network, .. } => {
+            let bot = bot_id.context("Container commands need a bot with its own home folder.")?;
+            Arc::new(podman::Container::new(
+                data_dir,
+                bot,
+                podman::BOT_IMAGE,
+                *network,
+            )?)
+        }
         other => Arc::new(Unavailable(other.clone())),
     };
     Ok(engine)
@@ -553,13 +853,21 @@ fn select(
     access: Option<AccessScope>,
     internet: bool,
     data_dir: &Path,
+    database: Option<&Path>,
 ) -> Result<Arc<dyn Engine>> {
-    let lane = command_platform::select(Platform::CURRENT, access, bot_id.is_some())?;
+    // A host-backed bot can still edit its project, but only through the same
+    // confined shell used by a Workspace write chat.
+    let host_workspace_bot =
+        access == Some(AccessScope::WorkspaceWrite) && matches!(engine, Some(EngineConfig::Host));
+    let explicit_bot_engine = bot_id.is_some() && !host_workspace_bot;
+    let lane = command_platform::select(Platform::CURRENT, access, explicit_bot_engine)?;
     match (engine, bot_id, lane) {
-        (None | Some(EngineConfig::Host), None, CommandLane::Bubblewrap) => Ok(Arc::new(Sandbox {
-            network: internet,
+        (None, None, CommandLane::Bubblewrap)
+        | (Some(EngineConfig::Host), _, CommandLane::Bubblewrap) => Ok(Arc::new(Sandbox {
+            network: internet && access != Some(AccessScope::ReadOnly),
             home: SandboxHome::Chat {
                 data_dir: data_dir.to_owned(),
+                database: database.map(Path::to_owned),
                 writable: access == Some(AccessScope::WorkspaceWrite),
             },
         })),
@@ -568,8 +876,9 @@ fn select(
         | (Some(EngineConfig::Host), _, CommandLane::Seatbelt) => {
             Ok(Arc::new(seatbelt::Seatbelt {
                 data_dir: data_dir.to_owned(),
+                database: database.map(Path::to_owned),
+                network: internet && access != Some(AccessScope::ReadOnly),
                 writable: access == Some(AccessScope::WorkspaceWrite),
-                network: internet,
                 temp: std::sync::OnceLock::new(),
             }))
         }
@@ -577,20 +886,33 @@ fn select(
         (Some(_), _, CommandLane::Seatbelt) => {
             bail!("Choose this computer to run restricted commands on a Mac.")
         }
-        (Some(config), bot, _) => for_engine(config, bot, data_dir),
-        (None, None, CommandLane::Host) => Ok(host()),
         #[cfg(not(target_os = "macos"))]
-        (None, None, CommandLane::Seatbelt) => unreachable!("Seatbelt is only selected on macOS"),
+        (_, _, CommandLane::Seatbelt) => unreachable!("Seatbelt is only selected on macOS"),
+        (Some(config), bot, CommandLane::Host) => {
+            let mut config = config.clone();
+            if let EngineConfig::Sandbox { network } | EngineConfig::Container { network, .. } =
+                &mut config
+            {
+                *network &= internet;
+            }
+            for_engine(&config, bot, data_dir)
+        }
+        (None, None, CommandLane::Host) => Ok(host()),
         (None, Some(_), _) => {
             bail!("This bot's engine was not recorded for this run. Start the run again.")
+        }
+        (Some(_), _, CommandLane::Bubblewrap) => {
+            bail!("This run needs a supported command engine.")
         }
     }
 }
 
-/// The engine for a run's admitted snapshot.
+/// The engine for a run's admitted snapshot. Shell launches pass the installed
+/// database path; file-only and diagnostic callers do not build shell mounts.
 pub(crate) fn for_request(
     request: &AdmittedRunRequest,
     data_dir: &Path,
+    database: Option<&Path>,
 ) -> Result<Arc<dyn Engine>> {
     select(
         request.engine(),
@@ -598,12 +920,30 @@ pub(crate) fn for_request(
         request.access_scope(),
         request.internet,
         data_dir,
+        database,
     )
 }
 
+#[cfg(unix)]
+pub(crate) mod ssh_agent;
+
+#[cfg(unix)]
+fn uses_sandbox_agent(request: &AdmittedRunRequest, data_dir: &Path) -> bool {
+    for_request(request, data_dir, None).is_ok_and(|engine| engine.uses_sandbox_agent())
+}
+
 /// Admission refuses a run whose engine is not ready, before anything starts.
-pub(crate) fn check(config: &EngineConfig, bot_id: Option<&str>, data_dir: &Path) -> Result<()> {
-    for_engine(config, bot_id, data_dir)?.health()
+pub(crate) async fn check(
+    config: &EngineConfig,
+    bot_id: Option<&str>,
+    data_dir: &Path,
+) -> Result<()> {
+    let engine = for_engine(config, bot_id, data_dir)?;
+    #[cfg(target_os = "linux")]
+    if let Some(container) = engine.container() {
+        return Box::pin(container.check()).await;
+    }
+    engine.health()
 }
 
 /// The bot's private home folder. Each bot has its own, under the data directory.
@@ -616,6 +956,38 @@ pub(crate) fn private_home(data_dir: &Path, bot_id: &str) -> Result<PathBuf> {
         "The bot's identity cannot name a home folder."
     );
     Ok(data_dir.join("bots").join(bot_id).join("home"))
+}
+
+/// Map the bot's shell home to its private host directory, never the user's home.
+pub(crate) fn bot_project_path(data_dir: &Path, bot: &str, path: &str) -> Result<PathBuf> {
+    let home = private_home(data_dir, bot)?;
+    let path = path.trim();
+    let path = if path == "~" {
+        home.clone()
+    } else if let Some(suffix) = path.strip_prefix("~/") {
+        home.join(suffix)
+    } else if let Ok(suffix) = Path::new(path).strip_prefix(SANDBOX_HOME) {
+        home.join(suffix)
+    } else {
+        PathBuf::from(path)
+    };
+    require_bot_project_home(data_dir, bot, &path)
+}
+
+pub(crate) fn require_bot_project_home(data_dir: &Path, bot: &str, path: &Path) -> Result<PathBuf> {
+    // A missing folder is a refusal, not a storage fault: keep the I/O error out of
+    // the chain, so admission answers 400 with this reason instead of a 500.
+    let home = private_home(data_dir, bot)?
+        .canonicalize()
+        .map_err(|_| anyhow::anyhow!("The bot's home folder is unavailable."))?;
+    let path = path
+        .canonicalize()
+        .map_err(|_| anyhow::anyhow!("Choose an existing project folder."))?;
+    ensure!(
+        path != home && path.starts_with(home),
+        "A project made by a bot must be inside its own home folder."
+    );
+    Ok(path)
 }
 
 /// Creates a bot's private home folder readable only by its owner.
@@ -631,15 +1003,27 @@ pub(crate) fn ensure_private_home(home: &Path) -> Result<()> {
 /// Only absolute PATH folders count, so a relative entry never names a program
 /// in the working directory.
 fn bubblewrap() -> Option<PathBuf> {
-    let mut directories: Vec<PathBuf> = std::env::var_os("PATH")
+    locate_on_path(
+        "bwrap",
+        std::env::var_os("PATH").as_deref(),
+        &FALLBACK_BINARY_DIRECTORIES,
+    )
+}
+
+fn locate_on_path(
+    name: &str,
+    path: Option<&std::ffi::OsStr>,
+    fallback: &[&str],
+) -> Option<PathBuf> {
+    let mut directories: Vec<PathBuf> = path
         .map(|path| {
             std::env::split_paths(&path)
                 .filter(|directory| directory.is_absolute())
                 .collect()
         })
         .unwrap_or_default();
-    directories.extend(FALLBACK_BINARY_DIRECTORIES.iter().map(PathBuf::from));
-    locate("bwrap", &directories)
+    directories.extend(fallback.iter().map(PathBuf::from));
+    locate(name, &directories)
 }
 
 fn locate(name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
@@ -648,46 +1032,6 @@ fn locate(name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
         .filter(|directory| !directory.as_os_str().is_empty())
         .map(|directory| directory.join(name))
         .find(|candidate| candidate.is_file())
-}
-
-#[cfg(all(test, target_os = "macos"))]
-#[tokio::test]
-async fn macos_launcher_enforces_seatbelt_on_the_project_shell() {
-    use crate::{execution::command, resources::RuntimeLifecycle};
-    use kanto_contracts::tools::project::RunCommand;
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path().join("project");
-    std::fs::create_dir(&root).unwrap();
-    let protected = fixture.path().join("protected");
-    std::fs::create_dir(&protected).unwrap();
-    std::fs::write(protected.join("private"), "local fixture").unwrap();
-    let lifecycle = RuntimeLifecycle::new_shared();
-    for (scope, expected) in [
-        (AccessScope::WorkspaceWrite, true),
-        (AccessScope::ReadOnly, false),
-    ] {
-        let engine = select(None, None, Some(scope), false, &protected).unwrap();
-        let request = RunCommand {
-            command: r#"test -n "$TMPDIR" && printf local > "$TMPDIR/test" && ! /bin/cat ../protected/private && { printf checked; printf project > new-file; }"#.into(),
-            cwd: ".".into(), timeout_seconds: Some(5), background: false, notify: None,
-        };
-        let result = command::run_authorized(
-            &lifecycle,
-            std::fs::File::open(&root).unwrap(),
-            &request,
-            Arc::new(|| Box::pin(async { Ok(()) })),
-            engine,
-            std::future::pending(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.stdout, "checked");
-        assert_eq!(result.ok(), expected);
-        assert_eq!(root.join("new-file").exists(), expected);
-        if expected {
-            std::fs::remove_file(root.join("new-file")).unwrap();
-        }
-    }
 }
 
 #[cfg(test)]

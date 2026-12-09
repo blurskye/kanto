@@ -275,12 +275,17 @@ fn credential_from_token(raw: &Value, old: Option<&Credential>) -> anyhow::Resul
     let organization = raw.get("organization").unwrap_or(&Value::Null);
     Ok(Credential {
         access_token: required(raw, "access_token")?,
-        refresh_token: raw
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| old.map(|value| value.refresh_token.clone()))
-            .ok_or_else(|| anyhow::anyhow!("Claude token response has no refresh token"))?,
+        refresh_token: match raw.get("refresh_token") {
+            None => old
+                .filter(|value| !value.refresh_token.trim().is_empty())
+                .map(|value| value.refresh_token.clone())
+                .ok_or_else(|| anyhow::anyhow!("Claude token response has no refresh token"))?,
+            Some(value) => value
+                .as_str()
+                .filter(|token| !token.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("Claude token response has an invalid refresh token"))?,
+        },
         expires_at: now().saturating_add(
             raw.get("expires_in")
                 .and_then(Value::as_i64)

@@ -3,21 +3,27 @@
 pub(crate) mod pool_picker;
 mod refresh;
 pub(crate) mod selection;
-pub(crate) mod setup;
 pub(crate) mod state;
-use crate::features::provider_catalog::state::{AuthStore, ProviderAccount, ProviderAccountStatus};
+use crate::features::provider_catalog::state::AuthStore;
+#[cfg(all(test, target_os = "linux"))]
+use crate::features::provider_catalog::state::{ProviderAccount, ProviderAccountStatus};
 use crate::models::AppState;
 #[cfg(test)]
 use crate::primitives::controls::Div;
 use dioxus::prelude::*;
+use futures_util::{stream, StreamExt};
 use kanto_contracts::providers::catalog::AccountCatalog;
 use kanto_contracts::providers::catalog::CatalogModelView;
-use std::{cell::Cell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+};
 
 pub(crate) fn use_picker_refresh(open: Memo<bool>, app: Signal<AppState>) {
     let live = try_consume_context::<crate::features::attention::Live>();
     let changes = use_memo(move || live.map(|live| ((live.accounts)(), (live.catalog)())));
-    let retained = use_hook(|| Rc::new(std::cell::RefCell::new(refresh::Retained::default())));
+    let retained = use_hook(|| Rc::new(RefCell::new(refresh::Retained::default())));
     use_picker_refresh_with(
         open,
         changes,
@@ -36,7 +42,7 @@ pub(crate) fn use_picker_refresh(open: Memo<bool>, app: Signal<AppState>) {
     );
 }
 
-type StillOpen = Rc<dyn Fn() -> bool>;
+type StillCurrent = Rc<dyn Fn() -> bool>;
 
 fn use_picker_refresh_with<F, Fut>(
     open: Memo<bool>,
@@ -45,50 +51,77 @@ fn use_picker_refresh_with<F, Fut>(
     refresh: F,
 ) -> Signal<bool>
 where
-    F: Fn(String, String, bool, StillOpen) -> Fut + Clone + 'static,
+    F: Fn(String, String, bool, StillCurrent) -> Fut + Clone + 'static,
     Fut: std::future::Future<Output = Option<AccountCatalog>> + 'static,
 {
     let mut busy = use_signal(|| false);
     let was_open = use_hook(|| Rc::new(Cell::new(false)));
     let last_change = use_hook(|| Rc::new(Cell::new(None)));
+    let pending_open = use_hook(|| Rc::new(Cell::new(false)));
+    let active_pass = use_hook(|| Rc::new(RefCell::new(None::<(bool, StillCurrent)>)));
     use_effect(move || {
         let opened = open();
-        let rising = !was_open.replace(opened) && opened;
+        if !was_open.replace(opened) && opened {
+            let covered = active_pass
+                .borrow()
+                .as_ref()
+                .is_some_and(|(observe, current)| current() && *observe);
+            pending_open.set(!covered);
+        }
         if !opened {
+            pending_open.set(false);
             return;
         }
         let change = changes();
-        if busy() {
-            if rising {
-                last_change.set(change);
-            }
+        if busy() || (!pending_open.get() && last_change.get() == change) {
             return;
         }
-        if !rising && last_change.get() == change {
-            return;
-        }
+        let observe = pending_open.replace(false);
         last_change.set(change);
         let auth = app.peek().auth.clone();
         let view = picker_view(&app.peek());
-        let targets = targets(&app.peek(), &auth);
-        let current: StillOpen = Rc::new(move || {
-            open.try_peek().is_ok_and(|open| *open)
-                && app
-                    .try_peek()
-                    .is_ok_and(|app| app.auth == auth && picker_view(&app) == view)
-        });
+        let accounts = targets(&app.peek(), &auth);
+        let current: StillCurrent = {
+            let accounts = accounts.clone();
+            let valid = Cell::new(true);
+            Rc::new(move || {
+                let matches = valid.get()
+                    && app.try_peek().is_ok_and(|app| {
+                        app.auth == auth
+                            && picker_view(&app) == view
+                            && targets(&app, &auth) == accounts
+                    });
+                valid.set(matches);
+                matches
+            })
+        };
+        // Work started by an opening still covers the same context if the menu
+        // briefly closes. A context change retires the pass, not a close.
+        *active_pass.borrow_mut() = Some((observe, current.clone()));
         busy.set(true);
         let refresh = refresh.clone();
+        let active_pass = active_pass.clone();
         spawn(async move {
-            for (provider, account) in targets {
+            const CONCURRENT_ACCOUNTS: usize = 4;
+            let mut results = stream::iter(accounts)
+                .map(|(provider, account)| {
+                    let refresh = refresh.clone();
+                    let current = current.clone();
+                    async move {
+                        let result = if current() {
+                            // Push changes re-read; opening may start one observation per account.
+                            refresh(provider.clone(), account.clone(), observe, current).await
+                        } else {
+                            None
+                        };
+                        (provider, account, result)
+                    }
+                })
+                .buffer_unordered(CONCURRENT_ACCOUNTS);
+            while let Some((provider, account, result)) = results.next().await {
                 if !current() {
-                    break;
-                }
-                // Push changes only re-read; opening may start one observation.
-                let result =
-                    refresh(provider.clone(), account.clone(), rising, current.clone()).await;
-                if !current() {
-                    break;
+                    // Let already dispatched work settle before starting a new opening.
+                    continue;
                 }
                 let Some(mut catalog) =
                     result.filter(|c| c.provider_id == provider && c.account_id == account)
@@ -106,6 +139,7 @@ where
                     selection::publish_catalog(app, catalog);
                 });
             }
+            *active_pass.borrow_mut() = None;
             busy.set(false);
         });
     });
@@ -125,7 +159,7 @@ fn targets(app: &AppState, auth: &AuthStore) -> Vec<(String, String)> {
     use kanto_contracts::providers::pools::ModelSelection;
     let mut groups = BTreeMap::<String, Vec<String>>::new();
     for account in &auth.accounts {
-        if account.status == ProviderAccountStatus::Ready {
+        if account.usable() {
             groups
                 .entry(account.provider_id.clone())
                 .or_default()
@@ -142,7 +176,10 @@ fn targets(app: &AppState, auth: &AuthStore) -> Vec<(String, String)> {
                     account_id,
                     ..
                 }) if provider_id == &provider => Some(account_id),
-                _ if provider == effective_provider => auth.active_account_id.as_ref(),
+                _ if provider == effective_provider => auth
+                    .active_account_id
+                    .as_ref()
+                    .filter(|id| accounts.contains(id)),
                 _ => None,
             };
             let selected = match pinned {
@@ -198,6 +235,7 @@ mod tests {
     use super::*;
     fn model(id: &str, at: i64) -> CatalogModelView {
         CatalogModelView {
+            family: None,
             id: id.into(),
             label: id.into(),
             protocol: kanto_contracts::providers::catalog::ModelProtocol::OpenAiResponses,
@@ -331,8 +369,8 @@ mod tests {
         dom.render_immediate_to_vec();
         assert_eq!(
             control.borrow().calls.len(),
-            1,
-            "opening must call real refresh path"
+            2,
+            "a slow provider must not block the other provider"
         );
         open.set(false);
         dom.render_immediate_to_vec();
@@ -340,16 +378,20 @@ mod tests {
         dom.render_immediate_to_vec();
         assert_eq!(
             control.borrow().calls.len(),
-            1,
+            2,
             "overlapping opens must deduplicate"
         );
         first
             .send(Ok(vec![model("astra", 2), model("5.5", 2)]))
             .unwrap();
         dom.render_immediate_to_vec();
-        assert_eq!(control.borrow().calls.len(), 2);
         second.send(Err("fixture offline".into())).unwrap();
         dom.render_immediate_to_vec();
+        assert_eq!(
+            control.borrow().calls.len(),
+            2,
+            "no second pass after reopening"
+        );
         assert_eq!(app.peek().model_catalogs()["openai"].len(), 2);
         assert_eq!(app.peek().model_catalogs()["opencode-free"].len(), 1);
         assert_eq!(app.peek().effective_model(), "5.5");
@@ -361,26 +403,54 @@ mod tests {
         control.borrow_mut().pending.push_back(wait);
         push.set(1);
         dom.render_immediate_to_vec();
+        assert_eq!(control.borrow().calls.len(), 4);
+        assert!(control.borrow().calls[2..4]
+            .iter()
+            .all(|(_, _, observe)| !observe));
+        let (late, wait) = tokio::sync::oneshot::channel();
+        let (other, other_wait) = tokio::sync::oneshot::channel();
+        control.borrow_mut().pending.extend([wait, other_wait]);
+        open.set(false);
+        dom.render_immediate_to_vec();
+        open.set(true);
+        dom.render_immediate_to_vec();
+        assert_eq!(control.borrow().calls.len(), 4, "wait for the cache read");
         first_read.send(Ok(vec![model("5.5", 3)])).unwrap();
         dom.render_immediate_to_vec();
         second_read
             .send(Ok(vec![model("recovered", 3), model("5.5", 3)]))
             .unwrap();
         dom.render_immediate_to_vec();
-        assert!(control.borrow().calls[2..]
+        assert_eq!(control.borrow().calls.len(), 6, "reopening starts a pass");
+        assert!(control.borrow().calls[4..6]
             .iter()
-            .all(|(_, _, observe)| !observe));
+            .all(|(_, _, observe)| *observe));
         assert_eq!(app.peek().model_catalogs()["opencode-free"].len(), 2);
         assert_eq!(app.peek().effective_model(), "5.5");
-        let (late, wait) = tokio::sync::oneshot::channel();
-        control.borrow_mut().pending.push_back(wait);
+        app.write()
+            .auth
+            .accounts
+            .retain(|row| row.provider_id != "openai");
         open.set(false);
         dom.render_immediate_to_vec();
         open.set(true);
         dom.render_immediate_to_vec();
-        app.write().auth.active_account_id = Some("different-account".into());
-        late.send(Ok(vec![model("wrong-account", 3)])).unwrap();
+        assert_eq!(control.borrow().calls.len(), 6, "wait for in-flight work");
+        let (reopened, wait) = tokio::sync::oneshot::channel();
+        control.borrow_mut().pending.push_back(wait);
+        late.send(Ok(vec![model("wrong-account", 4)])).unwrap();
+        other.send(Ok(vec![model("wrong-view", 4)])).unwrap();
         dom.render_immediate_to_vec();
+        assert_eq!(
+            control.borrow().calls.last().unwrap(),
+            &("opencode-free".into(), "opencode-free".into(), true)
+        );
+        reopened.send(Ok(vec![model("new-view", 5)])).unwrap();
+        dom.render_immediate_to_vec();
+        assert_eq!(
+            app.peek().model_catalogs()["opencode-free"][0].id,
+            "new-view"
+        );
         assert!(
             !app.peek().account_catalogs[&("openai".into(), "openai".into())]
                 .models

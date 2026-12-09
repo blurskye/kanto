@@ -12,20 +12,12 @@ use super::{
 
 pub static ADAPTER: ApiKeyProtocolAdapter = ApiKeyProtocolAdapter::with_payg(
     &CONFIG,
-    PaygProbe::bearer(
-        "https://api.moonshot.ai/v1/users/me/balance",
-        payg::parse_usd,
-    ),
-).with_thinking_controls(thinking_controls);
+    PaygProbe::bearer("https://api.moonshot.ai/v1/users/me/balance", payg::parse_usd)
+        .with_region_parser("cn", payg::parse_cny),
+);
 pub use kanto_contracts::providers::inventory::MOONSHOTAI as CONFIG;
 
 static ADAPTERS: [&'static dyn ProviderAdapter; 2] = [&ADAPTER, &kimi_coding::ADAPTER];
 pub(crate) fn adapters() -> &'static [&'static dyn ProviderAdapter] {
     &ADAPTERS
-}
-
-
-fn thinking_controls(model: &crate::providers::Model) -> crate::providers::model_settings::ThinkingControls {
-    use crate::providers::model_settings::{ThinkingControls, ThinkingToggle};
-    ThinkingControls::advertised(model, ThinkingToggle::Type, None)
 }

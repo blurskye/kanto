@@ -28,7 +28,17 @@ pub async fn notification_page(
             request,
         )
         .await
-        .map_err(|_| ServerFnError::new("Couldn't load notifications."))
+        .map_err(|error| {
+            if error.is::<kanto_runtime::device_notifications::CursorReset>() {
+                ServerFnError::ServerError {
+                    code: 410,
+                    message: error.to_string(),
+                    details: None,
+                }
+            } else {
+                ServerFnError::new("Couldn't load notifications.")
+            }
+        })
     }
     #[cfg(not(feature = "server"))]
     {

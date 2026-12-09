@@ -14,8 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountStatus {
     ClaimRequired,
+    /// The claim was acknowledged, but the roster could not be read afterward.
+    Claimed,
     Ready,
     Disabled,
+    Unavailable,
 }
 
 /// Who the account is signed in as and its plan, e.g. "you@mail.com · Plus".
@@ -51,8 +54,10 @@ impl AccountStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::ClaimRequired => "Claim required",
+            Self::Claimed => "Claimed",
             Self::Ready => "Ready",
             Self::Disabled => "Disabled",
+            Self::Unavailable => "Unavailable",
         }
     }
 }
@@ -61,15 +66,17 @@ impl AccountStatus {
 pub fn account_status(account: &ProviderAccountView) -> AccountStatus {
     if account.claim_required {
         AccountStatus::ClaimRequired
-    } else if account.enabled {
-        AccountStatus::Ready
-    } else {
+    } else if !account.enabled {
         AccountStatus::Disabled
+    } else if account.connection_message.is_some() {
+        AccountStatus::Unavailable
+    } else {
+        AccountStatus::Ready
     }
 }
 
 /// The line under an account's name: its provider, then its state. An account with no credential
-/// reads as needing a reconnect, whatever its switches say.
+/// needs a reconnect unless it first needs to be claimed.
 pub fn account_status_line(account: &ProviderAccountView) -> String {
     let provider = find_provider(&account.provider_id).map_or("Unknown provider", |p| p.label);
     status_line(account, provider)
@@ -84,14 +91,23 @@ pub fn account_connection_line(account: &ProviderAccountView) -> String {
 }
 
 fn status_line(account: &ProviderAccountView, provider: &str) -> String {
-    let state = if account.credential_present {
-        account_status(account).label()
-    } else {
-        "Reconnect required"
-    };
+    let state = account_status_text(account);
     match account_detail(account) {
         Some(detail) => format!("{provider} · {detail} · {state}"),
         None => format!("{provider} · {state}"),
+    }
+}
+
+/// The status or action needed for a saved account.
+pub fn account_status_text(account: &ProviderAccountView) -> &str {
+    match account_status(account) {
+        AccountStatus::ClaimRequired => AccountStatus::ClaimRequired.label(),
+        _ if !account.credential_present => "Reconnect required",
+        AccountStatus::Unavailable => account
+            .connection_message
+            .as_deref()
+            .unwrap_or("Unavailable"),
+        status => status.label(),
     }
 }
 
@@ -239,6 +255,7 @@ mod tests {
             account_status(&account(false, true, true)),
             AccountStatus::ClaimRequired
         );
+        assert!(account_status_line(&account(false, false, true)).ends_with("· Claim required"));
         assert_eq!(pause_label(&account(false, true, false)), "Resume");
         assert_eq!(pause_label(&account(true, true, false)), "Pause");
     }

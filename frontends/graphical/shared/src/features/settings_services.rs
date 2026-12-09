@@ -1,9 +1,9 @@
-//! Settings retain their mounted runtime; chat-scoped memory also retains each request's view.
+//! Settings retain their authenticated machine, runtime selection, or specific view.
 use crate::{features::run_view, models::AppState};
 use dioxus::prelude::*;
 use kanto_client::connection::ClientError;
 use kanto_contracts::{
-    infrastructure::{InfrastructureSettings, SaveInfrastructureRequest},
+    infrastructure::InfrastructureSettings,
     memory::{EmbeddingDescriptor, VectorBackendStatus},
 };
 /// A private Settings operation retains its original lifetime, not today's
@@ -12,44 +12,69 @@ use kanto_contracts::{
 #[derive(Clone)]
 pub(crate) struct RequestOwner {
     source: run_view::Source,
-    project_edit: Option<super::draft::Edit>,
+    scope: Scope,
 }
+
+/// Page props compare by value. An owner never stands in for another, so a page
+/// holding one renders again with its parent.
+impl PartialEq for RequestOwner {
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone)]
+enum Scope {
+    Machine,
+    Runtime,
+    View(super::draft::Edit),
+}
+
 impl RequestOwner {
+    pub(crate) fn machine(source: run_view::Source) -> Self {
+        Self {
+            source,
+            scope: Scope::Machine,
+        }
+    }
     pub(crate) fn runtime(source: run_view::Source) -> Self {
         Self {
             source,
-            project_edit: None,
+            scope: Scope::Runtime,
         }
     }
     pub(crate) fn view(source: run_view::Source) -> Self {
-        let project_edit = Some(source.app.peek().ui.project_selection_view.clone());
+        let edit = source.app.peek().ui.project_selection_view.clone();
         Self {
             source,
-            project_edit,
+            scope: Scope::View(edit),
         }
     }
     pub(crate) fn current(&self) -> bool {
         self.source
             .identity()
             .is_some_and(super::session::OwnerIdentity::is_valid)
-            && self.source.runtime_current()
-            && self.project_edit.as_ref().is_none_or(|edit| {
-                self.source.current()
-                    && self
-                        .source
-                        .app
-                        .try_peek()
-                        .is_ok_and(|state| &state.ui.project_selection_view == edit)
-            })
+            && match &self.scope {
+                Scope::Machine => self.source.root_current() && self.source.authority_current(),
+                Scope::Runtime => self.source.runtime_current(),
+                Scope::View(edit) => {
+                    self.source.current()
+                        && self
+                            .source
+                            .app
+                            .try_peek()
+                            .is_ok_and(|state| &state.ui.project_selection_view == edit)
+                }
+            }
     }
     pub(crate) async fn revalidate(&self) -> Result<(), ClientError> {
         if !self.current() {
             return Err(ClientError::StaleContext);
         }
-        if self.project_edit.is_some() {
-            self.source.revalidate().await?;
-        } else {
-            self.source.revalidate_runtime().await?;
+        match &self.scope {
+            Scope::Machine => self.source.revalidate_retained().await?,
+            Scope::Runtime => self.source.revalidate_runtime().await?,
+            Scope::View(_) => self.source.revalidate().await?,
         }
         if self.current() {
             Ok(())
@@ -118,7 +143,7 @@ fn current(mounted: &run_view::Source, request: &run_view::Source, chat: Option<
         && chat.is_none_or(|chat| request.chat_id == chat && request.current())
 }
 macro_rules! operation {
-    ($name:ident($($arg:ident: $ty:ty),*) -> $result:ty, $scope:expr) => {
+    ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $result:ty, $scope:expr $(,)?) => {
         pub(crate) fn $name($($arg: $ty),*) -> impl std::future::Future<Output=Result<$result, ClientError>> {
             let source = consume_context::<SettingsSource>().0;
             let request_view = run_view::capture(source.app);
@@ -142,23 +167,10 @@ macro_rules! operation {
     };
 }
 operation!(load_infrastructure_settings() -> InfrastructureSettings, None);
-operation!(save_infrastructure_settings(request: SaveInfrastructureRequest) -> InfrastructureSettings, None);
 operation!(list_embedding_descriptors() -> Vec<EmbeddingDescriptor>, None);
 operation!(vector_backend_status() -> VectorBackendStatus, None);
 
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(
-        feature = "server",
-        not(any(
-            feature = "desktop-client",
-            feature = "webview",
-            feature = "device-store"
-        ))
-    )
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 pub(crate) mod paired_tests;
 
 #[cfg(test)]

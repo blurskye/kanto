@@ -187,6 +187,9 @@ pub struct WorkflowNodeContribution {
     pub output_schema: serde_json::Value,
 }
 
+/// Maximum description length used in extension discovery.
+pub const MAX_DISCOVERY_DESCRIPTION_CHARS: usize = 128;
+
 /// Installed-extension projection for clients. The host keeps discovery,
 /// validation and lifecycle; this is the safe read shape.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -204,7 +207,7 @@ impl From<ExtensionManifest> for InstalledExtensionSummary {
             version: manifest.version.chars().take(64).collect(),
             description: manifest
                 .description
-                .map(|text| text.chars().take(128).collect()),
+                .map(|text| text.chars().take(MAX_DISCOVERY_DESCRIPTION_CHARS).collect()),
         }
     }
 }

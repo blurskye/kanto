@@ -4,7 +4,6 @@ pub(crate) const MAX_BYTES: usize = 4096;
 pub(crate) enum Preference {
     General,
     Appearance,
-    ChatBackground,
     Shortcuts,
     FavoriteModels,
     Developer,
@@ -14,9 +13,9 @@ pub(crate) enum Preference {
     RecentPages,
 }
 impl Preference {
+    #[cfg(target_arch = "wasm32")]
     fn limit(self) -> usize {
         match self {
-            Self::ChatBackground => 6 * 1024 * 1024,
             Self::RecentPages => 64 * 1024,
             _ => MAX_BYTES,
         }
@@ -26,7 +25,6 @@ impl Preference {
         match self {
             Self::General => "kanto.general",
             Self::Appearance => "kanto.appearance",
-            Self::ChatBackground => "kanto.chat-background",
             Self::Shortcuts => "kanto.shortcuts",
             Self::FavoriteModels => "kanto.favorite-models",
             Self::Developer => "kanto.developer",
@@ -34,25 +32,6 @@ impl Preference {
             Self::Workspace => "kanto.workspace-layout",
             Self::Editor => "kanto.editor-layout",
             Self::RecentPages => "kanto.browser-recent",
-        }
-    }
-    #[cfg(all(
-        any(feature = "webview", feature = "device-store"),
-        not(feature = "server"),
-        not(target_arch = "wasm32")
-    ))]
-    fn file(self) -> &'static str {
-        match self {
-            Self::General => "general.json",
-            Self::Appearance => "appearance.json",
-            Self::ChatBackground => "chat-background.json",
-            Self::Shortcuts => "shortcuts.json",
-            Self::FavoriteModels => "favorite-models.json",
-            Self::Developer => "developer.json",
-            Self::TranscriptVisibility => "transcript-visibility.json",
-            Self::Workspace => "workspace-layout.json",
-            Self::Editor => "editor-layout.json",
-            Self::RecentPages => "browser-recent.json",
         }
     }
 }
@@ -87,55 +66,22 @@ pub(crate) async fn save(record: Preference, value: String) -> Result<(), String
         .map_err(|_| "Couldn't save device settings. The previous setting was kept.".into())
 }
 
-#[cfg(all(
-    any(feature = "webview", feature = "device-store"),
-    not(feature = "server"),
-    not(target_arch = "wasm32")
-))]
-mod native;
-
-#[cfg(all(
-    any(feature = "webview", feature = "device-store"),
-    not(feature = "server"),
-    not(target_arch = "wasm32")
-))]
-pub(crate) async fn load(record: Preference) -> Result<Option<String>, String> {
-    native::load_record(record.file().into(), record.limit()).await
-}
-#[cfg(all(
-    any(feature = "webview", feature = "device-store"),
-    not(feature = "server"),
-    not(target_arch = "wasm32")
-))]
-pub(crate) fn load_initial(record: Preference) -> Result<Option<String>, String> {
-    native::load_initial(record)
-}
-#[cfg(all(
-    any(feature = "webview", feature = "device-store"),
-    not(feature = "server"),
-    not(target_arch = "wasm32")
-))]
-pub(crate) async fn save(record: Preference, value: String) -> Result<(), String> {
-    native::save_record(record.file().into(), value, record.limit()).await
+/// The chat background picture was removed; drop the one an older build saved.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn remove_chat_background() {
+    if let Ok(storage) = storage() {
+        let _ = storage.remove_item("kanto.chat-background");
+    }
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        feature = "server",
-        not(any(feature = "webview", feature = "device-store"))
-    )
-))]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remove_chat_background() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn load(_: Preference) -> Result<Option<String>, String> {
     Ok(None)
 }
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        feature = "server",
-        not(any(feature = "webview", feature = "device-store"))
-    )
-))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn save(_: Preference, _: String) -> Result<(), String> {
     Err("Device preferences cannot be saved by the server renderer.".into())
 }

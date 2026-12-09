@@ -33,6 +33,24 @@ pub trait ConnectorConnection {
         &self,
         request: ConnectorRevision,
     ) -> impl Future<Output = Result<CredentialCheck, ClientError>>;
+    fn issue_connector_pair_code(
+        &self,
+        request: ConnectorRevision,
+    ) -> impl Future<Output = Result<ConnectorPairCode, ClientError>> {
+        async move {
+            let _ = request;
+            Err(ClientError::Incompatible)
+        }
+    }
+    fn connector_pair_candidates(
+        &self,
+        request: ConnectorRevision,
+    ) -> impl Future<Output = Result<Vec<ConnectorPairCandidate>, ClientError>> {
+        async move {
+            let _ = request;
+            Err(ClientError::Incompatible)
+        }
+    }
     fn test_connector_message(
         &self,
         request: TestConnectorMessage,
@@ -154,8 +172,14 @@ impl<T: Transport> ConnectorConnection for ServiceConnection<T> {
                 serde_json::json!({"request":request}),
             )
             .await?;
+        let unchanged = request.expected_revision == Some(view.definition.revision)
+            && request
+                .replacement
+                .as_ref()
+                .is_none_or(|write| write.bot_token.is_empty())
+            && request.draft == view.definition.draft;
         if id.as_ref().is_some_and(|id| id != &view.definition.id)
-            || view.definition.revision != revision
+            || (view.definition.revision != revision && !unchanged)
         {
             return Err(ClientError::InvalidResponse);
         }
@@ -198,9 +222,11 @@ impl<T: Transport> ConnectorConnection for ServiceConnection<T> {
         let id = request.id.clone();
         let revision = request.expected_revision;
         let check: CredentialCheck = self
-            .json(
+            .json_with(
                 "/api/connectors/check",
                 serde_json::json!({"request":request}),
+                crate::service::Deadline::Unary(CONNECTOR_CHECK_DEADLINE),
+                crate::service::MAX_RESPONSE,
             )
             .await?;
         if check.connection_id != id || check.revision != revision {
@@ -208,6 +234,45 @@ impl<T: Transport> ConnectorConnection for ServiceConnection<T> {
         }
         Ok(check)
     }
+    async fn issue_connector_pair_code(
+        &self,
+        request: ConnectorRevision,
+    ) -> Result<ConnectorPairCode, ClientError> {
+        let challenge: ConnectorPairCode = self
+            .json(
+                "/api/connectors/pair/code",
+                serde_json::json!({"request":request}),
+            )
+            .await?;
+        if challenge.expires_at <= 0
+            || challenge.code.len() != 16
+            || !challenge.code.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(challenge)
+    }
+
+    async fn connector_pair_candidates(
+        &self,
+        request: ConnectorRevision,
+    ) -> Result<Vec<ConnectorPairCandidate>, ClientError> {
+        let rows: Vec<ConnectorPairCandidate> = self
+            .json(
+                "/api/connectors/pair/candidates",
+                serde_json::json!({"request":request}),
+            )
+            .await?;
+        if rows.len() > 32
+            || rows
+                .iter()
+                .any(|row| row.sender_id.is_empty() || row.sender_id.len() > 128)
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(rows)
+    }
+
     async fn test_connector_message(
         &self,
         request: TestConnectorMessage,
@@ -304,6 +369,19 @@ impl<C: ConnectorConnection> ClientSession<C> {
         request: ConnectorDeliveryRequest,
     ) -> Reply<Option<DeliveryView>> {
         self.reply(self.connection().connector_delivery(request).await)
+    }
+    pub async fn issue_connector_pair_code(
+        &self,
+        request: ConnectorRevision,
+    ) -> Reply<ConnectorPairCode> {
+        self.reply(self.connection().issue_connector_pair_code(request).await)
+    }
+
+    pub async fn connector_pair_candidates(
+        &self,
+        request: ConnectorRevision,
+    ) -> Reply<Vec<ConnectorPairCandidate>> {
+        self.reply(self.connection().connector_pair_candidates(request).await)
     }
     pub async fn connector_activity(
         &self,

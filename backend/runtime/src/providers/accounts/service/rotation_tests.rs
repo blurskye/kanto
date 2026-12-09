@@ -35,6 +35,11 @@ enum Meanwhile {
     TheAccountIsDeleted,
     // The call waits until the test lets it finish.
     Waits(Arc<Pause>),
+    // Let the test reserve SQLite's writer before the token starts to save.
+    WaitsForWriter {
+        before_rotation: Arc<Pause>,
+        saving: Arc<tokio::sync::Notify>,
+    },
 }
 
 // The Custom Provider adapter, except that a refresh answers with a rotated
@@ -99,7 +104,20 @@ impl ProviderAdapter for RotatingRefresh {
     ) -> ProviderFuture<'a, crate::providers::ProviderRemoteState> {
         Box::pin(async move {
             self.seen.lock().unwrap().push(stored_credential.to_owned());
-            let saved = client.token_received(ROTATED.to_owned()).await?;
+            let saved = match &self.meanwhile {
+                Meanwhile::WaitsForWriter {
+                    before_rotation,
+                    saving,
+                } => {
+                    before_rotation.entered.notify_one();
+                    before_rotation.release.notified().await;
+                    let mut write = std::pin::pin!(client.token_received(ROTATED.to_owned()));
+                    assert!(futures_util::poll!(write.as_mut()).is_pending());
+                    saving.notify_one();
+                    write.await?
+                }
+                _ => client.token_received(ROTATED.to_owned()).await?,
+            };
             assert_eq!(
                 provider_queries::credential_blob(&self.database, ACCOUNT)
                     .await?
@@ -108,7 +126,7 @@ impl ProviderAdapter for RotatingRefresh {
                 "the token commits before the follow-up step"
             );
             match &self.meanwhile {
-                Meanwhile::Nothing => {}
+                Meanwhile::Nothing | Meanwhile::WaitsForWriter { .. } => {}
                 Meanwhile::DiscoveryFails => {
                     anyhow::bail!("Provider discovery failed after rotation.")
                 }
@@ -130,6 +148,7 @@ impl ProviderAdapter for RotatingRefresh {
                 payg: crate::providers::payg::Status::Unavailable,
                 account_label: None,
                 updated_credential: (!saved).then(|| ROTATED.to_owned()),
+                codex_usage: None,
             })
         })
     }
@@ -151,7 +170,7 @@ async fn connect(
     )
     .await
     .unwrap();
-    assert_eq!(connected.revision, 2);
+    assert_eq!(connected.revision, Some(2));
     server
 }
 
@@ -204,11 +223,7 @@ async fn provider_keys(resources: &RuntimeResources) -> usize {
         .unwrap() as usize
 }
 
-async fn finish(
-    resources: RuntimeResources,
-    caller: AuthenticatedCaller,
-    server: tokio::task::JoinHandle<()>,
-) {
+async fn finish(resources: RuntimeResources, server: tokio::task::JoinHandle<()>) {
     server.abort();
     let _ = server.await;
     assert!(resources
@@ -217,15 +232,11 @@ async fn finish(
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
-    drop(resources);
-    drop(caller);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn a_rotation_is_stored_without_advancing_the_observation_revision() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let server = connect(&resources, &caller).await;
     let database = &resources.store.database;
     let before = provider_queries::credential_blob(database, ACCOUNT)
@@ -264,12 +275,63 @@ async fn a_rotation_is_stored_without_advancing_the_observation_revision() {
         before
     );
     assert_eq!(provider_keys(&resources).await, 1);
-    finish(resources, caller, server).await;
+    finish(resources, server).await;
+}
+
+#[tokio::test]
+async fn shutdown_drains_a_queued_rotation_after_the_effect_grace() {
+    let (_root, resources, caller, _) = fixture().await;
+    let server = connect(&resources, &caller).await;
+    let lifecycle = &resources.handles.lifecycle;
+    let before_rotation = Arc::new(Pause::default());
+    let saving = Arc::new(tokio::sync::Notify::new());
+    let adapter = RotatingRefresh::new(
+        &resources.store.database,
+        Meanwhile::WaitsForWriter {
+            before_rotation: before_rotation.clone(),
+            saving: saving.clone(),
+        },
+    );
+    let (running, running_caller) = (resources.clone(), caller.clone());
+    let refreshing = lifecycle
+        .spawn(OwnedWork::Effect, None, async move {
+            refresh(&adapter, &running, &running_caller, "rotate-on-stop", 2).await
+        })
+        .unwrap();
+    let ordinary = lifecycle
+        .spawn(OwnedWork::Effect, None, std::future::pending::<()>())
+        .unwrap();
+    before_rotation.entered.notified().await;
+    let writer = resources.store.database.write_transaction().await.unwrap();
+    before_rotation.release.notify_one();
+    saving.notified().await;
+
+    let stopping = lifecycle.clone();
+    let shutdown = tokio::spawn(async move { stopping.shutdown(Duration::ZERO).await });
+    assert!(ordinary.await.unwrap_err().is_cancelled());
+    assert!(
+        refreshing.await.unwrap_err().is_cancelled(),
+        "shutdown aborts the refresh without dropping the write"
+    );
+    assert!(
+        !shutdown.is_finished(),
+        "the rotation write is still waiting"
+    );
+    writer.commit().await.unwrap();
+
+    let report = shutdown.await.unwrap();
+    assert_eq!(
+        report.effects_aborted, 2,
+        "the refresh and ordinary effect were aborted"
+    );
+    assert_eq!(report.unjoined, 0);
+    assert_eq!(stored(&resources).await.as_deref(), Some(ROTATED));
+    finish(resources, server).await;
 }
 
 #[tokio::test]
 async fn a_rotation_is_stored_even_when_a_later_check_fails() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let server = connect(&resources, &caller).await;
     let database = &resources.store.database;
     let original = stored(&resources).await.unwrap();
@@ -299,12 +361,12 @@ async fn a_rotation_is_stored_even_when_a_later_check_fails() {
     );
     assert_eq!(provider_keys(&resources).await, 1);
     assert_eq!(*adapter.seen.lock().unwrap(), [original]);
-    finish(resources, caller, server).await;
+    finish(resources, server).await;
 }
 
 #[tokio::test]
 async fn discovery_failure_keeps_the_rotation_and_allows_a_new_operation_not_replay() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let server = connect(&resources, &caller).await;
     let database = &resources.store.database;
     let original = stored(&resources).await.unwrap();
@@ -325,7 +387,18 @@ async fn discovery_failure_keeps_the_rotation_and_allows_a_new_operation_not_rep
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(durable, ROTATED);
+    assert!(durable.starts_with(crate::credentials::vault::PREFIX));
+    assert!(!durable.contains(ROTATED));
+    assert_eq!(
+        resources
+            .store
+            .database
+            .vault()
+            .unwrap()
+            .unseal("provider", ACCOUNT, &durable)
+            .unwrap(),
+        ROTATED,
+    );
     drop(reopened);
     assert_eq!(
         receipt(&resources, "discovery-fails").await,
@@ -360,15 +433,16 @@ async fn discovery_failure_keeps_the_rotation_and_allows_a_new_operation_not_rep
     assert_eq!(receipt(&resources, "after-failure").await, "connected");
     assert_eq!(
         receipt(&resources, "discovery-fails").await,
-        "outcome_unknown"
+        "failed",
+        "the replacement settles the exact abandoned receipt"
     );
     assert_eq!(provider_keys(&resources).await, 1);
-    finish(resources, caller, server).await;
+    finish(resources, server).await;
 }
 
 #[tokio::test]
 async fn an_account_cannot_be_deleted_or_edited_while_its_refresh_is_in_flight() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let server = connect(&resources, &caller).await;
     let database = &resources.store.database;
     let pause = Arc::new(Pause::default());
@@ -395,7 +469,7 @@ async fn an_account_cannot_be_deleted_or_edited_while_its_refresh_is_in_flight()
     let deleted = delete_account(
         database,
         &resources.credentials,
-        "owner",
+        &caller,
         "custom",
         ACCOUNT,
         &resources.data_dir,
@@ -436,7 +510,7 @@ async fn an_account_cannot_be_deleted_or_edited_while_its_refresh_is_in_flight()
     delete_account(
         database,
         &resources.credentials,
-        "owner",
+        &caller,
         "custom",
         ACCOUNT,
         &resources.data_dir,
@@ -444,5 +518,5 @@ async fn an_account_cannot_be_deleted_or_edited_while_its_refresh_is_in_flight()
     .await
     .unwrap();
     assert_eq!(provider_keys(&resources).await, 0);
-    finish(resources, caller, server).await;
+    finish(resources, server).await;
 }

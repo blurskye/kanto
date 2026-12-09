@@ -1,10 +1,8 @@
 //! The application route table, its mount components and the adaptive layout.
-use crate::components::desktop::DesktopShell;
-use crate::components::mobile::MobileShell;
 use crate::components::responsive::ResponsiveShell;
 use crate::components::shared::command_picker::{CommandPicker, ShortcutListener};
 use crate::components::shared::modals::ModalLayer;
-use crate::features::conversations::{load_chat_by_id, open_listed_chat, start_new_chat};
+use crate::features::conversations::{load_chat_by_id, open_listed_chat, try_start_new_chat};
 use crate::features::shortcuts::dispatch_app_action;
 use crate::models::AppState;
 use crate::models::ModalView;
@@ -25,6 +23,10 @@ pub(crate) enum AppRoute {
     /// One item of a settings list opened as its own page (wide layout).
     #[route("/settings/:section/:item")]
     SettingsDetail { section: String, item: String },
+    #[route("/settings/skills/project/:project")]
+    ProjectSkills { project: String },
+    #[route("/settings/skills/project/:project/:item")]
+    ProjectSkillDetail { project: String, item: String },
     #[end_layout]
     #[route("/:..route")]
     NotFound { route: Vec<String> },
@@ -45,21 +47,20 @@ fn ApplicationSurface() -> Element {
     let layout = use_adaptive_layout();
     let navigator = use_navigator();
     let destination = match use_route::<AppRoute>() {
-        AppRoute::Settings {} => Some((String::new(), None, false)),
-        AppRoute::SettingsSection { section } => Some((section, None, true)),
-        AppRoute::SettingsDetail { section, item } => Some((section, Some(item), true)),
+        AppRoute::Settings {} => Some((String::new(), None, false, None)),
+        AppRoute::SettingsSection { section } => Some((section, None, true, None)),
+        AppRoute::SettingsDetail { section, item } => Some((section, Some(item), true, None)),
+        AppRoute::ProjectSkills { project } => Some(("skills".into(), None, true, Some(project))),
+        AppRoute::ProjectSkillDetail { project, item } => {
+            Some(("skills".into(), Some(item), true, Some(project)))
+        }
         _ => None,
     };
     let presented = use_signal(|| destination.is_some());
-    let platform = try_consume_context::<crate::models::AppPlatform>()
-        .unwrap_or(crate::models::AppPlatform::Web);
     let live = crate::features::attention::provide(app);
-    crate::features::conversations::subagent_bar::provide(
-        app,
-        live,
-        platform == crate::models::AppPlatform::Web,
-    );
-    let phone = phone_presentation(platform, layout());
+    crate::features::conversations::subagent_bar::provide(app, live, true);
+    crate::features::work::jobs::provide(app);
+    let phone = layout() == AdaptiveLayout::Mobile;
     let mobile = phone || layout() == AdaptiveLayout::Mobile;
     let on_shortcut = move |action| dispatch_app_action(action, app, navigator, mobile);
     rsx! {
@@ -73,7 +74,7 @@ fn ApplicationSurface() -> Element {
         settings::SettingsPresentation { destination, presented }
         ShortcutListener { app, on_action: on_shortcut, mobile_sidebar: mobile }
         CommandPicker { app, on_action: on_shortcut, mobile }
-        ShortcutStatus { app }
+        crate::features::notice::NoticeHost { app, phone }
         Outlet::<AppRoute> {}
     }
 }
@@ -89,8 +90,6 @@ fn ChatSurface(active: bool) -> Element {
     let layout = use_adaptive_layout();
     let navigator = use_navigator();
     crate::features::chat_sessions::prepare(app);
-    let platform = try_consume_context::<crate::models::AppPlatform>()
-        .unwrap_or(crate::models::AppPlatform::Web);
     let app_snapshot = app.read();
     let has_messages = !app_snapshot.chat.messages.is_empty();
     let shell_class =
@@ -108,38 +107,31 @@ fn ChatSurface(active: bool) -> Element {
         }
     };
     let on_new_chat = move |_| {
-        start_new_chat(app);
-        if app.peek().chat.selected_chat == 0
-            && (platform == crate::models::AppPlatform::Mobile
-                || layout() == AdaptiveLayout::Mobile)
-        {
+        let accepted = try_start_new_chat(app);
+        if accepted && layout() == AdaptiveLayout::Mobile {
             app.write().ui.sidebar_open = false;
         }
+        accepted
     };
     let on_load_chat = move |chat_id| {
+        let phone = layout() == AdaptiveLayout::Mobile;
         // The wide tab strip lets a listed chat take an untouched New chat's place.
-        if platform == crate::models::AppPlatform::Mobile || layout() == AdaptiveLayout::Mobile {
-            load_chat_by_id(app, chat_id);
+        let accepted = if phone {
+            load_chat_by_id(app, chat_id)
         } else {
-            open_listed_chat(app, chat_id);
-        }
-        if app.peek().chat.selected_chat == chat_id
-            && (platform == crate::models::AppPlatform::Mobile
-                || layout() == AdaptiveLayout::Mobile)
-        {
+            open_listed_chat(app, chat_id)
+        };
+        if accepted && phone {
             app.write().ui.sidebar_open = false;
         }
+        accepted
     };
     let on_open_modal = move |modal| match modal {
         ModalView::Settings => {
             app.write().ui.active_modal = None;
             navigator.push(AppRoute::Settings {});
         }
-        ModalView::Projects => crate::features::projects::open_catalog(app),
-        ModalView::CreateProject => app.with_mut(|state| {
-            state.projects.directory_activity.composition(false);
-            state.ui.active_modal = Some(ModalView::CreateProject);
-        }),
+        ModalView::Search => crate::components::shared::modals::open_search(app),
         modal => app.write().ui.active_modal = Some(modal),
     };
     let on_close_modal = move |_| app.write().ui.active_modal = None;
@@ -149,7 +141,7 @@ fn ChatSurface(active: bool) -> Element {
     };
     let on_close_sidebar = move |_| app.write().ui.sidebar_open = false;
     rsx! {
-        Div { id: "chat-session-panel", role: "tabpanel", class: "h-full w-full bg-kanto-canvas text-kanto-primary",
+        Div { class: "h-full w-full bg-kanto-canvas text-kanto-primary",
             Div { class: "{shell_class}",
                 RetainedShell { app, active, compact: layout() == AdaptiveLayout::Mobile,
                     has_messages, on_send, on_new_chat, on_load_chat, on_open_modal,
@@ -158,14 +150,14 @@ fn ChatSurface(active: bool) -> Element {
                 if active {
                     ModalLayer {
                         app,
-                        on_open_modal,
                         on_close: on_close_modal,
                         on_load_chat: move |chat_id| {
-                            load_chat_by_id(app, chat_id);
+                            crate::features::conversations::try_load_chat_by_id(app, chat_id)?;
                             app.with_mut(|state| {
                                 state.ui.active_modal = None;
                                 state.ui.sidebar_open = false;
                             });
+                            Ok(())
                         },
                     }
                 }
@@ -174,9 +166,8 @@ fn ChatSurface(active: bool) -> Element {
     }
 }
 
-/// Each platform mounts one family. Web's responsive family changes only chrome
-/// and styles around its one content/editor/reader owner; native Android remains
-/// MobileShell at every width. Layout never changes AppPlatform or auth custody.
+/// One responsive family: width changes only chrome and styles around its one
+/// content/editor/reader owner, never auth custody.
 #[component]
 pub(crate) fn RetainedShell(
     app: Signal<AppState>,
@@ -184,28 +175,18 @@ pub(crate) fn RetainedShell(
     compact: bool,
     has_messages: bool,
     on_send: EventHandler<()>,
-    on_new_chat: EventHandler<()>,
-    on_load_chat: EventHandler<usize>,
+    on_new_chat: Callback<(), bool>,
+    on_load_chat: Callback<usize, bool>,
     on_open_modal: EventHandler<ModalView>,
     on_close_sidebar: EventHandler<()>,
     on_toggle_sidebar: EventHandler<()>,
 ) -> Element {
+    crate::features::workspace::FrameWidth::provide();
     // One attention list and event stream for every surface below.
     crate::features::attention::use_live(app);
-    let platform = try_consume_context::<crate::models::AppPlatform>()
-        .unwrap_or(crate::models::AppPlatform::Web);
-    match platform {
-        crate::models::AppPlatform::Mobile => rsx! {
-            MobileShell { app, active, has_messages, on_send, on_new_chat, on_load_chat,
-                on_open_modal, on_close_sidebar, on_toggle_sidebar }
-        },
-        crate::models::AppPlatform::Web => rsx! {
-            ResponsiveShell { app, active, phone: compact, has_messages, on_send, on_new_chat,
-                on_load_chat, on_open_modal, on_close_sidebar, on_toggle_sidebar }
-        },
-        crate::models::AppPlatform::Desktop => rsx! {
-            DesktopShell { app, active, compact, has_messages, on_send, on_new_chat, on_load_chat, on_open_modal }
-        },
+    rsx! {
+        ResponsiveShell { app, active, phone: compact, has_messages, on_send, on_new_chat,
+            on_load_chat, on_open_modal, on_close_sidebar, on_toggle_sidebar }
     }
 }
 
@@ -225,23 +206,33 @@ pub(crate) fn SettingsDetail(section: String, item: String) -> Element {
 }
 
 #[component]
+fn ProjectSkills(project: String) -> Element {
+    VNode::empty()
+}
+
+#[component]
+fn ProjectSkillDetail(project: String, item: String) -> Element {
+    VNode::empty()
+}
+
+#[component]
 pub(crate) fn SettingsDestination(
     section: String,
     #[props(default)] item: Option<String>,
+    #[props(default)] skills_project: Option<String>,
     mobile_section_route: bool,
     active: bool,
 ) -> Element {
     let app = use_context::<Signal<AppState>>();
     let layout = use_adaptive_layout();
     let navigator = use_navigator();
-    let platform = try_consume_context::<crate::models::AppPlatform>()
-        .unwrap_or(crate::models::AppPlatform::Web);
-    let phone = phone_presentation(platform, layout());
+    let phone = layout() == AdaptiveLayout::Mobile;
     rsx! {
         crate::components::shared::modals::SettingsPage {
             app, active,
             initial_section: section,
             initial_item: item,
+            skills_project,
             mobile_section_route,
             mobile_layout: phone,
             on_close: move |_| { navigator.replace(AppRoute::Chat {}); },
@@ -259,27 +250,24 @@ pub(crate) fn NotFound(route: Vec<String>) -> Element {
     rsx! { Div { class: "h-[var(--kanto-viewport-height,_100dvh)] bg-kanto-canvas" } }
 }
 
-fn phone_presentation(platform: crate::models::AppPlatform, layout: AdaptiveLayout) -> bool {
-    platform == crate::models::AppPlatform::Mobile
-        || (platform == crate::models::AppPlatform::Web && layout == AdaptiveLayout::Mobile)
+pub(crate) fn adaptive_layout(viewport: Option<crate::Viewport>) -> AdaptiveLayout {
+    // Components rendered outside a platform composition (tests, SSR fixtures)
+    // have no measured viewport; they get the deterministic desktop layout.
+    match viewport {
+        Some(viewport) if viewport.0().0 <= 768.0 => AdaptiveLayout::Mobile,
+        _ => AdaptiveLayout::Desktop,
+    }
 }
 
 pub(crate) fn use_adaptive_layout() -> Memo<AdaptiveLayout> {
-    // Components rendered outside a platform composition (tests, SSR fixtures)
-    // have no measured viewport; they get the deterministic desktop layout.
     let viewport = try_use_context::<crate::Viewport>();
-    use_memo(move || match viewport {
-        Some(viewport) if viewport.0().0 <= 768.0 => AdaptiveLayout::Mobile,
-        _ => AdaptiveLayout::Desktop,
-    })
+    use_memo(move || adaptive_layout(viewport))
 }
 
-/// The wide desktop layout: a web or desktop window wider than 768px. Native
-/// Android keeps the phone family at every width.
+/// The wide desktop layout: a window wider than 768px.
 pub(crate) fn use_wide_layout() -> bool {
     let layout = use_adaptive_layout();
-    let platform = try_use_context::<crate::models::AppPlatform>();
-    platform != Some(crate::models::AppPlatform::Mobile) && layout() == AdaptiveLayout::Desktop
+    layout() == AdaptiveLayout::Desktop
 }
 
 /// The wide layout, followed across resizes only while `watch` is set. A
@@ -287,30 +275,8 @@ pub(crate) fn use_wide_layout() -> bool {
 /// subscribing, so a resize never re-renders it.
 pub(crate) fn use_wide_layout_when(watch: bool) -> bool {
     let layout = use_adaptive_layout();
-    let platform = try_use_context::<crate::models::AppPlatform>();
     let current = if watch { layout() } else { *layout.peek() };
-    platform != Some(crate::models::AppPlatform::Mobile) && current == AdaptiveLayout::Desktop
-}
-
-#[component]
-pub(crate) fn ShortcutStatus(app: Signal<AppState>) -> Element {
-    let status = app.read().ui.shortcut_status.clone();
-    // The toast keeps its last words on screen while it fades out.
-    let last = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
-    if let Some(status) = &status {
-        last.borrow_mut().clone_from(status);
-    }
-    let presence = crate::primitives::motion::use_presence(status.is_some());
-    let shown = last.borrow().clone();
-    rsx! {
-        Div { class: "sr-only", role: "status", aria_live: "polite",
-            if let Some(status) = status { "{status}" }
-        }
-        if presence.mounted() {
-            Div { class: "kanto-toast fixed bottom-5 left-1/2 z-[7000] -translate-x-1/2 rounded-full border border-kanto-border bg-kanto-content px-3 py-2 text-xs font-medium text-kanto-primary shadow-lg",
-                "data-phase": presence.as_str(), aria_hidden: "true", "{shown}" }
-        }
-    }
+    current == AdaptiveLayout::Desktop
 }
 
 #[cfg(test)]
@@ -329,25 +295,6 @@ mod tests {
         let size = Signal::new((width, 844.0));
         use_context_provider(|| crate::Viewport(size.into()));
         rsx! { LayoutProbe {} }
-    }
-
-    #[test]
-    fn platform_identity_is_not_a_layout_heuristic() {
-        use crate::models::AppPlatform;
-        for layout in [AdaptiveLayout::Desktop, AdaptiveLayout::Mobile] {
-            assert!(
-                phone_presentation(AppPlatform::Mobile, layout),
-                "Android retains its approved family in landscape"
-            );
-            assert!(
-                !phone_presentation(AppPlatform::Desktop, layout),
-                "native desktop stays separate"
-            );
-            assert_eq!(
-                phone_presentation(AppPlatform::Web, layout),
-                layout == AdaptiveLayout::Mobile
-            );
-        }
     }
 
     #[test]

@@ -164,7 +164,7 @@ async fn candidate(
         api_key: String::new(),
         tools: Vec::new(),
         tool_choice: Default::default(),
-        model_settings: Default::default(),
+        operation_output_budget: None,
         thinking_variant: None,
         speed_variant: None,
         cache_key: None,
@@ -181,11 +181,15 @@ async fn candidate(
     {
         return Ok(None);
     }
-    let limits =
-        providers::model_settings::capabilities(provider, adapter.connection_method(), &model);
-    let Some(max) = limits.max_output_tokens else {
+    if adapter.output_limit_field(&model).is_none() {
         return Ok(None);
-    };
-    request.model_settings.max_output_tokens = Some(max.min(1024));
+    }
+    let max = model
+        .capabilities
+        .max_output_tokens
+        .value()
+        .copied()
+        .unwrap_or(1024);
+    request.operation_output_budget = Some(max.min(1024));
     Ok(Some(request))
 }

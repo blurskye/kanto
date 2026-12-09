@@ -4,9 +4,17 @@ use kanto_contracts::schedules::*;
 use std::future::Future;
 
 pub trait SchedulesConnection {
+    fn upcoming_schedules(
+        &self,
+    ) -> impl Future<Output = Result<Vec<UpcomingSchedule>, ClientError>>;
     fn list_schedules(
         &self,
         after: Option<String>,
+    ) -> impl Future<Output = Result<SchedulePage, ClientError>>;
+    fn list_filtered_schedules(
+        &self,
+        after: Option<String>,
+        filter: Option<ScheduleListFilter>,
     ) -> impl Future<Output = Result<SchedulePage, ClientError>>;
     fn load_schedule(&self, id: String) -> impl Future<Output = Result<ScheduleView, ClientError>>;
     fn schedule_operation_id(&self) -> impl Future<Output = Result<String, ClientError>>;
@@ -30,6 +38,10 @@ pub trait SchedulesConnection {
         &self,
         request: RunScheduleNow,
     ) -> impl Future<Output = Result<OccurrenceView, ClientError>>;
+    fn decide_schedule_occurrence(
+        &self,
+        request: DecideScheduleOccurrence,
+    ) -> impl Future<Output = Result<OccurrenceView, ClientError>>;
     fn schedule_activity(
         &self,
         id: String,
@@ -52,17 +64,101 @@ fn check_view(view: ScheduleView, id: &str, revision: i64) -> Result<ScheduleVie
 ))]
 impl<T: crate::service::Transport> SchedulesConnection for crate::service::ServiceConnection<T> {
     async fn list_schedules(&self, after: Option<String>) -> Result<SchedulePage, ClientError> {
+        self.list_filtered_schedules(after, None).await
+    }
+    async fn list_filtered_schedules(
+        &self,
+        after: Option<String>,
+        filter: Option<ScheduleListFilter>,
+    ) -> Result<SchedulePage, ClientError> {
         let page: SchedulePage = self
             .json(
                 "/api/settings/schedules/list",
-                serde_json::json!({"after":after}),
+                serde_json::json!({"after":after,"filter":filter}),
             )
             .await?;
-        if page.schedules.len() > PAGE_SIZE || page.schedules.iter().any(|v| v.revision < 1) {
+        let active = filter == Some(ScheduleListFilter::ActivePrompts);
+        let floor = after.as_deref().unwrap_or("");
+        let max_id = page
+            .schedules
+            .last()
+            .map(|row| row.id.as_str())
+            .into_iter()
+            .chain(page.unavailable.last().map(|row| row.id.as_str()))
+            .max();
+        if page.schedules.len().saturating_add(page.unavailable.len()) > PAGE_SIZE
+            || page.unavailable.iter().any(|row| {
+                row.revision < 1
+                    || active
+                    || row.id.as_str() <= floor
+                    || (filter == Some(ScheduleListFilter::RemovedPrompts) && !row.retired)
+                    || page.schedules.iter().any(|ready| ready.id == row.id)
+            })
+            || page
+                .unavailable
+                .windows(2)
+                .any(|pair| pair[0].id >= pair[1].id)
+            || page.schedules.iter().any(|v| {
+                v.revision < 1
+                    || (!active && v.id.as_str() <= floor)
+                    || filter.is_some_and(|filter| {
+                        v.definition.workflow.is_some()
+                            || v.retired != (filter == ScheduleListFilter::RemovedPrompts)
+                    })
+            })
+            || page
+                .schedules
+                .windows(2)
+                .any(|pair| !active && pair[0].id >= pair[1].id)
+            || page.next_after.as_ref().is_some_and(|next| {
+                if active {
+                    let key = |row: &ScheduleView| {
+                        (
+                            row.definition.paused,
+                            if row.definition.paused {
+                                i64::MAX
+                            } else {
+                                row.next_at.unwrap_or(i64::MAX)
+                            },
+                            row.id.clone(),
+                        )
+                    };
+                    match serde_json::from_str::<(bool, i64, String)>(next) {
+                        Ok(cursor) => {
+                            page.schedules.last().is_none_or(|last| key(last) != cursor)
+                                || after
+                                    .as_deref()
+                                    .and_then(|prior| {
+                                        serde_json::from_str::<(bool, i64, String)>(prior).ok()
+                                    })
+                                    .is_some_and(|prior| prior >= cursor)
+                        }
+                        Err(_) => true,
+                    }
+                } else {
+                    max_id != Some(next.as_str())
+                }
+            })
+        {
             return Err(ClientError::InvalidResponse);
         }
         Ok(page)
     }
+    async fn upcoming_schedules(&self) -> Result<Vec<UpcomingSchedule>, ClientError> {
+        let rows: Vec<UpcomingSchedule> = self
+            .json("/api/settings/schedules/upcoming", serde_json::json!({}))
+            .await?;
+        if rows.len() > PAGE_SIZE
+            || rows.iter().any(|row| row.id.is_empty() || row.next_at <= 0)
+            || rows
+                .windows(2)
+                .any(|pair| pair[0].next_at > pair[1].next_at)
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(rows)
+    }
+
     async fn load_schedule(&self, id: String) -> Result<ScheduleView, ClientError> {
         let view: ScheduleView = self
             .json("/api/settings/schedules/load", serde_json::json!({"id":id}))
@@ -166,6 +262,25 @@ impl<T: crate::service::Transport> SchedulesConnection for crate::service::Servi
         }
         Ok(view)
     }
+    async fn decide_schedule_occurrence(
+        &self,
+        request: DecideScheduleOccurrence,
+    ) -> Result<OccurrenceView, ClientError> {
+        let view: OccurrenceView = self
+            .json(
+                "/api/settings/schedules/decide",
+                serde_json::json!({"request": request}),
+            )
+            .await?;
+        if view.id != request.occurrence_id
+            || view.schedule_id != request.target.id
+            || view.schedule_revision != request.target.expected_revision
+            || view.state == OccurrenceState::PendingConfirmation
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(view)
+    }
     async fn schedule_activity(
         &self,
         id: String,
@@ -179,6 +294,11 @@ impl<T: crate::service::Transport> SchedulesConnection for crate::service::Servi
             .await?;
         if page.occurrences.len() > PAGE_SIZE
             || page.occurrences.iter().any(|v| v.schedule_id != id)
+            || page.next_before.is_some_and(|next| {
+                next <= 0
+                    || before.is_some_and(|current| next >= current)
+                    || page.occurrences.is_empty()
+            })
         {
             return Err(ClientError::InvalidResponse);
         }
@@ -217,6 +337,12 @@ impl<C: SchedulesConnection> ClientSession<C> {
     pub async fn run_schedule_now(&self, request: RunScheduleNow) -> Reply<OccurrenceView> {
         self.reply(self.connection().run_schedule_now(request).await)
     }
+    pub async fn decide_schedule_occurrence(
+        &self,
+        request: DecideScheduleOccurrence,
+    ) -> Reply<OccurrenceView> {
+        self.reply(self.connection().decide_schedule_occurrence(request).await)
+    }
     pub async fn schedule_activity(
         &self,
         id: String,
@@ -241,22 +367,35 @@ mod tests {
             assert!(!stream);
             Box::pin(async {
                 Ok(InProcessBody::from_bytes(
-                    serde_json::to_vec(&OccurrencePage {
-                        occurrences: vec![],
-                        next_before: None,
-                    })
+                    serde_json::to_vec(&serde_json::json!({
+                        "occurrences": [
+                            {
+                                "id": "run", "schedule_id": "s", "schedule_revision": 1,
+                                "due_at": 10, "observed_at": 12, "manual": false, "omitted": 0,
+                                "state": "submitted", "delivery": "unknown",
+                                "started_at": 14, "finished_at": 39
+                            },
+                            {
+                                "id": "legacy", "schedule_id": "s", "schedule_revision": 1,
+                                "due_at": 5, "observed_at": 6, "manual": false, "omitted": 0,
+                                "state": "skipped", "delivery": "not_sent"
+                            }
+                        ],
+                        "next_before": null
+                    }))
                     .unwrap(),
                 ))
             })
         });
+        let page = c.schedule_activity("s".into(), Some(7)).await.unwrap();
+        assert_eq!(page.occurrences.len(), 2);
+        let current = &page.occurrences[0];
         assert_eq!(
-            c.schedule_activity("s".into(), Some(7))
-                .await
-                .unwrap()
-                .occurrences
-                .len(),
-            0
+            (current.started_at, current.finished_at),
+            (Some(14), Some(39))
         );
+        let legacy = &page.occurrences[1];
+        assert_eq!((legacy.started_at, legacy.finished_at), (None, None));
     }
     #[tokio::test]
     async fn a_b_a_rejects_schedule_reply_even_when_labels_return() {
@@ -265,6 +404,7 @@ mod tests {
                 Ok(InProcessBody::from_bytes(
                     serde_json::to_vec(&SchedulePage {
                         schedules: vec![],
+                        unavailable: vec![],
                         next_after: None,
                     })
                     .unwrap(),

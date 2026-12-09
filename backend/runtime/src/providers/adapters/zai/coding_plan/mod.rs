@@ -108,8 +108,9 @@ impl ProviderAdapter for ZaiCodingAdapter {
         &'a self,
         client: &'a crate::providers::data::AdapterClient,
         stored_credential: &'a str,
-    ) -> ProviderFuture<'a, Vec<super::ProviderExportedTool>> {
-        Box::pin(exported_tools::discover(client, stored_credential))
+        deadline: tokio::time::Instant,
+    ) -> ProviderFuture<'a, super::ExportedToolDiscovery> {
+        Box::pin(exported_tools::discover(client, stored_credential, deadline))
     }
 
     fn execute_exported_tool<'a>(

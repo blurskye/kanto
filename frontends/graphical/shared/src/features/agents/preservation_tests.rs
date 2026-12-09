@@ -41,7 +41,10 @@ fn discarding_agent_edits_does_not_discard_composer_preferences_defaults_or_conf
             draft.prompt = "Draft only\r\n".into();
             s.agents.items = vec![draft];
             s.chat.input = "Mounted composer\r\n🙂\n\n".into();
-            s.preferences.custom_instructions = "Unrelated unsaved instructions\r\n".into();
+            s.preferences.prompts.set_personal_text(
+                kanto_contracts::configuration::SISYPHUS_AGENT_ID,
+                "Unrelated unsaved instructions\r\n".into(),
+            );
             s.empty_runtime = Some(default);
             s.runtime.provider = "composer-provider".into();
             s.runtime.selected_model = "composer-exact".into();
@@ -57,7 +60,9 @@ fn discarding_agent_edits_does_not_discard_composer_preferences_defaults_or_conf
             );
             assert_eq!(s.chat.input, "Mounted composer\r\n🙂\n\n");
             assert_eq!(
-                s.preferences.custom_instructions,
+                s.preferences
+                    .prompts
+                    .personal_text(kanto_contracts::configuration::SISYPHUS_AGENT_ID),
                 "Unrelated unsaved instructions\r\n"
             );
             assert_eq!(s.runtime.provider, "composer-provider");

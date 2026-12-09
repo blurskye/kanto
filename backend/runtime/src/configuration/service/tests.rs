@@ -1,7 +1,51 @@
 //! Original issued caller + real existing writer/lifecycle regressions.
 use super::*;
-use crate::storage::db::queries::configuration::writer_tests as fixture_queries;
+use crate::extensions::settings::ExtensionSettings;
+use crate::storage::db::{
+    queries::configuration::writer_tests as fixture_queries,
+    test_support::{hold_writer, wait_for_writer},
+};
+use kanto_contracts::extension_settings::{
+    ConfigureExtension, ExtensionBundle, ExtensionRef, InstallExtension,
+};
 use std::{path::PathBuf, time::Duration};
+
+#[test]
+fn accepts_real_small_pixels_not_markup_urls_or_decoder_bombs() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use std::io::Cursor;
+
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(128, 128)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(bytes.into_inner())
+    );
+    assert!(kanto_platform::avatar::validate_saved(&url).is_ok());
+    for invalid in [
+        "https://example.org/photo.png",
+        "data:image/svg+xml;base64,PHN2Zz4=",
+        "data:image/png;base64,eA==",
+    ] {
+        assert!(kanto_platform::avatar::validate_saved(invalid).is_err());
+    }
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(129, 128)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let oversized = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(bytes.into_inner())
+    );
+    assert!(kanto_platform::avatar::validate_saved(&oversized).is_err());
+    assert!(valid_profile_icon(&url));
+    assert!(!valid_profile_icon("data:image/svg+xml;base64,PHN2Zz4="));
+    assert!(!valid_profile_icon("data:image/png;base64,eA=="));
+    assert!(valid_profile_icon("agent"));
+    assert!(!valid_profile_icon(&"a".repeat(257)));
+}
 
 struct Fixture {
     root: PathBuf,
@@ -55,6 +99,38 @@ impl Fixture {
             .await
             .unwrap()
     }
+    async fn grant_instruction_bundle(&self) -> ExtensionRef {
+        let settings = ExtensionSettings::new(self.database().clone());
+        let installed = settings
+            .install(
+                &self.caller,
+                InstallExtension {
+                    expected_revision: None,
+                    bundle: ExtensionBundle::Instructions {
+                        id: "explicit".into(),
+                        name: "Explicit".into(),
+                        version: "1".into(),
+                        text: "Rules".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        settings
+            .configure(
+                &self.caller,
+                ConfigureExtension {
+                    reference: installed.reference,
+                    policy_revision: installed.policy_revision,
+                    enabled: true,
+                    allowed_tools: vec![],
+                    instructions_granted: true,
+                },
+            )
+            .await
+            .unwrap()
+            .reference
+    }
     async fn fresh(&self) -> AuthenticatedCaller {
         let session = self
             .resources
@@ -81,7 +157,7 @@ impl Fixture {
         let time = now();
         machines
             .create_pairing_invitation(
-                self.caller.principal(),
+                &self.caller,
                 invitation,
                 &crate::machines::secret_hash(&[1; 32]),
                 time + 60,
@@ -134,11 +210,8 @@ async fn waiting_save(
     value: Configuration,
 ) -> tokio::task::JoinHandle<Saved> {
     let resources = f.resources.clone();
-    let mut task = tokio::spawn(async move { save_verified(&resources, &caller, value).await });
-    // The test holds SQLite's real writer. Saving cannot complete until it is released.
-    assert!(tokio::time::timeout(Duration::from_millis(100), &mut task)
-        .await
-        .is_err());
+    let task = tokio::spawn(async move { save_verified(&resources, &caller, value).await });
+    wait_for_writer(f.database()).await;
     task
 }
 async fn joined(task: tokio::task::JoinHandle<Saved>) -> Saved {
@@ -153,9 +226,9 @@ async fn original_session_revocation_while_waiting_is_denied_and_new_login_canno
     let f = Fixture::new().await;
     let original = f.original().await;
     let mut value = f.value().await;
-    value.preferences.custom_instructions = " retained 日本 e\u{301}\r\n\r\nlast\n".into();
+    value.set_primary_agent_prompt_text(" retained 日本 e\u{301}\r\n\r\nlast\n".into());
     let retained = value.clone();
-    let mut writer = f.database().write_transaction().await.unwrap();
+    let mut writer = hold_writer(f.database()).await;
     let task = waiting_save(&f, f.caller.clone(), value).await;
     assert!(
         !task.is_finished(),
@@ -187,7 +260,7 @@ async fn exact_session_row_aba_behind_writer_does_not_revive_original_epoch() {
     let f = Fixture::new().await;
     let original = f.original().await;
     let value = f.value().await;
-    let mut writer = f.database().write_transaction().await.unwrap();
+    let mut writer = hold_writer(f.database()).await;
     let task = waiting_save(&f, f.caller.clone(), value.clone()).await;
     fixture_queries::revoke_session_in(&mut writer, &f.token, true).await;
     writer.commit().await.unwrap();
@@ -222,7 +295,7 @@ async fn role_revocation_role_aba_and_enabled_aba_after_wait_do_not_publish() {
         let f = Fixture::new().await;
         let original = f.original().await;
         let value = f.value().await;
-        let mut writer = f.database().write_transaction().await.unwrap();
+        let mut writer = hold_writer(f.database()).await;
         let task = waiting_save(&f, f.caller.clone(), value).await;
         match change {
             "role-revoke" => fixture_queries::role_in(&mut writer, "owner", "user").await,
@@ -278,7 +351,7 @@ async fn paired_device_revocation_and_disable_enable_aba_use_actual_original_dev
         let (caller, authority, device) = f.device().await;
         let original = f.original().await;
         let value = f.value().await;
-        let mut writer = f.database().write_transaction().await.unwrap();
+        let mut writer = hold_writer(f.database()).await;
         let task = waiting_save(&f, caller.clone(), value.clone()).await;
         if aba {
             fixture_queries::device_enabled_in(&mut writer, &device, false).await;
@@ -342,7 +415,7 @@ async fn runtime_stop_while_waiting_denies_publication_but_isolated_runtime_rema
     let other = Fixture::new().await;
     let original = f.original().await;
     let value = f.value().await;
-    let writer = f.database().write_transaction().await.unwrap();
+    let writer = hold_writer(f.database()).await;
     let task = waiting_save(&f, f.caller.clone(), value).await;
     f.resources.handles.lifecycle.request_stop();
     writer.rollback().await.unwrap();
@@ -356,16 +429,15 @@ async fn runtime_stop_while_waiting_denies_publication_but_isolated_runtime_rema
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn revision_change_by_original_writer_is_conflict_without_legacy_merge_overwrite() {
+async fn revision_change_by_original_writer_conflicts_with_a_stale_machine_name() {
     let f = Fixture::new().await;
     let mut stale = f.value().await;
-    stale.machine_name = None; // old client cannot erase a concurrent rename
-    stale.preferences.custom_instructions = "retained losing edit\r\n".into();
+    stale.set_primary_agent_prompt_text("retained losing edit\r\n".into());
     let mut winner = stale.clone();
     winner.machine_name = Some("Winner machine".into());
-    winner.preferences.custom_instructions = " winning 日本\r\n末\n".into();
+    winner.set_primary_agent_prompt_text(" winning 日本\r\n末\n".into());
     let (expected, payload) = prepare_payload(&mut winner).unwrap();
-    let mut writer = f.database().write_transaction().await.unwrap();
+    let mut writer = hold_writer(f.database()).await;
     let task = waiting_save(&f, f.caller.clone(), stale.clone()).await;
     f.caller.verify_in_transaction(&mut writer).await.unwrap();
     assert_eq!(
@@ -383,7 +455,7 @@ async fn revision_change_by_original_writer_is_conflict_without_legacy_merge_ove
     ));
     assert_eq!(f.value().await, winner);
     assert_eq!(
-        stale.preferences.custom_instructions,
+        stale.primary_agent_prompt_text(),
         "retained losing edit\r\n"
     );
     assert_eq!(f.original().await, (winner.revision, payload));
@@ -420,18 +492,15 @@ async fn authenticated_scoped_save_preserves_exact_text_disabled_roles_pins_memo
     let memory = queries::settings_context_memory::settings(f.database(), "owner")
         .await
         .unwrap();
-    assert!(!memory.settings.mode.enabled());
+    assert!(!memory.settings.layers.agent);
     let mut value = f.value().await;
     value.machine_name = Some("Exact machine".into());
     value.preferences.display_name = " 日本 e\u{301}\r\n末\n".into();
-    value.preferences.custom_instructions = "  日本語 e\u{301}\r\n\r\nlast\n".into();
+    let text_owner = value.primary_prompt_agent().to_owned();
+    value.set_primary_agent_prompt_text("  日本語 e\u{301}\r\n\r\nlast\n".into());
     value.preferences.subagents_enabled = false;
     value.preferences.chat_budget = None;
-    value.preferences.instruction_bundles =
-        vec![kanto_contracts::extension_settings::ExtensionRef {
-            id: "explicit".into(),
-            revision: 9,
-        }];
+    value.preferences.instruction_bundles = vec![f.grant_instruction_bundle().await];
     let pin = kanto_contracts::providers::pools::ModelSelection::Direct {
         provider_id: "removed-provider".into(),
         account_id: "exact-disabled-account".into(),
@@ -465,7 +534,6 @@ async fn authenticated_scoped_save_preserves_exact_text_disabled_roles_pins_memo
     });
     let first = save_verified(&f.resources, &f.caller, value).await.unwrap();
     let mut scoped = first.clone();
-    scoped.machine_name = None;
     scoped.preferences.editor.vim_mode = true;
     let saved = save_verified(&f.resources, &f.caller, scoped)
         .await
@@ -486,9 +554,48 @@ async fn authenticated_scoped_save_preserves_exact_text_disabled_roles_pins_memo
     );
     assert!(saved.preferences.chat_budget.is_none());
     assert_eq!(
-        saved.preferences.custom_instructions.as_bytes(),
+        saved
+            .preferences
+            .prompts
+            .personal_text(&text_owner)
+            .as_bytes(),
         b"  \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e e\xcc\x81\r\n\r\nlast\n"
     );
+    f.finish();
+}
+
+#[tokio::test]
+async fn unsaved_instruction_selection_cannot_be_added_after_revocation() {
+    let f = Fixture::new().await;
+    let reference = f.grant_instruction_bundle().await;
+    let mut draft = f.value().await;
+    draft
+        .preferences
+        .instruction_bundles
+        .push(reference.clone());
+    ExtensionSettings::new(f.database().clone())
+        .configure(
+            &f.caller,
+            ConfigureExtension {
+                reference,
+                enabled: false,
+                policy_revision: 0,
+                allowed_tools: vec![],
+                instructions_granted: true,
+            },
+        )
+        .await
+        .unwrap();
+    let current = f.value().await;
+    assert_eq!(current.revision, draft.revision);
+    let error = save_verified(&f.resources, &f.caller, draft)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Failure>(),
+        Some(Failure::Conflict)
+    ));
+    assert_eq!(f.value().await, current);
     f.finish();
 }
 
@@ -520,7 +627,7 @@ async fn invalid_payloads_do_not_mutate_revision_or_unrelated_bytes() {
         ];
     variants.push(duplicate);
     let mut too_large = value.clone();
-    too_large.preferences.custom_instructions = "字".repeat(256 * 1024);
+    too_large.set_primary_agent_prompt_text("字".repeat(256 * 1024));
     variants.push(too_large);
     for bad in variants {
         let error = save_verified(&f.resources, &f.caller, bad)
@@ -532,5 +639,177 @@ async fn invalid_payloads_do_not_mutate_revision_or_unrelated_bytes() {
         ));
         assert_eq!(f.original().await, original);
     }
+    f.finish();
+}
+
+#[tokio::test]
+async fn cannot_set_a_new_default_to_an_unknown_provider() {
+    let f = Fixture::new().await;
+    let before = f.value().await;
+    let mut proposal = before.clone();
+    proposal.default_runtime = Some(DefaultRuntimeSelection {
+        agent_id: "coding".into(),
+        provider_id: "openai_codex".into(),
+        model_id: "gpt".into(),
+        thinking_variant: Default::default(),
+        model_selection: None,
+    });
+    let error = save_verified(&f.resources, &f.caller, proposal)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Failure>(),
+        Some(Failure::Invalid)
+    ));
+    assert_eq!(f.value().await, before);
+    f.finish();
+}
+
+#[tokio::test]
+async fn rename_keeps_agent_ids_and_delete_moves_bots_and_schedules_to_the_named_default() {
+    use kanto_contracts::configuration::DeleteAgent;
+    let f = Fixture::new().await;
+    let mut config = f.value().await;
+    let mut agent = config
+        .agents
+        .iter()
+        .find(|a| a.is_main_agent)
+        .unwrap()
+        .clone();
+    agent.id = "new-main".into();
+    agent.name = "New main".into();
+    agent.is_subagent = false;
+    agent.default_thinking_variant.clear();
+    agent.description = "Not a subagent".into();
+    config.agents.push(agent);
+    config.default_runtime = Some(DefaultRuntimeSelection {
+        agent_id: "new-main".into(),
+        provider_id: "openai".into(),
+        model_id: "model".into(),
+        thinking_variant: kanto_contracts::providers::ThinkingVariant::Medium,
+        model_selection: None,
+    });
+    let bot = crate::bots::create(
+        f.database(),
+        f.caller.principal(),
+        &serde_json::from_value(serde_json::json!({"name":"Test bot","agent_id":"coding"}))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let pool = f.database().sqlite_pool().expect("SQLite fixture");
+    sqlx::query("insert into prompt_schedules(id,principal_id,revision,definition_json,paused,created_at,updated_at) values('weekly','owner',1,$1,0,0,0)")
+        .bind(serde_json::json!({"agent_id":"coding","prompt":"Keep this prompt"}).to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into prompt_schedule_occurrences
+        (id,schedule_id,principal_id,schedule_revision,due_at,observed_at,manual,state,
+         definition_json,operation_id,intent_hash)
+        select 'pending',id,principal_id,revision,0,0,0,'pending_confirmation',
+               definition_json,'operation','hash' from prompt_schedules where id='weekly'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut config = save_verified(&f.resources, &f.caller, config)
+        .await
+        .unwrap();
+    let agent = config
+        .agents
+        .iter_mut()
+        .find(|a| a.id == "new-main")
+        .unwrap();
+    assert_eq!(agent.default_thinking_variant, "None");
+    assert_eq!(agent.description, "Not a subagent");
+    assert_eq!(bot.thinking_variant, "None");
+    agent.name = "Renamed".into();
+    let config = save_verified(&f.resources, &f.caller, config)
+        .await
+        .unwrap();
+    assert_eq!(
+        config.default_runtime.as_ref().unwrap().agent_id,
+        "new-main"
+    );
+    assert_eq!(
+        crate::bots::by_id(f.database(), f.caller.principal(), &bot.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .agent_id,
+        "coding"
+    );
+    let preview = preview_agent_deletion(f.database(), f.caller.principal(), "coding")
+        .await
+        .unwrap();
+    assert_eq!(preview.successor.as_ref().unwrap().name, "Renamed");
+    assert_eq!(preview.bot_count, 1);
+    let stale = DeleteAgent {
+        id: "coding".into(),
+        expected_revision: config.revision - 1,
+    };
+    assert!(delete_agent(&f.resources, &f.caller, stale)
+        .await
+        .unwrap_err()
+        .is::<Failure>());
+    let deleted = delete_agent(
+        &f.resources,
+        &f.caller,
+        DeleteAgent {
+            id: "coding".into(),
+            expected_revision: preview.revision,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted.deletion, preview);
+    assert!(!deleted
+        .configuration
+        .agents
+        .iter()
+        .any(|a| a.id == "coding"));
+    let moved = crate::bots::by_id(f.database(), f.caller.principal(), &bot.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.agent_id, "new-main");
+    assert_eq!(moved.revision, bot.revision + 1);
+    let schedule: (i64, String) =
+        sqlx::query_as("select revision,definition_json from prompt_schedules where id='weekly'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(schedule.0, 2);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&schedule.1).unwrap(),
+        serde_json::json!({"agent_id":"new-main","prompt":"Keep this prompt"}),
+    );
+    let pending: String =
+        sqlx::query_scalar("select state from prompt_schedule_occurrences where id='pending'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, "skipped");
+    f.finish();
+}
+
+#[tokio::test]
+async fn duplicate_agent_names_are_rejected_after_trimming_and_case_folding() {
+    let f = Fixture::new().await;
+    let config = f.value().await;
+    let mut duplicate = config.clone();
+    let mut copy = config.agents[0].clone();
+    copy.id = "duplicate".into();
+    copy.name = format!(" {} ", copy.name.to_uppercase());
+    duplicate.agents.push(copy);
+    let error = save_verified(&f.resources, &f.caller, duplicate)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Failure>(),
+        Some(Failure::Invalid)
+    ));
+    assert_eq!(f.value().await, config);
     f.finish();
 }

@@ -21,34 +21,25 @@ where
     A: Fn() -> F + Send + Sync + 'static,
     F: Future<Output = Result<()>> + Send,
 {
-    pub(super) async fn effect(&self, preview: &GitPreview) -> Result<()> {
-        self.require_standalone_mutation().await?;
-        match &preview.operation {
-            GitOperation::AddWorktree { branch, commit } => {
-                self.require_reference_hooks_absent()?;
-                let path = worktree_path(branch);
-                // Keep chat worktrees out of the main checkout's changes.
-                let exclude = self.common_dir().join("info/exclude");
-                let exclude = quote(exclude.to_str().context("Git directory must be UTF-8")?);
-                let add = self.invocation(&[
-                    "worktree".into(),
-                    "add".into(),
-                    "-b".into(),
-                    branch.clone(),
-                    self.root
-                        .join(&path)
-                        .to_str()
-                        .context("Project path must be UTF-8")?
-                        .into(),
-                    commit.clone(),
-                ])?;
-                let result = self.command_observed(format!(
-                    "mkdir -p \"$(dirname {exclude})\" && {{ grep -qxF '.kanto/worktrees/' {exclude} 2>/dev/null || printf '%s\\n' '.kanto/worktrees/' >> {exclude}; }} && {add}"
-                ), None).await?;
-                super::operations::checked_command(result)?;
-            }
-            GitOperation::SwitchBranch { branch, object_id } => {
-                self.require_reference_hooks_absent()?;
+    pub(super) fn mutation_command(
+        &self,
+        operation: &GitOperation,
+    ) -> Result<crate::execution::command::CheckedCommand> {
+        let command = match operation {
+            GitOperation::AddWorktree { branch, commit } => self.invocation(&[
+                "worktree".into(),
+                "add".into(),
+                "-b".into(),
+                branch.clone(),
+                self.root
+                    .join(worktree_path(branch))
+                    .to_str()
+                    .context("Project path must be UTF-8")?
+                    .into(),
+                commit.clone(),
+            ])?,
+            GitOperation::SwitchBranch { branch, object_id }
+            | GitOperation::SwitchBranchWithStash { branch, object_id } => {
                 let target = self.invocation(&[
                     "rev-parse".into(),
                     "--verify".into(),
@@ -60,37 +51,40 @@ where
                     "--no-overwrite-ignore".into(),
                     branch.clone(),
                 ])?;
-                // This check runs after supervisor preflight, in the same shell as the effect.
-                let result = self.command_observed(format!(
+                let switch = if matches!(operation, GitOperation::SwitchBranchWithStash { .. }) {
+                    let stash = self.invocation(&[
+                        "stash".into(),
+                        "push".into(),
+                        "--include-untracked".into(),
+                        "--message".into(),
+                        "Kanto: before switching branch".into(),
+                    ])?;
+                    format!("{stash} && {switch}")
+                } else {
+                    switch
+                };
+                // Refuse a tip that already moved before Git resolves the live branch.
+                format!(
                     "if test \"$({target})\" != {}; then printf '%s\\n' 'Branch tip changed since preview; refresh before switching.' >&2; exit 1; fi; {switch}",
                     quote(object_id),
-                ), None).await?;
-                // Git refuses before it moves HEAD or writes a file, so its message is a known
-                // outcome. Any other failure stays unknown, as it is for every other operation.
-                if result.outcome.status == kanto_contracts::tools::project::CommandStatus::Exited
-                    && result.outcome.cleanup_confirmed
-                    && result.outcome.exit_code.is_some_and(|code| code != 0)
-                    && !result.outcome.output_lossy
-                    && !result.outcome.output_truncated
-                {
-                    return Err(super::operations::observed_outcome(
-                        GitOperationState::Failed,
-                        format!("Git did not switch to {branch}: {}", result.stderr.trim()),
-                    ));
-                }
-                super::operations::checked_command(result)?;
-                let head = self.fixed(&["rev-parse", "--verify", "HEAD"]).await?;
-                let reference = self
-                    .fixed(&["rev-parse", "--verify", &format!("refs/heads/{branch}")])
-                    .await?;
-                if head.trim() != object_id || reference.trim() != object_id {
-                    return Err(super::operations::observed_outcome(
-                        GitOperationState::Failed,
-                        "Branch tip changed while switching; inspect HEAD and refresh before retrying.",
-                    ));
-                }
+                )
             }
+        };
+        super::commands::command_request(command)
+    }
+
+    pub(super) async fn effect(&self, preview: &GitPreview) -> Result<Option<&'static str>> {
+        self.require_reference_hooks_absent()?;
+        let request = self.mutation_command(&preview.operation)?;
+        let result = self.run_command(&request, None).await?;
+        if !result.ok() {
+            operations::checked_command(result)?;
         }
-        Ok(())
+        if matches!(&preview.operation, GitOperation::AddWorktree { .. })
+            && self.exclude_worktrees().await.is_err()
+        {
+            return Ok(Some(WORKTREE_IGNORE_WARNING));
+        }
+        Ok(None)
     }
 }

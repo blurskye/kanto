@@ -1,4 +1,5 @@
 //! One project catalog and selection across composer, sidebar and compact views.
+mod add;
 mod controller;
 pub(crate) mod editor;
 pub(crate) mod state;
@@ -8,20 +9,22 @@ use crate::features::conversations::composer::{RuntimePicker, RuntimePickerOptio
 use crate::features::provider_catalog::state::RuntimePickerView;
 use crate::models::AppState;
 use crate::models::ModalView;
-use crate::primitives::controls::{Button, Div, Input};
+use crate::primitives::controls::{Button, Div};
+pub(crate) use add::{AddProjectDialog, Page as AddPage};
 pub(crate) use controller::{
-    apply_chat_snapshot, blocker, catalog, directory_locked, key, open_catalog,
-    refresh_chat_project, restore_chat_directory, select_value, selected_label, selected_record,
+    apply_chat_snapshot, blocker, catalog, directory_locked, key, refresh_chat_project,
+    restore_chat_directory, select_value, selected_label, selected_record, selected_title,
     selected_value, selection_ready,
 };
 use controller::{submit, Intent};
 use dioxus::prelude::*;
-use kanto_contracts::projects::ProjectTarget;
 
 const NO_PROJECT: &str = "No project";
 
 pub(crate) fn options(state: &AppState) -> Vec<RuntimePickerOption> {
     let mut rows = vec![RuntimePickerOption {
+        group: None,
+        provider_id: None,
         value: String::new(),
         label: "Auto".into(),
         detail: "A private working folder for this chat".into(),
@@ -29,6 +32,8 @@ pub(crate) fn options(state: &AppState) -> Vec<RuntimePickerOption> {
     }];
     rows.extend(catalog(state).iter().map(|row| {
         RuntimePickerOption {
+            group: None,
+            provider_id: None,
             value: key(row),
             label: row.title.clone(),
             detail: row
@@ -39,25 +44,6 @@ pub(crate) fn options(state: &AppState) -> Vec<RuntimePickerOption> {
         }
     }));
     rows
-}
-
-/// Shows a path under a home folder as `~/…`. The frontend has no home path from the
-/// backend, so it reads the usual home roots.
-fn home_relative(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("/root/") {
-        return format!("~/{rest}");
-    }
-    for root in ["/home/", "/Users/"] {
-        if let Some((user, rest)) = path
-            .strip_prefix(root)
-            .and_then(|tail| tail.split_once('/'))
-        {
-            if !user.is_empty() {
-                return format!("~/{rest}");
-            }
-        }
-    }
-    path.to_owned()
 }
 
 #[component]
@@ -96,8 +82,6 @@ pub(crate) fn ProjectPicker(
                 // The mock's first row: no hint, just who decides.
                 row.label = "Let the agent pick".into();
                 row.detail.clear();
-            } else {
-                row.detail = home_relative(&row.detail);
             }
         }
     }
@@ -128,8 +112,6 @@ pub(crate) fn ProjectPicker(
                 if directory_locked(&app.peek()) { return; }
                 request(id);
             },
-            reports: snapshot.projects.error.iter().cloned().collect::<Vec<_>>(),
-            refreshing: busy,
             footer: rsx! {
                 Div { class: "composer-project-actions border-t border-kanto-border pt-1",
                     // The wide popup has no explanation footers; its rows say enough.
@@ -139,10 +121,7 @@ pub(crate) fn ProjectPicker(
                     Button { r#type: "button", class: "composer-project-action", onclick: move |_| {
                         view.set(Edit::default());
                         open.set(false);
-                        app.with_mut(|state| {
-                            state.projects.directory_activity.composition(false);
-                            state.ui.active_modal = Some(ModalView::OpenDirectory);
-                        });
+                        app.write().ui.active_modal = Some(ModalView::OpenDirectory);
                     },
                         if wide { crate::components::shared::icons::IconPlus {} }
                         if wide { "Open folder…" } else { "Open directory…" }
@@ -153,134 +132,38 @@ pub(crate) fn ProjectPicker(
     }
 }
 
-fn open_directory(mut app: Signal<AppState>, mounted: Signal<()>) {
-    let state = app.peek();
-    let creating = state.ui.active_modal == Some(ModalView::CreateProject);
-    if (!creating && state.ui.active_modal != Some(ModalView::OpenDirectory))
-        || mounted.try_peek().is_err()
-        || directory_locked(&state)
-        || state.projects.directory_activity.composing
-        || state.projects.directory_path.trim().is_empty()
-        || state.projects.directory_path.trim().len() > 4096
-        || (creating
-            && (state.projects.directory_title.trim().is_empty()
-                || state.projects.directory_title.trim().len() > 256))
-    {
-        return;
-    }
-    let path = state.projects.directory_path.clone();
-    let target = if creating {
-        ProjectTarget::Create {
-            title: state.projects.directory_title.clone(),
-            path,
-        }
-    } else {
-        ProjectTarget::Directory(path)
-    };
-    let edit = state.projects.directory_activity.edit.clone();
-    drop(state);
-    submit(app, Intent::Open(target), move || {
-        if mounted.try_peek().is_ok() {
-            app.with_mut(|state| finish_directory(state, &edit));
+/// Reads the access each project last used, once per signed-in owner. New
+/// chats not picked by hand wait for it and follow it; a failed read stays
+/// quiet and lets them use the default.
+pub(crate) fn use_remembered_access(app: Signal<AppState>) {
+    let owner = use_memo(move || state::access_owner(&app.read()));
+    use_effect(move || {
+        if let Some(owner) = owner() {
+            load_remembered(app, owner);
         }
     });
 }
 
-fn finish_directory(state: &mut AppState, edit: &Edit) {
-    if matches!(
-        state.ui.active_modal,
-        Some(ModalView::OpenDirectory | ModalView::CreateProject)
-    ) && state.projects.directory_activity.accepts(edit)
-    {
-        state.projects.directory_path.clear();
-        state.projects.directory_title.clear();
-        state.projects.directory_activity.edited();
-        state.ui.active_modal = None;
-    }
+fn load_remembered(mut app: Signal<AppState>, owner: state::AccessOwner) {
+    use kanto_client::projects::ProjectConnection as _;
+    app.with_mut(|state| state.projects.remembered.track());
+    let source = crate::features::run_view::capture(app);
+    // On the app root, not the connection: a reconnect must not cancel the
+    // read and leave new chats waiting. The owner check keeps it private.
+    spawn(async move {
+        let result = async { source.owner_endpoint()?.remembered_access().await }.await;
+        app.with_mut(|state| state::settle_remembered(state, owner, result.ok()));
+    });
 }
 
-/// Rendered by the root modal layer, outside composer clipping/animation.
-#[component]
-pub(crate) fn OpenDirectoryModal(mut app: Signal<AppState>, on_close: EventHandler<()>) -> Element {
-    let mounted = use_signal(|| ());
-    let state = app.read();
-    let busy = state.projects.pending.is_some();
-    let creating = state.ui.active_modal == Some(ModalView::CreateProject);
-    let heading = if creating {
-        "Create project"
-    } else {
-        "Open directory"
-    };
-    let disabled = directory_locked(&state)
-        || state.projects.directory_activity.composing
-        || state.projects.directory_path.trim().is_empty()
-        || state.projects.directory_path.trim().len() > 4096
-        || (creating
-            && (state.projects.directory_title.trim().is_empty()
-                || state.projects.directory_title.trim().len() > 256));
-    let action = "kanto-button";
-    rsx! {
-        Div {
-            class: "kanto-dialog project-dialog",
-            role: "dialog", aria_label: heading, aria_modal: "true", aria_busy: busy.to_string(),
-            onclick: move |event: MouseEvent| event.stop_propagation(),
-            h2 { class: "kanto-dialog-title", "{heading}" }
-            p { class: "mb-3 mt-1 text-xs text-kanto-muted", "Folder on the selected machine" }
-            if creating && state.projects.directory_title.trim().len() > 256 {
-                p { role: "alert", class: "text-xs text-kanto-danger", "Project name must be 1–256 bytes." }
-            }
-            if state.projects.directory_path.trim().len() > 4096 {
-                p { role: "alert", class: "text-xs text-kanto-danger", "Project directory exceeds 4096 bytes." }
-            }
-
-            if creating {
-                Input {
-                    class: "kanto-field mb-2",
-                    autofocus: true, aria_label: "Project name", placeholder: "Project name", value: "{state.projects.directory_title}",
-                    oninput: move |event: FormEvent| app.with_mut(|state| { state.projects.directory_title = event.value(); state.projects.directory_activity.edited(); }),
-                    oncompositionstart: move |_| app.write().projects.directory_activity.composition(true),
-                    oncompositionend: move |_| app.write().projects.directory_activity.composition(false),
-                }
-            }
-            Input {
-                class: "kanto-field",
-                aria_label: "Project directory", placeholder: "/absolute/directory", autofocus: !creating,
-                value: "{state.projects.directory_path}",
-                oninput: move |event: FormEvent| app.with_mut(|state| {
-                    state.projects.directory_path = event.value();
-                    state.projects.directory_activity.edited();
-                }),
-                oncompositionstart: move |_| app.write().projects.directory_activity.composition(true),
-                oncompositionend: move |_| app.write().projects.directory_activity.composition(false),
-                onkeydown: move |event: KeyboardEvent| if super::draft::submit_key(&event) {
-                    event.prevent_default();
-                    event.stop_propagation();
-                    open_directory(app, mounted);
-                },
-            }
-            if !state.chat.attachments.is_empty() || state.chat.attachment_uploads > 0 {
-                p { class: "mt-3 text-sm text-kanto-muted", "Remove attachments before switching directories." }
-            }
-            if let Some(error) = &state.projects.error {
-                p { class: "mt-3 text-sm text-kanto-danger", role: "alert", "{error}" }
-            }
-            Div { class: "kanto-dialog-actions",
-                Button { r#type: "button", class: "{action} text-kanto-muted hover:bg-kanto-hover", title: "Refresh folders", disabled: busy,
-                    onclick: move |_| submit(app, Intent::Refresh, || {}), "Refresh" }
-                Button { r#type: "button", class: "{action} hover:bg-kanto-hover", onclick: move |_| on_close.call(()), "Cancel" }
-                Button { r#type: "button", class: "{action} min-w-20 bg-kanto-primary text-kanto-canvas hover:opacity-90",
-                    disabled, onclick: move |_| open_directory(app, mounted), if creating { "Create project" } else { "Open" } }
-            }
-        }
-    }
+/// Reads the project folders and records again (after Setup added some).
+pub(crate) fn refresh(app: Signal<AppState>) {
+    submit(app, Intent::Refresh, || {});
 }
 
-/// Opens the create-project form for callers without a sidebar handler.
+/// Opens Add project for callers without a sidebar handler.
 pub(crate) fn open_create(mut app: Signal<AppState>) {
-    app.with_mut(|state| {
-        state.projects.directory_activity.composition(false);
-        state.ui.active_modal = Some(ModalView::CreateProject);
-    });
+    app.write().ui.active_modal = Some(ModalView::CreateProject);
 }
 
 /// The empty project list: one plain sentence and the action that fills it.
@@ -325,117 +208,6 @@ mod tests {
     }
 
     #[test]
-    fn create_project_uses_compact_form_and_keeps_validation() {
-        fn fixture() -> Element {
-            let app = use_signal(|| {
-                let mut state = AppState::default();
-                state.ui.active_modal = Some(ModalView::CreateProject);
-                state
-            });
-            rsx! { OpenDirectoryModal { app, on_close: |_| {} } }
-        }
-        let mut dom = VirtualDom::new(fixture);
-        dom.rebuild_in_place();
-        let html = dioxus::ssr::render(&dom);
-        assert!(html.contains("kanto-dialog project-dialog"));
-        assert!(html.contains("aria-label=\"Create project\""));
-        assert_eq!(html.matches("class=\"kanto-field").count(), 2);
-        assert!(html.contains("aria-label=\"Project name\""));
-        assert!(html.contains("aria-label=\"Project directory\""));
-        assert!(html.contains("Folder on the selected machine"));
-        assert!(html.contains("disabled"));
-        assert!(!html.contains("Refresh directories"));
-    }
-
-    #[test]
-    fn a_closed_directory_form_cannot_dispatch_work() {
-        fn fixture() -> Element {
-            let app = use_signal(|| {
-                let mut state = AppState::default();
-                state.projects.directory_path = "/retained".into();
-                state
-            });
-            let mounted = use_signal(|| ());
-            use_context_provider(|| Connection {
-                endpoint: Err(ClientError::Unauthorized),
-                owner: dioxus::core::current_scope_id(),
-                run_observer: Default::default(),
-            });
-            use_hook(move || {
-                open_directory(app, mounted);
-                assert!(app.peek().projects.pending.is_none());
-                assert_eq!(app.peek().projects.directory_path, "/retained");
-            });
-            rsx! {}
-        }
-        VirtualDom::new(fixture).rebuild_in_place();
-    }
-
-    #[test]
-    fn directory_form_is_rendered_by_the_root_modal_layer() {
-        fn fixture() -> Element {
-            let app = use_signal(|| {
-                let mut state = AppState::default();
-                state.ui.active_modal = Some(ModalView::OpenDirectory);
-                state
-            });
-            rsx! {
-                crate::components::shared::modals::ModalLayer {
-                    app, on_open_modal: |_| {}, on_close: |_| {}, on_load_chat: |_| {},
-                }
-            }
-        }
-        let mut dom = VirtualDom::new(fixture);
-        dom.rebuild_in_place();
-        let html = dioxus::ssr::render(&dom);
-        assert!(html.contains("kanto-search-overlay fixed inset-0"));
-        assert!(!html.contains("backdrop-filter"));
-        assert!(html
-            .split('>')
-            .any(|tag| tag.contains("role=\"dialog\"")
-                && tag.contains("aria-label=\"Open directory\"")));
-        assert!(html.contains("aria-label=\"Project directory\""));
-        assert!(html.contains("Folder on the selected machine"));
-        assert!(!html.contains("<details"));
-    }
-
-    #[test]
-    fn directory_ack_only_closes_its_unchanged_open_form() {
-        for case in [
-            "unchanged",
-            "edited",
-            "equal",
-            "composing",
-            "closed",
-            "reopened",
-        ] {
-            let mut state = AppState::default();
-            state.ui.active_modal = Some(ModalView::OpenDirectory);
-            state.projects.directory_path = "/submitted".into();
-            let edit = state.projects.directory_activity.edit.clone();
-            match case {
-                "edited" => {
-                    state.projects.directory_path = "/newer".into();
-                    state.projects.directory_activity.edited();
-                }
-                "equal" => state.projects.directory_activity.edited(),
-                "composing" => state.projects.directory_activity.composition(true),
-                "closed" => state.ui.active_modal = None,
-                "reopened" => state.projects.directory_activity.composition(false),
-                _ => {}
-            }
-            let before = state.clone();
-            finish_directory(&mut state, &edit);
-            if case == "unchanged" {
-                assert!(state.projects.directory_path.is_empty());
-                assert!(state.ui.active_modal.is_none());
-            } else {
-                assert!(state == before, "Late acknowledgment changed {case} form");
-            }
-        }
-    }
-
-    #[test]
     fn directory_selection_is_locked_for_uploads_and_composition() {
         let mut state = AppState::default();
         assert!(!directory_locked(&state));
@@ -463,6 +235,7 @@ mod tests {
                 title: "d".into(),
                 location: Some("~/dev".into()),
                 directory_id: None,
+                made_by: None,
             });
         assert_eq!(catalog(&state)[0].title, "d");
         assert_eq!(options(&state)[1].label, "d");
@@ -502,6 +275,7 @@ mod tests {
         state.chat.selected_chat = 7;
         let selection = kanto_contracts::projects::ProjectSelection {
             record: Some(kanto_contracts::conversations::sessions::StoredProject {
+                made_by: None,
                 id: 9,
                 title: "Chosen".into(),
                 location: Some("/chosen".into()),
@@ -526,22 +300,6 @@ mod tests {
             },
         );
         assert_eq!(selected_label(&state), "Chosen");
-    }
-
-    #[test]
-    fn home_paths_read_as_tilde() {
-        assert_eq!(
-            super::home_relative("/home/ana/projects/kanto"),
-            "~/projects/kanto"
-        );
-        assert_eq!(super::home_relative("/Users/ana/work"), "~/work");
-        assert_eq!(super::home_relative("/root/lab"), "~/lab");
-        assert_eq!(super::home_relative("/home/ana"), "/home/ana");
-        assert_eq!(super::home_relative("/srv/data"), "/srv/data");
-        assert_eq!(
-            super::home_relative("Directory required"),
-            "Directory required"
-        );
     }
 
     #[test]

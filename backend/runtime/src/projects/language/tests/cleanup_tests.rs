@@ -7,6 +7,7 @@ use fixture_server::{assert_stopped, control, join_stopped, next};
 async fn maintenance_revokes_every_cached_caller_despite_one_failed_stop() {
     let f = Fixture::new().await;
     f.install_fake();
+    let caller = f.caller().await;
     let a = f.open("main.rs", "first unsaved", "rust").await.document;
     let b = f.open("two.rs", "second unsaved", "rust").await.document;
     let c = f
@@ -60,7 +61,20 @@ async fn maintenance_revokes_every_cached_caller_despite_one_failed_stop() {
     assert_stopped(&a_pids).await;
     assert_eq!(f.service.servers.available_permits(), 8);
     f.service.maintenance().await.unwrap();
-    f.service.close(&f.principal, b).await.unwrap();
+    assert!(f.service.close(&caller, b.clone()).await.is_err());
+    let fresh = f
+        .identity
+        .issue_session(f.principal.user_id(), auth_now().unwrap())
+        .await
+        .unwrap();
+    let fresh = LiveLanguageCaller::from_session(
+        f.scope.runtime_id.clone(),
+        f.identity.clone(),
+        fresh.token,
+    )
+    .await
+    .unwrap();
+    f.service.close(&fresh, b).await.unwrap();
     f.service.shutdown().await.unwrap();
     f.service.shutdown().await.unwrap();
     assert_eq!(
@@ -143,7 +157,7 @@ async fn physical_drain_is_idempotent_without_touching_the_other_runtime() {
     assert!(first
         .service
         .open(
-            &first.principal,
+            &first.caller().await,
             OpenDocument {
                 scope: first.scope.clone(),
                 path: "main.rs".into(),

@@ -87,15 +87,6 @@ const COMMANDS: &[Command] = &[
         picker(PickerKind::Effort)
     ),
     local!(
-        "Model options",
-        "Model",
-        "Change how this model answers",
-        "",
-        Some("/model-options"),
-        Some(PaletteAction::ModelSettings)
-    )
-    .requires(OpenSettings),
-    local!(
         "Access",
         "Model",
         "Choose access for the next message",
@@ -369,7 +360,14 @@ const COMMANDS: &[Command] = &[
         None
     ),
     local!("Plan", "Chat", "", "", Some(slash::COMMANDS[0].name), None),
-    local!("Goal", "Chat", "", "", Some(slash::COMMANDS[1].name), None),
+    local!(
+        "Goal",
+        "Chat",
+        "--forget releases the local lock on an unconfirmed new goal without clearing a saved goal.",
+        "",
+        Some(slash::COMMANDS[1].name),
+        None
+    ),
 ];
 
 impl Command {
@@ -458,7 +456,16 @@ pub(in crate::tui::palette) fn slash_choices(
                         }
                         .to_owned()
                     },
-                    |command| format!("{} · {}", command.args, command.description),
+                    |slash| {
+                        if name == "/goal" {
+                            format!(
+                                "[objective | --clear | --forget] · {} {}",
+                                command.detail, slash.description
+                            )
+                        } else {
+                            format!("{} · {}", slash.args, slash.description)
+                        }
+                    },
                 );
             let mut row = command.choice(
                 name,
@@ -492,7 +499,12 @@ pub(in crate::tui::palette) fn reference_choices(context: &PickerContext) -> Vec
         .iter()
         .filter(|command| command.enabled(context))
         .filter_map(|command| {
-            let mut row = command.choice(command.name, "", None);
+            let detail = if command.slash == Some("/goal") {
+                command.detail
+            } else {
+                ""
+            };
+            let mut row = command.choice(command.name, detail, None);
             // The reference also shows commands without a key if they can be typed.
             if row.trailing.is_empty() {
                 row.trailing = command.slash?.into();

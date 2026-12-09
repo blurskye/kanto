@@ -1,11 +1,18 @@
 //! Terminal input, shared shortcuts and top-level UI intent dispatch.
 use super::*;
 
+pub(super) const QUIT_UNFINISHED: &str =
+    "Finish or discard unfinished work before quitting (including closed tabs).";
+pub(super) const QUIT_OTHER_MACHINE: &str =
+    "Finish work on the other machine before quitting. Alt+M switches machines.";
+
 impl TuiApp {
     pub(crate) fn dispatch_intent(&mut self, intent: UiIntent) -> anyhow::Result<()> {
         let previous = self.workbench_input_owner();
+        let previous_tab = self.selected_id();
         let result = self.dispatch_intent_inner(intent);
         self.release_transferred_workbench_prefix(previous);
+        self.release_usage_limit_menu(previous_tab);
         self.release_transferred_subagent_prefix();
         result
     }
@@ -27,11 +34,15 @@ impl TuiApp {
                 let session = self.state.connection.clone();
                 let no_color = self.state.no_color;
                 self.sessions.new_draft(&session, || {
-                    (ChatView::new(&session, no_color), WorkbenchOwner::default())
+                    (
+                        ChatView::new(&session, no_color, &self.device),
+                        WorkbenchOwner::default(),
+                    )
                 })?;
                 self.close_picker();
                 self.selected_mut().transcript.focus = FocusTarget::Composer;
                 self.sidebar.focused = false;
+                self.refresh_active_browser_profiles()?;
                 self.refresh_sidebar()?;
             }
             UiIntent::ActivateTab(id) => {
@@ -131,11 +142,18 @@ impl TuiApp {
         let elsewhere = std::iter::once(first)
             .chain(waiting)
             .all(|chat| chat.session().context() != &current);
-        self.status(if elsewhere {
-            "Can't quit yet: another machine still has drafts or running work open here; switch to it with Alt+M to finish them."
+        let message = if elsewhere {
+            QUIT_OTHER_MACHINE
         } else {
-            "Can't quit yet: finish or discard drafts, uploads, file edits and running work first (including closed tabs)"
-        });
+            QUIT_UNFINISHED
+        };
+        terminal::action_toast(
+            self,
+            self.selected_id(),
+            message,
+            theme::RED,
+            std::time::Instant::now(),
+        );
         false
     }
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> anyhow::Result<bool> {
@@ -146,8 +164,10 @@ impl TuiApp {
     }
     pub(super) fn handle_event(&mut self, event: Event) -> anyhow::Result<bool> {
         let previous = self.workbench_input_owner();
+        let previous_tab = self.selected_id();
         let result = self.handle_event_inner(event);
         self.release_transferred_workbench_prefix(previous);
+        self.release_usage_limit_menu(previous_tab);
         self.release_transferred_subagent_prefix();
         let chat = self.selected_mut();
         let target = if chat.transcript.focus == FocusTarget::Transcript {
@@ -191,6 +211,7 @@ impl TuiApp {
         if let Event::Resize(width, height) = &event {
             self.viewport = Rect::new(self.viewport.x, self.viewport.y, *width, *height);
             self.sidebar.painted = None;
+            self.agent_numbers = 0;
             return Ok(false);
         }
         if let Some(id) = self.close_confirmation {
@@ -450,20 +471,16 @@ impl TuiApp {
                 self.open_picker(PickerKind::Machines.into(), false)?;
                 return Ok(false);
             }
-            if let Some((name, shift)) = terminal_shortcut_key(key) {
+            if let Some(chord) = leader::chord(key) {
                 if let Some(action) = resolve_shortcut(
                     ShortcutSurface::Tui,
                     tui_shortcut_platform(),
                     ShortcutContext {
                         editable: false,
                         surface_open: false,
-                        run_active: self.selected().transcript.running,
+                        run_active: self.selected().can_stop_run(),
                     },
-                    &name,
-                    ctrl,
-                    key.modifiers.contains(KeyModifiers::SUPER),
-                    key.modifiers.contains(KeyModifiers::ALT),
-                    shift,
+                    chord.effective(),
                 ) {
                     self.handle_shortcut(action)?;
                     return Ok(false);
@@ -471,7 +488,7 @@ impl TuiApp {
             }
             match key.code {
                 KeyCode::Esc | KeyCode::Char('d') if key.code == KeyCode::Esc || ctrl => {
-                    return Ok(self.guarded_quit())
+                    return Ok(self.guarded_quit());
                 }
                 KeyCode::Char('?') if !ctrl && self.selected().editor.is_empty() => {
                     self.handle_shortcut(ShortcutAction::ShowShortcuts)?;
@@ -516,12 +533,9 @@ impl TuiApp {
             }
         }
         let chat = self.selected_mut();
-        let busy =
-            chat.transcript.running || chat.pending().is_some() || chat.transcript.goal_pending;
         let result = prompt::handle_event(
             &mut chat.editor,
             &event,
-            busy,
             chat.transcript.editor_width,
             !chat.context.attachments.is_empty(),
         );
@@ -576,20 +590,28 @@ impl TuiApp {
     }
 
     fn release_transferred_subagent_prefix(&mut self) {
-        let active = self.selected_id();
-        let selection = self.selected().selection_generation();
-        let owns_input = self.composer_owns_subagent_keys();
+        if self.sessions.states().all(|owner| {
+            owner
+                .workbench
+                .subagents
+                .as_ref()
+                .is_none_or(|pane| pane.composer_prefix.is_none())
+        }) {
+            return;
+        }
+        let current = self
+            .composer_owns_subagent_keys()
+            .then(|| self.capture_subagent_pick())
+            .flatten();
         let stale: Vec<_> = self
             .sessions
             .states()
             .filter_map(|owner| {
                 let pane = owner.workbench.subagents.as_ref()?;
                 let prefix = pane.composer_prefix.as_ref()?;
-                (!owns_input
-                    || prefix.tab != active
-                    || prefix.selection != selection
-                    || pane.root_run_id.as_ref() != Some(&prefix.root)
-                    || !pane.is_current(self.selected().session()))
+                (!current
+                    .as_ref()
+                    .is_some_and(|(tab, pick)| *tab == owner.id() && pick == prefix))
                 .then_some(owner.id())
             })
             .collect();
@@ -635,7 +657,8 @@ impl TuiApp {
                         KeyCode::Left => Some(prompt::AgentMove::Previous),
                         KeyCode::Up => Some(prompt::AgentMove::Main),
                         KeyCode::Char(number @ '1'..='9') => {
-                            Some(prompt::AgentMove::Child(number as usize - '1' as usize))
+                            let index = number as usize - '1' as usize;
+                            (index < self.agent_numbers).then_some(prompt::AgentMove::Child(index))
                         }
                         _ => None,
                     };
@@ -666,6 +689,7 @@ impl TuiApp {
                 && key.modifiers == KeyModifiers::CONTROL)
         {
             if let Some((owner, prefix)) = self.capture_subagent_pick() {
+                self.agent_numbers = 0;
                 self.sessions
                     .get_mut(owner)
                     .unwrap()

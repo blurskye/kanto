@@ -50,25 +50,48 @@ pub async fn load(
     sqlx::query_as::<_, PoolRow>("select id,revision,retired,default_provider,payload from provider_pools where id=$1 and principal_id=$2")
         .bind(id).bind(principal).fetch_optional(&mut **tx.transaction_mut()).await?.map(decode).transpose()
 }
+#[derive(sqlx::FromRow)]
+struct ListedPool {
+    #[sqlx(flatten)]
+    pool: PoolRow,
+    more: bool,
+}
+
 pub async fn list(
     database: &Database,
     principal: &str,
     after: Option<&str>,
     limit: u16,
 ) -> anyhow::Result<PoolPage> {
-    let rows = sqlx::query_as::<_, PoolRow>("select id,revision,retired,default_provider,payload from provider_pools where principal_id=$1 and ($2 is null or id>$2) and exists(select 1 from users where id=$1 and enabled=true and role='admin') order by id limit $3")
-        .bind(principal).bind(after).bind(i64::from(limit) + 1).fetch_all(database.pool()).await?;
-    let mut pools = Vec::new();
-    let mut bytes = 0;
-    let mut more = false;
-    for row in rows {
-        if pools.len() >= usize::from(limit) || bytes + row.payload.len() > 2 * 1024 * 1024 {
-            more = true;
-            break;
-        }
-        bytes += row.payload.len();
-        pools.push(decode(row)?);
-    }
+    // Rank only IDs and byte lengths. Fetch the payloads after the prefix has
+    // been cut, so even SQLx's read-ahead cannot buffer the omitted payloads.
+    let rows = sqlx::query_as::<_, ListedPool>(
+        "with candidates as (
+            select id,octet_length(payload) as bytes from provider_pools
+            where principal_id=$1 and ($2 is null or id>$2)
+              and exists(select 1 from users where id=$1 and enabled=true and role='admin')
+            order by id limit $3+1
+         ), ranked as (
+            select id,row_number() over (order by id) as position,
+                sum(bytes) over (order by id) as total_bytes,count(*) over () as candidate_count
+            from candidates
+         )
+         select p.id,p.revision,p.retired,p.default_provider,p.payload,
+                ranked.position<ranked.candidate_count as more
+         from ranked join provider_pools p on p.id=ranked.id
+         where ranked.position<=$3 and ranked.total_bytes<=$4 order by ranked.id",
+    )
+    .bind(principal)
+    .bind(after)
+    .bind(i64::from(limit))
+    .bind(2_i64 * 1024 * 1024)
+    .fetch_all(database.pool())
+    .await?;
+    let more = rows.last().is_some_and(|row| row.more);
+    let pools = rows
+        .into_iter()
+        .map(|row| decode(row.pool))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let next_after = if more {
         pools.last().map(|p| p.id.clone())
     } else {
@@ -108,9 +131,9 @@ pub async fn save(
         return Ok(false);
     }
     let sql = if expected == 0 {
-        "insert into provider_pools(id,principal_id,slug,default_provider,revision,retired,payload,updated_at) select $1,$2,$3,$4,$5,$6,$7,$8 where $9=0 on conflict(id) do nothing"
+        "insert into provider_pools(id,principal_id,slug,default_provider,revision,retired,payload,updated_at) select $1,$2,$3,$4,$5,$6,$7,$8 where $9=0 and $10 is not null on conflict(id) do nothing"
     } else {
-        "update provider_pools set slug=$3,default_provider=$4,revision=$5,retired=$6,payload=$7,updated_at=$8 where id=$1 and principal_id=$2 and revision=$9 and retired=false"
+        "update provider_pools set slug=$3,default_provider=$4,revision=$5,retired=$6,payload=$7,updated_at=$8 where id=$1 and principal_id=$2 and revision=$9 and (retired=false or $10='account_removed')"
     };
     let changed = sqlx::query(sql)
         .bind(&view.id)
@@ -122,6 +145,7 @@ pub async fn save(
         .bind(payload)
         .bind(now)
         .bind(expected)
+        .bind(action)
         .execute(&mut **tx.transaction_mut())
         .await?
         .rows_affected();
@@ -137,6 +161,73 @@ pub async fn save(
         },
     );
     Ok(true)
+}
+
+/// Count targets, not member rows: a member may serve several aliases.
+pub(crate) async fn account_route_count_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    provider: &str,
+    account: &str,
+) -> anyhow::Result<u64> {
+    let count: i64 = sqlx::query_scalar(
+        "select count(*) from provider_pools p, json_each(p.payload,'$.aliases') a,
+           json_each(a.value,'$.targets') t
+         where p.principal_id=$1 and json_extract(t.value,'$.provider_id')=$2
+           and json_extract(t.value,'$.account_id')=$3",
+    )
+    .bind(principal)
+    .bind(provider)
+    .bind(account)
+    .fetch_one(&mut **tx.transaction_mut())
+    .await?;
+    Ok(u64::try_from(count)?)
+}
+
+/// Drop the member and its targets, leaving historical route reservations intact.
+/// Bump and audit each affected pool so stale edits cannot restore a removed target.
+pub(crate) async fn remove_account_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    provider: &str,
+    account: &str,
+    now: i64,
+) -> anyhow::Result<u64> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "select p.id from provider_pools p where p.principal_id=$1 and (
+            exists(select 1 from json_each(p.payload,'$.members') m
+                   where json_extract(m.value,'$.provider_id')=$2
+                     and json_extract(m.value,'$.account_id')=$3)
+            or exists(select 1 from json_each(p.payload,'$.aliases') a, json_each(a.value,'$.targets') t
+                   where json_extract(t.value,'$.provider_id')=$2
+                     and json_extract(t.value,'$.account_id')=$3))",
+    ).bind(principal).bind(provider).bind(account)
+        .fetch_all(&mut **tx.transaction_mut()).await?;
+    let mut count = 0;
+    for id in ids {
+        let Some(mut pool) = load(tx, principal, &id).await? else {
+            continue;
+        };
+        pool.configuration
+            .members
+            .retain(|m| m.provider_id != provider || m.account_id != account);
+        for alias in &mut pool.configuration.aliases {
+            let before = alias.targets.len();
+            alias
+                .targets
+                .retain(|t| t.provider_id != provider || t.account_id != account);
+            count += u64::try_from(before - alias.targets.len())?;
+        }
+        let revision = pool.revision;
+        pool.revision = revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Pool revision exhausted."))?;
+        anyhow::ensure!(
+            save(tx, principal, &pool, revision, now, "account_removed").await?,
+            "Pool changed during account removal."
+        );
+    }
+    Ok(count)
 }
 
 pub async fn activity(
@@ -155,6 +246,7 @@ pub async fn activity(
                 at,
                 change: match action.as_str() {
                     "save" => PoolChange::Save,
+                    "account_removed" => PoolChange::AccountRemoved,
                     "retire" => PoolChange::Retire,
                     _ => anyhow::bail!("Invalid pool audit action."),
                 },
@@ -188,18 +280,14 @@ pub struct AccountSnapshot {
     pub model_revision: i64,
     pub observation: Option<String>,
 }
-pub async fn account_snapshots(
+pub(crate) async fn account_exists(
     tx: &mut Transaction<'_>,
     principal: &str,
-) -> anyhow::Result<Vec<AccountSnapshot>> {
-    // Bounded account set per operation. Excess accounts fail rather than hiding routes.
-    let rows = sqlx::query_as::<_, AccountSnapshot>("select a.id as account_id,a.provider_id,a.label,a.method,a.enabled,exists(select 1 from provider_credentials c where c.account_id=a.id and substr(c.protected_blob,1,12) != 'bootstrap://' and substr(c.protected_blob,1,10) != 'keyring://') as credential_present,s.valid,s.revision,s.model_revision,s.observation from provider_accounts a join provider_account_scopes s on s.account_id=a.id where s.principal_id=$1 order by a.id limit 513")
-        .bind(principal).fetch_all(&mut **tx.transaction_mut()).await?;
-    anyhow::ensure!(
-        rows.len() <= 512,
-        "Routing account set exceeds supported bound."
-    );
-    Ok(rows)
+    account: &str,
+    provider: &str,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("select exists(select 1 from provider_accounts a join provider_account_scopes s on s.account_id=a.id where a.id=$1 and a.provider_id=$2 and s.principal_id=$3)")
+        .bind(account).bind(provider).bind(principal).fetch_one(&mut **tx.transaction_mut()).await?)
 }
 
 /// Exact-account checks must not enumerate unrelated catalogs. Dispatch checks
@@ -220,11 +308,15 @@ struct CapacityRow {
     revision: i64,
     max_concurrent: i64,
     quota_blocked: Option<bool>,
+    quota_observed_at: Option<f64>,
     comparison_group: Option<String>,
     remaining_ppm: Option<i64>,
     next_reset_at: Option<i64>,
+    recovery_at: Option<i64>,
+    quota_account: Option<String>,
+    quota_revision: Option<i64>,
     cooldown_until: Option<i64>,
-    observed_at: i64,
+    observed_at: f64,
     valid_until: i64,
 }
 fn capacity(row: CapacityRow) -> anyhow::Result<CapacityFacts> {
@@ -233,9 +325,16 @@ fn capacity(row: CapacityRow) -> anyhow::Result<CapacityFacts> {
         revision: row.revision,
         max_concurrent: u16::try_from(row.max_concurrent)?,
         quota_blocked: row.quota_blocked,
+        // Older rows only recorded a single observation time.
+        quota_observed_at: row
+            .quota_observed_at
+            .or_else(|| row.quota_blocked.map(|_| row.observed_at)),
         comparison_group: row.comparison_group,
         remaining_ppm: row.remaining_ppm.map(u32::try_from).transpose()?,
         next_reset_at: row.next_reset_at,
+        recovery_at: row.recovery_at,
+        quota_account: row.quota_account,
+        quota_revision: row.quota_revision,
         cooldown_until: row.cooldown_until,
         observed_at: row.observed_at,
         valid_until: row.valid_until,
@@ -245,7 +344,7 @@ pub async fn capacity_facts(
     tx: &mut Transaction<'_>,
     key: &str,
 ) -> anyhow::Result<Option<CapacityFacts>> {
-    sqlx::query_as::<_, CapacityRow>("select capacity_key,revision,max_concurrent,quota_blocked,comparison_group,remaining_ppm,next_reset_at,cooldown_until,observed_at,valid_until from provider_route_capacity where capacity_key=$1")
+    sqlx::query_as::<_, CapacityRow>("select capacity_key,revision,max_concurrent,quota_blocked,cast(quota_observed_at as real) as quota_observed_at,comparison_group,remaining_ppm,next_reset_at,cooldown_until,cast(observed_at as real) as observed_at,valid_until,recovery_at,quota_account,quota_revision from provider_route_capacity where capacity_key=$1")
         .bind(key).fetch_optional(&mut **tx.transaction_mut()).await?.map(capacity).transpose()
 }
 /// Last dispatched conversation route for this chat, not its parent's chat
@@ -266,7 +365,7 @@ pub(crate) async fn chat_route(
 }
 
 /// Last dispatched model/account for this run only, never a previous chat turn.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn run_conversation_route(
     database: &Database,
     principal: &str,
@@ -317,9 +416,9 @@ pub async fn publish_capacity(
     expected: i64,
 ) -> anyhow::Result<bool> {
     let sql = if expected == 0 {
-        "insert into provider_route_capacity(capacity_key,revision,max_concurrent,quota_blocked,comparison_group,remaining_ppm,next_reset_at,cooldown_until,observed_at,valid_until) select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 where $11=0 on conflict(capacity_key) do nothing"
+        "insert into provider_route_capacity(capacity_key,revision,max_concurrent,quota_blocked,comparison_group,remaining_ppm,next_reset_at,cooldown_until,observed_at,valid_until,quota_observed_at,recovery_at,quota_account,quota_revision) select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$13,$14,$15 where $12=0 on conflict(capacity_key) do nothing"
     } else {
-        "update provider_route_capacity set revision=$2,max_concurrent=$3,quota_blocked=$4,comparison_group=$5,remaining_ppm=$6,next_reset_at=$7,cooldown_until=$8,observed_at=$9,valid_until=$10 where capacity_key=$1 and revision=$11 and observed_at<=$9"
+        "update provider_route_capacity set revision=$2,max_concurrent=$3,quota_blocked=$4,comparison_group=$5,remaining_ppm=$6,next_reset_at=$7,cooldown_until=$8,observed_at=$9,valid_until=$10,quota_observed_at=$11,recovery_at=$13,quota_account=$14,quota_revision=$15 where capacity_key=$1 and revision=$12 and observed_at<=$9"
     };
     Ok(sqlx::query(sql)
         .bind(&facts.key)
@@ -332,7 +431,11 @@ pub async fn publish_capacity(
         .bind(facts.cooldown_until)
         .bind(facts.observed_at)
         .bind(facts.valid_until)
+        .bind(facts.quota_observed_at)
         .bind(expected)
+        .bind(facts.recovery_at)
+        .bind(&facts.quota_account)
+        .bind(facts.quota_revision)
         .execute(&mut **tx.transaction_mut())
         .await?
         .rows_affected()
@@ -345,11 +448,71 @@ pub struct Pressure {
     pub attempts: u64,
     pub tokens: u64,
 }
+/// Live slots shared by the routed and direct ledgers. Each matching operation
+/// is counted once, regardless of the aliases that reference it.
+pub(crate) async fn active_slots(
+    tx: &mut Transaction<'_>,
+    account: Option<&str>,
+    subject: Option<&str>,
+) -> anyhow::Result<u64> {
+    let count: i64 = sqlx::query_scalar(
+        "select
+            (select count(*) from provider_route_reservations
+             where state in ('reserved','dispatching')
+               and (account_id=$1 or subject_key=$2)) +
+            (select count(*) from accepted_single_provider_operations
+             where state in ('accepted','dispatching')
+               and (account_id=$1 or subject_key=$2))",
+    )
+    .bind(account)
+    .bind(subject)
+    .fetch_one(&mut **tx.transaction_mut())
+    .await?;
+    Ok(u64::try_from(count)?)
+}
+
+pub(crate) async fn pool_pressure(
+    tx: &mut Transaction<'_>,
+    pool: &str,
+    count_tokens: bool,
+) -> anyhow::Result<Pressure> {
+    let row: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "select count(case when state in ('reserved','dispatching') then 1 end), count(*),
+            coalesce(sum(tokens & 65535),0),
+            coalesce(sum((tokens >> 16) & 65535),0),
+            coalesce(sum((tokens >> 32) & 65535),0),
+            coalesce(sum(tokens >> 48),0)
+         from (select state, case when $2 and state not in ('not_sent','rejected')
+                                  then tokens else 0 end as tokens
+               from provider_route_reservations where pool_id=$1)",
+    )
+    .bind(pool)
+    .bind(count_tokens)
+    .fetch_one(&mut **tx.transaction_mut())
+    .await?;
+    // Sum bounded pieces in SQLite, then combine exactly up to u64::MAX.
+    let tokens = [row.5, row.4, row.3, row.2]
+        .into_iter()
+        .try_fold(0_u64, |total, part| {
+            Ok::<_, std::num::TryFromIntError>(
+                total
+                    .saturating_mul(65536)
+                    .saturating_add(u64::try_from(part)?),
+            )
+        })?;
+    Ok(Pressure {
+        active: u64::try_from(row.0)?,
+        attempts: u64::try_from(row.1)?,
+        tokens,
+    })
+}
+
 /// A single account/subject is counted once, regardless of how many pool aliases
 /// reference it. `active` is live concurrency: a slot is held only while its owner
 /// is still reserving or sending. Unknown and partial outcomes have no owner left
 /// to finish them, so they release the slot but keep their attempt and tokens for
 /// usage and budget.
+#[cfg(test)]
 pub async fn pressure(
     tx: &mut Transaction<'_>,
     account: Option<&str>,
@@ -483,6 +646,7 @@ pub async fn settle(
     id: &str,
     state: &str,
     safe_retry: bool,
+    confirmed_unsent: bool,
     failure_domain: Option<&FailureDomain>,
     tokens: Option<u64>,
     now: i64,
@@ -497,8 +661,9 @@ pub async fn settle(
     let allowed = match state {
         // A stale volatile flag/aborted commit waiter cannot refund a durable
         // generation marker. Only the original still-reserved row proves this
-        // local pre-dispatch closure; external rejection uses its own evidence.
-        "not_sent" => old == "reserved",
+        // local pre-dispatch closure unless the sender explicitly refused the
+        // frame after taking the marker but before attempting the send.
+        "not_sent" => old == "reserved" || (confirmed_unsent && old == "dispatching"),
         "rejected" => matches!(old.as_str(), "dispatching" | "unknown"),
         "completed" => matches!(old.as_str(), "dispatching" | "unknown" | "partial"),
         "unknown" | "partial" => old == "dispatching",
@@ -520,6 +685,8 @@ pub(crate) async fn end_run_abandoned(
 ) -> anyhow::Result<()> {
     let mut tx = database.write_transaction().await?;
     super::usage_reporting::end_abandoned_in(&mut tx, Some(run), now).await?;
+    crate::storage::db::queries::runs::provider_sessions::interrupt_abandoned_in(&mut tx, run)
+        .await?;
     sqlx::query("update provider_route_reservations set state=case when state='reserved' then 'not_sent' else 'unknown' end,safe_retry=(state='reserved'),settled_at=$2 where run_id=$1 and state in ('reserved','dispatching')")
         .bind(run).bind(now).execute(&mut **tx.transaction_mut()).await?;
     tx.commit().await
@@ -559,3 +726,12 @@ pub async fn extend_cooldown(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+pub(crate) async fn accounts_for_effort_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    provider: &str,
+) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar("select account_id from provider_account_scopes s join provider_accounts a on a.id=s.account_id where s.principal_id=$1 and a.provider_id=$2 and s.valid=true and a.enabled=true order by s.account_id limit 32")
+        .bind(principal).bind(provider).fetch_all(&mut **tx.transaction_mut()).await?)
+}

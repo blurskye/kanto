@@ -49,6 +49,11 @@ async fn legitimate_delegated_chat_accepts_exact_bytes_and_reconciles_same_work_
     let same = persist(&db, authority, request).await.unwrap();
     assert_eq!(first.work_id, same.work_id);
     assert_eq!(first.chat_id, same.chat_id);
+    assert_eq!(
+        fixture::inbound_state_and_payload(&db, &event).await,
+        ("admitted".into(), "{}".into())
+    );
+    // Reconciliation still identifies the accepted run after payload retirement.
     let reconciled = reconcile(&db, &event).await.unwrap().unwrap();
     assert_eq!(reconciled.work_id, first.work_id);
     let loaded = crate::runs::service::load_execution(&db, &first.work_id)
@@ -75,8 +80,6 @@ async fn legitimate_delegated_chat_accepts_exact_bytes_and_reconciles_same_work_
     .await
     .unwrap());
     tx.commit().await.unwrap();
-    // Accepted ledger works after payload retirement, proving reconcile does
-    // not reconstruct current configuration/event text and submit another run.
     let rows = connectors::pending_inbound(&db, "").await.unwrap();
     assert!(rows.is_empty());
 }
@@ -309,14 +312,24 @@ async fn ordinary_delegated_output_enters_existing_captured_outbox_once_and_stop
         .unwrap();
     assert_eq!(first, same);
     assert_eq!(first.state, DeliveryState::Pending);
-    let queued = connectors::pending_deliveries(&db, None).await.unwrap();
-    assert_eq!(queued.len(), 1);
-    let payload: serde_json::Value = serde_json::from_str(&queued[0].1.payload).unwrap();
+    let queued = connectors::next_pending_delivery(&db, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.id, first.id);
+    let pending_count: i64 =
+        sqlx::query_scalar("select count(*) from connector_deliveries where state='pending'")
+            .fetch_one(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(pending_count, 1);
+    let saved = queued.payload.as_deref().unwrap();
+    let payload: serde_json::Value = serde_json::from_str(saved).unwrap();
     assert_eq!(
         payload["text"].as_str().unwrap().as_bytes(),
         output.as_bytes()
     );
-    assert!(!queued[0].1.payload.contains("session_hash"));
+    assert!(!saved.contains("session_hash"));
     assert!(runtime
         .enqueue_reply("canonical_final", &binding, "different output")
         .await

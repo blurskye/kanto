@@ -25,16 +25,19 @@ pub(crate) fn SettingsModal(
     /// Controls in the header, before the close button: a version, an On switch, a menu.
     #[props(default)]
     head_end: Option<Element>,
+    #[props(default)] head_start: Option<Element>,
+    #[props(default)] fullscreen: bool,
     on_close: EventHandler<()>,
     children: Element,
 ) -> Element {
     crate::features::back::use_back_handler(move || {
-        if open {
-            on_close.call(());
-            true
-        } else {
-            false
+        if !open {
+            return false;
         }
+        if !close_disabled {
+            on_close.call(());
+        }
+        true
     });
     rsx! {
         Div {
@@ -54,12 +57,14 @@ pub(crate) fn SettingsModal(
                 class: "settings-modal",
                 "data-large": large,
                 "data-fixed": fixed,
+                "data-fullscreen": fullscreen,
                 role: "dialog",
                 aria_modal: if open { "true" } else { "false" },
                 aria_label: title.clone(),
                 tabindex: "-1",
                 onclick: move |event: MouseEvent| event.stop_propagation(),
                 header { class: "settings-modal-head",
+                    if let Some(head_start) = head_start { {head_start} }
                     div { h2 { "{title}" } if !subtitle.is_empty() { p { "{subtitle}" } } }
                     if let Some(head_end) = head_end { {head_end} }
                     if !hide_close { Button { class: "settings-modal-close", aria_label: "Close", disabled: close_disabled, onclick: move |_| on_close.call(()),
@@ -125,27 +130,6 @@ fn editor_tab_index(index: usize, count: usize, key: &Key) -> Option<usize> {
 pub(crate) fn SettingsSwitch(enabled: bool) -> Element {
     rsx! {
         span { class: if enabled { "relative h-[18px] w-8 shrink-0 rounded-full bg-kanto-accent after:absolute after:right-0.5 after:top-0.5 after:size-3.5 after:rounded-full after:bg-kanto-knob after:content-['']" } else { "relative h-[18px] w-8 shrink-0 rounded-full bg-kanto-switch after:absolute after:left-0.5 after:top-0.5 after:size-3.5 after:rounded-full after:bg-kanto-knob after:content-['']" }, aria_hidden: "true" }
-    }
-}
-#[component]
-pub(crate) fn SettingsDynamicActionRow(
-    label: String,
-    hint: String,
-    value: String,
-    action: String,
-    onclick: EventHandler<()>,
-) -> Element {
-    rsx! {
-        Div { class: "kanto-setting-row border-b border-kanto-border max-[620px]:items-start",
-            Div { class: "min-w-0 flex-1",
-                Div { class: "text-[13px] font-medium text-kanto-primary", "{label}" }
-                Div { class: "mt-0.5 max-w-[58ch] text-[11px] leading-[1.45] text-kanto-muted", "{hint}" }
-            }
-            Div { class: "flex shrink-0 items-center gap-2 max-[620px]:flex-col max-[620px]:items-end",
-                span { class: "text-xs text-kanto-secondary", "{value}" }
-                Button { class: "min-h-8 cursor-pointer rounded-lg border border-kanto-border bg-kanto-raised px-2.5 text-[11px] font-medium text-kanto-primary hover:bg-kanto-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kanto-accent active:bg-kanto-selected max-[760px]:min-h-11 max-[760px]:text-xs", onclick: move |_| onclick.call(()), "{action}" }
-            }
-        }
     }
 }
 #[component]
@@ -224,27 +208,6 @@ pub(crate) fn restore_settings_focus(element: Option<MountedEvent>) {
 }
 
 #[component]
-pub(crate) fn SettingsNavGroup(label: &'static str) -> Element {
-    rsx! { Div { class: "mb-1 mt-4 px-2 text-[13px] font-normal text-kanto-muted first:mt-1", "{label}" } }
-}
-#[component]
-pub(crate) fn SettingsNavButton(
-    icon: &'static str,
-    label: &'static str,
-    active: bool,
-    onclick: EventHandler<()>,
-) -> Element {
-    rsx! {
-        Button {
-            class: if active { "settings-nav-button flex min-h-[30px] w-full cursor-pointer items-center gap-2.5 rounded-lg border border-transparent bg-kanto-selected px-2.5 text-left text-[14px] font-normal text-kanto-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-kanto-accent max-[760px]:min-h-12 max-[760px]:rounded-xl max-[760px]:border-transparent max-[760px]:bg-transparent max-[760px]:px-3 max-[760px]:text-[14px]" } else { "settings-nav-button flex min-h-[30px] w-full cursor-pointer items-center gap-2.5 rounded-lg border border-transparent bg-transparent px-2.5 text-left text-[14px] font-normal text-kanto-secondary hover:bg-kanto-hover hover:text-kanto-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-kanto-accent max-[760px]:min-h-12 max-[760px]:rounded-xl max-[760px]:px-3 max-[760px]:text-[14px]" },
-            onclick: move |_| onclick.call(()),
-            span { class: "grid size-[18px] shrink-0 place-items-center text-kanto-secondary [&_svg]:size-[17px] [&_svg]:stroke-[1.7]", SettingsMenuIcon { name: icon } }
-            span { class: "min-w-0 flex-1 truncate", "{label}" }
-            span { class: "settings-nav-chevron hidden text-kanto-muted max-[760px]:block", SettingsChevronIcon {} }
-        }
-    }
-}
-#[component]
 pub(crate) fn SettingsBackButton(
     label: &'static str,
     on_back: EventHandler<()>,
@@ -306,7 +269,7 @@ pub(crate) fn SettingsMenuIcon(name: &'static str) -> Element {
             "M12 3l1.4 4.1L17.5 8.5l-4.1 1.4L12 14l-1.4-4.1-4.1-1.4 4.1-1.4L12 3ZM18 15l.8 2.2L21 18l-2.2.8L18 21l-.8-2.2L15 18l2.2-.8L18 15Z"
         }
         "providers" => "M8 2v6m8-6v6M5 8h14v4a7 7 0 0 1-14 0V8Zm7 11v3",
-        "agents" => "M5 8h14v11H5V8Zm4 4h.01M15 12h.01M9 16h6M12 8V4M9 4h6",
+        "agents" => "M12 20v2M12 2v2M17 20v2M17 2v2M2 12h2M2 17h2M2 7h2M20 12h2M20 17h2M20 7h2M7 20v2M7 2v2M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM9 8h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z",
         "memory" => {
             "M12 3a4 4 0 0 0-4 4v1a4 4 0 0 0-2 7.5A4 4 0 0 0 10 21h2V3Zm0 5h3a3 3 0 0 1 1 5.8V16a3 3 0 0 1-3 3h-1"
         }
@@ -334,17 +297,15 @@ pub(crate) fn SettingsChevronIcon() -> Element {
 pub(crate) use crate::features::settings::defaults::{
     empty_runtime_selection, persist_settings_runtime,
 };
-pub(crate) fn settings_model_value(provider_id: &str, model_id: &str) -> String {
-    format!("{provider_id}{SETTINGS_MODEL_SEPARATOR}{model_id}")
+pub(crate) fn model_picker_value(provider_id: &str, model_id: &str) -> String {
+    serde_json::to_string(&(provider_id, model_id)).unwrap_or_default()
 }
-pub(crate) fn parse_settings_model_value(value: &str) -> Option<(String, String)> {
-    let (provider_id, model_id) = value.split_once(SETTINGS_MODEL_SEPARATOR)?;
-    if provider_id.is_empty() || model_id.is_empty() {
-        return None;
-    }
-    Some((provider_id.to_owned(), model_id.to_owned()))
+
+pub(crate) fn parse_model_picker_value(value: &str) -> Option<(String, String)> {
+    let (provider, model): (String, String) = serde_json::from_str(value).ok()?;
+    (!provider.is_empty() && !model.is_empty()).then_some((provider, model))
 }
-pub(crate) const SETTINGS_MODEL_SEPARATOR: char = '\u{1f}';
+
 /// The catalog models of the signed-in accounts as picker rows, "Model · Provider".
 pub(crate) fn catalog_model_options(app: &crate::models::AppState) -> Vec<DropdownOption> {
     app.model_catalogs()
@@ -355,7 +316,7 @@ pub(crate) fn catalog_model_options(app: &crate::models::AppState) -> Vec<Dropdo
                 .unwrap_or(&provider)
                 .to_owned();
             models.into_iter().map(move |model| DropdownOption {
-                value: settings_model_value(&provider, &model.id),
+                value: model_picker_value(&provider, &model.id),
                 label: format!("{} · {}", model.label, label),
             })
         })

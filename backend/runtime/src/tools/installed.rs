@@ -2,18 +2,23 @@
 use crate::storage::db::{
     queries::{
         credentials::named as authority, extension_settings as extensions, mcp_settings as mcp,
+        tool_policy_settings as rules,
     },
     Database, Transaction,
 };
 use kanto_contracts::{
-    extension_settings::{ExtensionBundle, ExtensionRef},
+    extension_settings::{tool_key, ExtensionRef},
     mcp_settings::McpRef,
     providers::wire::ToolDefinition,
     runs::access::AccessScope,
-    tools::ProjectToolResult,
+    tools::{
+        policy::{SaveToolPolicy, ToolPolicyView},
+        ProjectToolResult,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoundInstalledTool {
     definition: ToolDefinition,
@@ -64,100 +69,130 @@ impl BoundInstalledTool {
         matches!(&self.target, Target::Mcp { .. })
     }
 }
+/// Apply a revision-checked set of on/off switches without replacing other rules.
+pub(crate) async fn set_selection(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    current: ToolPolicyView,
+    keys: impl IntoIterator<Item = (String, bool)>,
+) -> anyhow::Result<()> {
+    let ToolPolicyView {
+        revision,
+        mut policy,
+        ..
+    } = current;
+    let previous = policy.clone();
+    for (key, on) in keys {
+        policy.set_tool_on(&key, on);
+    }
+    if previous != policy {
+        crate::policy::settings::validate(&policy)?;
+        rules::save(
+            tx,
+            principal,
+            &SaveToolPolicy {
+                expected_revision: revision,
+                policy,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn enabled_count(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+) -> anyhow::Result<usize> {
+    let policy = rules::load(tx, principal).await?;
+    rules::installed_count(
+        tx,
+        principal,
+        &rules::active_installed(&policy.policy),
+        true,
+    )
+    .await
+}
+
+pub(crate) async fn check_limits(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    before: usize,
+) -> anyhow::Result<()> {
+    let after = enabled_count(tx, principal).await?;
+    anyhow::ensure!(
+        after <= 256 || after <= before,
+        "Installed tools exceed the total limit of 256; reduce grants before enabling."
+    );
+    extensions::check_tool_bytes(tx, principal).await?;
+    Ok(())
+}
+
 /// Common admission calls in its existing writer. Discovery/installation alone NEVER creates definitions.
 pub async fn capture(
     tx: &mut Transaction<'_>,
     principal: &str,
     project: Option<&str>,
     scope: AccessScope,
+    isolated: bool,
 ) -> anyhow::Result<Vec<BoundInstalledTool>> {
     authority::authorize(tx, principal, project, false).await?;
     if !scope.permits_unconfined_tools() {
         return Ok(vec![]);
     }
+    let policy = rules::load(tx, principal).await?;
+    let active = rules::active_installed(&policy.policy);
+
     let mut catalog = vec![];
-    for (reference, bundle, grants) in extensions::enabled_bundles(tx, principal).await? {
-        if let ExtensionBundle::Wasm { manifest, .. } = bundle {
-            let source = manifest.name.clone();
-            for tool in manifest
-                .contributes
-                .tools
-                .into_iter()
-                .filter(|t| grants.contains(&t.id))
-            {
-                let key = format!("extension:{}:{}", reference.id, tool.id);
-                let source = format!("{source}: {}", tool.id);
-                catalog.push(BoundInstalledTool {
-                    definition: ToolDefinition {
-                        name: wire_name("wasm", &key),
-                        description: tool.description,
-                        parameters: tool.parameters,
-                    },
-                    policy_key: key,
-                    target: Target::Extension {
-                        reference: reference.clone(),
-                        tool: tool.id,
-                    },
-                    source,
-                    source_description: manifest.description.clone(),
-                });
-            }
-        }
-    }
-    for server in mcp::enabled_servers(tx, principal).await? {
-        if let kanto_contracts::mcp_settings::McpTransport::Stdio { project_id, .. } =
-            &server.definition.transport
-        {
-            if !project_id.is_empty() && project != Some(project_id.as_str()) {
-                continue;
-            }
-        }
-        if matches!(
-            server.definition.transport,
-            kanto_contracts::mcp_settings::McpTransport::Stdio { .. }
-        ) && !crate::policy::access::permits(scope, crate::policy::access::Effect::HostCommand)
-        {
-            continue;
-        }
-        let source = server.definition.label.clone();
-        for tool in server
-            .tools
-            .into_iter()
-            .filter(|t| server.granted_tools.contains(&t.name))
-        {
-            let key = format!("mcp:{}:{}", server.reference.id, tool.name);
-            // The wire name is a digest, so the tool's own name goes in the
-            // source text that `tool_search` shows and matches.
-            let source = format!("{source}: {}", tool.name);
+    for extension in extensions::allowed_tools(tx, principal, &active).await? {
+        let source_description = extension
+            .description
+            .as_deref()
+            .and_then(super::search::source_description_preview);
+        for tool in extension.tools {
+            let key = tool_key(&extension.reference.id, &tool.id);
+            let source = format!("{}: {}", extension.name, tool.id);
             catalog.push(BoundInstalledTool {
                 definition: ToolDefinition {
-                    name: wire_name("mcp", &key),
+                    name: wire_name("wasm", &key),
                     description: tool.description,
-                    parameters: tool.input_schema,
+                    parameters: tool.parameters,
                 },
                 policy_key: key,
-                target: Target::Mcp {
-                    reference: server.reference.clone(),
-                    tool: tool.name,
+                target: Target::Extension {
+                    reference: extension.reference.clone(),
+                    tool: tool.id,
                 },
                 source,
-                source_description: None,
+                source_description: source_description.clone(),
             });
         }
     }
-    let policy = crate::storage::db::queries::tool_policy_settings::load(tx, principal).await?;
-    catalog.retain(|t| {
-        policy
-            .policy
-            .rules
-            .iter()
-            .find(|r| r.tool == t.policy_key)
-            .is_none_or(|r| {
-                r.enabled
-                    && r.granted
-                    && r.rule != kanto_contracts::tools::policy::RuleChoice::Block
-            })
-    });
+    let host_commands =
+        crate::policy::access::permits(scope, crate::policy::access::Effect::HostCommand);
+    let mcp_project = if isolated { None } else { project };
+    for (reference, label, tool) in
+        mcp::allowed_tools(tx, principal, mcp_project, host_commands, &active).await?
+    {
+        let key = reference.tool_policy_key(&tool.name);
+        // The wire name is a digest, so the tool's own name goes in the
+        // source text that `tool_search` shows and matches.
+        let source = format!("{label}: {}", tool.name);
+        catalog.push(BoundInstalledTool {
+            definition: ToolDefinition {
+                name: wire_name("mcp", &key),
+                description: tool.description,
+                parameters: tool.input_schema,
+            },
+            policy_key: key,
+            target: Target::Mcp {
+                reference,
+                tool: tool.name,
+            },
+            source,
+            source_description: None,
+        });
+    }
     anyhow::ensure!(
         catalog.len() <= 256,
         "Installed tool admission exceeds 256 definitions."
@@ -253,19 +288,40 @@ fn wire_name(prefix: &str, key: &str) -> String {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn installation_and_enablement_do_not_advertise_ungranted_tools() {
-        let fixture = crate::storage::db::queries::extension_settings::fixture().await;
-        let db = &fixture.0;
-        let p = crate::identity::Principal::verified("owner".into(), "admin".into());
+    async fn installation_and_enablement_do_not_advertise_unallowed_tools() {
+        let root = crate::storage::db::test_support::TestDirectory::new();
+        let store = crate::storage::installed::DurableStore::connect_at("sqlite::memory:", &root)
+            .await
+            .unwrap();
+        store
+            .identity()
+            .create_initial_admin("owner", "owner", "fixture", 1)
+            .await
+            .unwrap();
+        crate::storage::db::test_support::execute(
+            &store.database,
+            "insert into users(id,username,role,enabled,created_at,updated_at) values('other','other','admin',1,2,2)",
+        )
+        .await
+        .unwrap();
+        let resources =
+            crate::resources::RuntimeResources::from_store(store.clone(), &root).unwrap();
+        let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+            .await
+            .unwrap();
+        let db = &store.database;
+        let p = caller.principal();
         let bytes=wat::parse_str(r#"(module (memory (export "memory") 1)
             (func (export "kanto_alloc") (param i32) (result i32) i32.const 1024)
             (func (export "kanto_free") (param i32 i32))
             (func (export "echo") (param i32 i32) (result i64) local.get 0 i64.extend_i32_u i64.const 32 i64.shl local.get 1 i64.extend_i32_u i64.or))"#).unwrap();
+        const TOOL_COUNT: usize = 100;
+        let allowed_tools: Vec<_> = (0..TOOL_COUNT).map(|i| format!("echo-{i}")).collect();
         let manifest = kanto_contracts::extensions::ExtensionManifest {
-            id: "one".into(),
+            id: "one-extra".into(),
             name: "One".into(),
             version: "1".into(),
-            description: None,
+            description: Some(format!("  Echo\n\t{}", "雪".repeat(120))),
             author: None,
             capabilities: Default::default(),
             wasm: vec![kanto_contracts::extensions::WasmModule {
@@ -275,25 +331,169 @@ mod tests {
                 permissions: Default::default(),
             }],
             contributes: kanto_contracts::extensions::ExtensionContributions {
-                tools: vec![kanto_contracts::extensions::ToolContribution {
-                    id: "echo".into(),
-                    title: "Echo".into(),
-                    description: "Echo JSON".into(),
-                    parameters: serde_json::json!({"type":"object"}),
-                    module: "main".into(),
-                    function: "echo".into(),
-                }],
+                tools: allowed_tools
+                    .iter()
+                    .map(|id| kanto_contracts::extensions::ToolContribution {
+                        id: id.clone(),
+                        title: "Echo".into(),
+                        description: "Echo JSON".into(),
+                        parameters: serde_json::json!({"type":"object"}),
+                        module: "main".into(),
+                        function: "echo".into(),
+                    })
+                    .collect(),
                 ..Default::default()
             },
         };
         let owner = crate::extensions::settings::ExtensionSettings::new(db.clone());
         let installed = owner
             .install(
-                &p,
+                &caller,
                 kanto_contracts::extension_settings::InstallExtension {
                     expected_revision: None,
-                    bundle: ExtensionBundle::Wasm {
-                        manifest,
+                    bundle: kanto_contracts::extension_settings::ExtensionBundle::Wasm {
+                        manifest: manifest.clone(),
+                        modules: vec![kanto_contracts::extension_settings::ModuleBytes {
+                            id: "main".into(),
+                            bytes: bytes.clone(),
+                        }],
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let mut tx = db.write_transaction().await.unwrap();
+        assert!(
+            capture(&mut tx, p.user_id(), None, AccessScope::FullAccess, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        tx.commit().await.unwrap();
+        let enabled = owner
+            .configure(
+                &caller,
+                kanto_contracts::extension_settings::ConfigureExtension {
+                    reference: installed.reference,
+                    policy_revision: installed.policy_revision,
+                    enabled: true,
+                    allowed_tools: vec![],
+                    instructions_granted: false,
+                },
+            )
+            .await
+            .unwrap();
+        let mut tx = db.write_transaction().await.unwrap();
+        assert!(
+            capture(&mut tx, p.user_id(), None, AccessScope::FullAccess, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        tx.commit().await.unwrap();
+        let configured = owner
+            .configure(
+                &caller,
+                kanto_contracts::extension_settings::ConfigureExtension {
+                    reference: enabled.reference,
+                    policy_revision: enabled.policy_revision,
+                    enabled: true,
+                    allowed_tools,
+                    instructions_granted: false,
+                },
+            )
+            .await
+            .unwrap();
+        let mut tx = db.write_transaction().await.unwrap();
+        assert!(capture(
+            &mut tx,
+            p.user_id(),
+            None,
+            AccessScope::WorkspaceWrite,
+            false
+        )
+        .await
+        .unwrap()
+        .is_empty());
+        let mut request: crate::runs::context::AdmittedRunRequest =
+            serde_json::from_value(serde_json::json!({
+                "prompt": "Echo JSON",
+                "execution_principal": p.user_id(),
+            }))
+            .unwrap();
+        request.installed_tools =
+            capture(&mut tx, p.user_id(), None, AccessScope::FullAccess, false)
+                .await
+                .unwrap();
+        assert_eq!(request.installed_tools.len(), TOOL_COUNT);
+
+        // Snapshots retain the normalized source description for discovery.
+        let encoded = request.encode_snapshot().unwrap();
+        let restored =
+            crate::runs::context::AdmittedRunRequest::decode_stored_snapshot(&encoded).unwrap();
+        let preview = format!("Echo {}", "雪".repeat(120));
+        assert!(restored
+            .installed_tools
+            .iter()
+            .all(|tool| tool.source_description.as_deref() == Some(preview.as_str())));
+        assert!(
+            capture(&mut tx, "other", None, AccessScope::FullAccess, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let saved_key = configured.reference.tool_policy_key("echo-0");
+        assert!(request
+            .installed_tools
+            .iter()
+            .any(|tool| tool.policy_key() == saved_key));
+        tx.commit().await.unwrap();
+
+        use kanto_contracts::tools::policy::{SaveToolPolicy, ToolApproval, ToolPolicy, ToolRule};
+        crate::policy::settings::ToolPolicies::new(db.clone())
+            .save(
+                &caller,
+                SaveToolPolicy {
+                    expected_revision: configured.policy_revision,
+                    policy: ToolPolicy {
+                        rules: (0..TOOL_COUNT)
+                            .map(|i| {
+                                let mut rule = ToolRule::unrestricted(
+                                    configured.reference.tool_policy_key(&format!("echo-{i}")),
+                                );
+                                rule.set_approval(if i == 0 {
+                                    ToolApproval::Off
+                                } else {
+                                    ToolApproval::Default
+                                });
+                                rule
+                            })
+                            .collect(),
+                        ..ToolPolicy::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let mut tx = db.write_transaction().await.unwrap();
+        let admitted = capture(&mut tx, p.user_id(), None, AccessScope::FullAccess, false)
+            .await
+            .unwrap();
+        assert_eq!(admitted.len(), TOOL_COUNT - 1);
+        assert!(admitted.iter().all(|tool| tool.policy_key() != saved_key));
+        tx.commit().await.unwrap();
+        let mut updated_manifest = manifest;
+        let mut added = updated_manifest.contributes.tools.remove(0);
+        added.id = "fresh-tool".into();
+        updated_manifest.contributes.tools.push(added);
+        updated_manifest.version = "2".into();
+        let updated = owner
+            .install(
+                &caller,
+                kanto_contracts::extension_settings::InstallExtension {
+                    expected_revision: Some(configured.reference.revision),
+                    bundle: kanto_contracts::extension_settings::ExtensionBundle::Wasm {
+                        manifest: updated_manifest,
                         modules: vec![kanto_contracts::extension_settings::ModuleBytes {
                             id: "main".into(),
                             bytes,
@@ -303,61 +503,21 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut tx = db.write_transaction().await.unwrap();
-        assert!(capture(&mut tx, p.user_id(), None, AccessScope::FullAccess)
-            .await
-            .unwrap()
-            .is_empty());
-        tx.commit().await.unwrap();
-        let enabled = owner
-            .configure(
-                &p,
-                kanto_contracts::extension_settings::ConfigureExtension {
-                    reference: installed.reference,
-                    enabled: true,
-                    granted_tools: vec![],
-                    instructions_granted: false,
-                },
-            )
-            .await
-            .unwrap();
-        let mut tx = db.write_transaction().await.unwrap();
-        assert!(capture(&mut tx, p.user_id(), None, AccessScope::FullAccess)
-            .await
-            .unwrap()
-            .is_empty());
-        tx.commit().await.unwrap();
-        owner
-            .configure(
-                &p,
-                kanto_contracts::extension_settings::ConfigureExtension {
-                    reference: enabled.reference,
-                    enabled: true,
-                    granted_tools: vec!["echo".into()],
-                    instructions_granted: false,
-                },
-            )
-            .await
-            .unwrap();
-        let mut tx = db.write_transaction().await.unwrap();
-        assert!(
-            capture(&mut tx, p.user_id(), None, AccessScope::WorkspaceWrite)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            capture(&mut tx, p.user_id(), None, AccessScope::FullAccess)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(capture(&mut tx, "other", None, AccessScope::FullAccess)
-            .await
-            .unwrap()
-            .is_empty());
-        tx.commit().await.unwrap();
+        assert!(updated.enabled);
+        assert_eq!(updated.allowed_tools.len(), TOOL_COUNT - 1);
+        assert!(!updated
+            .allowed_tools
+            .iter()
+            .any(|tool| tool == "fresh-tool"));
+        let settings = crate::policy::settings::ToolPolicies::new(db.clone());
+        let policy = settings.load(p).await.unwrap();
+        assert!(policy
+            .policy
+            .rules
+            .iter()
+            .all(|rule| rule.tool != saved_key));
+        owner.uninstall(&caller, updated.reference).await.unwrap();
+        assert!(settings.load(p).await.unwrap().policy.rules.is_empty());
     }
     #[tokio::test]
     async fn installed_activity_keeps_source_and_operation_through_serialization() {
@@ -412,9 +572,9 @@ mod tests {
 
     #[test]
     fn wire_names_are_provider_valid_deterministic_and_do_not_use_labels() {
-        let a = wire_name("wasm", "extension:one:read");
-        assert_eq!(a, wire_name("wasm", "extension:one:read"));
-        assert_ne!(a, wire_name("wasm", "extension:two:read"));
+        let a = wire_name("wasm", &tool_key("one:two", "read"));
+        assert_eq!(a, wire_name("wasm", &tool_key("one:two", "read")));
+        assert_ne!(a, wire_name("wasm", &tool_key("one", "two:read")));
         crate::providers::validate_tool_name(&a).unwrap();
         assert!(serde_json::from_str::<BoundInstalledTool>("{}").is_err());
     }

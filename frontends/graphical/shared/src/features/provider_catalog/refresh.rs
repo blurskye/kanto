@@ -1,6 +1,5 @@
-//! Picker refresh owns original metadata intent before ONE dispatch. Reopening
-//! or receiving a push event only reads; account presence is no ACK.
-use super::StillOpen;
+//! Opening the picker may refresh account metadata; push events only read.
+use super::StillCurrent;
 use crate::features::{connections::Operation, session::OwnerIdentity};
 use kanto_contracts::providers::{accounts::*, catalog::AccountCatalog};
 use std::{cell::RefCell, rc::Rc};
@@ -24,122 +23,121 @@ pub(super) async fn refresh(
     provider: String,
     account: String,
     observe: bool,
-    current: StillOpen,
+    current: StillCurrent,
 ) -> Option<AccountCatalog> {
-    let known = retained
+    let known: Vec<_> = retained
         .borrow()
         .originals
         .iter()
-        .find(|o| o.identity == identity && o.provider == provider && o.account == account)
-        .cloned();
-    if let Some(original) = known {
-        return inspect(operation, retained, original, current).await;
+        .filter(|o| o.identity == identity && o.provider == provider && o.account == account)
+        .cloned()
+        .collect();
+    let mut may_observe = true;
+    for original in &known {
+        may_observe &= inspect(&operation, &retained, original).await;
     }
-    if !observe {
-        return operation.catalog(provider, account).await.ok();
+    if observe && may_observe && current() {
+        observe_account(
+            &operation, &retained, identity, &provider, &account, &current,
+        )
+        .await;
     }
-    // A remounted picker discovers unresolved originals from the authenticated
-    // journal. A bounded gap cannot establish that another effect is safe.
-    let page = operation.pending_account_operations().await.ok()?;
-    if page.has_more || !current() {
+    if !current() {
         return None;
     }
-    if let Some(row) = page.operations.iter().find(|r| {
-        r.provider_id == provider
-            && r.account_id.as_deref() == Some(account.as_str())
-            && r.kind == AccountOperationKind::ObservationRefresh
-    }) {
-        let original = Original {
-            identity,
-            provider,
-            account,
-            receipt_id: row.id.clone(),
-        };
-        retained.borrow_mut().originals.push(original.clone());
-        return inspect(operation, retained, original, current).await;
-    }
-    if page.operations.iter().any(|r| {
-        r.provider_id == provider
-            && (r.account_id.is_none() || r.account_id.as_deref() == Some(account.as_str()))
-            && r.status != "connected"
-    }) {
-        return None;
-    }
+    operation.catalog(provider, account).await.ok()
+}
+
+async fn observe_account(
+    operation: &Operation,
+    retained: &Rc<RefCell<Retained>>,
+    identity: Option<OwnerIdentity>,
+    provider: &str,
+    account: &str,
+    current: &StillCurrent,
+) -> Option<()> {
     // Read the REAL current account revision without publishing a list or
     // invalidating our captured source. No revision is inferred/defaulted.
     let view = operation
-        .account_revision(provider.clone(), account.clone())
+        .account_revision(provider.to_owned(), account.to_owned())
         .await
         .ok()?;
     let revision = view.revision.filter(|r| *r >= 0)?;
-    if view.claim_required || !view.enabled || !view.credential_present || !current() {
+    if !view.is_ready() || !current() {
         return None;
     }
-    let operation_id = new_id();
+    let operation_id = crate::features::connections::new_account_operation_id().ok()?;
     let original = Original {
         identity,
-        provider: provider.clone(),
-        account: account.clone(),
+        provider: provider.to_owned(),
+        account: account.to_owned(),
         receipt_id: format!("observation-refresh:{operation_id}"),
     };
-    retained.borrow_mut().originals.push(original.clone());
     let request = RefreshProviderAccountRequest {
-        provider_id: provider.clone(),
-        account_id: account.clone(),
+        provider_id: provider.to_owned(),
+        account_id: account.to_owned(),
         operation_id: operation_id.clone(),
         expected_revision: revision,
     };
-    match operation.observe_account(request).await {
+    let dispatch = {
+        let retained = retained.clone();
+        let original = original.clone();
+        let current = current.clone();
+        move || {
+            if !current() {
+                return false;
+            }
+            retained.borrow_mut().originals.push(original);
+            true
+        }
+    };
+    match operation.observe_account(request, dispatch).await {
         Ok(ack)
             if ack.operation_id == operation_id
                 && ack.revision > revision
                 && ack.usage.provider_id == provider
                 && ack.usage.account_id == account =>
         {
-            retire(&retained, &original);
-            if current() {
-                operation.catalog(provider, account).await.ok()
-            } else {
-                None
-            }
+            retire(retained, &original);
         }
-        Err(error)
-            if error.definitely_rejected()
-                || matches!(error, kanto_client::connection::ClientError::Conflict) =>
-        {
-            retire(&retained, &original);
-            None
+        Err(error) if kanto_client::providers::refresh_was_rejected(&error) => {
+            retire(retained, &original);
         }
-        _ => None,
+        _ => {}
     }
+    Some(())
 }
+
+// Missing or mismatched receipts stay unknown. An exact pending observation
+// can be replaced, but only the runtime can end it under the account lock.
 async fn inspect(
-    operation: Operation,
-    retained: Rc<RefCell<Retained>>,
-    original: Original,
-    current: StillOpen,
-) -> Option<AccountCatalog> {
-    let receipt = operation
+    operation: &Operation,
+    retained: &Rc<RefCell<Retained>>,
+    original: &Original,
+) -> bool {
+    let Ok(receipt) = operation
         .account_operation(original.receipt_id.clone())
         .await
-        .ok()?;
+    else {
+        return false;
+    };
     if receipt.id != original.receipt_id
         || receipt.provider_id != original.provider
         || receipt.account_id.as_deref() != Some(original.account.as_str())
         || receipt.kind != AccountOperationKind::ObservationRefresh
-        || !matches!(receipt.status.as_str(), "connected" | "failed")
     {
-        return None;
+        return false;
     }
-    retire(&retained, &original);
-    if receipt.status == "failed" || !current() {
-        return None;
+    match receipt.status.as_str() {
+        "connected" | "failed" => {
+            retire(retained, original);
+            receipt.status == "failed"
+        }
+        "outcome_unknown" => true,
+        _ => false,
     }
-    operation
-        .catalog(original.provider, original.account)
-        .await
-        .ok()
 }
+
 fn retire(retained: &Rc<RefCell<Retained>>, original: &Original) {
     retained.borrow_mut().originals.retain(|o| {
         !(o.identity == original.identity
@@ -147,13 +145,4 @@ fn retire(retained: &Rc<RefCell<Retained>>, original: &Original) {
             && o.account == original.account
             && o.receipt_id == original.receipt_id)
     });
-}
-fn new_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SERIAL: AtomicU64 = AtomicU64::new(1);
-    format!(
-        "picker_{}_{}",
-        crate::platform::clock::now_nanos(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    )
 }

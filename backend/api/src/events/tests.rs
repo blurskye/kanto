@@ -3,7 +3,7 @@ use super::*;
 use crate::{auth::http::HttpState, resources::RuntimeResources};
 use dioxus::server::axum::{
     body::{to_bytes, Body},
-    http::{HeaderMap, Request, StatusCode},
+    http::{Request, StatusCode},
     response::Response,
     Router,
 };
@@ -13,13 +13,7 @@ use kanto_runtime::{
     storage::installed::DurableStore,
 };
 use serde_json::{json, Value};
-use std::{
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -31,13 +25,13 @@ struct Fixture {
     token: String,
     other: String,
     chat: i64,
-    reads: Arc<AtomicUsize>,
+    owner_reads: Option<tokio::sync::watch::Receiver<u64>>,
     watcher: Option<Watcher>,
+    _root: crate::test_directory::TestDirectory,
 }
 impl Fixture {
     async fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("kanto-events-api-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
+        let root = crate::test_directory::TestDirectory::new("kanto-events-api");
         let store = DurableStore::connect(&format!(
             "sqlite://{}",
             root.join("fixture.sqlite3").display()
@@ -58,7 +52,8 @@ impl Fixture {
         let other = identity.issue_session("other", now()).await.unwrap().token;
         let chat = store.create_chat("Fixture").await.unwrap();
         let resources = RuntimeResources::from_store(store, &root).unwrap();
-        let security = HttpState::new(&resources.store, root, "http://localhost").unwrap();
+        let security =
+            HttpState::new(&resources.store, root.to_path_buf(), "http://localhost").unwrap();
         let app = crate::host::router(
             crate::host::headless_frontend(),
             resources.clone(),
@@ -71,34 +66,58 @@ impl Fixture {
             token,
             other,
             chat,
-            reads: Arc::new(AtomicUsize::new(0)),
+            owner_reads: None,
             watcher: None,
+            _root: root,
         }
     }
-    /// Starts the machine's watcher the way the daemon does, and waits until its first
-    /// read of everyone is done so what follows is news.
+    /// Starts the watcher and waits until the owner's baseline read has returned.
     async fn watching(mut self) -> Self {
         let real = crate::attention::outside_source(&self.resources, None);
-        let reads = self.reads.clone();
-        let counted: OutsideSource = Arc::new(move |principal| {
-            reads.fetch_add(1, Ordering::SeqCst);
-            real(principal)
+        let (reads, mut observed) = tokio::sync::watch::channel(0);
+        let counted: OutsideSource = Arc::new(move |principal, now| {
+            if principal.user_id() == "owner" {
+                reads.send_modify(|count| *count += 1);
+            }
+            real(principal, now)
         });
-        self.watcher = Some(Watcher::start(&self.resources, counted));
-        self.until_reads(1).await;
+        // The watcher processes touches only after the baseline loop returns.
         self.resources.store.database.signals().touch("owner");
-        self.until_reads(2).await;
+        self.watcher = Some(Watcher::start(&self.resources, counted));
+        tokio::time::timeout(WAIT, observed.wait_for(|count| *count >= 2))
+            .await
+            .expect("the watcher never finished its baseline")
+            .unwrap();
+        self.owner_reads = Some(observed);
         self
     }
-    async fn until_reads(&self, at_least: usize) {
-        tokio::time::timeout(WAIT, async {
-            while self.reads.load(Ordering::SeqCst) < at_least {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the watcher never read");
+
+    async fn finish_owner_observation(&self) {
+        let mut reads = self.owner_reads.as_ref().unwrap().clone();
+        reads.borrow_and_update();
+        self.resources.store.database.signals().touch("owner");
+        tokio::time::timeout(WAIT, reads.changed())
+            .await
+            .expect("the watcher never finished observing the owner")
+            .unwrap();
     }
+
+    async fn assert_idle(
+        &self,
+        person: &str,
+        stream: &mut (impl futures_util::Stream<Item = AppEvent> + Unpin),
+    ) {
+        // The route or transaction has returned. Anything it published must
+        // precede this marker in the receiver, including duplicate notices.
+        let marker = AppEvent::AttentionChanged { count: 42 };
+        self.resources
+            .store
+            .database
+            .signals()
+            .publish(person, marker.clone());
+        assert_eq!(next(stream).await, marker);
+    }
+
     fn request(&self, token: Option<&str>, path: &str, body: Value) -> Request<Body> {
         let mut request = Request::builder()
             .method("POST")
@@ -119,27 +138,39 @@ impl Fixture {
             .await
             .unwrap()
     }
-    async fn connect(&self, token: &str) -> impl futures_util::Stream<Item = AppEvent> {
+    async fn connect(&self, token: &str, count: u32) -> impl futures_util::Stream<Item = AppEvent> {
         let response = self.post(Some(token), "/api/events", json!({})).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers()["content-type"]
             .to_str()
             .unwrap()
             .starts_with("application/stream+json"));
-        response.into_body().into_data_stream().map(|chunk| {
+        let mut stream = response.into_body().into_data_stream().map(|chunk| {
             dioxus::fullstack::decode_stream_frame::<AppEvent, dioxus::fullstack::JsonEncoding>(
                 chunk.unwrap(),
             )
             .unwrap()
-        })
+        });
+        assert_refresh(&mut stream, count).await;
+        stream
     }
+    async fn attention_count(&self, token: &str) -> u32 {
+        let response = self
+            .post(Some(token), "/api/attention/list", json!({}))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let feed: kanto_contracts::attention::AttentionPage =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        feed.feed.count
+    }
+
     async fn ask(&self, id: &str) {
         let pool = self.resources.store.database.sqlite_pool().unwrap();
         let run = format!("run-{id}");
         sqlx::query("insert into agent_runs(id,chat_id,request_json,status,lifecycle_status) values($1,$2,$3,'running','running')")
             .bind(&run)
             .bind(self.chat)
-            .bind(json!({"execution_principal":"owner"}).to_string())
+            .bind(json!({"execution_principal":"owner","chat_id":self.chat,"prompt":"Attention fixture"}).to_string())
             .execute(pool)
             .await
             .unwrap();
@@ -168,11 +199,6 @@ impl Fixture {
         assert!(response.status().is_success(), "{:?}", response.status());
     }
 }
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.resources.data_dir);
-    }
-}
 fn now() -> i64 {
     kanto_runtime::storage::unix_timestamp()
         .unwrap()
@@ -186,6 +212,19 @@ async fn next(stream: &mut (impl futures_util::Stream<Item = AppEvent> + Unpin))
         .expect("the stream ended")
 }
 
+async fn assert_refresh(
+    stream: &mut (impl futures_util::Stream<Item = AppEvent> + Unpin),
+    count: u32,
+) {
+    assert_eq!(next(stream).await, AppEvent::AttentionChanged { count });
+    assert_eq!(
+        next(stream).await,
+        AppEvent::DataChanged {
+            domain: ChangeDomain::All
+        }
+    );
+}
+
 #[tokio::test]
 async fn the_stream_needs_a_signed_in_person() {
     let f = Fixture::new().await;
@@ -195,20 +234,27 @@ async fn the_stream_needs_a_signed_in_person() {
     }
 }
 
+async fn assert_question_resolved(
+    stream: &mut (impl futures_util::Stream<Item = AppEvent> + Unpin),
+) {
+    let mut expected = [
+        AppEvent::DataChanged {
+            domain: ChangeDomain::Notifications,
+        },
+        AppEvent::AttentionChanged { count: 0 },
+    ];
+    let first = next(stream).await;
+    // A commit invalidates notifications, while the watcher recomputes attention separately.
+    if first == expected[1] {
+        expected.swap(0, 1);
+    }
+    assert_eq!([first, next(stream).await], expected);
+}
+
 #[tokio::test]
 async fn a_question_being_asked_and_answered_is_pushed_and_a_reconnect_starts_current() {
     let f = Fixture::new().await.watching().await;
-    let mut stream = f.connect(&f.token).await;
-    assert_eq!(
-        next(&mut stream).await,
-        AppEvent::AttentionChanged { count: 0 }
-    );
-    assert_eq!(
-        next(&mut stream).await,
-        AppEvent::DataChanged {
-            domain: ChangeDomain::All
-        }
-    );
+    let mut stream = f.connect(&f.token, 0).await;
 
     f.ask("q1").await;
     assert_eq!(
@@ -216,40 +262,16 @@ async fn a_question_being_asked_and_answered_is_pushed_and_a_reconnect_starts_cu
         AppEvent::AttentionChanged { count: 1 }
     );
 
-    // A device that connects now is told the count before anything else.
-    let mut late = f.connect(&f.token).await;
-    assert_eq!(
-        next(&mut late).await,
-        AppEvent::AttentionChanged { count: 1 }
-    );
-    assert_eq!(
-        next(&mut late).await,
-        AppEvent::DataChanged {
-            domain: ChangeDomain::All
-        }
-    );
+    // A device that connects now is told to reread the list.
+    let mut late = f.connect(&f.token, 1).await;
+    assert_eq!(f.attention_count(&f.token).await, 1);
 
     f.answer("q1").await;
-    assert_eq!(
-        next(&mut stream).await,
-        AppEvent::AttentionChanged { count: 0 }
-    );
-    assert_eq!(
-        next(&mut late).await,
-        AppEvent::AttentionChanged { count: 0 }
-    );
+    assert_question_resolved(&mut stream).await;
+    assert_question_resolved(&mut late).await;
 
-    let mut again = f.connect(&f.token).await;
-    assert_eq!(
-        next(&mut again).await,
-        AppEvent::AttentionChanged { count: 0 }
-    );
-    assert_eq!(
-        next(&mut again).await,
-        AppEvent::DataChanged {
-            domain: ChangeDomain::All
-        }
-    );
+    let _again = f.connect(&f.token, 0).await;
+    assert_eq!(f.attention_count(&f.token).await, 0);
 }
 
 #[tokio::test]
@@ -259,17 +281,7 @@ async fn dismiss_questions_pushes_the_change_once_and_conflicts_after_answer() {
     };
 
     let f = Fixture::new().await.watching().await;
-    let mut stream = f.connect(&f.token).await;
-    assert_eq!(
-        next(&mut stream).await,
-        AppEvent::AttentionChanged { count: 0 }
-    );
-    assert_eq!(
-        next(&mut stream).await,
-        AppEvent::DataChanged {
-            domain: ChangeDomain::All
-        }
-    );
+    let mut stream = f.connect(&f.token, 0).await;
 
     f.ask("q1").await;
     assert_eq!(
@@ -290,10 +302,7 @@ async fn dismiss_questions_pushes_the_change_once_and_conflicts_after_answer() {
         assert_eq!(stored.status, QuestionStatus::Dismissed);
         assert_eq!(stored.answers, None);
     }
-    assert_eq!(
-        next(&mut stream).await,
-        AppEvent::AttentionChanged { count: 0 }
-    );
+    assert_question_resolved(&mut stream).await;
     let events =
         kanto_runtime::runs::events::events_after(&f.resources.store.database, "run-q1", 0)
             .await
@@ -322,39 +331,15 @@ async fn dismiss_questions_pushes_the_change_once_and_conflicts_after_answer() {
 #[tokio::test]
 async fn nobody_hears_about_another_persons_things() {
     let f = Fixture::new().await.watching().await;
-    let mut other = f.connect(&f.other).await;
-    assert_eq!(
-        next(&mut other).await,
-        AppEvent::AttentionChanged { count: 0 }
-    );
-    assert_eq!(
-        next(&mut other).await,
-        AppEvent::DataChanged {
-            domain: ChangeDomain::All
-        }
-    );
-    let mut owner = f.connect(&f.token).await;
-    assert_eq!(
-        next(&mut owner).await,
-        AppEvent::AttentionChanged { count: 0 }
-    );
-    assert_eq!(
-        next(&mut owner).await,
-        AppEvent::DataChanged {
-            domain: ChangeDomain::All
-        }
-    );
+    let mut other = f.connect(&f.other, 0).await;
+    let mut owner = f.connect(&f.token, 0).await;
     f.ask("q1").await;
     assert_eq!(
         next(&mut owner).await,
         AppEvent::AttentionChanged { count: 1 }
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(600), other.next())
-            .await
-            .is_err(),
-        "another person's stream heard something"
-    );
+    f.finish_owner_observation().await;
+    f.assert_idle("other", &mut other).await;
 }
 
 #[tokio::test]
@@ -377,12 +362,8 @@ async fn committed_account_edits_and_deletion_only_reach_their_owner() {
     )
     .await
     .unwrap();
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     let edit = json!({"request": {
         "id": "account-push", "provider_id": "custom", "label": "Renamed", "enabled": true,
         "method": "api_key", "region": "", "operation_id": "rename-push", "expected_revision": 0
@@ -466,14 +447,9 @@ async fn committed_account_edits_and_deletion_only_reach_their_owner() {
 async fn sidebar_project_creation_only_reaches_its_owner_once() {
     use kanto_contracts::projects::ProjectTarget;
     let f = Fixture::new().await;
-    let root = std::env::temp_dir().join(format!("kanto-project-push-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let root = crate::test_directory::TestDirectory::new("kanto-project-push");
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     let target = ProjectTarget::Create {
         title: "Private".into(),
         path: root.to_str().unwrap().into(),
@@ -516,18 +492,13 @@ async fn sidebar_project_creation_only_reaches_its_owner_once() {
                 .is_err()
         );
     }
-    std::fs::remove_dir(root).unwrap();
 }
 
 #[tokio::test]
 async fn sidebar_shared_chat_creation_reaches_each_authorized_viewer_once() {
     let f = Fixture::new().await;
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     for (path, body) in [
         ("/api/app/chat/create", json!({"title":"New chat"})),
         (
@@ -593,12 +564,8 @@ async fn sidebar_chat_creation_and_forks_only_reach_authorized_viewers_after_com
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     let created = conversations::create_chat_in_project(db, "Project chat", Some(project))
         .await
         .unwrap();
@@ -662,8 +629,12 @@ async fn sidebar_chat_creation_and_forks_only_reach_authorized_viewers_after_com
 }
 
 #[tokio::test]
-async fn sidebar_chat_edits_placement_and_moves_only_reach_authorized_viewers_once() {
-    use kanto_runtime::storage::db::queries::{conversations, projects};
+async fn sidebar_placement_and_edits_stay_scoped() {
+    use kanto_contracts::conversations::browse::{ChatGroup, ChatPage, ChatPageRequest};
+    use kanto_runtime::storage::db::queries::{
+        conversations::{self, sidebar},
+        projects,
+    };
     let f = Fixture::new().await;
     let db = &f.resources.store.database;
     let mut tx = db.transaction().await.unwrap();
@@ -680,20 +651,25 @@ async fn sidebar_chat_edits_placement_and_moves_only_reach_authorized_viewers_on
     let anchor = conversations::create_chat_in_project(db, "Anchor", Some(first))
         .await
         .unwrap();
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
-    for (path, request) in [
+    let unrelated = conversations::create_chat_in_project(db, "Unrelated shared chat", None)
+        .await
+        .unwrap();
+    let mut tx = db.transaction().await.unwrap();
+    sidebar::write_order(&mut tx, &[unrelated, f.chat, anchor])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // The private rows must swap without moving the shared row.
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
+    for (path, mut request) in [
         (
             "/api/conversations/edit",
             json!({"chat_id":f.chat,"expected_title":"Fixture","expected_project_id":first,"action":{"Rename":{"title":"Renamed"}}}),
         ),
         (
             "/api/conversations/place",
-            json!({"chat_id":f.chat,"anchor_id":anchor,"after":true,"revision":1}),
+            json!({"chat_id":f.chat,"anchor_id":anchor,"after":true}),
         ),
         (
             "/api/conversations/project",
@@ -704,6 +680,25 @@ async fn sidebar_chat_edits_placement_and_moves_only_reach_authorized_viewers_on
             json!({"chat_id":f.chat,"expected_title":"Renamed","expected_project_id":second,"action":{"Delete":{"last_message_id":0}}}),
         ),
     ] {
+        if path == "/api/conversations/place" {
+            // Placement uses the current sidebar revision, including changes made during setup.
+            let page = f
+                .post(
+                    Some(&f.token),
+                    "/api/conversations/page",
+                    json!({"request": ChatPageRequest {
+                        group: ChatGroup::Project(first),
+                        query: String::new(),
+                        after: None,
+                        limit: 10,
+                    }}),
+                )
+                .await;
+            assert_eq!(page.status(), StatusCode::OK);
+            let page: ChatPage =
+                serde_json::from_slice(&to_bytes(page.into_body(), 65536).await.unwrap()).unwrap();
+            request["revision"] = json!(page.revision);
+        }
         let body = json!({"request":request});
         if path != "/api/conversations/place" {
             assert!(!f
@@ -712,33 +707,47 @@ async fn sidebar_chat_edits_placement_and_moves_only_reach_authorized_viewers_on
                 .status()
                 .is_success());
         }
-        assert!(f
-            .post(Some(&f.token), path, body.clone())
-            .await
-            .status()
-            .is_success());
+        let response = f.post(Some(&f.token), path, body.clone()).await;
+        let status = response.status();
+        assert!(
+            status.is_success(),
+            "{path} refused the owner with {status}: {}",
+            String::from_utf8_lossy(&to_bytes(response.into_body(), 65536).await.unwrap())
+        );
         assert_eq!(
             next(&mut owner).await,
             AppEvent::DataChanged {
                 domain: ChangeDomain::Sidebar
             }
         );
+        if path == "/api/conversations/place" {
+            let mut tx = db.transaction().await.unwrap();
+            assert_eq!(
+                sidebar::rows(&mut tx)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.0)
+                    .collect::<Vec<_>>(),
+                vec![unrelated, anchor, f.chat]
+            );
+            tx.commit().await.unwrap();
+            let rank: i64 =
+                sqlx::query_scalar("select position from chat_sidebar_order where chat_id=$1")
+                    .bind(unrelated)
+                    .fetch_one(db.sqlite_pool().unwrap())
+                    .await
+                    .unwrap();
+            assert_eq!(rank, 0);
+        }
         assert!(!f
             .post(Some(&f.token), path, body)
             .await
             .status()
             .is_success());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), owner.next())
-                .await
-                .is_err()
-        );
+        f.assert_idle("owner", &mut owner).await;
+        f.assert_idle("other", &mut other).await;
     }
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), other.next())
-            .await
-            .is_err()
-    );
 }
 
 #[tokio::test]
@@ -754,12 +763,8 @@ async fn sidebar_messages_only_reach_authorized_viewers_after_commit() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     let mut tx = db.transaction().await.unwrap();
     chat_admission::insert_user_message(&mut tx, f.chat, "Not sent", None, &[])
         .await
@@ -796,14 +801,10 @@ async fn sidebar_messages_only_reach_authorized_viewers_after_commit() {
 #[tokio::test]
 async fn sidebar_chat_order_rollback_emits_nothing() {
     let f = Fixture::new().await;
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     let mut tx = f.resources.store.database.transaction().await.unwrap();
-    kanto_runtime::storage::db::queries::conversations::sidebar::write_position(&mut tx, f.chat, 0)
+    kanto_runtime::storage::db::queries::conversations::sidebar::write_order(&mut tx, &[f.chat])
         .await
         .unwrap();
     assert!(
@@ -824,12 +825,8 @@ async fn sidebar_chat_order_rollback_emits_nothing() {
 #[tokio::test]
 async fn sidebar_bot_edits_and_membership_only_reach_their_owner_once() {
     let f = Fixture::new().await;
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     let draft = json!({"name":"Teammate","agent_id":"agent"});
     assert!(f
         .post(Some(&f.token), "/api/bots/create", json!({"draft":draft}))
@@ -891,12 +888,8 @@ async fn sidebar_bot_edits_and_membership_only_reach_their_owner_once() {
 async fn committed_pool_changes_only_reach_their_owner_once() {
     use kanto_contracts::providers::pools::{ListPools, PoolDraft};
     let f = Fixture::new().await;
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     let draft = PoolDraft {
         slug: "push-pool".into(),
         label: "Fixture".into(),
@@ -969,9 +962,14 @@ async fn committed_pool_changes_only_reach_their_owner_once() {
 async fn refused_pool_changes_publish_nothing() {
     use kanto_contracts::providers::pools::{PoolDraft, SavePool};
     let f = Fixture::new().await;
+    let caller = kanto_runtime::identity::caller::AuthenticatedCaller::from_session(
+        f.resources.clone(),
+        f.token.clone(),
+    )
+    .await
+    .unwrap();
     let pool = kanto_runtime::providers::pools::save(
-        &f.resources.store.database,
-        "owner",
+        &caller,
         SavePool {
             pool_id: None,
             expected_revision: 0,
@@ -984,12 +982,8 @@ async fn refused_pool_changes_publish_nothing() {
     )
     .await
     .unwrap();
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     for (token, revision) in [(&f.token, 0), (&f.other, 1)] {
         for (path, request) in [
             (
@@ -1028,13 +1022,9 @@ async fn refused_pool_changes_publish_nothing() {
 #[tokio::test]
 async fn committed_secret_changes_only_reach_their_owner_once() {
     let f = Fixture::new().await;
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
-    let definition = json!({"name":"Private name", "project_id":null, "expires_at":null,
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
+    let definition = json!({"name":"Private name", "owner":{"kind":"you"}, "expires_at":null,
         "consumers":[{"kind":"hook_environment", "id":"private-hook", "slot":"TOKEN"}]});
     for (path, request) in [
         (
@@ -1044,7 +1034,7 @@ async fn committed_secret_changes_only_reach_their_owner_once() {
         (
             "save",
             json!({"id":"secret-push", "expected_revision":1, "definition":{
-            "name":"New private name", "project_id":null, "expires_at":null,
+            "name":"New private name", "owner":{"kind":"you"}, "expires_at":null,
             "consumers":[{"kind":"hook_environment", "id":"private-hook", "slot":"TOKEN"}]
         }, "replacement":null}),
         ),
@@ -1090,7 +1080,7 @@ async fn committed_secret_changes_only_reach_their_owner_once() {
 async fn refused_secret_changes_publish_nothing() {
     let f = Fixture::new().await;
     let request = json!({"id":"secret-push", "expected_revision":null,
-        "definition":{"name":"Private name", "project_id":null, "expires_at":null,
+        "definition":{"name":"Private name", "owner":{"kind":"you"}, "expires_at":null,
             "consumers":[{"kind":"hook_environment", "id":"private-hook", "slot":"TOKEN"}]},
         "replacement":"private value"});
     assert!(f
@@ -1102,12 +1092,8 @@ async fn refused_secret_changes_publish_nothing() {
         .await
         .status()
         .is_success());
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     for token in [&f.token, &f.other] {
         assert!(!f
             .post(
@@ -1144,12 +1130,8 @@ async fn refused_secret_changes_publish_nothing() {
 #[tokio::test]
 async fn committed_extension_changes_only_reach_their_owner_once() {
     let f = Fixture::new().await;
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     for (path, body) in [
         (
             "install",
@@ -1160,7 +1142,7 @@ async fn committed_extension_changes_only_reach_their_owner_once() {
         (
             "configure",
             json!({"request":{"reference":{"id":"rules","revision":1},
-            "enabled":true,"granted_tools":[],"instructions_granted":true}}),
+            "enabled":true,"policy_revision":0,"allowed_tools":[],"instructions_granted":true}}),
         ),
         (
             "rollback",
@@ -1211,12 +1193,8 @@ async fn refused_extension_changes_publish_nothing() {
         .await
         .status()
         .is_success());
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     for (token, revision) in [(&f.token, 2), (&f.other, 1)] {
         let reference = json!({"id":"rules","revision":revision});
         for (path, body) in [
@@ -1224,7 +1202,7 @@ async fn refused_extension_changes_publish_nothing() {
             (
                 "configure",
                 json!({"request":{"reference":reference,
-                "enabled":true,"granted_tools":[],"instructions_granted":true}}),
+                "enabled":true,"policy_revision":0,"allowed_tools":[],"instructions_granted":true}}),
             ),
             (
                 "rollback",
@@ -1254,66 +1232,76 @@ async fn refused_extension_changes_publish_nothing() {
 
 #[tokio::test]
 async fn run_changes_reach_the_person_who_started_the_run() {
+    use kanto_contracts::runs::RunLifecycleState;
+    use kanto_runtime::runs::lifecycle::{self, TerminalStatus};
+
     let f = Fixture::new().await;
-    let mut stream = f.connect(&f.token).await;
+    let database = &f.resources.store.database;
+    let pool = database.sqlite_pool().unwrap();
+    for (id, principal) in [("run-1", "owner"), ("someone-elses", "other")] {
+        sqlx::query(
+            "insert into agent_runs(id,chat_id,request_json,status,lifecycle_status)
+             values($1,$2,$3,'queued','queued')",
+        )
+        .bind(id)
+        .bind(f.chat)
+        .bind(json!({"execution_principal": principal}).to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    let mut stream = f.connect(&f.token, 0).await;
+    assert!(lifecycle::mark_running(database, "run-1").await.unwrap());
     assert_eq!(
+        lifecycle::status(database, "run-1").await.unwrap(),
+        Some(RunLifecycleState::Running)
+    );
+    assert!(matches!(
         next(&mut stream).await,
-        AppEvent::AttentionChanged { count: 0 }
+        AppEvent::RunChanged { run_id, chat_id, status: RunLifecycleState::Running, .. }
+            if run_id == "run-1" && chat_id == f.chat
+    ));
+
+    for id in ["someone-elses", "run-1"] {
+        assert!(
+            lifecycle::settle(database, id, TerminalStatus::Completed, None)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        lifecycle::status(database, "run-1").await.unwrap(),
+        Some(RunLifecycleState::Completed)
     );
     assert_eq!(
         next(&mut stream).await,
         AppEvent::DataChanged {
-            domain: ChangeDomain::All
+            domain: ChangeDomain::Notifications
         }
     );
-    let database = &f.resources.store.database;
-    database.signals().publish(
-        "owner",
+    assert_eq!(
+        next(&mut stream).await,
         AppEvent::RunChanged {
             run_id: "run-1".into(),
             chat_id: f.chat,
-            status: kanto_contracts::runs::RunLifecycleState::Running,
-            step: Some("Reading files".into()),
-        },
+            status: RunLifecycleState::Completed,
+            step: None,
+        }
     );
-    database.signals().publish(
-        "other",
-        AppEvent::RunSettled {
-            run_id: "someone-elses".into(),
-        },
-    );
-    database.signals().publish(
-        "owner",
-        AppEvent::RunSettled {
-            run_id: "run-1".into(),
-        },
-    );
-    assert!(matches!(
-        next(&mut stream).await,
-        AppEvent::RunChanged { run_id, .. } if run_id == "run-1"
-    ));
     assert_eq!(
         next(&mut stream).await,
         AppEvent::RunSettled {
-            run_id: "run-1".into()
+            run_id: "run-1".into(),
+            schedule_outcome: None
         }
     );
 }
 
 #[tokio::test]
-async fn a_lagged_stream_rereads_attention_and_invalidates_all_without_losing_its_context() {
+async fn a_lagged_stream_invalidates_all_and_keeps_delivering_events() {
     let f = Fixture::new().await;
-    let mut stream = f.connect(&f.token).await;
-    assert_eq!(
-        next(&mut stream).await,
-        AppEvent::AttentionChanged { count: 0 }
-    );
-    assert_eq!(
-        next(&mut stream).await,
-        AppEvent::DataChanged {
-            domain: ChangeDomain::All
-        }
-    );
+    let mut stream = f.connect(&f.token, 0).await;
     f.ask("missed").await;
     let signals = f.resources.store.database.signals();
     for _ in 0..1024 {
@@ -1330,16 +1318,8 @@ async fn a_lagged_stream_rereads_attention_and_invalidates_all_without_losing_it
             domain: ChangeDomain::Catalog,
         },
     );
-    assert_eq!(
-        next(&mut stream).await,
-        AppEvent::AttentionChanged { count: 1 }
-    );
-    assert_eq!(
-        next(&mut stream).await,
-        AppEvent::DataChanged {
-            domain: ChangeDomain::All
-        }
-    );
+    assert_refresh(&mut stream, 1).await;
+    assert_eq!(f.attention_count(&f.token).await, 1);
     assert_eq!(
         next(&mut stream).await,
         AppEvent::DataChanged {
@@ -1351,8 +1331,7 @@ async fn a_lagged_stream_rereads_attention_and_invalidates_all_without_losing_it
 #[tokio::test]
 async fn an_open_stream_ends_when_shutdown_starts() {
     let f = Fixture::new().await;
-    let mut stream = f.connect(&f.token).await;
-    next(&mut stream).await;
+    let mut stream = f.connect(&f.token, 0).await;
     f.resources.handles.lifecycle.request_stop();
     assert!(tokio::time::timeout(WAIT, stream.next())
         .await
@@ -1370,21 +1349,22 @@ async fn quick(f: &Fixture) -> Live {
         .await
         .unwrap()
         .unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "authorization",
-        format!("Bearer {}", f.token).parse().unwrap(),
-    );
     let (mut parts, ()) = Request::new(()).into_parts();
     parts.extensions.insert(f.resources.clone());
     Live {
         receiver: f.resources.store.database.signals().subscribe(),
         person: "owner".into(),
-        guard: ContinuationAuthority::capture(f.security.clone(), headers, principal.clone(), None),
+        guard: ContinuationAuthority::capture(
+            f.security.clone(),
+            Some(f.token.clone()),
+            principal.clone(),
+            None,
+        ),
         principal,
         connectors: None,
         beat: heartbeat(Duration::from_millis(50)),
         pending: Default::default(),
+        retry_count: false,
         context: dioxus::fullstack::FullstackContext::new(parts),
     }
 }
@@ -1401,30 +1381,31 @@ async fn a_quiet_stream_sends_a_heartbeat() {
 async fn a_revoked_session_stops_hearing_at_the_next_beat() {
     let f = Fixture::new().await;
     let mut live = quick(&f).await;
+    let mut queued = quick(&f).await;
+    queued
+        .pending
+        .push_back(AppEvent::AttentionChanged { count: 3 });
     f.resources
         .store
         .identity()
         .revoke_session(&f.token)
         .await
         .unwrap();
+    assert_eq!(queued.next().await, None);
     assert_eq!(live.next().await, None);
 }
 
 #[tokio::test]
 async fn committed_hook_changes_only_reach_their_owner() {
     let f = Fixture::new().await;
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     let save = json!({"request": {
         "id": "hook-push", "mutation_id": "save-hook-push", "expected_revision": 0,
         "draft": {
             "schema_version": 1, "name": "Fixture", "event": "before_tool",
             "scope": {"kind": "machine"},
-            "filter": {"tool_kinds": [], "file_globs": [], "outcomes": []},
+            "filter": {"tool_kinds": ["file_patch"], "file_globs": [], "outcomes": []},
             "action": {"kind": "check", "check": {"kind": "file_revision_unchanged"}},
             "timeout_seconds": 1, "failure_policy": "required", "order": 0
         }
@@ -1475,7 +1456,9 @@ async fn committed_hook_changes_only_reach_their_owner() {
                 .is_err()
         );
     }
-    let response = f.post(Some(&f.token), "/api/hooks/list", json!({})).await;
+    let response = f
+        .post(Some(&f.token), "/api/hooks/list", json!({"after":null}))
+        .await;
     let rows: Vec<kanto_contracts::hooks::HookDefinition> =
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
     assert_eq!(rows.len(), 1);
@@ -1534,6 +1517,7 @@ async fn committed_quota_changes_only_reach_their_owner() {
         account_id: "quota-push".into(),
         revision: revision as u64,
         observed_at: 100,
+        observed_at_millis: None,
         fresh_until: 110,
         verified_subject: None,
         ordinary_usage_allowed: Some(true),
@@ -1542,21 +1526,14 @@ async fn committed_quota_changes_only_reach_their_owner() {
         available_reset_count: None,
         source: "fixture".into(),
     };
-    let mut owner = f.connect(&f.token).await;
-    let mut other = f.connect(&f.other).await;
-    for stream in [&mut owner, &mut other] {
-        next(stream).await;
-        next(stream).await;
-    }
+    let mut owner = f.connect(&f.token, 0).await;
+    let mut other = f.connect(&f.other, 0).await;
     let usage = kanto_runtime::providers::usage_reporting::UsageReporting::new(db.clone());
     assert!(usage.record_quota("other", &quota).await.is_err());
     usage.record_quota("owner", &quota).await.unwrap();
-    assert_eq!(
-        next(&mut owner).await,
-        AppEvent::DataChanged {
-            domain: ChangeDomain::Usage
-        }
-    );
+    for domain in [ChangeDomain::Usage, ChangeDomain::Accounts] {
+        assert_eq!(next(&mut owner).await, AppEvent::DataChanged { domain });
+    }
     assert!(usage.record_quota("owner", &quota).await.is_err());
     for stream in [&mut owner, &mut other] {
         assert!(

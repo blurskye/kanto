@@ -45,7 +45,6 @@ fn command(command: &HookCommand) -> Result<()> {
             && command.arguments.iter().map(String::len).sum::<usize>() <= 16 * 1024,
         "Command arguments exceed bounds."
     );
-    id(&command.directory_id)?;
     relative(&command.cwd, true)?;
     ensure!(command.secrets.len() <= 16, "Too many secret bindings.");
     let mut names = std::collections::HashSet::new();
@@ -103,37 +102,57 @@ pub(crate) fn validate(draft: &HookDraft) -> Result<()> {
     ensure!(
         draft.filter.tool_kinds.len() <= 32
             && draft.filter.file_globs.len() <= 32
-            && draft.filter.outcomes.len() <= 4,
+            && draft.filter.outcomes.len() <= 4
+            && draft.filter.command_patterns.len() <= 32,
         "Hook filter exceeds bounds."
     );
     for tool in &draft.filter.tool_kinds {
         id(tool)?;
     }
+    validate_filters(draft)?;
     for glob in &draft.filter.file_globs {
         relative(glob, false)?;
-        globset::Glob::new(glob)?;
     }
-    ensure!(
-        draft.filter.file_globs.is_empty()
-            || !draft.filter.tool_kinds.iter().any(|kind| kind == "file_read"),
-        "File-filtered read hooks are not supported yet. Remove the file filter or choose file-edit tools."
-    );
-    ensure!(
-        draft.filter.outcomes.is_empty() || !draft.event.is_gate(),
-        "Pre-effect checks cannot filter on an outcome that has not happened."
-    );
-    ensure!(
-        draft.filter.file_globs.is_empty()
-            || matches!(
-                draft.event,
-                HookEventKind::BeforeTool | HookEventKind::AfterTool | HookEventKind::AfterFileEdit
-            ),
-        "File filters require an observable exact file target."
-    );
+    super::filters::compile(&draft.filter.file_globs)?;
+    for pattern in &draft.filter.command_patterns {
+        ensure!(
+            !pattern.trim().is_empty()
+                && pattern.len() <= 1024
+                && !pattern.chars().any(char::is_control),
+            "Choose a nonempty command pattern of at most 1024 bytes."
+        );
+    }
+    super::filters::compile_commands(&draft.filter.command_patterns)?;
+    if let HookScope::Project { directory_id } = &draft.scope {
+        ensure!(
+            draft
+                .action
+                .directory_id()
+                .is_none_or(|action| action == directory_id.as_str()),
+            "Choose the same project for the hook scope and its action."
+        );
+    }
+    // A command not made for one project runs through the run's engine, which takes
+    // no secrets with the hook's input.
+    if draft
+        .action
+        .command()
+        .is_some_and(|command| !command.secrets.is_empty())
+    {
+        ensure!(
+            matches!(draft.scope, HookScope::Project { .. }),
+            "A hook that uses secrets must be for one project: choose that project, or remove the secrets."
+        );
+    }
     if draft.event == HookEventKind::NeedsYou {
         ensure!(
             matches!(draft.action, HookAction::Command { .. }),
             "A Needs you hook runs a command."
+        );
+        // No run is going when something needs you, so there is no run's project to use.
+        ensure!(
+            matches!(draft.scope, HookScope::Project { .. }),
+            "A Needs you hook runs its command in one project: choose that project."
         );
         ensure!(
             draft.failure_policy == HookFailurePolicy::Warn,
@@ -159,17 +178,20 @@ pub(crate) fn validate(draft: &HookDraft) -> Result<()> {
         HookAction::Check {
             check: HookCheck::FileRevisionUnchanged,
         } => ensure!(
-            matches!(
-                draft.event,
-                HookEventKind::BeforeTool | HookEventKind::AfterTool | HookEventKind::AfterFileEdit
-            ),
-            "Revision check requires an exact file event."
+            draft.event == HookEventKind::AfterFileEdit
+                || (draft.event == HookEventKind::AfterTool && matches_committed_edit(draft))
+                || (draft.event == HookEventKind::BeforeTool && before_edit_tools(draft)),
+            "Revision checks need filters that allow a committed file edit, or Before tool limited to file writes and patches."
         ),
         HookAction::ConnectorNotification {
             bot_id,
             destination,
         } => {
             id(bot_id)?;
+            ensure!(
+                !matches!(&draft.scope, HookScope::Bot { bot_id: scoped } if scoped != bot_id),
+                "Choose the same Bot for the scope and notification."
+            );
             id(&destination.source_id)?;
             id(&destination.conversation_id)?;
             if let Some(thread) = &destination.thread_id {
@@ -189,11 +211,86 @@ pub(crate) fn validate(draft: &HookDraft) -> Result<()> {
     }
     Ok(())
 }
+fn before_edit_tools(draft: &HookDraft) -> bool {
+    !draft.filter.tool_kinds.is_empty()
+        && draft
+            .filter
+            .tool_kinds
+            .iter()
+            .all(|kind| matches!(kind.as_str(), "file_write" | "file_patch"))
+}
+
+fn matches_committed_edit(draft: &HookDraft) -> bool {
+    let filter = &draft.filter;
+    (filter.tool_kinds.is_empty()
+        || filter
+            .tool_kinds
+            .iter()
+            .any(|kind| matches!(kind.as_str(), "file_write" | "file_patch" | "lsp")))
+        && (filter.outcomes.is_empty() || filter.outcomes.contains(&HookOriginalOutcome::Succeeded))
+}
+
+fn validate_filters(draft: &HookDraft) -> Result<()> {
+    let tool_event = draft.event.has_tool_filters();
+    if !draft.filter.command_patterns.is_empty() {
+        ensure!(
+            draft.event == HookEventKind::BeforeTool,
+            "Command patterns require a Before tool event."
+        );
+        ensure!(
+            draft.filter.tool_kinds.is_empty()
+                || draft
+                    .filter
+                    .tool_kinds
+                    .iter()
+                    .any(|kind| kind == "command_run"),
+            "A command pattern requires the command tool."
+        );
+        ensure!(
+            draft.filter.file_globs.is_empty(),
+            "Choose a command pattern or a file filter, not both."
+        );
+    }
+    ensure!(
+        tool_event || draft.filter.tool_kinds.is_empty(),
+        "This event does not have a tool filter."
+    );
+    if !draft.filter.file_globs.is_empty() {
+        ensure!(
+            tool_event,
+            "File filters require an observable exact file target."
+        );
+        ensure!(
+            draft.event != HookEventKind::BeforeTool || before_edit_tools(draft),
+            "Before tool file filters need a tool list limited to file writes and patches."
+        );
+        ensure!(
+            !draft.filter.tool_kinds.iter().any(|kind| kind == "file_read"),
+            "File-filtered read hooks are not supported yet. Remove the file filter or choose file-edit tools."
+        );
+    }
+    if !draft.filter.outcomes.is_empty() {
+        let fixed_outcome = match draft.event {
+            HookEventKind::AfterFileEdit | HookEventKind::Finished => {
+                HookOriginalOutcome::Succeeded
+            }
+            HookEventKind::Failed => HookOriginalOutcome::Failed,
+            HookEventKind::AfterTool => return Ok(()),
+            _ => anyhow::bail!("This event does not have an outcome filter."),
+        };
+        ensure!(
+            draft.filter.outcomes.contains(&fixed_outcome),
+            "The outcome filter excludes every outcome for this event."
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn require_installation(
     draft: &HookDraft,
     installation: &HookInstallation,
 ) -> Result<()> {
-    let supported = support(draft, installation);
+    let supported = installed_support(draft, installation);
     ensure!(
         supported.available,
         "Required hook cannot be admitted: {}",
@@ -205,34 +302,32 @@ pub(super) fn require_attempt(
     draft: &HookDraft,
     request: &crate::runs::context::AdmittedRunRequest,
 ) -> Result<()> {
-    let directory = match &draft.action {
-        HookAction::Command { command }
-        | HookAction::ManagedFormatter { command }
-        | HookAction::Check {
-            check: HookCheck::Command { command },
-        } => Some(&command.directory_id),
-        HookAction::Check {
-            check: HookCheck::FileExists { directory_id, .. },
-        } => Some(directory_id),
-        _ => None,
-    };
-    if let Some(directory) = directory {
-        ensure!(request.project_directory_id.as_ref() == Some(directory), "Required hook needs its exact admitted project binding; select that project or change the policy. No implicit scope expansion.");
+    if let Some(directory) = draft.action.directory_id() {
+        ensure!(request.project_directory_id.as_deref() == Some(directory), "Required hook needs its exact admitted project binding; select that project or change the policy. No implicit scope expansion.");
     }
+    // A command not made for one project runs in the run's own project.
+    ensure!(
+        draft.action.command().is_none() || request.project_directory_id.is_some(),
+        "Required hook “{}” runs in the run's project, and this run has none: pick a project or make the hook optional.",
+        draft.name
+    );
     Ok(())
 }
 pub fn support(draft: &HookDraft, installation: &HookInstallation) -> HookSupport {
+    if let Err(error) = validate(draft) {
+        return unavailable(&error.to_string());
+    }
+    installed_support(draft, installation)
+}
+
+pub(super) fn installed_support(draft: &HookDraft, installation: &HookInstallation) -> HookSupport {
     if !installation.events.contains(&draft.event) {
         return unavailable("This event can't run on this install yet.");
     }
-    if !draft.filter.file_globs.is_empty()
-        && draft
-            .filter
-            .tool_kinds
-            .iter()
-            .any(|kind| kind == "file_read")
-    {
-        return unavailable("File-filtered read hooks are not supported yet. Remove the file filter or choose file-edit tools.");
+    // Keep checking filter compatibility on captures made before draft validation
+    // was tightened, without compiling their globs again for each event.
+    if let Err(error) = validate_filters(draft) {
+        return unavailable(&error.to_string());
     }
     #[cfg(target_os = "linux")]
     if draft.failure_policy == HookFailurePolicy::Required
@@ -254,14 +349,48 @@ pub fn support(draft: &HookDraft, installation: &HookInstallation) -> HookSuppor
             else { unavailable("File checks only work on Unix systems.") }
         }
         HookAction::Command { command } | HookAction::Check { check: HookCheck::Command { command } } | HookAction::ManagedFormatter { command } if !command.secrets.is_empty() && !installation.command_secrets => unavailable("Hooks can't use named secrets yet."),
-        HookAction::Command { .. } | HookAction::Check { check: HookCheck::Command { .. } } if installation.command.is_some() => HookSupport { available: true, reason: "Runs the command without a sandbox, using Full access. The folder it starts in does not limit what it can touch.".into() },
+        HookAction::Command { .. } | HookAction::Check { check: HookCheck::Command { .. } } if installation.command.is_some() => HookSupport { available: true, reason: runs_where(draft).into() },
         HookAction::Command { .. } | HookAction::Check { check: HookCheck::Command { .. } } => unavailable("Hook commands can't run on this install."),
-        HookAction::ManagedFormatter { .. } if installation.formatter.is_some() => HookSupport { available: true, reason: "Formats file after agent edit; skips if changed again; unsaved editor changes never replaced. Output is limited to 256 KiB.".into() },
+        HookAction::ManagedFormatter { .. } if installation.formatter.is_some() => HookSupport { available: true, reason: format!("{} The first formatter that changes the file wins. Newer file edits and unsaved editor changes are kept. Output is limited to 256 KiB.", if matches!(draft.scope, HookScope::Project { .. }) { "Formats the file without a sandbox. Files an agent can edit can affect what the command runs." } else { "Formats the file in the run's project, with that run's access." }) },
         HookAction::ManagedFormatter { .. } => unavailable("Formatter hooks can't run yet."),
         HookAction::ConnectorNotification { .. } if installation.notification.is_some() => HookSupport { available: true, reason: "Sends a short message through this bot's connector. Unconfirmed messages are not sent again.".into() },
         HookAction::ConnectorNotification { .. } => unavailable("This hook can't send messages to a connector yet."),
     }
 }
+pub(super) fn test_support(draft: &HookDraft, installation: &HookInstallation) -> HookSupport {
+    let supported = support(draft, installation);
+    if supported.available
+        && matches!(
+            draft.action,
+            HookAction::ManagedFormatter { .. }
+                | HookAction::ConnectorNotification { .. }
+                | HookAction::Check {
+                    check: HookCheck::FileRevisionUnchanged
+                }
+        )
+    {
+        return unavailable("This hook can't be tested from Settings.");
+    }
+    if supported.available
+        && draft.action.command().is_some()
+        && !matches!(draft.scope, HookScope::Project { .. })
+    {
+        return unavailable(
+            "This hook runs in each run's project, so it can only be tried in a run.",
+        );
+    }
+    supported
+}
+
+/// Where a command runs, as the hook editor says it.
+fn runs_where(draft: &HookDraft) -> &'static str {
+    if matches!(draft.scope, HookScope::Project { .. }) {
+        "Runs without a sandbox, using the machine's permissions. Files an agent can edit can affect what the command runs."
+    } else {
+        "Runs in the project of each run, with that run's access. A run without a project skips it, or doesn't start if it is required."
+    }
+}
+
 fn unavailable(reason: &str) -> HookSupport {
     HookSupport {
         available: false,

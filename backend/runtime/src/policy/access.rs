@@ -30,10 +30,18 @@ pub(crate) enum Effect {
 /// runs. Project files use Directory's descriptor-relative NOFOLLOW operations.
 pub(crate) fn tool_effect(name: &str) -> Effect {
     match name {
-        "ask_user" | "show" | "list_projects" | "project_list" | "project_open"
-        | "project_diff" | "glob" | "grep" | "file_read" | "read_attachment" | "tool_search" => {
-            Effect::Inspection
-        }
+        crate::tools::schedule_outcome::NAME
+        | "ask_user"
+        | "show"
+        | "list_projects"
+        | "project_list"
+        | "project_open"
+        | "project_diff"
+        | "glob"
+        | "grep"
+        | "file_read"
+        | "read_attachment"
+        | "tool_search" => Effect::Inspection,
         // Rename writes; call_effect narrows the other operations to reads.
         "lsp" => Effect::Inspection,
         "file_patch" | "file_write" => Effect::ScopedFileEdit,
@@ -42,7 +50,9 @@ pub(crate) fn tool_effect(name: &str) -> Effect {
         }
         "create_project" | "create_task" => Effect::ResourceCreation,
         // ask_memory waits for the memory agent's answer, like a foreground subagent.
-        "subagent_start" | "ask_memory" | "start_workflow" => Effect::Delegation,
+        "subagent_start" | "ask_memory" | "start_workflow" | crate::runs::project_agent::NAME => {
+            Effect::Delegation
+        }
         "list_workflows" | "load_workflow" => Effect::Inspection,
         "save_workflow" => Effect::AppMutation,
         // A browser can reach any public page and act on it, so it needs the network scope.
@@ -51,6 +61,7 @@ pub(crate) fn tool_effect(name: &str) -> Effect {
         "subagent_list" => Effect::Inspection,
         // Changes a run's state, so these never run beside other calls.
         "subagent_stop" | "subagent_message" => Effect::AppMutation,
+        "desktop" => Effect::AppMutation,
         "command_run" => Effect::SandboxedCommand,
         "command_output" | "command_list" | "todo_list" | "secret_list" => Effect::Inspection,
         "command_stop" => Effect::AppMutation,
@@ -95,13 +106,18 @@ pub(crate) fn is_rename(call: &ToolCall) -> bool {
             == Some("rename")
 }
 
+pub(crate) const MAX_PARALLEL_TOOL_CALLS: usize = 8;
+
 /// Scheduling only; authorization and cancellation still use their normal gates.
 pub(crate) fn parallel_safe(call: &ToolCall) -> bool {
     match call_effect(call) {
         // ask_user and the interactive pieces wait on the person, and command_output
-        // advances a job's read cursor; all go one at a time in model order.
+        // advances a job's read cursor, and direct tool_search loads tools.
         Effect::Inspection => {
-            !(matches!(call.name.as_str(), "ask_user" | "command_output") || asks_person(call))
+            !(matches!(
+                call.name.as_str(),
+                "ask_user" | "command_output" | "tool_search"
+            ) || asks_person(call))
         }
         // A generation spends money, and browser calls share one page, so both run alone.
         Effect::Network => !matches!(call.name.as_str(), "generate_media" | "browser"),
@@ -124,13 +140,13 @@ pub(crate) fn asks_person(call: &ToolCall) -> bool {
         )
 }
 
-/// Record memory search and view only read. They are allowed in read-only
-/// runs and need no bot approval; save, update and forget still need write access.
-pub(crate) fn direct_memory_read(request: &AdmittedRunRequest, call: &ToolCall) -> bool {
+/// File search and record search/view are inspections in their respective modes.
+fn memory_inspection(request: &AdmittedRunRequest, call: &ToolCall) -> bool {
     memory_read(call)
         && request.memory_settings.as_ref().is_some_and(|memory| {
-            memory.settings.mode == kanto_contracts::memory::MemoryMode::Direct
-                || (request.memory_worker && memory.settings.mode.enabled())
+            let bot = request.memory_bot_id().is_some() && request.connector_delegation.is_none();
+            (request.memory_worker && (bot || memory.settings.layers.agent))
+                || ((bot || memory.settings.layers.file) && call.arguments["operation"] == "search")
         })
 }
 
@@ -179,6 +195,18 @@ pub(crate) fn require_effect(scope: AccessScope, effect: Effect) -> anyhow::Resu
     anyhow::bail!("{message}")
 }
 
+pub(crate) fn require_run_effect(
+    request: &AdmittedRunRequest,
+    effect: Effect,
+) -> anyhow::Result<()> {
+    require_effect(captured(request)?, effect)?;
+    anyhow::ensure!(
+        effect != Effect::Network || request.internet,
+        "Internet access is turned off."
+    );
+    Ok(())
+}
+
 pub(crate) fn command_effect(request: &AdmittedRunRequest) -> Effect {
     command_effect_for(Platform::CURRENT, request.bot_id().is_some())
 }
@@ -219,16 +247,19 @@ pub(crate) fn require_tool(request: &AdmittedRunRequest, call: &ToolCall) -> any
             "Planning mode cannot execute this tool."
         );
     }
-    let scope = captured(request)?;
     if call.name == "command_run" {
-        return require_command(Platform::CURRENT, scope, request.bot_id().is_some());
+        return require_command(
+            Platform::CURRENT,
+            captured(request)?,
+            request.bot_id().is_some(),
+        );
     }
-    let effect = if direct_memory_read(request, call) {
+    let effect = if memory_inspection(request, call) {
         Effect::Inspection
     } else {
         call_effect(call)
     };
-    require_effect(scope, effect)
+    require_run_effect(request, effect)
 }
 
 pub(crate) fn require_child(
@@ -303,11 +334,16 @@ pub(crate) async fn require_bound_for(
         stored.connector_delegation == request.connector_delegation,
         "Effect does not match the run's frozen connector authority. No action was taken."
     );
-    if stored.connector_delegation.is_some() {
-        crate::policy::connector_delegation::require_bound(database, &stored, run_id).await?;
-    }
     crate::schedules::admission::require_current_effect(database, run_id).await?;
-    if let Some(reason) =
+    if stored.connector_delegation.is_some() {
+        if let Some(reason) = crate::runs::service::incomplete_snapshot_reason(&stored) {
+            anyhow::bail!("{reason}");
+        }
+        Box::pin(crate::policy::connector_delegation::require_bound(
+            database, &stored, run_id,
+        ))
+        .await?;
+    } else if let Some(reason) =
         crate::runs::service::current_authority_denial(database, run_id, &stored).await?
     {
         anyhow::bail!("{reason}");
@@ -315,7 +351,11 @@ pub(crate) async fn require_bound_for(
     #[cfg(unix)]
     if let Ok(Some(directory)) = crate::projects::lease::selected_id() {
         anyhow::ensure!(
-            stored.project_directory_id.as_deref() == Some(directory.as_str()),
+            stored.project_directory_id.as_deref() == if crate::projects::lease::is_container_home(&directory) {
+                None
+            } else {
+                Some(directory.as_str())
+            },
             "Effect project does not match the run's durable directory binding. No action was taken."
         );
     }
@@ -325,6 +365,7 @@ pub(crate) async fn require_bound_for(
             && request.chat_id == chat_id
             && stored.execution_principal == request.execution_principal
             && stored.allowed_tools == request.allowed_tools
+            && stored.internet == request.internet
             && stored.worktree == request.worktree
             && captured(&stored)? == captured(request)?
             && stored.mode == request.mode,
@@ -337,24 +378,26 @@ pub(crate) async fn require_bound_for(
 /// access_scope. Transport owners must call this rather than saving a stale
 /// model/agent selection to change access. Existing admitted runs are untouched.
 pub async fn save_chat_access(
-    database: &Database,
-    principal: &crate::identity::Principal,
+    resources: &crate::resources::RuntimeResources,
+    caller: &crate::identity::caller::AuthenticatedCaller,
     chat_id: i64,
     scope: AccessScope,
 ) -> anyhow::Result<()> {
     use crate::storage::db::queries::conversations::runtime_selections as preferences;
     use crate::storage::db::queries::runs::chat_admission;
     anyhow::ensure!(
-        principal.is_admin() && chat_id > 0,
+        chat_id > 0 && caller.runtime_matches(resources),
         "Chat access preference is not authorized."
     );
-    let mut tx = database.transaction().await?;
+    let mut tx = resources.store.database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
     anyhow::ensure!(
         chat_admission::lock_chat(&mut tx, chat_id).await?,
         "Chat was not found."
     );
     anyhow::ensure!(
-        preferences::access_preference_authorized(&mut tx, chat_id, principal.user_id()).await?,
+        preferences::access_preference_authorized(&mut tx, chat_id, caller.principal().user_id(),)
+            .await?,
         "Chat access preference is no longer authorized."
     );
     anyhow::ensure!(
@@ -533,5 +576,64 @@ pub(crate) fn permits_agent_tool(
                     .find(|agent| Some(&agent.id) == request.agent_id.as_ref())
             })
             .and_then(|agent| agent.tools.as_ref())
-            .is_none_or(|tools| tools.iter().any(|tool| tool == name))
+            .is_none_or(|tools| permits_profile_tool(request, tools, name))
+}
+
+pub(crate) fn permits_profile_tool(
+    request: &AdmittedRunRequest,
+    tools: &[String],
+    name: &str,
+) -> bool {
+    let group = agent_tool_group(request, name);
+    tools
+        .iter()
+        .any(|tool| tool == name || group == Some(tool.as_str()))
+}
+
+fn agent_tool_group(request: &AdmittedRunRequest, name: &str) -> Option<&'static str> {
+    let group = match name {
+        "glob" | "grep" | "file_read" | "read_attachment" | "project_list" | "project_diff"
+        | "list_projects" => "read",
+        "file_patch" | "file_write" | "lsp" => "edit",
+        "command_run" | "command_list" | "command_output" | "command_stop" => "shell",
+        "web_fetch" | "web_search" => "web",
+        "browser" | "desktop" => "browser",
+        "subagent_start"
+        | "subagent_list"
+        | "subagent_message"
+        | "subagent_stop"
+        | crate::runs::project_agent::NAME => "subagents",
+        _ if crate::tools::registry::provider_web_tool(name) => "web",
+        _ if request.installed_tools.iter().any(|tool| {
+            tool.definition().name == name && tool.discovery_source().0 .0 == "MCP server"
+        }) =>
+        {
+            "mcp"
+        }
+        _ => return None,
+    };
+    Some(group)
+}
+
+#[cfg(test)]
+#[test]
+fn agent_tool_groups_match_mock_and_never_confer_run_access() {
+    let request = AdmittedRunRequest::from_intent(
+        serde_json::from_value(
+            serde_json::json!({"chat_id":1,"prompt":"test","access_scope":"read_only"}),
+        )
+        .unwrap(),
+    );
+    for (tool, group) in [
+        ("file_read", "read"),
+        ("file_patch", "edit"),
+        ("command_run", "shell"),
+        ("web_search", "web"),
+        ("browser", "browser"),
+        ("subagent_start", "subagents"),
+    ] {
+        assert_eq!(agent_tool_group(&request, tool), Some(group));
+    }
+    assert_eq!(agent_tool_group(&request, "mcp_not_a_captured_tool"), None);
+    assert!(!permits(AccessScope::ReadOnly, tool_effect("file_patch")));
 }

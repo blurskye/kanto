@@ -2,10 +2,10 @@
 
 use super::{
     prompt::submit_prompt,
-    run_output::{consume_run, Answers},
+    run_output::{consume_run, for_terminal_output, terminal_safe, Answers},
     PromptOptions,
 };
-use crate::connection::Session;
+use crate::connection::{Session, Target};
 use std::io::Write;
 
 /// Save/show/clear a goal and, when a value was set, open its planning run.
@@ -17,6 +17,7 @@ use std::io::Write;
 /// the saved goal yet still fails the command. Nothing is retried automatically.
 pub(super) async fn run_goal(
     session: &Session,
+    target: &Target,
     chat: Option<i64>,
     clear: bool,
     value: Vec<String>,
@@ -37,7 +38,11 @@ pub(super) async fn run_goal(
         .apply_goal(chat.unwrap_or(0), command, None)
         .await
         .into_current(session)?;
-    writeln!(output, "{}", crate::commands::goal::render(&goal))?;
+    writeln!(
+        output,
+        "{}",
+        for_terminal_output(crate::commands::goal::render(&goal))
+    )?;
     let Some(request) = plan_after else {
         return Ok(());
     };
@@ -58,6 +63,7 @@ pub(super) async fn run_goal(
         Ok(started) => {
             consume_run(
                 session,
+                target,
                 &started.run_id,
                 started.chat_id,
                 started.json,
@@ -70,8 +76,8 @@ pub(super) async fn run_goal(
         Err(plan_error) => {
             writeln!(
                 error,
-                "kanto: goal saved to chat {} · version {}, but couldn't confirm planning started ({plan_error}). Check the chat before trying again.",
-                goal.chat_id, goal.revision
+                "kanto: goal saved to chat {} · version {}, but couldn't confirm planning started ({}). Check the chat before trying again.",
+                goal.chat_id, goal.revision, terminal_safe(&plan_error.to_string())
             )?;
             Err(plan_error.context("goal saved, but could not confirm the planning run started"))
         }

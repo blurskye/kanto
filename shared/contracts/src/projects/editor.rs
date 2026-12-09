@@ -1,9 +1,12 @@
 //! Revision-bound human editor operations. Expected revisions are not grants.
+use super::file_tree::{valid_project_directory_id, valid_relative_path};
 use serde::{Deserialize, Serialize};
 mod retained;
 pub use retained::RetainedDocumentCapture;
 
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
+/// Editor ingress status for an authorized target that cannot be opened as text.
+pub const FILE_UNAVAILABLE_STATUS: u16 = 410;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,17 +16,7 @@ pub struct FileTarget {
 }
 impl FileTarget {
     pub fn valid(&self) -> bool {
-        !self.project_directory_id.is_empty()
-            && self.project_directory_id.len() <= 256
-            && !self.project_directory_id.chars().any(char::is_control)
-            && !self.path.is_empty()
-            && self.path.len() <= 4096
-            && !self.path.starts_with('/')
-            && !self.path.chars().any(char::is_control)
-            && self
-                .path
-                .split('/')
-                .all(|part| !part.is_empty() && part != "." && part != "..")
+        valid_project_directory_id(&self.project_directory_id) && valid_relative_path(&self.path)
     }
 }
 
@@ -51,6 +44,13 @@ pub struct SaveFile {
     pub target: FileTarget,
     pub expected_revision: FileRevision,
     pub content: String,
+}
+impl SaveFile {
+    pub fn valid(&self) -> bool {
+        self.target.valid()
+            && self.expected_revision.valid()
+            && self.content.len() <= MAX_FILE_BYTES
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

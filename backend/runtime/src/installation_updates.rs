@@ -31,9 +31,6 @@ pub struct InstallationUpdates {
     driver: Arc<dyn InstallationDriver>,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
-fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
-}
 impl InstallationUpdates {
     pub fn new(database: Database, driver: Arc<dyn InstallationDriver>) -> Self {
         Self {
@@ -50,7 +47,9 @@ impl InstallationUpdates {
         self.authorize(principal).await?;
         let view = self.driver.metadata().await?;
         anyhow::ensure!(
-            view.daemon.valid() && valid_id(&view.runtime_id) && view.revision <= i64::MAX as u64,
+            view.daemon.valid()
+                && valid_update_id(&view.runtime_id)
+                && view.revision <= i64::MAX as u64,
             "Installed provenance is unavailable."
         );
         Ok(view)
@@ -79,7 +78,7 @@ impl InstallationUpdates {
         candidate: String,
         current: LiveAuthority,
     ) -> Result<UpdatePreview> {
-        anyhow::ensure!(valid_id(&candidate), "Invalid candidate.");
+        anyhow::ensure!(valid_update_id(&candidate), "Invalid candidate.");
         let _serial = self.serial.lock().await;
         let metadata = self.metadata(principal).await?;
         anyhow::ensure!(metadata.revision == revision, "Installed revision changed.");
@@ -130,7 +129,7 @@ impl InstallationUpdates {
                 &request.candidate_id
             ]
             .iter()
-            .all(|s| valid_id(s))
+            .all(|s| valid_update_id(s))
                 && request.expected_revision <= i64::MAX as u64,
             "Invalid update intent."
         );
@@ -144,7 +143,8 @@ impl InstallationUpdates {
                 old.request == request,
                 "Update identity is already bound to another intent."
             );
-            return Ok(old.outcome);
+            tx.rollback().await?;
+            return self.recover_undispatched(principal, old).await;
         }
         let (preview, capture) =
             queries::preview(&mut tx, principal.user_id(), &request.preview_id)
@@ -163,17 +163,27 @@ impl InstallationUpdates {
             queries::accept(&mut tx, principal.user_id(), &request, &capture, &accepted).await?,
             "Update operation identity is unavailable."
         );
+        // The client retains this ID before applying. Save it before driver
+        // waits so a lost reply during preflight can still be reconciled.
         tx.commit().await?;
-        // Once acceptance is durable, any lost response has an inspectable ID.
-        let metadata = self.metadata(principal).await?;
-        let candidate = self.check(principal, request.expected_revision).await;
-        if metadata.revision != request.expected_revision
-            || metadata.runtime_id != capture.runtime_id
-            || metadata.daemon != capture.installed
-            || !matches!(candidate,Ok(UpdateCheck::Available {candidate_id,candidate,..}) if candidate_id==request.candidate_id && candidate==capture.candidate)
-            || current().await.is_err()
-        {
-            let blocked=UpdateOutcome::Blocked {operation_id:request.operation_id.clone(),reason:"Installed revision, verified artifact, current authority or resource custody changed. No update was dispatched.".into()};
+        let eligible = self.metadata(principal).await.is_ok_and(|metadata| {
+            metadata.revision == request.expected_revision
+                && metadata.runtime_id == capture.runtime_id
+                && metadata.daemon == capture.installed
+                && matches!(
+                    metadata.update_support,
+                    UpdateSupport::InstallationOwner { .. }
+                )
+        }) && matches!(
+            self.driver.check().await,
+            Ok(UpdateCheck::Available { candidate_id, candidate, .. })
+                if candidate_id == request.candidate_id && candidate == capture.candidate
+        ) && current().await.is_ok();
+        if !eligible {
+            let blocked = UpdateOutcome::Blocked {
+                operation_id: request.operation_id.clone(),
+                reason: "Installed revision, verified artifact, current authority or resource custody changed. No update was dispatched.".into(),
+            };
             self.settle(principal, &request.operation_id, &blocked)
                 .await?;
             return Ok(blocked);
@@ -258,8 +268,26 @@ impl InstallationUpdates {
         queries::settle(&mut tx, principal.user_id(), id, outcome).await?;
         tx.commit().await
     }
+    // Caller holds the serial lock, so no apply waiter can still dispatch this row.
+    async fn recover_undispatched(
+        &self,
+        principal: &Principal,
+        operation: queries::Operation,
+    ) -> Result<UpdateOutcome> {
+        if operation.dispatched || !matches!(operation.outcome, UpdateOutcome::Accepted { .. }) {
+            return Ok(operation.outcome);
+        }
+        let id = operation.request.operation_id;
+        let blocked = UpdateOutcome::Blocked {
+            operation_id: id.clone(),
+            reason: "Update was interrupted before dispatch.".into(),
+        };
+        self.settle(principal, &id, &blocked).await?;
+        Ok(blocked)
+    }
+
     pub async fn status(&self, principal: &Principal, id: String) -> Result<UpdateOutcome> {
-        anyhow::ensure!(valid_id(&id), "Invalid update operation.");
+        anyhow::ensure!(valid_update_id(&id), "Invalid update operation.");
         let _serial = self.serial.lock().await;
         let mut tx = self.database.transaction().await?;
         queries::authorize(&mut tx, principal.user_id()).await?;
@@ -295,7 +323,7 @@ impl InstallationUpdates {
             }
             return Ok(UpdateOutcome::Unknown { operation_id: id });
         }
-        Ok(operation.outcome)
+        self.recover_undispatched(principal, operation).await
     }
 }
 #[cfg(test)]

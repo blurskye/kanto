@@ -36,17 +36,39 @@ async fn legacy_task(State(calls): State<Calls>, Json(body): Json<Value>) -> Jso
 }
 
 fn intent(scope: AccessScope, mode: AgentRunMode) -> AgentChatIntent {
-    serde_json::from_value(json!({
+    let mut input: AgentChatIntent = serde_json::from_value(run_wire(scope, mode)).unwrap();
+    input.access_scope = scope;
+    input.mode = mode;
+    input
+}
+fn run_wire(scope: AccessScope, mode: AgentRunMode) -> Value {
+    let scope = match scope {
+        AccessScope::ReadOnly => "read_only",
+        AccessScope::WorkspaceWrite => "workspace_write",
+        AccessScope::AutoReview => "auto_review",
+        AccessScope::FullAccess => "full_access",
+    };
+    let mode = match mode {
+        AgentRunMode::Build => "build",
+        AgentRunMode::Plan => "plan",
+    };
+    json!({
         "chat_id":7,"prompt":"Exact captured intent","access_scope":scope,"mode":mode,
         "preferred_provider_id":"fixture","preferred_model_id":"model","preferred_account_id":"account",
-        "attachment_ids":["captured-file"]
-    })).unwrap()
+        "attachment_ids":["captured-file"],"workspace_id":null,"bot_id":null,"agent_id":null,
+        "thinking_variant":null,"speed_variant":null
+    })
+}
+fn task_wire(scope: AccessScope, mode: AgentRunMode) -> Value {
+    json!({
+        "operation_id":"captured-operation","request":run_wire(scope, mode),"acceptance_criteria":["Exact captured evidence"],
+        "limits":{"model_attempts":1,"tool_calls":0,"parallel_workers":0,"elapsed_seconds":60}
+    })
 }
 fn task(scope: AccessScope, mode: AgentRunMode) -> SubmitTask {
-    serde_json::from_value(json!({
-        "operation_id":"captured-operation","request":intent(scope, mode),"acceptance_criteria":["Exact captured evidence"],
-        "limits":{"model_attempts":1,"tool_calls":0,"parallel_workers":0,"elapsed_seconds":60}
-    })).unwrap()
+    let mut input: SubmitTask = serde_json::from_value(task_wire(scope, mode)).unwrap();
+    input.request = intent(scope, mode);
+    input
 }
 
 #[tokio::test]
@@ -102,12 +124,23 @@ async fn access_protocol_old_daemon_and_redirect_never_receive_legacy_mutations(
         } else {
             ClientError::Incompatible
         };
+        let mut envelopes: Vec<(String, Value)> = Vec::new();
         for mode in [AgentRunMode::Build, AgentRunMode::Plan] {
             for scope in [
                 AccessScope::ReadOnly,
                 AccessScope::WorkspaceWrite,
                 AccessScope::FullAccess,
             ] {
+                envelopes.extend([
+                    (
+                        admission::START_RUN.into(),
+                        json!({"request":run_wire(scope, mode)}),
+                    ),
+                    (
+                        admission::SUBMIT_TASK.into(),
+                        json!({"input":task_wire(scope, mode)}),
+                    ),
+                ]);
                 assert_eq!(
                     client.start_run(intent(scope, mode)).await,
                     Err(expected.clone())
@@ -132,6 +165,16 @@ async fn access_protocol_old_daemon_and_redirect_never_receive_legacy_mutations(
                 .into_current(&returned),
             Err(ClientError::StaleContext)
         );
+        envelopes.extend([
+            (
+                admission::START_RUN.into(),
+                json!({"request":run_wire(AccessScope::ReadOnly, AgentRunMode::Build)}),
+            ),
+            (
+                admission::SUBMIT_TASK.into(),
+                json!({"input":task_wire(AccessScope::ReadOnly, AgentRunMode::Plan)}),
+            ),
+        ]);
         {
             let recorded = calls.lock().unwrap();
             assert_eq!((recorded.legacy_runs, recorded.legacy_tasks), (0, 0));
@@ -140,22 +183,7 @@ async fn access_protocol_old_daemon_and_redirect_never_receive_legacy_mutations(
                 14,
                 "one request per explicit admission; no probe, retry or fallback"
             );
-            for (path, body) in &recorded.requests {
-                assert!(matches!(
-                    path.as_str(),
-                    admission::START_RUN | admission::SUBMIT_TASK
-                ));
-                let request = if path == admission::START_RUN {
-                    &body["request"]
-                } else {
-                    &body["input"]["request"]
-                };
-                assert!(request["access_scope"].is_string());
-                assert_eq!(request["attachment_ids"], json!(["captured-file"]));
-                if path == admission::SUBMIT_TASK {
-                    assert_eq!(body["input"]["operation_id"], "captured-operation");
-                }
-            }
+            assert_eq!(recorded.requests, envelopes);
         }
         // Positive control AFTER the zero-mutation assertions: this is not a
         // fixture where the old routes are also missing or rejecting requests.

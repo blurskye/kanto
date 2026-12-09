@@ -1,38 +1,32 @@
 //! Sidebar registry policy: table validation and title cleaning.
 use crate::storage::db::Database;
-use kanto_contracts::conversations::sessions::StoredProject;
 
-/// List one sidebar table's records. Project rows are owned by the projects
-/// store; the other tables are registry records.
-pub async fn list_sidebar_items(
+pub(crate) async fn create_task_note(
     database: &Database,
-    table: &str,
-) -> anyhow::Result<Vec<StoredProject>> {
-    if table == "projects" {
-        return crate::storage::db::queries::projects::list_sidebar_projects(database).await;
-    }
-    crate::storage::db::queries::registry::list_sidebar(database, table).await
-}
-
-/// Create a sidebar record for a validated table with a cleaned title.
-pub async fn create_sidebar_item(
-    database: &Database,
-    table: &str,
+    lifecycle: &crate::resources::RuntimeLifecycle,
+    request: &crate::runs::context::AdmittedRunRequest,
+    run: &str,
     title: &str,
     location: Option<&str>,
-) -> anyhow::Result<i64> {
+) -> anyhow::Result<(i64, String)> {
+    let title = clean_item_title("tasks", title)?;
+    let location = location.map(str::trim).filter(|value| !value.is_empty());
+    let mut tx = database.write_transaction().await?;
+    crate::tools::dispatch::require_app_write(&mut tx, lifecycle, request, run).await?;
+    let id = crate::storage::db::queries::registry::create_sidebar_item_in(
+        &mut tx, "tasks", &title, location,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((id, title))
+}
+
+fn clean_item_title(table: &str, title: &str) -> anyhow::Result<String> {
     let fallback = match table {
         "projects" => "Untitled project",
         "tasks" => "Untitled task",
         "workflows" => "Untitled workflow",
         _ => anyhow::bail!("invalid sidebar table"),
     };
-    let title = crate::projects::service::clean_title(title, fallback);
-    let location = location.map(str::trim).filter(|value| !value.is_empty());
-    if table == "projects" {
-        return crate::storage::db::queries::projects::create_project(database, &title, location)
-            .await;
-    }
-    crate::storage::db::queries::registry::create_sidebar_item(database, table, &title, location)
-        .await
+    Ok(crate::projects::service::clean_title(title, fallback))
 }

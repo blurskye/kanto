@@ -53,23 +53,13 @@ pub(super) async fn check(
     calls: &Calls,
     request: &AdmittedRunRequest,
     agent_id: &str,
-    parent_chat: i64,
     scenario: Scenario,
 ) {
     match scenario {
-        Scenario::Normal => {
-            verify_normal_child(database, context, calls, request, agent_id, parent_chat).await
-        }
+        Scenario::Normal => verify_normal_child(database, context, calls, request, agent_id).await,
         Scenario::Announce => {
-            verify_announce_fault_keeps_both_chunks(
-                database,
-                context,
-                calls,
-                request,
-                agent_id,
-                parent_chat,
-            )
-            .await
+            verify_announce_fault_keeps_both_chunks(database, context, calls, request, agent_id)
+                .await
         }
         Scenario::Fault(index) => {
             let cases = [
@@ -105,16 +95,7 @@ pub(super) async fn check(
             let case = cases
                 .get(index)
                 .expect("every owned receipt-fault scenario names an actual case");
-            verify_receipt_fault(
-                database,
-                context,
-                calls,
-                request,
-                agent_id,
-                parent_chat,
-                case,
-            )
-            .await;
+            verify_receipt_fault(database, context, calls, request, agent_id, case).await;
         }
     }
 }
@@ -130,7 +111,6 @@ async fn verify_announce_fault_keeps_both_chunks(
     calls: &Calls,
     request: &AdmittedRunRequest,
     agent_id: &str,
-    parent_chat: i64,
 ) {
     let parent = "announce-fault-parent";
     let parent_chat = insert_running_parent(context, parent, request).await;
@@ -224,7 +204,6 @@ async fn verify_normal_child(
     calls: &Calls,
     request: &AdmittedRunRequest,
     agent_id: &str,
-    parent_chat: i64,
 ) {
     let parent = "receipt-normal-parent";
     let parent_chat = insert_running_parent(context, parent, request).await;
@@ -246,7 +225,7 @@ async fn verify_normal_child(
     .await
     .expect("normal child deadline")
     .expect("normal child completes");
-    assert_eq!(answer, "child normal answer");
+    assert_eq!(answer.output, "child normal answer");
     assert_eq!(
         calls.lock().unwrap().len(),
         before + 1,
@@ -274,7 +253,6 @@ async fn verify_receipt_fault(
     calls: &Calls,
     request: &AdmittedRunRequest,
     agent_id: &str,
-    parent_chat: i64,
     case: &FaultCase,
 ) {
     let parent_chat = insert_running_parent(context, case.parent, request).await;

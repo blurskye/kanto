@@ -64,11 +64,13 @@ pub(crate) fn DesktopSettings(
     let crumb = use_signal(|| None::<(DesktopPage, String)>);
     let mut target = use_signal(|| None::<SearchTarget>);
     let sub = use_signal(|| None::<SubCrumb>);
+    let detail_back = use_signal(|| None::<(ScopeId, Callback<EventHandler<()>>)>);
     use_context_provider(|| DesktopSettingsState {
         navigation,
         crumb,
         target,
         sub,
+        detail_back,
     });
     let mut hit = use_signal(|| 0usize);
     let text = query();
@@ -97,56 +99,80 @@ pub(crate) fn DesktopSettings(
     };
     let search_keys = {
         let results = results.clone();
-        move |event: KeyboardEvent| match event.key() {
-            Key::Escape if !query.peek().is_empty() => {
-                event.prevent_default();
-                event.stop_propagation();
-                query.set(String::new());
+        move |event: KeyboardEvent| {
+            if event.is_composing() {
+                return;
             }
-            Key::ArrowDown | Key::ArrowUp if !results.is_empty() => {
-                event.prevent_default();
-                let step = if event.key() == Key::ArrowDown {
-                    1
-                } else {
-                    results.len() - 1
-                };
-                hit.set((hit() + step) % results.len());
-            }
-            Key::Enter if !results.is_empty() => {
-                event.prevent_default();
-                if let Some(found) = results.get(hit()).cloned() {
-                    open_hit(found);
+            match event.key() {
+                Key::Escape if !query.peek().is_empty() => {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    query.set(String::new());
                 }
+                Key::ArrowDown | Key::ArrowUp if !results.is_empty() => {
+                    event.prevent_default();
+                    let step = if event.key() == Key::ArrowDown {
+                        1
+                    } else {
+                        results.len() - 1
+                    };
+                    hit.set((hit() + step) % results.len());
+                }
+                Key::Enter if !results.is_empty() => {
+                    event.prevent_default();
+                    if let Some(found) = results.get(hit()).cloned() {
+                        open_hit(found);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     };
-    let crumb_label = nav.item.as_ref().map(|item| {
-        crumb()
-            .filter(|(at, _)| *at == page)
-            .map(|(_, label)| label)
-            .unwrap_or_else(|| item.clone())
-    });
+    let back = move |destination: EventHandler<()>| {
+        let editor = if matches!(page, DesktopPage::Hooks | DesktopPage::Prompts) {
+            *detail_back.peek()
+        } else {
+            None
+        };
+        if let Some((_, editor)) = editor {
+            editor.call(destination);
+        } else {
+            destination.call(());
+        }
+    };
+    // Agent details use a modal over the roster, not a separate settings page.
+    let crumb_label = nav
+        .item
+        .as_ref()
+        .filter(|_| page != DesktopPage::Agents)
+        .map(|item| {
+            crumb()
+                .filter(|(at, _)| *at == page)
+                .map(|(_, label)| label)
+                .unwrap_or_else(|| item.clone())
+        });
+    // The header names the page only while an item is open; the page's own
+    // title sits in its body.
+    let header_heading = unknown || crumb_label.is_some();
     rsx! {
         style { dangerous_inner_html: include_str!("../../../../assets/settings-crisp.css") }
-        Div { class: "settings-release", "data-compact": "false", "data-section-open": "true",
+        Section { class: "settings-shell", aria_label: "Settings",
+            // Settings open as a window over the app: clicking outside closes it.
+            Button { class: "settings-scrim", r#type: "button", tabindex: "-1", aria_label: "Close settings", onclick: move |_| back(on_close) }
+            Div { class: "settings-release", "data-compact": "false", "data-section-open": "true",
             inert: if active { None } else { Some("") }, aria_hidden: (!active).to_string(),
             onkeydown: move |event: KeyboardEvent| {
                 if event.key() == Key::Escape && !event.is_composing() && event.default_action_enabled() {
                     event.prevent_default();
-                    on_back.call(());
+                    back(on_back);
                 }
             },
             Aside { class: "settings-release-index",
-                Header { class: "settings-release-index-header",
-                    h1 { "Settings" }
-                    Button { class: "settings-release-back", aria_label: "Back to app", onclick: move |_| on_close.call(()),
-                        SkIcon { name: "back" } span { "Back to app" }
-                    }
-                }
+                Header { class: "settings-release-index-header", h1 { "Settings" } }
                 Div { class: "settings-release-search",
                     SkIcon { name: "search" }
                     Input { r#type: "search", aria_label: "Search settings", placeholder: "Search settings", value: text.clone(),
+                        autocomplete: "off", spellcheck: "false",
                         oninput: move |event: FormEvent| query.set(event.value()), onkeydown: search_keys }
                 }
                 Nav { class: "settings-release-nav", aria_label: "Settings sections",
@@ -185,12 +211,12 @@ pub(crate) fn DesktopSettings(
             }
             Main { class: "settings-release-detail",
                 Header { class: "settings-release-detail-header", "data-wide": page.wide().to_string(),
-                    Div { id: "settings-release-section-heading", tabindex: "-1", class: "settings-release-title",
+                    Div { id: if header_heading { Some("settings-release-section-heading") } else { None }, tabindex: "-1", class: "settings-release-title",
                         if unknown {
                             h1 { "Settings section not found" }
                         } else if let Some(label) = crumb_label {
                             nav { class: "settings-crumbs", aria_label: "Breadcrumb",
-                                Button { r#type: "button", onclick: move |_| on_back.call(()), "{entry.title}" }
+                                Button { r#type: "button", onclick: move |_| back(on_back), "{entry.title}" }
                                 span { class: "settings-crumb-slash", aria_hidden: "true", "/" }
                                 if let Some(sub) = sub() {
                                     Button { r#type: "button", onclick: move |_| sub.close.call(()), "{label}" }
@@ -200,11 +226,12 @@ pub(crate) fn DesktopSettings(
                                     h1 { aria_current: "page", "{label}" }
                                 }
                             }
-                        } else {
-                            h1 { "{entry.title}" }
                         }
-                        // App pages always use this device; the others follow the chosen machine.
-                        if entry.machine && !unknown { crate::features::machines::MachinesPanel { header: true } }
+                    }
+                    // App pages always use this device; the others follow the chosen machine.
+                    if entry.machine && !unknown { Div { class: "settings-release-machines", crate::features::machines::MachinesPanel { header: true } } }
+                    Button { class: "settings-release-close", r#type: "button", aria_label: "Close settings", title: "Close (Esc)", onclick: move |_| back(on_close),
+                        SkIcon { name: "x" }
                     }
                 }
                 SettingsFeedback { app }
@@ -217,8 +244,10 @@ pub(crate) fn DesktopSettings(
                 // Visited pages stay mounted in catalog order; their drafts survive switching.
                 for visited in DesktopPage::all().filter(|visited| nav.pages.contains(visited)) {
                     DesktopPageView { key: "{visited.slug()}", page: visited, app,
-                        active: active && !unknown && visited == page, visible: !unknown && visited == page, on_navigate }
+                        active: active && !unknown && visited == page, visible: !unknown && visited == page,
+                        heading: !header_heading && visited == page, on_navigate }
                 }
+            }
             }
         }
     }
@@ -230,6 +259,8 @@ fn DesktopPageView(
     app: Signal<AppState>,
     active: bool,
     visible: bool,
+    /// The page title takes focus when the page opens.
+    heading: bool,
     on_navigate: EventHandler<SettingsTab>,
 ) -> Element {
     use_context_provider(|| PageScope(page));
@@ -237,19 +268,15 @@ fn DesktopPageView(
         Div { class: "settings-release-panel", "data-destination": page.slug(), "data-wide": page.wide().to_string(),
             hidden: !visible, inert: if active { None } else { Some("") }, aria_hidden: (!active).to_string(),
             Div { class: "settings-release-page",
+                h1 { class: "sk-page-title", id: if heading { Some("settings-release-section-heading") } else { None }, tabindex: "-1", "{page.title()}" }
                 if page == DesktopPage::Chat {
                     div { class: "sk-part", "data-part": "chat",
                         div { class: "settings-release-body", crate::features::settings::DesktopChatPanel { app } }
                     }
                 }
-                if page == DesktopPage::Projects {
-                    div { class: "sk-part", "data-part": "projects",
-                        div { class: "settings-release-body", crate::features::settings::DesktopProjectsPanel { app, active } }
-                    }
-                }
                 if page == DesktopPage::Browser {
                     div { class: "sk-part", "data-part": "browser",
-                        div { class: "settings-release-body", crate::features::browser::DesktopBrowserSettings { app } }
+                        div { class: "settings-release-body", crate::features::browser::DesktopBrowserSettings { app, active } }
                     }
                 }
                 for tab in page.sections().iter().copied().filter(|tab| *tab != SettingsTab::Browser) {

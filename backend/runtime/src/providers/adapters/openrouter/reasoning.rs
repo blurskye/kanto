@@ -38,9 +38,12 @@ pub(crate) fn append(details: &mut Vec<Value>, detail: &Value) -> anyhow::Result
         if last.as_object().zip(detail.as_object()).is_some_and(|(left, right)| {
             left.iter().all(|(key, value)| key == field || value.is_null() || right.get(key).is_none_or(|other| other.is_null() || other == value))
         }) {
-            let mut text = last[field].as_str().unwrap_or_default().to_owned();
-            text.push_str(detail[field].as_str().unwrap_or_default());
-            last[field] = text.into();
+            let fragment = detail[field].as_str().unwrap_or_default();
+            if let Some(Value::String(text)) = last.get_mut(field) {
+                text.push_str(fragment);
+            } else {
+                last[field] = Value::String(fragment.to_owned());
+            }
             for (key, value) in detail.as_object().unwrap() {
                 if key != field && last.get(key).is_none_or(Value::is_null) {
                     last[key] = value.clone();

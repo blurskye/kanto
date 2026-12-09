@@ -143,8 +143,8 @@ impl<K: EventConnection, C: FnMut() -> Result<K, ClientError>> Subscription<K, C
             self.ended = true;
             return Update::Ended(error);
         }
-        self.failures += 1;
-        let retry_in = backoff(self.failures);
+        self.failures = self.failures.saturating_add(1);
+        let retry_in = reconnect_delay(self.failures);
         self.wait = Some(retry_in);
         Update::Reconnecting { error, retry_in }
     }
@@ -153,13 +153,23 @@ impl<K: EventConnection, C: FnMut() -> Result<K, ClientError>> Subscription<K, C
 /// A refusal that trying again cannot change.
 fn refused(error: &ClientError) -> bool {
     match error {
-        ClientError::Unauthorized | ClientError::Forbidden | ClientError::Incompatible => true,
-        ClientError::Rejected(status) | ClientError::Refused { status, .. } => *status < 500,
+        ClientError::Unauthorized
+        | ClientError::Forbidden
+        | ClientError::Incompatible
+        | ClientError::InvalidRequest
+        | ClientError::StaleContext => true,
+        ClientError::Rejected(status) | ClientError::Refused { status, .. } => {
+            matches!(
+                *status,
+                400 | 401 | 403 | 404 | 405 | 410 | 412 | 422 | 426 | 428
+            )
+        }
         _ => false,
     }
 }
 
-fn backoff(failures: u32) -> Duration {
+/// Delay after consecutive failed observations; the first failure waits 500 ms.
+pub fn reconnect_delay(failures: u32) -> Duration {
     (FIRST_WAIT * 2_u32.pow(failures.saturating_sub(1).min(6))).min(LONGEST_WAIT)
 }
 

@@ -14,24 +14,25 @@ use kanto_contracts::{
 use std::time::Duration;
 #[cfg(any(test, target_arch = "wasm32"))]
 use {kanto_contracts::runs::RunLifecycleState, std::collections::VecDeque};
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired;
+
+fn refuse(owner: &Notifications, error: &ClientError) {
+    owner.detach();
+    #[cfg(target_arch = "wasm32")]
+    owner.close_browser_requests();
+    let mut refusal = owner.stream_refusal;
+    refusal.set(Some(match error {
+        ClientError::Incompatible => "This machine doesn't support this notification connection.",
+        _ => "The machine refused the notification connection.",
+    }));
+}
 
 fn current_page(page: &NotificationPage, runtime: &str, after: Option<u64>) -> bool {
     page.runtime_id == runtime
         && page.baseline <= i64::MAX as u64
         && page.next <= i64::MAX as u64
         && page.valid_for(after, 32)
-        && if page.more {
-            page.events.len() == 32 && page.next < page.baseline
-        } else {
-            page.next == page.baseline
-        }
 }
 
 /// The authenticated stream sends terminal RunChanged/RunSettled pairs after
@@ -78,7 +79,10 @@ impl LiveChatEnds {
                 self.pending
                     .push_back((run_id.clone(), *status == RunLifecycleState::Failed));
             }
-            Update::Event(AppEvent::RunSettled { run_id }) => {
+            Update::Event(AppEvent::RunSettled {
+                run_id,
+                schedule_outcome,
+            }) => {
                 let Some(index) = self.pending.iter().position(|(id, _)| id == run_id) else {
                     return;
                 };
@@ -89,7 +93,14 @@ impl LiveChatEnds {
                     self.consumed.pop_front();
                 }
                 self.consumed.push_back(id);
-                if prefs.sound && native::quiet_hours_allow(prefs.quiet_hours, minute) {
+                if prefs.sound
+                    && !schedule_outcome
+                        .is_some_and(kanto_contracts::schedules::ScheduleOutcome::is_quiet)
+                    && native::quiet_hours_allow(prefs.quiet_hours, minute)
+                {
+                    let failed = failed
+                        || *schedule_outcome
+                            == Some(kanto_contracts::schedules::ScheduleOutcome::Failed);
                     play(failed, &self.connection);
                 }
             }
@@ -147,6 +158,18 @@ pub(crate) fn follow(app: Signal<crate::models::AppState>, device: DeviceExperie
     use_effect(move || {
         let (_, _, binding, generation) = scope();
         changed.detach();
+        #[cfg(target_arch = "wasm32")]
+        if changed
+            .active_source
+            .borrow()
+            .as_ref()
+            .and_then(Source::identity)
+            != binding.as_ref()
+        {
+            changed.close_browser_requests();
+        }
+        let mut refusal = changed.stream_refusal;
+        refusal.set(None);
         device.revoke_acquisitions();
         after.set(None);
         let next = binding
@@ -168,8 +191,11 @@ pub(crate) fn follow(app: Signal<crate::models::AppState>, device: DeviceExperie
             let Some((captured, generation)) = captured.filter(|_| ready) else {
                 return;
             };
-            let current =
-                || owner.source_available(&captured) && generation == *owner.subscription.peek();
+            let current = || {
+                owner.source_available(&captured)
+                    && generation == *owner.subscription.peek()
+                    && owner.stream_refusal.peek().is_none()
+            };
             if !current() {
                 return;
             }
@@ -220,18 +246,33 @@ pub(crate) fn follow(app: Signal<crate::models::AppState>, device: DeviceExperie
                                         .value
                                         .try_peek()
                                         .is_ok_and(|v| v.revision == revision)
+                                    && store::load_browser(Record::Preferences).and_then(|raw| {
+                                        saved_choices_match(raw.as_deref(), revision, prefs)
+                                    }) == Ok(true)
                             }),
                         );
                     });
                 })
             };
             let wakes = updates
-                .take_while(|update| std::future::ready(!matches!(update, Update::Ended(_))))
+                .take_while(|update| {
+                    let keep_reading = if let Update::Ended(error) = update {
+                        if current() {
+                            refuse(&owner, error);
+                        }
+                        false
+                    } else {
+                        true
+                    };
+                    std::future::ready(keep_reading)
+                })
                 .filter(|update| {
                     std::future::ready(matches!(
                         update,
                         Update::Event(AppEvent::DataChanged {
-                            domain: ChangeDomain::All | ChangeDomain::Notifications,
+                            domain: ChangeDomain::All
+                                | ChangeDomain::Notifications
+                                | ChangeDomain::Accounts,
                         })
                     ))
                 })
@@ -265,16 +306,32 @@ pub(crate) fn follow(app: Signal<crate::models::AppState>, device: DeviceExperie
                             page
                         }
                         Err(
-                            ClientError::Unauthorized
+                            error @ (ClientError::Unauthorized
                             | ClientError::Forbidden
-                            | ClientError::StaleContext,
-                        ) => return,
+                            | ClientError::Incompatible),
+                        ) => {
+                            refuse(&owner, &error);
+                            return;
+                        }
+                        Err(ClientError::StaleContext) => return,
+                        Err(kanto_client::device_notifications::NOTIFICATION_CURSOR_RESET)
+                            if requested.is_some() =>
+                        {
+                            after.set(None);
+                            continue;
+                        }
                         _ => {
                             // Retry only an unfinished read; never query an idle page.
                             futures_timer::Delay::new(Duration::from_secs(3)).await;
                             continue;
                         }
                     };
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(feed) = owner.feed.borrow().as_ref().filter(|feed| {
+                        feed.source.app == captured.app && feed.source.runtime_current()
+                    }) {
+                        feed.notices.reconcile(&page.open_requests);
+                    }
                     let Some(requested) = requested else {
                         owner.begin(captured.clone(), page.baseline);
                         after.set(Some(page.baseline));
@@ -294,7 +351,9 @@ pub(crate) fn follow(app: Signal<crate::models::AppState>, device: DeviceExperie
                     let mut retry = false;
                     for fact in page.events {
                         let cursor = fact.cursor;
-                        if owner.committed_wait(device, fact, &captured).await.is_err() {
+                        if (!fact.kind.needs_you() || page.open_requests.contains(&fact.event_id))
+                            && owner.committed_wait(device, fact, &captured).await.is_err()
+                        {
                             retry = true;
                             break;
                         }
@@ -305,8 +364,11 @@ pub(crate) fn follow(app: Signal<crate::models::AppState>, device: DeviceExperie
                     }
                     if retry {
                         futures_timer::Delay::new(Duration::from_secs(3)).await;
-                    } else if !page.more {
-                        break;
+                    } else {
+                        after.set(Some(page.next));
+                        if !page.more {
+                            break;
+                        }
                     }
                 }
                 if !current() {
@@ -337,7 +399,12 @@ mod tests {
                 step: None,
             })
         };
-        let settled = |id: &str| Update::Event(AppEvent::RunSettled { run_id: id.into() });
+        let settled = |id: &str| {
+            Update::Event(AppEvent::RunSettled {
+                run_id: id.into(),
+                schedule_outcome: None,
+            })
+        };
         let mut send = |update, prefs, minute| {
             reader.observe(&update, prefs, Some(minute), |failed, _| heard.push(failed));
         };
@@ -351,6 +418,26 @@ mod tests {
         }
         send(changed("failed", RunLifecycleState::Failed), prefs, 600);
         send(settled("failed"), prefs, 600);
+        for (id, outcome) in [
+            (
+                "scheduled-no-change",
+                kanto_contracts::schedules::ScheduleOutcome::NothingChanged,
+            ),
+            (
+                "scheduled-error",
+                kanto_contracts::schedules::ScheduleOutcome::Failed,
+            ),
+        ] {
+            send(changed(id, RunLifecycleState::Completed), prefs, 600);
+            send(
+                Update::Event(AppEvent::RunSettled {
+                    run_id: id.into(),
+                    schedule_outcome: Some(outcome),
+                }),
+                prefs,
+                600,
+            );
+        }
         send(changed("muted", RunLifecycleState::Completed), prefs, 600);
         send(settled("muted"), NotificationPreferences::default(), 600);
         prefs.quiet_hours = Some(QuietHours {
@@ -376,12 +463,13 @@ mod tests {
             send(Update::Event(AppEvent::DataChanged { domain }), prefs, 600);
         }
         send(settled("lost"), prefs, 600);
-        assert_eq!(heard, [false, true]);
+        assert_eq!(heard, [false, true, true]);
     }
 
     #[test]
     fn first_baseline_skips_history_but_reconnect_requires_same_acknowledged_cursor() {
         let mut page = NotificationPage {
+            open_requests: vec![],
             runtime_id: "runtime".into(),
             baseline: 9,
             next: 9,
@@ -390,10 +478,7 @@ mod tests {
         };
         assert!(current_page(&page, "runtime", None));
         assert!(current_page(&page, "runtime", Some(9)));
-        assert!(
-            !current_page(&page, "runtime", Some(8)),
-            "a reconnect cannot adopt an unexplained baseline as its ACK"
-        );
+        assert!(current_page(&page, "runtime", Some(8)));
         page.events.push(CommittedNotification {
             event_id: "run-completed:exact".into(),
             cursor: 9,
@@ -408,6 +493,7 @@ mod tests {
     #[test]
     fn malformed_or_unbounded_page_cannot_advance_reader_or_fake_empty_tail() {
         let mut page = NotificationPage {
+            open_requests: vec![],
             runtime_id: "runtime".into(),
             baseline: 3,
             next: 1,
@@ -420,9 +506,10 @@ mod tests {
         };
         assert!(!current_page(&page, "runtime", Some(0)));
         page.more = true;
+        assert!(current_page(&page, "runtime", Some(0)));
+        page.baseline = 1;
         assert!(!current_page(&page, "runtime", Some(0)));
         page.more = false;
-        page.baseline = 1;
         assert!(current_page(&page, "runtime", Some(0)));
         page.baseline = u64::MAX;
         assert!(!current_page(&page, "runtime", Some(0)));

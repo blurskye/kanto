@@ -3,6 +3,7 @@
 use super::capture::AttemptCapture;
 use super::stream::ProviderStream;
 use super::*;
+use crate::accepted_fixture;
 use crate::credentials::store::CredentialStore;
 use crate::providers::inference::attempt::{AttemptCancelled, AttemptControl};
 use crate::resources::OwnedWork;
@@ -11,8 +12,6 @@ use crate::storage::db::test_support::Fixture;
 use kanto_contracts::providers::wire::FinishReason;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[path = "../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
 
 // Fixture databases are SQLite; the opaque pool accessor is the public one.
 fn sqlite_pool(fixture: &Fixture) -> &sqlx::SqlitePool {
@@ -42,7 +41,7 @@ fn length_content_filter_error_and_unknown_reasons_stay_incomplete() {
         FinishReason::Length,
         FinishReason::ContentFilter,
         FinishReason::Error,
-        FinishReason::Other("unrecognized_future_state".into()),
+        FinishReason::Unknown,
     ] {
         let error = answer(Some(reason.clone()), 0, true).expect_err(&format!(
             "non-completion {reason:?} must not settle a final answer"
@@ -206,7 +205,7 @@ async fn cancellation_drains_queued_public_reasoning_once_and_joins_the_producer
     };
     let mut thinking = String::new();
     stream
-        .quiesce(&context, "stream-run", &TurnPurpose::Answer, &mut thinking)
+        .quiesce(&TurnPurpose::Answer, &mut thinking)
         .await
         .expect("the queued reasoning must drain cleanly");
     assert_eq!(thinking, burst, "the exact queued burst survives cleanup");
@@ -336,7 +335,7 @@ async fn quiesce_after_a_completed_stream_joins_and_keeps_events_once() {
     };
     let mut thinking = String::new();
     stream
-        .quiesce(&context, "done-run", &TurnPurpose::Answer, &mut thinking)
+        .quiesce(&TurnPurpose::Answer, &mut thinking)
         .await
         .expect("a completed stream must still join cleanly");
     assert_eq!(thinking, burst);
@@ -538,7 +537,7 @@ async fn a_cancelled_attempt_never_starts_the_provider_request() {
     let control = AttemptControl::new();
     let (tx, _rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
     let request = ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: None,
         realtime_text_only: false,
@@ -558,8 +557,8 @@ async fn a_cancelled_attempt_never_starts_the_provider_request() {
     let (accepted, _admission) = crate::providers::inference::admission::accept(
         &resources,
         &caller,
-        "cancel-before-send",
-        120,
+        crate::providers::inference::admission::IntentBounds::new("cancel-before-send", 120)
+            .unwrap(),
         &request,
     )
     .await
@@ -753,7 +752,7 @@ async fn an_aborted_consumer_keeps_the_owner_and_captures_reasoning_once() {
         .expect("the fixture owns the run before the attempt");
     let context = context.with_run_owner(Some(owner));
     let request = ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: Some("fixture".into()),
         realtime_call: None,
         realtime_text_only: false,
@@ -1121,72 +1120,6 @@ async fn compaction_run(
 }
 
 #[tokio::test]
-async fn chat_admission_retains_unknown_output_cap_without_changing_saved_settings() {
-    use crate::storage::db::queries::configuration::model_settings as settings;
-    let fixture = Fixture::sqlite().await;
-    let credential_store = CredentialStore::open_in(&fixture.root).unwrap();
-    let (resources, caller, _) =
-        compaction_run(&fixture, &credential_store, "", "Summary", "stop", 0, None).await;
-    let db = &fixture.database;
-    let (_, mut observation) = crate::providers::accounts::scoped::account_observation(
-        db,
-        "owner",
-        "custom",
-        "compact-account",
-    )
-    .await
-    .unwrap();
-    observation.models[0].capabilities.max_output_tokens =
-        crate::providers::CapabilityStatus::Unavailable;
-    crate::providers::accounts::scoped::publish_account_observation(
-        db,
-        "owner",
-        "custom",
-        "compact-account",
-        &observation,
-    )
-    .await
-    .unwrap();
-    let (catalog_revision, _) = crate::providers::accounts::scoped::account_observation(
-        db,
-        "owner",
-        "custom",
-        "compact-account",
-    )
-    .await
-    .unwrap();
-    let target = kanto_contracts::providers::model_settings::ModelSettingsTarget {
-        provider_id: "custom".into(),
-        account_id: "compact-account".into(),
-        model_id: "fixture-model".into(),
-        catalog_revision,
-        chat_id: Some(1),
-    };
-    let mut retained = settings::Document::default();
-    retained.model_default.max_output_tokens = Some(37);
-    retained.chats.insert(
-        1,
-        kanto_contracts::providers::model_settings::ModelSettings {
-            max_output_tokens: Some(73),
-            ..Default::default()
-        },
-    );
-    assert!(settings::save(db, "owner", &target, 0, &retained)
-        .await
-        .unwrap());
-    let intent = serde_json::from_value(serde_json::json!({"chat_id":0,"prompt":"Continue", "access_scope":"read_only","preferred_provider_id":"custom","preferred_model_id":"fixture-model","preferred_account_id":"compact-account"})).unwrap();
-    let admitted = accepted_fixture::queue(&resources, &caller, intent, "unknown-output-run").await;
-    assert_eq!(admitted.model_settings_revision, Some(1));
-    assert_eq!(admitted.model_settings.max_output_tokens, Some(37));
-    let (revision, saved) = settings::load(db, "owner", &target).await.unwrap();
-    assert_eq!(revision, 1);
-    assert_eq!(
-        serde_json::to_value(saved).unwrap(),
-        serde_json::to_value(retained).unwrap()
-    );
-}
-
-#[tokio::test]
 async fn provider_attempt_exhaustion_records_task_limit_and_cancels_root() {
     let fixture = Fixture::sqlite().await;
     let credential_store = CredentialStore::open_in(&fixture.root).unwrap();
@@ -1503,7 +1436,7 @@ async fn a_panicking_provider_task_reports_a_join_error() {
     };
     let mut thinking = String::new();
     let error = stream
-        .quiesce(&context, "panic-run", &TurnPurpose::Answer, &mut thinking)
+        .quiesce(&TurnPurpose::Answer, &mut thinking)
         .await
         .expect_err("a panicking provider task must fail cleanup");
     assert!(
@@ -1648,7 +1581,7 @@ async fn a_failed_durable_append_is_never_reported_as_a_clean_capture() {
     };
     let mut thinking = String::new();
     let error = stream
-        .quiesce(&context, "append-run", &TurnPurpose::Answer, &mut thinking)
+        .quiesce(&TurnPurpose::Answer, &mut thinking)
         .await
         .expect_err("a failed durable append must fail the capture");
     assert!(error
@@ -1751,7 +1684,7 @@ fn stream_resources(fixture: &Fixture) -> crate::resources::RuntimeResources {
 
 fn fixture_request() -> ChatRequest {
     ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: Some("fixture".into()),
         realtime_call: None,
         realtime_text_only: false,
@@ -2357,19 +2290,19 @@ async fn actual_root_ensure_claim_keeps_its_lease_until_provider_cleanup() {
         crate::configuration::service::load(&fixture.database, caller.principal())
             .await
             .unwrap();
-    configuration.preferences.custom_instructions = exact_instructions::CUSTOM.into();
+    configuration.set_primary_agent_prompt_text(exact_instructions::CUSTOM.into());
     crate::configuration::service::save_verified(&resources, &caller, configuration)
         .await
         .unwrap();
     let request = accepted_fixture::queue(&resources, &caller, intent, "root-run").await;
     let frozen = request.configuration.as_ref().unwrap();
     assert_eq!(
-        frozen.preferences.custom_instructions.as_bytes(),
+        frozen.primary_agent_prompt_text().as_bytes(),
         exact_instructions::CUSTOM.as_bytes()
     );
     assert_eq!(
         request.instructions.as_deref().unwrap().as_bytes(),
-        exact_instructions::instructions(exact_instructions::CUSTOM, None).as_bytes()
+        exact_instructions::root_instructions(&[exact_instructions::CUSTOM]).as_bytes()
     );
 
     crate::runs::coordinator::ensure_run_started(&context, "root-run")
@@ -2497,7 +2430,7 @@ async fn actual_root_ensure_claim_keeps_its_lease_until_provider_cleanup() {
         tool_rows.len() <= 1
             && tool_rows
                 .iter()
-                .all(|row| row.starts_with("Interrupted:") || row.starts_with("Cancelled:")),
+                .all(|row| row.starts_with("Result unknown:")),
         "an announced but aborted tool may only be settled as unfinished, never replayed: {tool_rows:?}"
     );
     assert_eq!(
@@ -2712,6 +2645,289 @@ async fn persistent_output_write_failure_fails_the_root_and_keeps_the_durable_pr
     server.abort();
 }
 
+#[tokio::test]
+async fn native_tool_stream_redacts_split_arguments_without_changing_dispatch() {
+    use crate::providers::{Model, ModelProtocol, ProviderAdapter, ThinkingVariant};
+    use kanto_contracts::providers::wire::ChatRole;
+    use serde_json::json;
+
+    let fixture = Fixture::sqlite().await;
+    repo::submissions::fixture::insert_agent_run(&fixture.database, "tool-stream", 1, "{}")
+        .await
+        .unwrap();
+    let resources = stream_resources(&fixture);
+    let context = resources.run_context();
+    let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
+    for delta in [r#"{"path":"fixture-"#, r#"secret-token"}"#] {
+        tx.send(ChatStreamEvent::ToolCallArgumentsDelta {
+            id: "call".into(),
+            delta: delta.into(),
+        })
+        .await
+        .unwrap();
+    }
+    let arguments = json!({"path": "fixture-secret-token"});
+    tx.send(ChatStreamEvent::ToolCall {
+        call: ToolCall {
+            id: "call".into(),
+            name: "file_read".into(),
+            arguments: arguments.clone(),
+        },
+    })
+    .await
+    .unwrap();
+    tx.send(ChatStreamEvent::NativeReplay {
+        protocol: ModelProtocol::OpenAiCompatible,
+        items: vec![json!({"type": "gemini_parts", "parts": [{
+            "functionCall": {"id": "call", "name": "file_read", "args": arguments},
+            "thoughtSignature": "fixture-signature"
+        }]})],
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let mut stream = ProviderStream {
+        rx,
+        task: None,
+        control: AttemptControl::new(),
+        _capture: Arc::new(AttemptCapture::new(
+            true,
+            None,
+            crate::resources::RuntimeLifecycle::new_shared(),
+            None,
+        )),
+    };
+    let model = Model {
+        name: "Gemini fixture".into(),
+        id: "fixture-model".into(),
+        endpoint: "https://provider.test/models/fixture-model:generateContent".into(),
+        protocol: ModelProtocol::OpenAiCompatible,
+        thinking_variants: vec![ThinkingVariant::Default],
+        supports_forced_tool_choice: false,
+        operations: Vec::new(),
+        capabilities: Default::default(),
+        metadata: serde_json::Value::Null,
+    };
+    let runtime = RuntimeCandidate {
+        principal_id: "owner".into(),
+        catalog_revision: 1,
+        models: vec![model.clone()],
+        provider_id: "google".into(),
+        model_ids: vec![model.id.clone()],
+        accounts: Vec::new(),
+    };
+    let secrets = Scrubber::new([("TOKEN", "fixture-secret-token")]);
+    let mut state = AttemptStreamState::default();
+    drive_attempt(
+        &context,
+        "tool-stream",
+        &TurnPurpose::Answer,
+        &runtime,
+        "fixture-model",
+        "cache",
+        std::time::Instant::now(),
+        None,
+        &mut stream,
+        &secrets,
+        &mut state,
+    )
+    .await
+    .unwrap();
+
+    let events = crate::runs::events::events_after(&fixture.database, "tool-stream", 0)
+        .await
+        .unwrap();
+    let deltas: Vec<_> = events
+        .into_iter()
+        .filter_map(|(_, event)| match event {
+            AgentEvent::ToolArgumentsDelta { delta, .. } => Some(delta),
+            _ => None,
+        })
+        .collect();
+    let public = json!({"path": "[secret TOKEN]"});
+    assert_eq!(deltas, [public.to_string()]);
+    assert_eq!(state.public_tool_calls[0].arguments, public);
+    assert_eq!(state.tool_calls[0].arguments, arguments);
+
+    let mut replay = state.native_replay.unwrap();
+    secrets.replay_items(&mut replay.items);
+    assert!(replay.items.is_empty(), "Signed replay must be dropped");
+    let mut assistant = ChatMessage::text(ChatRole::Assistant, "");
+    assistant.tool_calls = state.public_tool_calls;
+    assistant.native = (!replay.items.is_empty()).then_some(replay);
+    let payload = serde_json::to_string(&assistant).unwrap();
+    repo::reasoning::persist_answer_segment(&fixture.database, "tool-stream", "", Some(&payload))
+        .await
+        .unwrap();
+    let saved: String = sqlx::query_scalar(
+        "select provider_payload_json from messages where chat_id=1 and role='assistant'",
+    )
+    .fetch_one(sqlite_pool(&fixture))
+    .await
+    .unwrap();
+    assert!(!saved.contains("fixture-secret-token"));
+    assert!(!saved.contains("fixture-signature"));
+
+    let mut reply = ChatMessage::text(ChatRole::Tool, "fixture result");
+    reply.tool_call_id = Some("call".into());
+    reply.tool_name = Some("file_read".into());
+    let request = ChatRequest {
+        provider_id: "google".into(),
+        model_id: model.id.clone(),
+        cache_key: Some("cache".into()),
+        operation_output_budget: None,
+        realtime_call: None,
+        realtime_text_only: false,
+        account_id: None,
+        api_key: String::new(),
+        messages: vec![serde_json::from_str(&saved).unwrap(), reply],
+        thinking_variant: None,
+        speed_variant: None,
+        tools: Vec::new(),
+        tool_choice: Default::default(),
+    };
+    let prepared = crate::providers::adapters::google::ADAPTER
+        .prepare_request(&model, &request, false)
+        .unwrap();
+    assert_eq!(
+        prepared.body["contents"][0]["parts"][0],
+        json!({
+            "functionCall": {"id": "call", "name": "file_read", "args": public}
+        })
+    );
+}
+
+#[tokio::test]
+async fn streamed_reuse_cannot_reopen_a_settled_tool_call_during_cleanup() {
+    const RUN: &str = "reused-call";
+    const ID: &str = "call-1";
+    let fixture = Fixture::sqlite().await;
+    let db = &fixture.database;
+    repo::submissions::fixture::insert_agent_run(db, RUN, 1, "{}")
+        .await
+        .unwrap();
+    let assistant = serde_json::json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": ID, "name": "file_read", "arguments": {"path": "first"}}]
+    });
+    repo::reasoning::persist_answer_segment(db, RUN, "", Some(&assistant.to_string()))
+        .await
+        .unwrap();
+    let start = AgentEvent::ToolStarted {
+        call_id: ID.into(),
+        name: "file_read".into(),
+        target: None,
+        presentation_json: None,
+    };
+    crate::runs::events::append_event(db, RUN, &start)
+        .await
+        .unwrap();
+    crate::runs::events::persist_unfinished_tools(
+        db,
+        1,
+        RUN,
+        crate::runs::lifecycle::TerminalStatus::Interrupted,
+        "Interrupted",
+    )
+    .await
+    .unwrap();
+
+    let resources = stream_resources(&fixture);
+    let context = resources.run_context();
+    let runtime = RuntimeCandidate {
+        principal_id: "owner".into(),
+        catalog_revision: 1,
+        models: Vec::new(),
+        provider_id: "custom".into(),
+        model_ids: vec!["fixture-model".into()],
+        accounts: Vec::new(),
+    };
+    let accepted = HashSet::from([ID.to_owned()]);
+    for frame in [
+        ChatStreamEvent::ToolCallStart {
+            id: ID.into(),
+            name: "file_read".into(),
+        },
+        ChatStreamEvent::ToolCallArgumentsDelta {
+            id: ID.into(),
+            delta: r#"{"path":"second"}"#.into(),
+        },
+        ChatStreamEvent::ToolCall {
+            call: kanto_contracts::providers::wire::ToolCall {
+                id: ID.into(),
+                name: "file_read".into(),
+                arguments: serde_json::json!({"path": "second"}),
+            },
+        },
+    ] {
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
+        tx.send(frame).await.unwrap();
+        drop(tx);
+        let mut stream = ProviderStream {
+            rx,
+            task: None,
+            control: AttemptControl::new(),
+            _capture: Arc::new(AttemptCapture::new(
+                true,
+                None,
+                crate::resources::RuntimeLifecycle::new_shared(),
+                None,
+            )),
+        };
+        let mut state = AttemptStreamState::default();
+        let error = drive_attempt(
+            &context,
+            RUN,
+            &TurnPurpose::Answer,
+            &runtime,
+            "fixture-model",
+            "cache",
+            std::time::Instant::now(),
+            Some(&accepted),
+            &mut stream,
+            &Scrubber::default(),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Provider reused a tool call ID.");
+        stream
+            .quiesce(&TurnPurpose::Answer, &mut state.thinking)
+            .await
+            .unwrap();
+        crate::runs::events::persist_unfinished_tools(
+            db,
+            1,
+            RUN,
+            crate::runs::lifecycle::TerminalStatus::Interrupted,
+            "Interrupted",
+        )
+        .await
+        .unwrap();
+    }
+    let log = crate::runs::events::events_after(db, RUN, 0).await.unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|(_, event)| matches!(event, AgentEvent::ToolStarted { .. }))
+            .count(),
+        1
+    );
+    assert!(!log
+        .iter()
+        .any(|(_, event)| matches!(event, AgentEvent::ToolArgumentsDelta { .. })));
+    let replay_results: i64 = sqlx::query_scalar(
+        "select count(*) from messages where chat_id=1 and role='tool' and provider_payload_json is not null",
+    )
+    .fetch_one(sqlite_pool(&fixture))
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_results, 1,
+        "cleanup must not append a second replay result"
+    );
+}
+
 // b4 retained the popped thinking chunk before the fallible runtime-selected
 // announce. With only `RuntimeSelected` rejected, the two queued chunks P+S
 // must commit as the full prefix once: a suffix-only receipt would mean the
@@ -2787,7 +3003,9 @@ async fn runtime_selected_failure_keeps_the_popped_prefix_exactly_once() {
         "fixture-model",
         "cache",
         std::time::Instant::now(),
+        None,
         &mut stream,
+        &Scrubber::default(),
         &mut state,
     )
     .await
@@ -2801,12 +3019,7 @@ async fn runtime_selected_failure_keeps_the_popped_prefix_exactly_once() {
         "the popped chunk is retained before the fallible announce"
     );
     stream
-        .quiesce(
-            &context,
-            "ps-run",
-            &TurnPurpose::Answer,
-            &mut state.thinking,
-        )
+        .quiesce(&TurnPurpose::Answer, &mut state.thinking)
         .await
         .expect("cleanup drains the remaining received chunk");
     assert_eq!(state.thinking, " \nПrefix\t😀");
@@ -2877,6 +3090,21 @@ async fn overflow_summary_shrinks_without_changing_original_history() {
     )
     .await
     .unwrap();
+    for text in ["Old task", "Latest request"] {
+        crate::runs::coordinator::persist_message(
+            &fixture.database,
+            admitted.chat_id,
+            "user",
+            text,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let before =
+        crate::storage::db::queries::conversations::load_chat(&fixture.database, admitted.chat_id)
+            .await
+            .unwrap();
     let messages = vec![
         ChatMessage::text(crate::providers::ChatRole::User, "Old task"),
         ChatMessage::text(crate::providers::ChatRole::User, "Latest request"),
@@ -2892,7 +3120,17 @@ async fn overflow_summary_shrinks_without_changing_original_history() {
     .await
     .unwrap();
     assert!(next.iter().any(|m| m.content == "Latest request"));
-    assert_eq!(messages[0].content, "Old task");
+    let history =
+        crate::storage::db::queries::conversations::load_chat(&fixture.database, admitted.chat_id)
+            .await
+            .unwrap();
+    let user_rows = |rows: Vec<crate::conversations::StoredMessage>| {
+        rows.into_iter()
+            .filter(|row| row.role == "user")
+            .map(|row| (row.id, row.content))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(user_rows(history), user_rows(before));
 }
 
 #[tokio::test]

@@ -126,7 +126,7 @@ async fn harness(scenario: Scenario, turn_limit: Option<u32>) -> Harness {
             .await
             .unwrap();
     }
-    crate::conversations::goals::save_chat_goal(h.database(), 1, 0, Some("Build the parser"))
+    crate::conversations::goals::save_chat_goal(&h.caller, 1, 0, Some("Build the parser"))
         .await
         .unwrap();
     h.start_root().await;
@@ -230,6 +230,16 @@ async fn the_turn_limit_applies_when_no_todos_are_open() {
     assert_eq!(
         last_note(&h).await,
         "Stopped at the goal's limit of 3 turns."
+    );
+    let saved = crate::conversations::goals::load_chat_goal(h.database(), 1)
+        .await
+        .unwrap();
+    assert_eq!(saved.value.as_deref(), Some("Build the parser"));
+    assert_eq!(saved.revision, 1);
+    assert_eq!(
+        h.count("select count(*) from messages where chat_id=1 and role='assistant' and content like 'Goal complete:%'")
+            .await,
+        0
     );
     h.close().await;
 }

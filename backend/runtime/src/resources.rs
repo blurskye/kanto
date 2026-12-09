@@ -10,7 +10,7 @@ use crate::attachments::blob_store::BlobStore;
 use crate::credentials::store::CredentialStore;
 use crate::credentials::CredentialCustody;
 use crate::providers::inference::session;
-use crate::storage::db::{FileLease, StoreLease};
+use crate::storage::db::StoreLease;
 use crate::storage::installed::DurableStore;
 use anyhow::Context as _;
 use std::collections::{HashMap, HashSet};
@@ -33,6 +33,10 @@ pub enum OwnedWork {
     RealtimeSession,
     // An effect that must confirm its own cleanup, such as a command scope.
     Effect,
+    // Dispatched Git mutations own their bounded cleanup through shutdown.
+    GitMerge,
+    // The SQLite write of a single-use credential already returned by a provider.
+    AccountRotation,
 }
 
 // What the bounded shutdown actually observed. Counts are tasks, not IDs.
@@ -61,6 +65,7 @@ pub struct ShutdownReport {
 mod background;
 mod configuration;
 mod context;
+pub(crate) use background::DispatchLoop;
 mod lifecycle;
 mod opening;
 mod shutdown;
@@ -85,6 +90,8 @@ struct OwnedTask {
 #[derive(Default)]
 struct TaskRegistry {
     tasks: HashMap<u64, OwnedTask>,
+    #[cfg(target_os = "linux")]
+    terminal_cleanups: usize,
     // Tasks whose owned future actually returned `Ready` and were never
     // aborted. Monotonic; shutdown reports the delta observed during its own
     // run.
@@ -121,13 +128,14 @@ pub struct RuntimeLifecycle {
     // a spawned effect keeps the lock until its future is actually dropped
     // even when composition releases its own handles and authority early.
     installation: Mutex<Option<Arc<InstallationLease>>>,
-    // Physical database and custody leases this runtime owns for its whole
-    // lifetime. Bound once by installed composition; an unjoined owned task
-    // holding this lifecycle keeps them locked after `RuntimeResources` drops.
-    physical: Mutex<Option<Arc<PhysicalResourceLeases>>>,
+    // An unjoined task keeps the canonical store locked after composition drops.
+    store_lease: Mutex<Option<Arc<StoreLease>>>,
+    command_vault: std::sync::OnceLock<crate::storage::db::Database>,
     // Bounded file-effect capacity is runtime-local; disposable fixtures and
     // unrelated installations cannot starve one another through a global gate.
     file_capacity: Arc<tokio::sync::Semaphore>,
+    #[cfg(target_os = "linux")]
+    pub(crate) containers: crate::execution::engine::podman::Pool,
     pub(crate) local_embedding: crate::memory::embedding::LocalModel,
     #[cfg(all(unix, any(test, feature = "test-support")))]
     file_probe: Mutex<Option<Arc<crate::projects::effect::Probe>>>,
@@ -151,15 +159,6 @@ pub struct InstallationLease {
     file: std::fs::File,
 }
 
-// The physical resources one runtime owns: exactly one canonical database and
-// every real credential-custody file that a split-layout runtime can mutate.
-// Held by [`RuntimeLifecycle`] so an owned task outlives composition handles.
-#[derive(Default)]
-struct PhysicalResourceLeases {
-    store: Option<Arc<StoreLease>>,
-    custody: Vec<Arc<FileLease>>,
-}
-
 // One runtime's mutable operational resources.
 #[derive(Clone)]
 pub struct RuntimeHandles {
@@ -168,17 +167,19 @@ pub struct RuntimeHandles {
     // Ephemeral supervised host terminals, never a process-global pool.
     #[cfg(target_os = "linux")]
     pub terminals: Arc<crate::execution::terminal::TerminalPool>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub jobs: Arc<crate::execution::command::jobs::Jobs>,
     // Managed browser sessions, one per owner and profile, owned by this runtime.
-    #[cfg(target_os = "linux")]
     pub browsers: Arc<crate::browser::sessions::Sessions>,
+    #[cfg(target_os = "linux")]
+    pub(crate) desktops: Arc<crate::desktops::Desktops>,
     // Run-scoped external engine observation capabilities. No global pool,
     // cookie/login fallback, alternate store or independent executor.
     #[cfg(target_os = "linux")]
     pub engine_plugins: crate::harness_mcp::http::Registry,
     // The editor's language servers, installed by the API host that owns them.
     // Empty where no host runs, so the agent's code tools report no server.
+    #[cfg(unix)]
     pub language: Arc<std::sync::OnceLock<Arc<crate::projects::language::LanguageService>>>,
     // Where an engine process reaches this runtime's MCP route. The host sets
     // it once it knows its own origin; without it engines get no Kanto tools.
@@ -202,6 +203,31 @@ pub struct RuntimeHandles {
     pub installation: Option<Arc<InstallationLease>>,
 }
 
+impl RuntimeHandles {
+    /// Whether this run's engine tool connection has closed. Engine tool
+    /// connections exist on Linux only; elsewhere none ever closes.
+    pub(crate) fn engine_intake_closed(&self, run: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.engine_plugins.intake_closed(run);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = run;
+            false
+        }
+    }
+
+    /// Resolves once this run's engine tool connection closes.
+    pub(crate) async fn wait_for_engine_intake_close(&self, run: &str) {
+        #[cfg(target_os = "linux")]
+        self.engine_plugins.wait_for_intake_close(run).await;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = run;
+            std::future::pending::<()>().await
+        }
+    }
+}
+
 // One installed runtime's owned canonical resources. Daemon composition opens
 // them once at an explicit installation root and supplies the clone as a
 // request-scoped handle; no process-global store or executor exists.
@@ -218,7 +244,6 @@ pub struct RuntimeResources {
     // Explicit operator/installation workspace root, when the installed
     // runtime was composed with one. Never derived from a source checkout,
     // home directory or process cwd; consumers fail closed without it.
-    pub workspace_root: Option<PathBuf>,
     // Per-runtime blob store, provider session pool and run-owner guard.
     pub handles: RuntimeHandles,
     // Installed once at the composition root. Adapters capture the original

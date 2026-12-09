@@ -396,7 +396,8 @@ fn sqlite_spelling_is_case_and_whitespace_tolerant() {
     assert_eq!(sqlite_file_from_url("  sqlite::memory:  "), None);
     assert_eq!(sqlite_file_from_url("  SQLITE:///tmp/x  "), None);
     assert_eq!(sqlite_file_from_url("MEMORY://x"), None);
-    assert!(is_postgres_url(" PostgreSQL://host/db "));
+    let error = reject_external_storage_url(" PostgreSQL://host/db ").unwrap_err();
+    assert!(error.to_string().contains("configured for PostgreSQL"));
 }
 
 /// SQLx keeps a leading `file:` in the filename it hands to SQLite with
@@ -451,21 +452,43 @@ fn nested_file_uri_filenames_are_refused_by_the_canonical_resolver() {
 #[cfg(unix)]
 #[tokio::test]
 async fn nested_file_uri_lease_refuses_before_creating_the_literal_path() {
-    let root = temporary_root("nested-file-lease");
+    const CHILD: &str = "KANTO_TEST_NESTED_FILE_LEASE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = temporary_root("nested-file-lease");
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name =
+            format!("{module}::nested_file_uri_lease_refuses_before_creating_the_literal_path");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(&root)
+            .env(CHILD, "1")
+            .arg("--exact")
+            .arg(name)
+            .output();
+        let ran = root.join("checked").is_file();
+        std::fs::remove_dir_all(root).unwrap();
+        let output = output.unwrap();
+        assert!(
+            output.status.success() && ran,
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let root = std::env::current_dir().unwrap();
     let target = root.join("db.sqlite3");
     let url = format!("sqlite://file:{}", target.display());
     let error = StoreLease::try_acquire(&url)
         .await
         .err()
         .expect("a nested file: URI must be refused");
-    assert!(format!("{error:#}").contains("file:"));
+    let error = format!("{error:#}");
+    assert!(error.contains("UNSUPPORTED_DATABASE_URL") && error.contains("file:"));
     assert!(!target.exists(), "the driver target must not be created");
-    let literal_parent = std::env::current_dir().unwrap().join("file:");
     assert!(
-        !literal_parent.exists(),
-        "the refusal must precede creating the literal {} directory",
-        literal_parent.display()
+        !root.join("file:").exists(),
+        "the refusal must precede creating the literal file: directory"
     );
     assert!(!root.join(".db.sqlite3.kanto.lock").exists());
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::write(root.join("checked"), b"").unwrap();
 }

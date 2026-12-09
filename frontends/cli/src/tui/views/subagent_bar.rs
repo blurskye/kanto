@@ -1,20 +1,18 @@
 //! Composer view of the same authorized chats used by Ctrl+X.
 use crate::tui::{prompt::AgentPick, theme, TabId, TuiApp};
 use kanto_contracts::runs::workers::WorkerTree;
-use kanto_frontend_shared::presentation::{
-    agent_face::{hue_index, initial, HUES},
-    subagent_bar::{bar_agents, bar_label, BarAgent},
-};
+use kanto_frontend_shared::presentation::subagent_bar::{bar_agents, bar_label, BarAgent};
 use ratatui::{
     layout::Rect,
-    style::Color,
+    style::Style,
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
 };
+use unicode_width::UnicodeWidthStr;
 
 pub(in crate::tui) struct Bar {
-    agents: Vec<BarAgent>,
+    agents: Vec<(BarAgent, &'static str)>,
     label: String,
     pub open: bool,
 }
@@ -47,25 +45,39 @@ impl TuiApp {
                 .nodes
                 .values()
                 .filter_map(|node| node.worker.as_ref())
-                .filter(|worker| worker.root_run_id == root)
+                .filter(|worker| children.contains(&worker.chat_id))
                 .cloned()
                 .collect::<Vec<_>>();
             let live = bar_agents(&WorkerTree {
-                workers: workers.clone(),
+                workers,
                 ..Default::default()
             });
             let agent_for = |id: i64| {
-                if let Some(agent) = live.iter().find(|agent| agent.chat_id == id) {
-                    return Some(agent.clone());
-                }
-                let worker = workers.iter().find(|worker| worker.chat_id == id)?;
-                Some(BarAgent {
-                    run_id: worker.run_id.clone(),
-                    chat_id: id,
-                    name: worker.name.clone(),
-                    task: theme::task_line(&worker.assignment).into(),
-                    live: worker.status.is_active(),
-                })
+                let agent = live
+                    .iter()
+                    .find(|agent| agent.chat_id == id && agent.live)
+                    .or_else(|| live.iter().find(|agent| agent.chat_id == id));
+                let (agent, node) = if let Some(agent) = agent {
+                    (agent.clone(), pane.nodes.get(&agent.run_id)?)
+                } else {
+                    let node = pane.nodes.values().find(|node| {
+                        node.worker
+                            .as_ref()
+                            .is_some_and(|worker| worker.chat_id == id && worker.depth > 0)
+                    })?;
+                    let worker = node.worker.as_ref()?;
+                    (
+                        BarAgent {
+                            run_id: worker.run_id.clone(),
+                            chat_id: id,
+                            name: worker.name.clone(),
+                            task: theme::task_line(&worker.assignment).into(),
+                            live: worker.status.is_active(),
+                        },
+                        node,
+                    )
+                };
+                Some((agent, node.status_label()))
             };
             let viewing = (current != main).then(|| agent_for(current)).flatten();
             if live.is_empty() && viewing.is_none() {
@@ -74,25 +86,24 @@ impl TuiApp {
             let target_agents: Vec<_> = children
                 .iter()
                 .filter_map(|&id| {
-                    agent_for(id).filter(|agent| {
+                    agent_for(id).filter(|(agent, _)| {
                         live.iter().any(|x| x.chat_id == id) || viewing.is_some() || agent.live
                     })
                 })
                 .collect();
-            let open = pane.composer_prefix.as_ref().is_some_and(|pick| {
-                pick.tab == chat.id()
-                    && pick.selection == chat.selection_generation()
-                    && pick.root == root
-            });
             let pick = AgentPick {
                 tab: chat.id(),
                 selection: chat.selection_generation(),
                 root,
                 main,
-                children: target_agents.iter().map(|agent| agent.chat_id).collect(),
+                children: target_agents
+                    .iter()
+                    .map(|(agent, _)| agent.chat_id)
+                    .collect(),
             };
+            let open = pane.composer_prefix.as_ref() == Some(&pick);
             let bar = Bar {
-                label: bar_label(&live, viewing.as_ref()),
+                label: bar_label(&live, viewing.as_ref().map(|(agent, _)| agent)),
                 agents: target_agents,
                 open,
             };
@@ -101,33 +112,35 @@ impl TuiApp {
     }
 }
 
-fn face(agent: &BarAgent, no_color: bool) -> Span<'static> {
-    let letter = initial(&agent.name).to_string();
-    let bg = if agent.live {
-        HUES[hue_index(&agent.name)]
-            .parse::<Color>()
-            .unwrap_or(theme::PANEL)
+/// The row's lead mark, as the mock's WorkMark: the spinner while it works,
+/// then how it ended (done, failed, stopped).
+fn mark(agent: &BarAgent, status: &str, spinner: &'static str, no_color: bool) -> Span<'static> {
+    let (glyph, color) = if agent.live {
+        (spinner, theme::ACCENT)
     } else {
-        theme::PANEL
+        match status {
+            "Didn't finish" => ("×", theme::RED),
+            "Cancelled" | "Interrupted" => ("⊘", theme::MUTED),
+            _ => ("✓", theme::MUTED),
+        }
     };
-    Span::styled(
-        letter,
-        theme::style(
-            no_color,
-            if agent.live { theme::BG } else { theme::MUTED },
-            bg,
-        ),
-    )
+    Span::styled(glyph, Style::default().fg(theme::color(no_color, color)))
 }
 
-pub(in crate::tui) fn draw(frame: &mut Frame<'_>, area: Rect, bar: &Bar, no_color: bool) {
-    use super::shell::fit_text;
-    use crate::tui::widgets::trailing_line;
+/// `spinner` is the current spinner frame, shown while an agent works.
+pub(in crate::tui) fn draw(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    bar: &Bar,
+    spinner: &'static str,
+    no_color: bool,
+) -> usize {
+    use crate::tui::widgets::{fit_text, trailing_line};
     if area.is_empty() {
-        return;
+        return 0;
     }
     let quiet = theme::color(no_color, theme::MUTED);
-    let muted = ratatui::style::Style::default().fg(quiet);
+    let muted = Style::default().fg(quiet);
     let base = theme::style(no_color, theme::TEXT, theme::BG);
     let width = usize::from(area.width);
     let paint = |frame: &mut Frame<'_>, y, left, right| {
@@ -136,6 +149,14 @@ pub(in crate::tui) fn draw(frame: &mut Frame<'_>, area: Rect, bar: &Bar, no_colo
             Rect::new(area.x, y, area.width, 1),
         );
     };
+    let numbered = if bar.open {
+        usize::from(area.height)
+            .saturating_sub(2)
+            .min(bar.agents.len())
+            .min(9)
+    } else {
+        0
+    };
     if bar.open && area.height > 1 {
         paint(
             frame,
@@ -143,58 +164,31 @@ pub(in crate::tui) fn draw(frame: &mut Frame<'_>, area: Rect, bar: &Bar, no_colo
             Line::styled("Main chat", base),
             Line::default(),
         );
-        const DONE: &str = "Done";
-        let status_width = if bar.agents.iter().any(|agent| !agent.live) {
-            DONE.len()
-        } else {
-            0
-        };
-        for (index, agent) in bar
-            .agents
-            .iter()
-            .take(usize::from(area.height) - 2)
-            .enumerate()
-        {
+        for (index, (agent, status)) in bar.agents.iter().take(numbered).enumerate() {
             let y = area.y + index as u16 + 1;
-            let name = format!(
-                "{} {}  ",
-                index + 1,
-                crate::render::display_text(&agent.name)
-            );
-            let reserve = if status_width > 0 && width >= status_width + 4 {
-                status_width + 3
+            let name = crate::render::display_text(&agent.name);
+            let status_room = width.saturating_sub(6 + name.width().min(8));
+            let right = if !agent.live && status_room >= 3 {
+                Line::styled(fit_text(status, status_room), muted)
             } else {
-                0
+                Line::default()
             };
-            let body_width = width - reserve;
             let left = Line::from(vec![
-                Span::styled(name, base),
+                Span::styled(format!("{} ", index + 1), base),
+                mark(agent, status, spinner, no_color),
+                Span::styled(format!(" {name}  "), base),
                 Span::styled(crate::render::display_text(&agent.task), muted),
             ]);
-            frame.render_widget(
-                Paragraph::new(trailing_line(left, &Line::default(), body_width, 0, " "))
-                    .style(base),
-                Rect::new(area.x, y, body_width as u16, 1),
-            );
-            if !agent.live && reserve > 0 {
-                frame.render_widget(
-                    Span::styled(DONE, muted),
-                    Rect::new(
-                        area.right() - status_width as u16,
-                        y,
-                        status_width as u16,
-                        1,
-                    ),
-                );
-            }
+            paint(frame, y, left, right);
         }
     }
     let mut left = Vec::new();
-    if width >= 17 {
-        for agent in bar.agents.iter().take(3) {
-            left.push(face(agent, no_color));
-            left.push(Span::raw(" "));
-        }
+    if width >= 17 && bar.agents.iter().any(|(agent, _)| agent.live) {
+        left.push(Span::styled(
+            spinner,
+            Style::default().fg(theme::color(no_color, theme::ACCENT)),
+        ));
+        left.push(Span::raw(" "));
     }
     left.push(Span::styled(
         fit_text(&crate::render::display_text(&bar.label), width),
@@ -213,4 +207,5 @@ pub(in crate::tui) fn draw(frame: &mut Frame<'_>, area: Rect, bar: &Bar, no_colo
             muted,
         ),
     );
+    numbered
 }

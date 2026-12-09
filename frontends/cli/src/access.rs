@@ -7,7 +7,7 @@ pub(crate) const HELP: &str = "Read only: no edits or commands. Workspace write:
 
 pub(crate) fn parse(value: &str) -> Result<AccessScope, String> {
     match value {
-        "read-only" | "readonly" => Ok(AccessScope::ReadOnly),
+        "readonly" => Ok(AccessScope::ReadOnly),
         "workspace-write" => Ok(AccessScope::WorkspaceWrite),
         "auto-review" => Ok(AccessScope::AutoReview),
         "full-access" => Ok(AccessScope::FullAccess),

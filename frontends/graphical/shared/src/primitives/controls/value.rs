@@ -1,4 +1,4 @@
-//! Native WebView edits cross an asynchronous bridge. Echoing a just-observed
+//! Edits reach Rust asynchronously. Echoing a just-observed
 //! value back into the editor can overwrite characters typed after that event.
 //! Keep the DOM as owner of local edits; only external value changes are writes.
 #[derive(Default)]

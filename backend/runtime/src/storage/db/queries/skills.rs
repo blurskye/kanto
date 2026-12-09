@@ -1,6 +1,22 @@
 //! Skill on/off switches. A skill with no row is on.
-use crate::storage::db::Database;
+use crate::storage::db::{Database, Transaction};
 use std::collections::HashSet;
+
+pub(crate) async fn migrate_preferences(database: &Database) -> anyhow::Result<()> {
+    use crate::storage::db::migrations::bookkeeping;
+
+    if bookkeeping::applied(database, 12).await? {
+        return Ok(());
+    }
+    let mut tx = database.write_transaction().await?;
+    sqlx::query(
+        "create table skill_preferences (skill_id text primary key,enabled integer not null,updated_at text not null default current_timestamp)",
+    )
+    .execute(&mut **tx.transaction_mut())
+    .await?;
+    bookkeeping::record_in(&mut tx, 12, "skill_preferences").await?;
+    tx.commit().await
+}
 
 pub async fn disabled_skills(database: &Database) -> anyhow::Result<HashSet<String>> {
     let pool = database.pool();
@@ -31,16 +47,15 @@ pub(crate) async fn disabled_on_page(
     Ok(disabled.into_iter().collect())
 }
 
-pub async fn set_skill_enabled(
-    database: &Database,
+pub(crate) async fn set_skill_enabled(
+    tx: &mut Transaction<'_>,
     name: &str,
     enabled: bool,
 ) -> anyhow::Result<()> {
-    let pool = database.pool();
     sqlx::query("insert into skill_preferences(skill_id,enabled) values($1,$2) on conflict(skill_id) do update set enabled=excluded.enabled,updated_at=current_timestamp")
         .bind(name)
         .bind(enabled)
-        .execute(pool)
+        .execute(&mut **tx.transaction_mut())
         .await?;
     Ok(())
 }

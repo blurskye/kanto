@@ -5,17 +5,23 @@ use crate::primitives::controls::{Input, Select, Textarea};
 
 #[derive(Clone, PartialEq)]
 enum Sheet {
-    Proxy(String, Vec<ProxyEndpoint>),
+    Proxy {
+        revision: i64,
+        new: bool,
+        proxy: ProxyEndpoint,
+    },
     Route,
 }
 
 #[component]
 pub(super) fn PhoneNetworkSettings(
     draft: Signal<Option<Draft>>,
+    revision: i64,
     configuration: NetworkConfiguration,
     references: Vec<SecretView>,
     targets: Vec<NetworkScopeOption>,
     disabled: bool,
+    changed_elsewhere: bool,
 ) -> Element {
     let mut sheet = use_signal(|| None::<Sheet>);
     let available: Vec<_> = targets
@@ -28,18 +34,13 @@ pub(super) fn PhoneNetworkSettings(
         })
         .cloned()
         .collect();
-    let cancel = EventHandler::new(move |()| {
-        if let Some(Sheet::Proxy(_, before)) = sheet() {
-            mutate(draft, |d| d.configuration.proxies = before);
-        }
-        sheet.set(None);
-    });
+    let cancel = EventHandler::new(move |()| sheet.set(None));
     let editing = match sheet() {
-        Some(Sheet::Proxy(id, _)) => configuration
-            .proxies
-            .iter()
-            .find(|proxy| proxy.id == id)
-            .cloned(),
+        Some(Sheet::Proxy {
+            revision,
+            new,
+            proxy,
+        }) => Some((revision, new, proxy)),
         _ => None,
     };
     rsx! {
@@ -47,12 +48,17 @@ pub(super) fn PhoneNetworkSettings(
             PhoneNetworkRows { configuration: configuration.clone(), targets: targets.clone(), disabled,
                 can_add_route: available.iter().any(|target| target.unavailable_reason.is_none()),
                 on_default: move |value| mutate(draft, |d| d.configuration.default_egress = value),
-                on_proxy: { let before = configuration.proxies.clone(); move |id| sheet.set(Some(Sheet::Proxy(id, before.clone()))) },
-                on_add_proxy: { let before = configuration.proxies.clone(); move |_| {
-                    let id = format!("proxy-{}", crate::features::secrets::new_id());
-                    mutate(draft, |d| d.configuration.proxies.push(ProxyEndpoint { id: id.clone(), label: String::new(), url: String::new(), username: None, password: None, bypass_hosts: vec![] }));
-                    sheet.set(Some(Sheet::Proxy(id, before.clone())));
+                on_proxy: { let proxies = configuration.proxies.clone(); move |id| {
+                    if let Some(proxy) = proxies.iter().find(|p| p.id == id) {
+                        sheet.set(Some(Sheet::Proxy { revision, new: false, proxy: proxy.clone() }));
+                    }
                 } },
+                on_add_proxy: move |_| {
+                    sheet.set(Some(Sheet::Proxy { revision, new: true, proxy: ProxyEndpoint {
+                        id: format!("proxy-{}", crate::features::secrets::new_id()), label: String::new(), url: String::new(),
+                        username: None, password: None, bypass_hosts: vec![],
+                    } }));
+                },
                 on_add_route: move |_| sheet.set(Some(Sheet::Route)),
                 on_route: move |(scope, binding)| mutate(draft, |d| if let Some(row) = d.configuration.overrides.iter_mut().find(|row| row.scope == scope) { row.binding = binding; }),
                 on_remove_route: move |scope| mutate(draft, |d| d.configuration.overrides.retain(|row| row.scope != scope))
@@ -65,19 +71,38 @@ pub(super) fn PhoneNetworkSettings(
                     Section { class: "kanto-dialog phone-editor-sheet phone-network-sheet", role: "dialog", aria_modal: "true", aria_labelledby: "phone-network-sheet-title",
                         onclick: move |event: MouseEvent| event.stop_propagation(),
                         Div { class: "phone-editor-sheet-head",
-                            h2 { id: "phone-network-sheet-title", if let Some(proxy) = &editing { if proxy.label.is_empty() { "New proxy" } else { "{proxy.label}" } } else { "Add route" } }
+                            h2 { id: "phone-network-sheet-title", if let Some((_, _, proxy)) = &editing { if proxy.label.is_empty() { "New proxy" } else { "{proxy.label}" } } else { "Add route" } }
                             Button { class: "settings-release-action", autofocus: true, onclick: move |_| cancel.call(()), "Cancel" }
                         }
-                        if let Some(proxy) = editing {
+                        if let Some((revision, new, proxy)) = editing {
+                            if changed_elsewhere || !proxy_edit_current(draft, revision, &proxy.id, new) {
+                                p { role: "alert", "Settings changed. Copy your edits, then reopen the proxy." }
+                            }
                             Div { class: "phone-editor-sheet-fields",
-                                PhoneProxyFields { proxy: proxy.clone(), references, disabled, compact: true,
+                                PhoneProxyFields { proxy: proxy.clone(), references, disabled, new,
                                     in_use: binding_uses(&configuration.default_egress, &proxy.id) || configuration.overrides.iter().any(|row| binding_uses(&row.binding, &proxy.id)),
-                                    on_change: move |value: ProxyEndpoint| mutate(draft, |d| if let Some(proxy) = d.configuration.proxies.iter_mut().find(|proxy| proxy.id == value.id) { *proxy = value; }),
-                                    on_remove: move |id| { mutate(draft, |d| d.configuration.proxies.retain(|proxy| proxy.id != id)); sheet.set(None); }
+                                    on_change: move |proxy: ProxyEndpoint| sheet.set(Some(Sheet::Proxy { revision, new, proxy })),
+                                    on_remove: move |id: String| {
+                                        if disabled || changed_elsewhere || !proxy_edit_current(draft, revision, &id, false) { return; }
+                                        mutate(draft, |d| d.configuration.proxies.retain(|p| p.id != id));
+                                        sheet.set(None);
+                                    }
                                 }
                             }
                             Div { class: "phone-editor-sheet-foot",
-                                Button { class: "settings-release-action phone-settings-primary", disabled, onclick: move |_| sheet.set(None), "Done" }
+                                Button { class: "settings-release-action phone-settings-primary",
+                                    disabled: disabled || changed_elsewhere || !proxy_edit_current(draft, revision, &proxy.id, new),
+                                    onclick: move |_| {
+                                        if disabled || changed_elsewhere || !proxy_edit_current(draft, revision, &proxy.id, new) { return; }
+                                        mutate(draft, |d| {
+                                            if new {
+                                                d.configuration.proxies.push(proxy.clone());
+                                            } else if let Some(slot) = d.configuration.proxies.iter_mut().find(|p| p.id == proxy.id) {
+                                                *slot = proxy.clone();
+                                            }
+                                        });
+                                        sheet.set(None);
+                                    }, "Done" }
                             }
                         } else {
                             Div { class: "phone-settings-card",
@@ -116,13 +141,13 @@ fn PhoneNetworkRows(
     rsx! {
         Section { class: "phone-settings-section",
             Div { class: "phone-settings-card phone-network-default",
-                PhoneEgressSelect { label: "Default route".to_owned(), binding: configuration.default_egress, proxies: configuration.proxies.clone(), disabled, compact: true, on_change: on_default }
+                PhoneEgressSelect { label: "Default route".to_owned(), binding: configuration.default_egress, proxies: configuration.proxies.clone(), disabled, default_route: true, on_change: on_default }
             }
         }
         Section { class: "phone-settings-section", aria_label: "Proxies",
             Div { class: "phone-editor-section-head",
                 h2 { "Proxies" }
-                Button { class: "settings-release-action", disabled: disabled || configuration.proxies.len() >= 32, onclick: move |_| on_add_proxy.call(()), "+ Add proxy" }
+                Button { class: "settings-release-action", disabled: disabled || configuration.proxies.len() >= 32, onclick: move |_| on_add_proxy.call(()), crate::features::settings_controls::SettingsMenuIcon { name: "add" } "Add proxy" }
             }
             Div { class: "phone-settings-card",
                 if configuration.proxies.is_empty() { p { class: "phone-editor-empty", "No proxies" } }
@@ -137,14 +162,14 @@ fn PhoneNetworkRows(
         Section { class: "phone-settings-section", aria_label: "Per-service routes",
             Div { class: "phone-editor-section-head",
                 h2 { "Per-service routes" }
-                Button { class: "settings-release-action", disabled: disabled || !can_add_route, onclick: move |_| on_add_route.call(()), "+ Add route" }
+                Button { class: "settings-release-action", disabled: disabled || !can_add_route, onclick: move |_| on_add_route.call(()), crate::features::settings_controls::SettingsMenuIcon { name: "add" } "Add route" }
             }
             Div { class: "phone-settings-card",
                 if configuration.overrides.is_empty() { p { class: "phone-editor-empty", "Everything uses the default route" } }
                 for row in configuration.overrides.iter() {
                     Div { class: "phone-network-route",
                         PhoneEgressSelect { label: targets.iter().find(|target| target.scope == row.scope).map(|target| target.label.clone()).unwrap_or_else(|| "Saved target is not available".into()),
-                            binding: row.binding.clone(), proxies: configuration.proxies.clone(), disabled, compact: true,
+                            binding: row.binding.clone(), proxies: configuration.proxies.clone(), disabled,
                             on_change: { let scope = row.scope.clone(); move |binding| on_route.call((scope.clone(), binding)) } }
                         Button { class: "settings-release-action", aria_label: "Remove route", disabled,
                             onclick: { let scope = row.scope.clone(); move |_| on_remove_route.call(scope.clone()) }, "Remove" }
@@ -169,7 +194,7 @@ mod tests {
         let html = dioxus::ssr::render(&dom);
         for text in [
             "Default route",
-            "System default",
+            "System proxy",
             "Proxies",
             "Add proxy",
             "No proxies",
@@ -211,7 +236,7 @@ fn PhoneEgressSelect(
     proxies: Vec<ProxyEndpoint>,
     disabled: bool,
     on_change: EventHandler<EgressBinding>,
-    #[props(default)] compact: bool,
+    #[props(default)] default_route: bool,
 ) -> Element {
     let value = match binding {
         EgressBinding::Inherit => "inherit".into(),
@@ -219,7 +244,7 @@ fn PhoneEgressSelect(
         EgressBinding::Proxy(id) => format!("proxy:{id}"),
     };
     rsx! { label { class: "grid gap-1 text-sm",
-        if compact && label == "Default route" {
+        if default_route {
             span { class: "phone-network-default-label",
                 span { class: "phone-settings-icon",
                     svg { style: crate::components::shared::icons::OUTLINE_ICON_STYLE, view_box: "0 0 24 24", "aria-hidden": "true",
@@ -233,9 +258,9 @@ fn PhoneEgressSelect(
             let value = event.value(); let binding = if value == "inherit" { EgressBinding::Inherit } else if value == "direct" { EgressBinding::Direct } else if let Some(id) = value.strip_prefix("proxy:") { EgressBinding::Proxy(id.into()) } else { return; };
             on_change.call(binding);
         },
-            option { value: "inherit", if compact { "System default" } else { "Background service's proxy settings" } }
-            option { value: "direct", if compact { "Direct" } else { "No proxy (connect directly)" } }
-            for proxy in proxies { option { value: "proxy:{proxy.id}", if compact { "{proxy.label}" } else { "{proxy.label} (proxy)" } } }
+            option { value: "inherit", if default_route { "System proxy" } else { "Use parent route" } }
+            option { value: "direct", "Direct" }
+            for proxy in proxies { option { value: "proxy:{proxy.id}", "{proxy.label}" } }
         }
     } }
 }
@@ -247,19 +272,11 @@ fn PhoneProxyFields(
     in_use: bool,
     on_change: EventHandler<ProxyEndpoint>,
     on_remove: EventHandler<String>,
-    #[props(default)] compact: bool,
+    new: bool,
 ) -> Element {
     let eligible = references
         .into_iter()
-        .filter(|s| {
-            s.state == SecretState::Configured
-                && s.definition.project_id.is_none()
-                && s.definition.consumers.contains(&SecretConsumer {
-                    kind: SecretConsumerKind::ProxyPassword,
-                    id: proxy.id.clone(),
-                    slot: "password".into(),
-                })
-        })
+        .filter(|secret| secret.can_supply_proxy_password(&proxy.id))
         .collect::<Vec<_>>();
     let label_proxy = proxy.clone();
     let url_proxy = proxy.clone();
@@ -277,21 +294,21 @@ fn PhoneProxyFields(
         .is_some_and(|r| !eligible.iter().any(|s| s.reference == *r));
     let mut bypass_input = use_signal(|| proxy.bypass_hosts.join("\n"));
     rsx! { Section { class: "grid gap-2 border-b border-kanto-border pb-4",
-        if !compact { p { class: "text-xs text-kanto-muted", "Save the proxy, then allow its password secret in Secrets." } }
-        label { if compact { "Name" } else { "Label" } Input { class: "kanto-input", value: proxy.label.clone(), disabled, oninput: move |event: FormEvent| { let mut p = label_proxy.clone(); p.label = event.value(); on_change.call(p); } } }
-        label { if compact { "Address" } else { "HTTP(S) endpoint (no credentials)" } Input { class: "kanto-input", value: proxy.url.clone(), disabled, oninput: move |event: FormEvent| { let mut p = url_proxy.clone(); p.url = event.value(); on_change.call(p); } } }
-        label { if compact { "Username" } else { "Proxy username (optional)" } Input { class: "kanto-input", value: proxy.username.clone().unwrap_or_default(), disabled, oninput: move |event: FormEvent| { let mut p = user_proxy.clone(); let value = event.value(); p.username = (!value.is_empty()).then_some(value); on_change.call(p); } } }
-        label { if compact { "Password from Secrets" } else { "Password reference (never the value)" } Select { class: "kanto-input", value: password_value.clone(), disabled,
+        if new { p { class: "text-xs text-kanto-muted", "Save the proxy, then allow its password secret in Secrets." } }
+        label { "Name" Input { class: "kanto-input", value: proxy.label.clone(), disabled, oninput: move |event: FormEvent| { let mut p = label_proxy.clone(); p.label = event.value(); on_change.call(p); } } }
+        label { "Address" Input { class: "kanto-input", value: proxy.url.clone(), disabled, oninput: move |event: FormEvent| { let mut p = url_proxy.clone(); p.url = event.value(); on_change.call(p); } } }
+        label { "Username" Input { class: "kanto-input", value: proxy.username.clone().unwrap_or_default(), disabled, oninput: move |event: FormEvent| { let mut p = user_proxy.clone(); let value = event.value(); p.username = (!value.is_empty()).then_some(value); on_change.call(p); } } }
+        label { "Password from Secrets" Select { class: "kanto-input", value: password_value.clone(), disabled,
             onchange: move |event: FormEvent| { let mut p = password_proxy.clone(); let value = event.value();
                 p.password = value.rsplit_once(':').and_then(|(id,revision)| revision.parse().ok().map(|revision| SecretRef { id: id.into(), revision })); on_change.call(p); },
-            option { value: "", if compact { "None" } else { "No proxy authentication" } }
+            option { value: "", "None" }
             if unlisted_reference { option { value: password_value, disabled: true, "Saved secret not listed (check Secrets)" } }
             for secret in eligible { option { value: "{secret.reference.id}:{secret.reference.revision}", "{secret.definition.name}" } }
         } }
         p { class: "text-xs text-kanto-muted", "Sign-in needs a username and an allowed password secret." }
-        label { if compact { "Skip the proxy for (one host per line)" } else { "Hosts that bypass the proxy (one per line)" } Textarea { class: "kanto-input min-h-20", value: bypass_input(), disabled,
+        label { "Skip the proxy for (one host per line)" Textarea { class: "kanto-input min-h-20", value: bypass_input(), disabled,
             oninput: move |event: FormEvent| { let value = event.value(); bypass_input.set(value.clone()); let mut p = bypass_proxy.clone(); p.bypass_hosts = value.lines().filter(|s| !s.is_empty()).map(str::to_owned).collect(); on_change.call(p); } } }
-        Button { class: "kanto-button", disabled: disabled || in_use, onclick: move |_| on_remove.call(proxy.id.clone()), if compact { "Remove" } else { "Remove endpoint" } }
+        if !new { Button { class: "kanto-button", disabled: disabled || in_use, onclick: move |_| on_remove.call(proxy.id.clone()), "Remove" } }
         if in_use { p { class: "text-xs text-kanto-muted", "Choose another default or override before removing this proxy." } }
     } }
 }

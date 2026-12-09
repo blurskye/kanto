@@ -5,7 +5,7 @@ use super::*;
 use kanto_client::connection::ResourceContext;
 use kanto_contracts::device_preferences::ToolCallView;
 use kanto_contracts::{
-    conversations::{sessions::StoredMessage, transcript::TranscriptEntry},
+    conversations::transcript::{TranscriptEntry, TranscriptMessage},
     runs::SequencedAgentEvent,
 };
 use ratatui::{backend::TestBackend, Terminal};
@@ -21,7 +21,6 @@ mod tools;
 
 pub(super) fn app() -> TuiApp {
     TuiApp::new(TuiState {
-        extension_count: 0,
         connection: Session::new(
             HttpConnection::new("http://127.0.0.1:1", "non-secret-fixture")
                 .unwrap()
@@ -59,11 +58,13 @@ fn paste(app: &mut TuiApp, text: &str) {
     terminal::dispatch(app, Event::Paste(text.into())).unwrap();
 }
 fn entry(id: i64, role: &str, content: &str) -> TranscriptEntry {
-    let message = serde_json::from_value::<StoredMessage>(serde_json::json!({
-        "id":id,"chat_id":7,"role":role,"content":content,"created_at":"fixture", "tool_name":null,
-        "tool_target":null,"tool_success":null,"tool_presentation_json":null,"provider_payload_json":null
-    })).unwrap();
+    let message = serde_json::from_value::<TranscriptMessage>(serde_json::json!({
+        "id":id,"chat_id":7,"role":role,"content":content,"created_at":1_700_000_000_i64,"tool_name":null,
+        "tool_target":null,"tool_success":null,"tool_presentation_json":null
+    }))
+    .unwrap();
     TranscriptEntry {
+        signed_out: None,
         content_chars: content.chars().count() as u64,
         message,
         tool_call_id: None,
@@ -752,27 +753,6 @@ fn chat_with_messages_keeps_the_composer_on_the_last_rows() {
 }
 
 #[test]
-fn a_model_problem_is_one_line_directly_above_the_composer_band() {
-    let mut app = app();
-    app.open_model_settings().unwrap();
-    let rows = screen_rows(&mut app, 120, 36);
-    let warning = rows
-        .iter()
-        .position(|row| row.contains("Choose a model with /models first"))
-        .expect("warning");
-    let prompt = rows
-        .iter()
-        .position(|row| row.contains("Ask anything…"))
-        .expect("composer");
-    assert_eq!(
-        warning + 2,
-        prompt,
-        "the warning is above the band, not below it"
-    );
-    assert!(!rows.concat().contains("ctrl+p"));
-}
-
-#[test]
 fn page_up_in_a_short_chat_keeps_the_newest_message_above_the_band() {
     let mut app = app();
     app.selected_mut()
@@ -832,7 +812,11 @@ fn reopening_an_idle_retained_chat_discovers_later_work_and_keeps_the_draft() {
         "/api/agent/run/active" => json(serde_json::Value::Null),
         "/api/conversations/transcript" => json(
             serde_json::to_value(TranscriptPage {
+                started_by: None,
+                bot_ids: Vec::new(),
+                running_since: None,
                 project: None,
+                seen_through: None,
                 next_before: None,
                 entries: if changed.load(Ordering::SeqCst) {
                     vec![entry(1, "user", "sent from phone")]
@@ -879,7 +863,11 @@ fn a_chat_without_a_saved_access_shows_the_access_a_send_uses() {
         "/api/agent/run/active" => json(serde_json::Value::Null),
         "/api/conversations/transcript" => json(
             serde_json::to_value(TranscriptPage {
+                started_by: None,
+                bot_ids: Vec::new(),
+                running_since: None,
                 project: None,
+                seen_through: None,
                 next_before: None,
                 entries: vec![],
             })
@@ -926,13 +914,14 @@ fn tool_entry(
         "before": null, "after": null, "preview_omitted": null, "duration_ms": null,
     })
     .to_string();
-    let message = serde_json::from_value::<StoredMessage>(serde_json::json!({
-        "id": id, "chat_id": 7, "role": "tool", "content": output, "created_at": "fixture",
+    let message = serde_json::from_value::<TranscriptMessage>(serde_json::json!({
+        "id": id, "chat_id": 7, "role": "tool", "content": output, "created_at": 1_700_000_000_i64,
         "tool_name": name, "tool_title": title, "tool_target": target, "tool_success": true,
-        "tool_presentation_json": presentation, "provider_payload_json": null,
+        "tool_presentation_json": presentation,
     }))
     .unwrap();
     TranscriptEntry {
+        signed_out: None,
         content_chars: output.chars().count() as u64,
         message,
         tool_call_id: None,
@@ -1260,7 +1249,7 @@ fn quit_guard_checks_closed_unknown_admission_and_unavailable_memory_is_request_
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(
         app.selected().transcript.status,
-        "Couldn't load the memories. Try again."
+        "Couldn't load the memories."
     );
     assert!(app.pipes.is_empty());
     assert!(app.selected().pending().is_none());
@@ -1401,7 +1390,12 @@ impl Drop for Loopback {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
+            if let Err(panic) = thread.join() {
+                // Preserve the test's original failure during unwinding.
+                if !std::thread::panicking() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
         }
     }
 }
@@ -1439,7 +1433,7 @@ impl Loopback {
                         Ok(0) => continue 'serve, // cancelled before a complete request
                         Ok(read) => read,
                         Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
-                            continue 'serve
+                            continue 'serve;
                         }
                         Err(error) => panic!("fixture request headers: {error}"),
                     };
@@ -1470,7 +1464,7 @@ impl Loopback {
                         Ok(0) => continue 'serve,
                         Ok(read) => read,
                         Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
-                            continue 'serve
+                            continue 'serve;
                         }
                         Err(error) => panic!("fixture request body: {error}"),
                     };
@@ -1491,7 +1485,10 @@ impl Loopback {
                 // The client may cancel a view read during tab changes or runtime
                 // teardown. A disconnected peer is not a fixture server failure;
                 // required admissions/effects are still checked by each test.
-                let response = format!("HTTP/1.1 {status} fixture\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let response = format!(
+                    "HTTP/1.1 {status} fixture\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
                 if let Err(error) = socket
                     .write_all(response.as_bytes())
                     .and_then(|_| socket.write_all(&body))
@@ -1582,7 +1579,11 @@ fn canonical_user(body: &serde_json::Value, prompt: &str) -> (u16, Vec<u8>, bool
     assert_eq!(request.chat_id, 7);
     json(
         serde_json::to_value(TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: if request.through > 0 {
                 vec![entry(1, "user", prompt)]
             } else {
@@ -1594,16 +1595,7 @@ fn canonical_user(body: &serde_json::Value, prompt: &str) -> (u16, Vec<u8>, bool
     )
 }
 fn stream_frame(sequence: i64, event: AgentEvent) -> Vec<u8> {
-    let bytes = serde_json::to_vec(&SequencedAgentEvent { sequence, event }).unwrap();
-    let mut frame = if bytes.len() < 126 {
-        vec![0x82, bytes.len() as u8]
-    } else {
-        let mut header = vec![0x82, 126];
-        header.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-        header
-    };
-    frame.extend(bytes);
-    frame
+    crate::app::tests::stream_frame(SequencedAgentEvent { sequence, event })
 }
 fn pump(app: &mut TuiApp, done: impl Fn(&TuiApp) -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -1623,7 +1615,14 @@ fn runtime() -> tokio::runtime::Runtime {
 
 #[test]
 fn returning_to_a_chat_reloads_expired_initial_history_before_allowing_send() {
-    let daemon = Loopback::new(|path, body| match path {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let timeout = Duration::from_secs(8);
+    let (requested, old_request) = mpsc::channel();
+    let (release_old, release) = mpsc::channel();
+    let mut loads = 0;
+    let daemon = Loopback::new(move |path, body| match path {
         "/api/conversations/todos" => json(serde_json::json!([])),
         "/api/app/chat/runtime/load" => {
             std::thread::sleep(std::time::Duration::from_millis(30));
@@ -1637,37 +1636,88 @@ fn returning_to_a_chat_reloads_expired_initial_history_before_allowing_send() {
                         thinking_variant: Default::default(),
                         access_scope: None,
                         model_selection: None,
-                        worktree: None,
+                        worktree: Some("/fixture/project-worktree".into()),
                     },
                 )
                 .unwrap(),
             )
         }
         "/api/agent/run/active" => json(serde_json::Value::Null),
-        "/api/conversations/transcript" => json(
-            serde_json::to_value(TranscriptPage {
+        "/api/v3/agent/composer/submit" => {
+            assert_eq!(
+                body["submitted"]["intent"]["worktree"],
+                "/fixture/project-worktree"
+            );
+            original_admission(body, "continued-run", 7)
+        }
+        "/api/conversations/transcript" => {
+            let mut page = TranscriptPage {
+                started_by: None,
+                bot_ids: Vec::new(),
+                running_since: None,
                 project: None,
+                seen_through: None,
                 next_before: None,
-                entries: if body["request"]["through"] == 0 {
-                    vec![]
+                entries: Vec::new(),
+            };
+            if body["request"]["through"] != 0 {
+                if body["request"]["before"] == 2 {
+                    page.entries.push(entry(1, "user", "older history"));
                 } else {
-                    vec![entry(1, "user", "history")]
-                },
-            })
-            .unwrap(),
-        ),
+                    loads += 1;
+                    if loads == 1 {
+                        requested.send(()).unwrap();
+                        release.recv_timeout(timeout).unwrap();
+                        return canonical_user(body, "stale history");
+                    }
+                    assert_eq!(loads, 2);
+                    let limit = i64::from(kanto_contracts::conversations::transcript::PAGE_SIZE);
+                    page.entries = (2..=limit + 1)
+                        .map(|id| {
+                            entry(
+                                id,
+                                "user",
+                                if id == 2 { "fresh history" } else { "history" },
+                            )
+                        })
+                        .collect();
+                    page.next_before = Some(2);
+                }
+            }
+            json(serde_json::to_value(page).unwrap())
+        }
         _ => (404, b"null".to_vec(), false),
     });
     let runtime = runtime();
     let mut app = daemon.app(&runtime);
     app.open_chat(7).unwrap();
     let id = app.selected_id();
+    old_request.recv_timeout(timeout).unwrap();
     app.dispatch_intent(UiIntent::NewDraft).unwrap();
-    pump(&mut app, |_| {
-        daemon.count("/api/conversations/transcript") > 0
-    });
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    app.drain_runtime_events().unwrap();
+    release_old.send(()).unwrap();
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let completion = app
+            .receiver
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap();
+        let stale = if let Completion::Snapshot(owner, result) = &completion {
+            assert_eq!(owner.tab, id);
+            let snapshot = result.as_ref().unwrap();
+            assert_eq!(
+                snapshot.snapshot().history.entries[0].message.content,
+                "stale history"
+            );
+            true
+        } else {
+            false
+        };
+        app.apply_completion(completion).unwrap();
+        if stale {
+            break;
+        }
+    }
     assert!(!app.sessions.get(id).unwrap().snapshot_loaded());
     app.dispatch_intent(UiIntent::ActivateTab(id)).unwrap();
     paste(&mut app, "keep my draft");
@@ -1679,8 +1729,22 @@ fn returning_to_a_chat_reloads_expired_initial_history_before_allowing_send() {
         app.selected().saved_runtime.as_ref().unwrap().model_id,
         "saved-model"
     );
-    assert!(app.selected().transcript.content.contains_key(&1));
+    assert!(app.selected().transcript.content.contains_key(&2));
+    let messages = user_messages(&app.selected().transcript);
+    assert!(messages.iter().any(|text| text == "fresh history"));
+    assert!(!messages.iter().any(|text| text == "stale history"));
     assert_eq!(app.selected().editor.text(), "keep my draft");
+    app.selected_mut().set_title("Named chat".into());
+    app.load_older().unwrap();
+    assert!(app.selected().transcript.history_pending);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.selected().pending().is_some());
+    pump(&mut app, |app| {
+        app.selected()
+            .run()
+            .is_some_and(|run| run.ticket.run_id == "continued-run")
+    });
+    assert_eq!(app.selected().title(), "Named chat");
 }
 
 #[test]
@@ -1835,6 +1899,15 @@ fn production_goal_continuation_freezes_original_choices_and_never_consumes_newe
     app.selected_mut().context.provider = Some("original-provider".into());
     app.selected_mut().context.account = Some("original-account".into());
     app.selected_mut().context.model = Some("original-model".into());
+    let protocol = kanto_contracts::providers::catalog::ModelProtocol::OpenAiResponses;
+    let original_pin = ModelPin {
+        provider_id: "original-provider".into(),
+        account_id: "original-account".into(),
+        model_id: "original-model".into(),
+        catalog_revision: 1,
+        protocol,
+    };
+    app.selected_mut().transcript.model_pin = Some(original_pin.clone());
     let id = app.selected_id();
     let address = &app.selected().editor as *const _;
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -1848,6 +1921,10 @@ fn production_goal_continuation_freezes_original_choices_and_never_consumes_newe
         .push("later-custody".into());
     app.selected_mut().context.agent = Some("later-agent-profile".into());
     app.selected_mut().context.model = Some("later-model".into());
+    app.selected_mut().transcript.model_pin = Some(ModelPin {
+        model_id: "later-model".into(),
+        ..original_pin
+    });
     app.dispatch_intent(UiIntent::NewDraft).unwrap();
     let selected = app.selected_id();
     assert_ne!(selected, id);
@@ -1872,6 +1949,15 @@ fn production_goal_continuation_freezes_original_choices_and_never_consumes_newe
     assert_eq!(submitted.intent.chat_id, 7);
     assert_eq!(submitted.intent.mode, AgentRunMode::Plan);
     assert_eq!(submitted.intent.prompt, "Ship safely");
+    assert_eq!(
+        submitted.intent.model_selection,
+        Some(kanto_contracts::providers::pools::ModelSelection::Direct {
+            provider_id: "original-provider".into(),
+            account_id: "original-account".into(),
+            model_id: "original-model".into(),
+            protocol,
+        })
+    );
     assert_eq!(
         submitted.intent.access_scope,
         kanto_contracts::runs::access::AccessScope::ReadOnly
@@ -1975,7 +2061,7 @@ fn prompt_history_only_replaces_an_empty_draft_or_an_unedited_recall() {
 fn slash_exact_enter_uses_the_mounted_goal_parser() {
     let daemon = Loopback::new(|path, _| match path {
         "/api/conversations/goal" => {
-            json(serde_json::json!({"chat_id":7,"revision":2,"value":"saved goal"}))
+            json(serde_json::json!({"chat_id":7,"revision":2,"value":"saved goal\nnext step"}))
         }
         _ => (404, b"null".to_vec(), false),
     });
@@ -1993,8 +2079,12 @@ fn slash_exact_enter_uses_the_mounted_goal_parser() {
     assert!(app.selected().transcript.palette.is_open());
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     pump(&mut app, |app| {
-        app.selected().transcript.status.contains("saved goal")
+        app.selected().transcript.status == "Goal loaded."
     });
+    let (lines, _) = app.selected().transcript.read_surface.as_ref().unwrap();
+    let text: Vec<_> = lines.iter().map(|line| line.line.to_string()).collect();
+    assert!(text.iter().any(|line| line == "saved goal"));
+    assert!(text.iter().any(|line| line == "next step"));
     assert_eq!(daemon.count("/api/conversations/goal"), 1);
     assert_eq!(daemon.count("/api/v3/agent/composer/submit"), 0);
     assert!(app.selected().editor.is_empty());
@@ -2036,7 +2126,7 @@ fn slash_advertised_extra_completions_insert_without_opening_controls() {
 fn slash_escape_suppresses_suggestions_until_the_draft_changes() {
     let mut app = app();
     paste(&mut app, "/g");
-    assert!(screen(&mut app, 160, 48).contains("[objective | --clear]"));
+    assert!(screen(&mut app, 160, 48).contains("[objective | --clear | --forget]"));
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     for code in [KeyCode::Left, KeyCode::Right, KeyCode::Tab] {
         key(&mut app, code, KeyModifiers::NONE);
@@ -2070,18 +2160,23 @@ fn saved_goal_conflict_and_lost_reply_allow_read_only_recovery() {
         pump(&mut app, |app| {
             app.selected().transcript.status
                 == if status == 409 {
-                    "Couldn't save the goal. Try again."
+                    "Couldn't save the goal."
                 } else {
                     runs::GOAL_UNCONFIRMED
                 }
         });
         assert_eq!(app.selected().transcript.goal_pending, status == 0);
-        app.handle_command("/goal").unwrap();
+        app.selected_mut().editor.set("/goal ");
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         pump(&mut app, |app| {
-            !app.selected().transcript.goal_pending
-                && app.selected().transcript.status.contains("saved goal")
+            app.selected().transcript.status == "Goal loaded."
         });
-        assert!(!app.selected().transcript.goal_pending);
+        let transcript = &app.selected().transcript;
+        let (lines, _) = transcript.read_surface.as_ref().unwrap();
+        assert!(lines
+            .iter()
+            .any(|line| line.line.to_string() == "saved goal"));
+        assert!(!transcript.goal_pending);
         assert!(
             !app.selected()
                 .blockers(app.selected().workbench.blockers())
@@ -2093,30 +2188,50 @@ fn saved_goal_conflict_and_lost_reply_allow_read_only_recovery() {
 
 #[test]
 fn production_unknown_goal_keeps_effect_custody_and_blocks_duplicate_command_without_a_run() {
-    let daemon = Loopback::new(|path, _| match path {
-        "/api/conversations/goal/create" => (0, Vec::new(), false),
-        _ => (404, b"null".to_vec(), false),
-    });
     let runtime = runtime();
-    let mut app = daemon.app(&runtime);
-    paste(&mut app, "/goal retained goal");
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    pump(&mut app, |app| {
-        app.selected()
-            .transcript
-            .status
-            .contains("Couldn't confirm the goal was saved")
-    });
-    assert!(app.selected().transcript.goal_pending);
-    app.dispatch_intent(UiIntent::Send).unwrap();
-    assert_eq!(daemon.count("/api/conversations/goal/create"), 1);
-    assert_eq!(daemon.count("/api/v2/agent/run/start"), 0);
-    assert!(
-        app.selected()
-            .blockers(app.selected().workbench.blockers())
-            .pending_effect
-    );
-    assert_eq!(app.selected().editor.text(), "/goal retained goal");
+    for text in ["/goal --forget", " /goal  --forget ", "/goal\t--forget"] {
+        let daemon = Loopback::new(|path, _| match path {
+            "/api/conversations/goal/create" => (0, Vec::new(), false),
+            _ => (404, b"null".to_vec(), false),
+        });
+        let mut app = daemon.app(&runtime);
+        paste(&mut app, "/goal retained goal");
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        pump(&mut app, |app| {
+            app.selected()
+                .transcript
+                .status
+                .contains("Couldn't confirm the goal was saved")
+        });
+        assert!(app.selected().transcript.goal_pending);
+        app.dispatch_intent(UiIntent::Send).unwrap();
+        assert_eq!(daemon.count("/api/conversations/goal/create"), 1);
+        assert_eq!(daemon.count("/api/v2/agent/run/start"), 0);
+        assert!(
+            app.selected()
+                .blockers(app.selected().workbench.blockers())
+                .pending_effect
+        );
+        assert_eq!(app.selected().editor.text(), "/goal retained goal");
+
+        app.selected_mut().editor.set(text);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.selected().transcript.goal_pending);
+        assert!(app.selected().transcript.unknown_goal.is_none());
+        assert!(app.selected().editor.is_empty());
+
+        // The same option is also read-only with no unconfirmed write.
+        app.selected_mut().editor.set(text);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.selected().transcript.goal_pending);
+        assert_eq!(
+            app.selected().transcript.status,
+            "No unconfirmed new goal to forget."
+        );
+        app.selected_mut().editor.set("");
+        assert!(app.guarded_quit());
+        assert_eq!(daemon.count("/api/conversations/goal/create"), 1);
+    }
 }
 
 #[test]
@@ -2166,8 +2281,16 @@ fn transport_loss_retries_once_then_keeps_the_uncertain_send_and_newer_draft() {
 }
 
 #[test]
-fn production_definite_refusal_releases_the_submission() {
-    for status in [400, 401, 403, 404, 422] {
+fn only_a_definite_initial_refusal_releases_the_submission_without_a_receipt() {
+    for (status, lookup_status, definite) in [
+        (400, 200, true),
+        (400, 0, true),
+        (422, 200, true),
+        (401, 200, false),
+        (403, 200, false),
+        (404, 200, false),
+        (503, 400, false),
+    ] {
         let daemon = Loopback::new(move |path, body| match path {
             "/api/app/runtime/default/load" => json(serde_json::Value::Null),
             "/api/v3/agent/composer/submit" => {
@@ -2178,12 +2301,13 @@ fn production_definite_refusal_releases_the_submission() {
                 std::thread::sleep(std::time::Duration::from_millis(25));
                 (status, b"null".to_vec(), false)
             }
-            "/api/v3/agent/composer/submission/status" => json(
+            "/api/v3/agent/composer/submission/status" if lookup_status == 200 => json(
                 serde_json::to_value(
                     kanto_contracts::runs::submissions::ComposerSubmissionStatus::NotObserved,
                 )
                 .unwrap(),
             ),
+            "/api/v3/agent/composer/submission/status" => (lookup_status, b"null".to_vec(), false),
             _ => (404, b"null".to_vec(), false),
         });
         let runtime = runtime();
@@ -2193,16 +2317,20 @@ fn production_definite_refusal_releases_the_submission() {
         paste(&mut app, " newer 界👩‍💻");
         pump(&mut app, |app| !app.selected().transcript.running);
         assert_eq!(app.selected().editor.text(), "submitted newer 界👩‍💻");
-        // A refusal reply plus an absent read still cannot disprove acceptance.
-        assert!(app
-            .selected()
-            .pending()
-            .is_some_and(|pending| pending.uncertain));
-        assert_eq!(
-            app.selected().transcript.status,
-            "Check the chat before sending again."
-        );
-        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        if definite {
+            assert!(app.selected().pending().is_none());
+            assert_eq!(app.selected().transcript.status, runs::SEND_FAILED);
+        } else {
+            assert!(app
+                .selected()
+                .pending()
+                .is_some_and(|pending| pending.uncertain));
+            assert_eq!(
+                app.selected().transcript.status,
+                "Check the chat before sending again."
+            );
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        }
         key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!(app.selected().editor.text(), "submitted");
         assert_eq!(daemon.count("/api/v3/agent/composer/submit"), 1);
@@ -2394,8 +2522,11 @@ fn open_folder_submits_on_captured_machine_and_waits_for_matching_ack() {
         .capture_request(app.selected_id(), RequestKind::View)
         .unwrap();
     let wrong = serde_json::from_value(serde_json::json!({"record":null,"directory":{"id":"wrong","label":"Wrong","path":"/work/wrong"}})).unwrap();
-    app.apply_completion(Completion::Folder(stale, Ok(wrong)))
-        .unwrap();
+    app.apply_completion(Completion::Folder(
+        stale,
+        picker::ProjectReply::Opened(wrong),
+    ))
+    .unwrap();
     assert!(app.selected().transcript.folder.is_some());
     assert!(app.selected().chat_project.is_none());
     let tab = app.selected_id();

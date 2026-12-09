@@ -4,17 +4,21 @@ use crate::connection::{ClientError, ClientSession, Reply};
 use kanto_contracts::attention::*;
 use std::future::Future;
 
-/// More rows than the runtime can send mean the reply is not from a Kanto runtime.
-const MAX_ROWS: usize = 1000;
-
 pub trait AttentionConnection {
+    /// Reads up to 64 pages, keeping validated rows if a later page cannot be read.
     fn attention(&self) -> impl Future<Output = Result<AttentionFeed, ClientError>>;
+    /// Reads one validated page without waiting for the rest of the feed.
+    fn attention_page(
+        &self,
+        after: Option<&AttentionCursor>,
+    ) -> impl Future<Output = Result<AttentionPage, ClientError>>;
     fn dismiss_attention(&self, event_id: String) -> impl Future<Output = Result<(), ClientError>>;
 }
 fn valid(feed: &AttentionFeed) -> bool {
+    let visible = feed.rows.iter().filter(|row| row.kind.needs_you()).count();
     let mut ids = std::collections::BTreeSet::new();
     feed.rows.len() <= MAX_ROWS
-        && usize::try_from(feed.count).is_ok_and(|count| count == feed.rows.len())
+        && u32::try_from(visible).is_ok_and(|visible| visible <= feed.count)
         && feed
             .rows
             .iter()
@@ -28,14 +32,76 @@ fn valid(feed: &AttentionFeed) -> bool {
 ))]
 impl<T: crate::service::Transport> AttentionConnection for crate::service::ServiceConnection<T> {
     async fn attention(&self) -> Result<AttentionFeed, ClientError> {
-        let feed: AttentionFeed = self
-            .json("/api/attention/list", serde_json::json!({}))
+        let mut rows = Vec::new();
+        let mut known = std::collections::BTreeSet::new();
+        let mut after = None;
+        let mut count = 0;
+        for _ in 0..64 {
+            let page = match self.attention_page(after.as_ref()).await {
+                Ok(page) => page,
+                Err(error) if after.is_none() => return Err(error),
+                Err(_) => break,
+            };
+            if after.is_none() {
+                count = page.feed.count;
+            }
+            // A row can move between two reads of the live feed.
+            rows.extend(
+                page.feed
+                    .rows
+                    .into_iter()
+                    .filter(|row| known.insert(row.event_id.clone())),
+            );
+            after = page.next_after;
+            if after.is_none() {
+                break;
+            }
+        }
+        let visible = u32::try_from(rows.iter().filter(|row| row.kind.needs_you()).count())
+            .map_err(|_| ClientError::InvalidResponse)?;
+        Ok(AttentionFeed {
+            rows,
+            count: count.max(visible),
+        })
+    }
+
+    async fn attention_page(
+        &self,
+        after: Option<&AttentionCursor>,
+    ) -> Result<AttentionPage, ClientError> {
+        let request = match after {
+            Some(after) => serde_json::json!({"after": after}),
+            None => serde_json::json!({}),
+        };
+        let page: AttentionPage = self
+            .json_with(
+                "/api/attention/list",
+                request,
+                crate::service::Deadline::Unary(crate::service::UNARY_DEADLINE),
+                MAX_ATTENTION_PAGE_BYTES,
+            )
             .await?;
-        if !valid(&feed) {
+        if !valid(&page.feed) {
             return Err(ClientError::InvalidResponse);
         }
-        Ok(feed)
+        if after.is_some() || page.next_after.is_some() {
+            let mut last = after.map(AttentionCursor::order_key);
+            for row in &page.feed.rows {
+                let key = row.order_key();
+                if last.is_some_and(|last| key <= last) {
+                    return Err(ClientError::InvalidResponse);
+                }
+                last = Some(key);
+            }
+            if page.next_after.as_ref().is_some_and(|next| {
+                page.feed.rows.last().map(AttentionRow::order_key) != Some(next.order_key())
+            }) {
+                return Err(ClientError::InvalidResponse);
+            }
+        }
+        Ok(page)
     }
+
     async fn dismiss_attention(&self, event_id: String) -> Result<(), ClientError> {
         if !valid_event_id(&event_id) {
             return Err(ClientError::InvalidRequest);
@@ -50,6 +116,9 @@ impl<T: crate::service::Transport> AttentionConnection for crate::service::Servi
 impl<C: AttentionConnection> ClientSession<C> {
     pub async fn attention(&self) -> Reply<AttentionFeed> {
         self.reply(self.connection().attention().await)
+    }
+    pub async fn attention_page(&self, after: Option<&AttentionCursor>) -> Reply<AttentionPage> {
+        self.reply(self.connection().attention_page(after).await)
     }
     pub async fn dismiss_attention(&self, event_id: String) -> Reply<()> {
         self.reply(self.connection().dismiss_attention(event_id).await)
@@ -68,6 +137,7 @@ mod tests {
                 event_id: (*id).into(),
                 kind: AttentionKind::AccountSignIn {
                     account_id: "a".into(),
+                    provider_id: "openai".into(),
                     label: "A".into(),
                 },
                 bot_id: None,
@@ -77,7 +147,11 @@ mod tests {
                 seen: false,
             })
             .collect();
-        serde_json::to_vec(&AttentionFeed { rows, count }).unwrap()
+        serde_json::to_vec(&AttentionPage {
+            feed: AttentionFeed { rows, count },
+            next_after: None,
+        })
+        .unwrap()
     }
     fn connection(body: Vec<u8>) -> InProcessConnection {
         InProcessConnection::from_dispatch(move |path, request, stream| {
@@ -89,14 +163,18 @@ mod tests {
         })
     }
     #[tokio::test]
-    async fn a_feed_with_matching_count_and_unique_ids_is_accepted() {
-        let c = connection(feed(1, &["account:a"]));
-        assert_eq!(c.attention().await.unwrap().rows.len(), 1);
+    async fn a_complete_or_truncated_feed_with_unique_ids_is_accepted() {
+        for count in [1, 2] {
+            let c = connection(feed(count, &["account:a"]));
+            let feed = c.attention().await.unwrap();
+            assert_eq!(feed.rows.len(), 1);
+            assert_eq!(feed.count, count);
+        }
     }
     #[tokio::test]
-    async fn a_wrong_count_or_repeated_event_is_refused() {
+    async fn an_undercount_or_repeated_event_is_refused() {
         for body in [
-            feed(2, &["account:a"]),
+            feed(0, &["account:a"]),
             feed(2, &["account:a", "account:a"]),
         ] {
             let c = connection(body);

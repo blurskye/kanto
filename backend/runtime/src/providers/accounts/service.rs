@@ -2,12 +2,14 @@
 //! The API keeps the handlers, principal checks and `ServerFnError` mapping.
 use crate::credentials::CredentialCustody;
 mod network;
-use crate::credentials::service::SavedSecret;
+use crate::credentials::service::{keep_saved, save_credential, SavedSecret};
 use crate::identity::caller::AuthenticatedCaller;
 use crate::providers::accounts::observation::{self, Observation};
 use crate::resources::OwnedWork;
 use crate::storage::db::queries::providers::account_effects;
+pub use crate::storage::db::queries::providers::account_effects::AccountRevisionConflict;
 use crate::storage::db::{queries::providers as provider_queries, Database, Transaction};
+use futures_util::FutureExt as _;
 use kanto_contracts::providers::accounts::{
     ConnectProviderAccountRequest, OAuthAttemptView, ProviderAccountView,
 };
@@ -27,12 +29,16 @@ impl std::error::Error for AccountRefused {}
 async fn account_result<T>(
     database: &Database,
     attempt_id: &str,
+    refuse_without_receipt: bool,
     result: anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     match result {
-        Err(error) => {
+        Err(error) if !error.is::<AccountRefused>() => {
             let attempt = provider_queries::connection_attempt(database, attempt_id).await?;
-            if attempt.as_ref().is_none_or(|a| a.status == "failed") {
+            if attempt
+                .as_ref()
+                .map_or(refuse_without_receipt, |a| a.status == "failed")
+            {
                 if error.to_string().contains("in progress") {
                     return Err(AccountRefused("A provider credential operation is in progress. Wait for it to finish and try again.".into()).into());
                 }
@@ -64,12 +70,19 @@ fn account_failure_reason(error: &anyhow::Error, otherwise: &str) -> String {
 
 async fn discover(
     adapter: &dyn crate::providers::ProviderAdapter,
-    client: &crate::providers::data::AdapterClient,
+    client: &mut crate::providers::data::AdapterClient,
     credential: &str,
     caller: &AuthenticatedCaller,
     region: &str,
 ) -> anyhow::Result<crate::providers::ProviderRemoteState> {
-    bounded_remote(caller, adapter.refresh_remote(client, credential, region)).await
+    let deadline = tokio::time::Instant::now() + ACCOUNT_REQUEST_TIMEOUT;
+    client.set_operation_deadline(deadline);
+    bounded_remote(
+        caller,
+        deadline,
+        adapter.refresh_remote(client, credential, region),
+    )
+    .await
 }
 
 fn now() -> i64 {
@@ -81,10 +94,11 @@ const ACCOUNT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Bound the complete adapter exchange, including response bodies and discovery.
 async fn bounded_remote<T>(
     caller: &AuthenticatedCaller,
+    deadline: tokio::time::Instant,
     remote: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
     tokio::select! {
-        result = tokio::time::timeout(ACCOUNT_REQUEST_TIMEOUT, remote) => match result {
+        result = tokio::time::timeout_at(deadline, remote) => match result {
             Ok(Err(error)) if !is_timeout(&error) => Err(error),
             Ok(Ok(value)) => Ok(value),
             // The adapter client's own request timeout means the same thing as ours.
@@ -118,24 +132,20 @@ impl std::fmt::Display for Unconfirmed {
 impl std::error::Error for Unconfirmed {}
 
 fn save_token_callback(
-    custody: &CredentialCustody,
     saved: Arc<Mutex<Option<SavedSecret>>>,
 ) -> impl Fn(String) -> futures_util::future::BoxFuture<'static, anyhow::Result<()>> + Send + Sync {
-    let custody = custody.clone();
     move |credential| {
-        let result =
-            crate::credentials::service::save_credential(&custody, &credential).map(|secret| {
-                *saved
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(secret);
-            });
-        Box::pin(async move { result })
+        let secret = crate::credentials::service::save_credential(&credential);
+        *saved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(secret);
+        Box::pin(async { Ok(()) })
     }
 }
 
 /// Connect (or re-connect) one provider account: validate the credential against
-/// the provider, reserve the identity, write the credential to custody, then swap
-/// it in with the metadata, observation and receipt in one transaction. Returns
+/// the provider, reserve the identity, then commit the staged credential
+/// with the metadata, observation and receipt in one transaction. Returns
 /// the client-facing account view fields.
 pub async fn connect_account(
     database: &Database,
@@ -143,7 +153,7 @@ pub async fn connect_account(
     principal: &str,
     request: &ConnectProviderAccountRequest,
     caller: &AuthenticatedCaller,
-) -> anyhow::Result<ConnectedAccount> {
+) -> anyhow::Result<ProviderAccountView> {
     let admission = caller.admit_for(database, principal, credentials).await?;
     let owner = caller.owner().clone();
     let (database, credentials, principal, request, caller) = (
@@ -161,6 +171,8 @@ pub async fn connect_account(
             account_result(
                 &database,
                 &format!("credential-edit:{}", request.operation_id),
+                // A new account's earlier request may still be about to accept this ID.
+                !request.id.is_empty(),
                 result,
             )
             .await
@@ -177,7 +189,7 @@ async fn connect_owned(
     principal: &str,
     request: &ConnectProviderAccountRequest,
     caller: &AuthenticatedCaller,
-) -> anyhow::Result<ConnectedAccount> {
+) -> anyhow::Result<ProviderAccountView> {
     caller.verify().await?;
     let operation_id = request.operation_id.as_str();
     let expected_revision = request.expected_revision;
@@ -193,26 +205,29 @@ async fn connect_owned(
     let provider_id = request.provider_id.as_str();
     let label = request.label.as_str();
     let credential = request.credential.as_str();
-    anyhow::ensure!(
-        !id.is_empty()
-            && id.len() <= 256
-            && !provider_id.is_empty()
-            && !label.trim().is_empty()
-            && label.len() <= 512
-            && credential.len() <= 128 * 1024,
-        "Account/provider/label are required; limits are 256-byte ID, 512-byte label and 128 KiB credential."
-    );
+    // The same invalid input cannot have been accepted by an earlier request.
+    if id.len() > 256
+        || provider_id.is_empty()
+        || label.trim().is_empty()
+        || label.len() > 512
+        || credential.len() > 128 * 1024
+    {
+        return Err(AccountRefused(
+            "Account/provider/label are required; limits are 256-byte ID, 512-byte label and 128 KiB credential.".into(),
+        )
+        .into());
+    }
     let adapter = crate::providers::adapters::find_adapter(provider_id, &request.method)
-        .ok_or_else(|| anyhow::anyhow!("Choose a connection method for this account."))?;
-    anyhow::ensure!(
-        !credential.is_empty() || !adapter.requires_credential(),
-        "Sign in to use this connection method."
-    );
+        .ok_or_else(|| AccountRefused("Choose a connection method for this account.".into()))?;
+    if credential.is_empty() && adapter.requires_credential() {
+        return Err(AccountRefused("Sign in to use this connection method.".into()).into());
+    }
     let method = adapter
         .spec()
         .method(&request.method)
         .expect("validated method");
-    let region = resolved_region(method, &request.region)?;
+    let region = resolved_region(method, &request.region)
+        .map_err(|error| AccountRefused(error.to_string()))?;
     let existing = if provider_queries::account_by_id(database, &id)
         .await?
         .is_some()
@@ -241,9 +256,9 @@ async fn connect_owned(
     // operation cannot create an orphan second identity or replay validation.
     let mut accepted = None;
     if existing.is_none() {
-        caller.verify().await?;
         let attempt = pending_effect(&attempt_id, provider_id, &id, "credential_replacement");
-        account_effects::accept_new_account(database, principal, &account, &attempt, now()).await?;
+        account_effects::accept_new_account(database, principal, &account, &attempt, now(), caller)
+            .await?;
         accepted = Some(attempt);
     }
     let publication = provider_queries::publication_payload(database, principal, &id)
@@ -255,7 +270,22 @@ async fn connect_owned(
         "Account edit revision conflict; no provider request was sent."
     );
     let expected_revision = publication;
-    let captured = network::account(database, credentials, principal, adapter, &id).await?;
+    let captured = match network::account(database, credentials, principal, adapter, &id).await {
+        Ok(captured) => captured,
+        Err(error) => {
+            if let Some(attempt) = accepted.as_mut() {
+                fail_connection(
+                    database,
+                    principal,
+                    attempt,
+                    Some(expected_revision),
+                    "Check the account's network settings and try again. No provider request was sent.",
+                )
+                .await?;
+            }
+            return Err(error);
+        }
+    };
     // Claim ONCE under the existing serialized credential owner, BEFORE effect.
     // Journal contains no credential/hash. Unknown/lost ACK is inspect-only.
     caller.verify().await?;
@@ -269,12 +299,13 @@ async fn connect_owned(
                 provider_id,
                 &id,
                 "credential_replacement",
+                caller,
             )
             .await?
         }
     };
     let received = Arc::new(Mutex::new(None));
-    let client = network::guarded_account(
+    let mut client = network::guarded_account(
         captured,
         database,
         adapter,
@@ -285,8 +316,8 @@ async fn connect_owned(
         caller,
     )
     .with_request_timeout(ACCOUNT_REQUEST_TIMEOUT)
-    .with_token_received(save_token_callback(credentials, received.clone()));
-    let remote = match discover(adapter, &client, credential, caller, &region).await {
+    .with_token_received(save_token_callback(received.clone()));
+    let remote = match discover(adapter, &mut client, credential, caller, &region).await {
         Ok(remote) => remote,
         Err(error) => {
             let saved = received
@@ -296,23 +327,18 @@ async fn connect_owned(
             if let Some(saved) = saved {
                 crate::credentials::service::keep_saved(database, credentials, &id, &saved).await?;
             } else if !adapter.uses_oauth() {
-                attempt.status = "failed".into();
-                attempt.error = Some(account_failure_reason(
+                let reason = account_failure_reason(
                     &error,
                     "Provider credential validation failed. Check the key and connection settings.",
-                ));
-                if existing.is_none() {
-                    account_effects::fail_new_account(
-                        database,
-                        principal,
-                        &attempt,
-                        expected_revision,
-                        now(),
-                    )
-                    .await?;
-                } else {
-                    account_effects::settle(database, principal, &attempt, now()).await?;
-                }
+                );
+                fail_connection(
+                    database,
+                    principal,
+                    &mut attempt,
+                    existing.is_none().then_some(expected_revision),
+                    &reason,
+                )
+                .await?;
             }
             return Err(error);
         }
@@ -329,12 +355,9 @@ async fn connect_owned(
         .take();
     // Discovery can change the snapshot the token callback already saved, such as the
     // project it filled in. A final credential from discovery is the one the account keeps.
-
     let saved = match (saved_by_callback, remote.updated_credential.as_deref()) {
         (Some(saved), None) => Some(saved),
-        _ => durable_credential
-            .map(|secret| crate::credentials::service::save_credential(credentials, secret))
-            .transpose()?,
+        _ => durable_credential.map(crate::credentials::service::save_credential),
     };
     let credential_saved = saved.is_some();
     // Frozen operation provenance is not a permission to ignore revocation.
@@ -348,7 +371,22 @@ async fn connect_owned(
         current_revision == expected_revision,
         "Account changed during credential validation; outcome requires review."
     );
-    let observation = Observation::from_remote(provider_id, &remote, now())?;
+    let observation = match Observation::from_remote(provider_id, &remote, now()) {
+        Ok(observation) => observation,
+        Err(error) => {
+            if !adapter.uses_oauth() {
+                fail_connection(
+                    database,
+                    principal,
+                    &mut attempt,
+                    existing.is_none().then_some(expected_revision),
+                    "The provider returned an invalid model catalog.",
+                )
+                .await?;
+            }
+            return Err(error);
+        }
+    };
     caller.verify().await?;
     // A replacement credential may belong to another upstream identity, so it is
     // only ever swapped in with the account's metadata, the epoch invalidation,
@@ -365,28 +403,45 @@ async fn connect_owned(
     {
         provider_queries::clear_method_credential_in(&mut tx, &account.id).await?;
     }
-    let replaced = match &saved {
-        Some(saved) => saved.swap_in(&mut tx, &account.id, now()).await?,
-        None => None,
-    };
-    publish_observation_in(&mut tx, principal, &account.id, &observation).await?;
+    if let Some(saved) = &saved {
+        saved.swap_in(&mut tx, &account.id, now()).await?;
+    }
+    publish_observation_in(
+        &mut tx,
+        principal,
+        &account.id,
+        &observation,
+        false,
+        remote.codex_usage.as_ref().map(|fact| (provider_id, fact)),
+    )
+    .await?;
     attempt.status = "connected".into();
     account_effects::settle_in(&mut tx, principal, &attempt, now()).await?;
-    tx.commit().await?;
-    let revision = account_effects::revision(database, principal, provider_id, &account.id)
+    let revision = account_effects::revision_in(&mut tx, principal, provider_id, &account.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Account revision unavailable after publication."))?;
-    Ok(ConnectedAccount {
-        region: account.region,
-        method: account.method,
-        operation_id: operation_id.to_owned(),
-        revision,
-        id: account.id,
-        provider_id: account.provider_id,
-        label: account.label,
-        enabled: account.enabled,
-        credential_present: !adapter.requires_credential() || credential_saved,
-    })
+    tx.commit().await?;
+    account.credential_present = credential_saved;
+    let mut view = account_view(account);
+    view.revision = Some(revision);
+    view.operation_id = Some(operation_id.to_owned());
+    Ok(view)
+}
+
+async fn fail_connection(
+    database: &Database,
+    principal: &str,
+    attempt: &mut crate::providers::accounts::ConnectionAttempt,
+    placeholder_revision: Option<i64>,
+    reason: &str,
+) -> anyhow::Result<()> {
+    attempt.status = "failed".into();
+    attempt.error = Some(reason.into());
+    if let Some(revision) = placeholder_revision {
+        account_effects::fail_new_account(database, principal, attempt, revision, now()).await
+    } else {
+        account_effects::settle(database, principal, attempt, now()).await
+    }
 }
 
 fn effect_id(kind: &str, operation: &str) -> anyhow::Result<String> {
@@ -420,10 +475,11 @@ async fn begin_effect(
     provider: &str,
     account: &str,
     kind: &str,
+    caller: &AuthenticatedCaller,
 ) -> anyhow::Result<crate::providers::accounts::ConnectionAttempt> {
     require_new_effect(database, principal, id).await?;
     let accepted = pending_effect(id, provider, account, kind);
-    account_effects::accept(database, principal, &accepted, now()).await?;
+    account_effects::accept(database, principal, &accepted, now(), caller).await?;
     Ok(accepted)
 }
 
@@ -485,18 +541,6 @@ fn resolved_region(
     Ok(region.to_owned())
 }
 
-pub struct ConnectedAccount {
-    pub region: String,
-    pub method: String,
-    pub operation_id: String,
-    pub revision: i64,
-    pub id: String,
-    pub provider_id: String,
-    pub label: String,
-    pub enabled: bool,
-    pub credential_present: bool,
-}
-
 /// Refresh one account's provider observation, persisting a rotated credential
 /// when the provider returns one.
 pub async fn refresh_account(
@@ -537,6 +581,7 @@ pub async fn refresh_account(
             account_result(
                 &database,
                 &format!("observation-refresh:{operation_id}"),
+                true,
                 result,
             )
             .await
@@ -596,22 +641,15 @@ async fn refresh_with(
         "Provider credential was not found."
     );
     let captured = network::account(database, credentials, principal, adapter, &account.id).await?;
-    let _refresh = credentials.try_lock_account(account_id)?;
+    let refresh = Arc::new(credentials.try_lock_account(account_id)?);
     caller.verify().await?;
     anyhow::ensure!(
         account_effects::revision(database, principal, provider_id, account_id).await?
             == Some(expected_revision),
         "Account refresh revision conflict; no provider request was sent."
     );
-    let mut attempt = begin_effect(
-        database,
-        principal,
-        attempt_id,
-        provider_id,
-        &account.id,
-        "observation_refresh",
-    )
-    .await?;
+    let mut attempt = pending_effect(attempt_id, provider_id, &account.id, "observation_refresh");
+    account_effects::accept_observation(database, principal, &attempt, now(), caller).await?;
     let credential = crate::credentials::service::credential(database, credentials, &account.id)
         .await?
         .unwrap_or_default();
@@ -620,7 +658,7 @@ async fn refresh_with(
         "Sign in to use this connection method."
     );
     let received = Arc::new(Mutex::new(None));
-    let client = network::guarded_account(
+    let mut client = network::guarded_account(
         captured,
         database,
         adapter,
@@ -633,54 +671,66 @@ async fn refresh_with(
     // Do not let the adapter's ordinary 15-second timeout cut discovery short.
     .with_request_timeout(ACCOUNT_REQUEST_TIMEOUT)
     .with_token_received({
-        let (database, credentials, account_id, received) = (
+        let (database, credentials, account_id, received, owner) = (
             database.clone(),
             credentials.clone(),
             account_id.to_owned(),
             received.clone(),
+            caller.owner().clone(),
         );
         move |credential| {
-            let (database, credentials, account_id, received) = (
+            let (database, credentials, account_id, refresh) = (
                 database.clone(),
                 credentials.clone(),
                 account_id.clone(),
-                received.clone(),
+                refresh.clone(),
             );
-            Box::pin(async move {
-                let saved =
-                    crate::credentials::service::save_credential(&credentials, &credential)?;
-                // A same-account rotation may retire the previous token. Attach
-                // it before acknowledging receipt or doing any more network IO.
-                let result = crate::credentials::service::keep_saved(
-                    &database,
-                    &credentials,
-                    &account_id,
-                    &saved,
-                )
-                .await;
-                *received
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saved);
+            // Hand off the received token before waiting. Discovery can be
+            // dropped on timeout, and shutdown can abort the refresh itself.
+            let write = owner.spawn_account_rotation(async move {
+                let _refresh = refresh;
+                let saved = save_credential(&credential);
+                let keep = || keep_saved(&database, &credentials, &account_id, &saved);
+                if keep().await.is_ok() {
+                    return Ok(());
+                }
+                let result = keep().await;
+                if let Err(error) = &result {
+                    tracing::warn!(%error, "A rotated provider credential could not be stored.");
+                }
                 result
-            })
+            });
+            let write = async move {
+                write
+                    .await
+                    .unwrap_or_else(|error| Err(error.into()))
+                    .map_err(Arc::new)
+            }
+            .shared();
+            *received
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(write.clone());
+            Box::pin(async move { write.await.map_err(|error| anyhow::anyhow!("{error:#}")) })
         }
     });
-    let remote = discover(adapter, &client, &credential, caller, &account.region).await;
-    let mut rotated = received
+    let remote = discover(adapter, &mut client, &credential, caller, &account.region).await;
+    let received = received
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    // Token receipt already persisted same-account rotations. Publish the
-    // observation only after discovery and the current revision checks succeed.
+    let rotated = received.is_some()
+        || remote
+            .as_ref()
+            .is_ok_and(|remote| remote.updated_credential.is_some());
+    if let Some(write) = received {
+        // Discovery may have timed out while the write was queued.
+        let _ = write.await;
+    }
+    // Save a final rotation, if returned separately, before attempting publication.
     let published = async {
         let remote = remote?;
-        // A final credential from successful discovery replaces any snapshot the token
-        // callback already saved; discovery failure still keeps that snapshot below.
-        if let Some(secret) = remote.updated_credential.as_deref() {
-            rotated = Some(crate::credentials::service::save_credential(
-                credentials,
-                secret,
-            )?);
+        if let Some(secret) = &remote.updated_credential {
+            client.token_received(secret.clone()).await?;
         }
         client.authorize_dispatch().await?;
         let account = own_account(database, principal, provider_id, account_id).await?;
@@ -688,41 +738,25 @@ async fn refresh_with(
         caller.verify().await?;
         let mut tx =
             begin_publication(database, caller, principal, &account.id, expected_revision).await?;
-        let replaced = match &rotated {
-            Some(rotated) => {
-                // Same-account token rotation is not a permission change. The new
-                // observation is published atomically with the credential below.
-                rotated.swap_in(&mut tx, &account.id, now()).await?
-            }
-            None => None,
-        };
-        publish_observation_in(&mut tx, principal, &account.id, &observation).await?;
+        publish_observation_in(
+            &mut tx,
+            principal,
+            &account.id,
+            &observation,
+            false,
+            remote.codex_usage.as_ref().map(|fact| (provider_id, fact)),
+        )
+        .await?;
         attempt.status = "connected".into();
         account_effects::settle_in(&mut tx, principal, &attempt, now()).await?;
         tx.commit().await?;
-        Ok::<_, anyhow::Error>((observation, replaced))
+        Ok::<_, anyhow::Error>(observation)
     }
     .await;
-    let (observation, replaced) = match published {
-        Ok(published) => published,
+    let observation = match published {
+        Ok(observation) => observation,
         Err(error) => {
-            // The rotation belongs to the account whatever happened to this
-            // refresh, so it is still stored: a failed refresh must not leave the
-            // credential the provider retired in the row. A deleted account is
-            // not recreated.
-            if let Some(rotated) = &rotated {
-                if let Err(keep) = crate::credentials::service::keep_saved(
-                    database,
-                    credentials,
-                    account_id,
-                    rotated,
-                )
-                .await
-                {
-                    tracing::warn!(error = %keep, "A rotated provider credential could not be stored after a failed refresh.");
-                }
-            }
-            if rotated.is_none() && !adapter.uses_oauth() {
+            if !rotated && !adapter.uses_oauth() {
                 attempt.status = "failed".into();
                 attempt.error = Some(account_failure_reason(
                     &error,
@@ -783,15 +817,28 @@ async fn begin_publication<'a>(
 pub fn oauth_attempt_view(
     attempt: crate::providers::accounts::ConnectionAttempt,
 ) -> OAuthAttemptView {
+    // Status reads can also encounter addresses recorded before validation.
+    let verification_uri = attempt
+        .verification_uri
+        .as_deref()
+        .and_then(|raw| oauth::verification_url(&attempt.provider_id, raw))
+        .map(String::from);
     OAuthAttemptView {
         id: attempt.id,
         provider_id: attempt.provider_id,
         status: attempt.status,
-        verification_uri: attempt.verification_uri,
+        verification_uri,
         user_code: attempt.user_code,
         account_id: attempt.account_id,
         error: attempt.error,
     }
+}
+
+async fn claude_code_connection_message() -> Option<String> {
+    crate::providers::adapters::claude::claude_code::readiness()
+        .await
+        .err()
+        .map(|error| error.to_string())
 }
 
 pub fn account_view(account: crate::providers::accounts::ProviderAccount) -> ProviderAccountView {
@@ -890,21 +937,18 @@ async fn redirect_owned(
         expires_at: None,
         error: None,
     };
-    caller.verify().await?;
-    account_effects::accept(database, principal, &effect, now()).await?;
+    account_effects::accept(database, principal, &effect, now(), caller).await?;
     let request = client.get(callback).build()?;
     // Loopback callback is deliberately no-proxy, bounded and no-redirect.
     // Original owned session/attempt are revalidated immediately before ONE
     // execution. The accepted redirect identity is never replayable.
-    caller.verify().await?;
-    let current = provider_queries::connection_attempt(database, attempt_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("OAuth attempt is no longer available."))?;
+    let mut tx = database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
     anyhow::ensure!(
-        current.status == "browser_authorization_required"
-            && current.expires_at.is_none_or(|e| e > now()),
+        account_effects::oauth_redirect_pending_in(&mut tx, principal, &attempt, now()).await?,
         "OAuth attempt no longer accepts a redirect."
     );
+    tx.commit().await?;
     let response = client.execute(request).await.map_err(|_| {
         anyhow::anyhow!("OAuth callback outcome not confirmed; inspect this same attempt.")
     })?;
@@ -919,15 +963,34 @@ async fn redirect_owned(
     Ok(())
 }
 
+/// The current principal has no observable receipt for the requested operation.
+#[derive(Debug)]
+pub struct AccountOperationNotObserved;
+
+impl std::fmt::Display for AccountOperationNotObserved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Account operation has no accepted receipt.")
+    }
+}
+impl std::error::Error for AccountOperationNotObserved {}
+
 pub async fn account_operation_status(
     database: &Database,
     principal: &str,
     id: &str,
 ) -> anyhow::Result<kanto_contracts::providers::accounts::AccountOperationView> {
-    own_oauth(database, principal, id).await?;
+    observation::provider_principal(database, principal).await?;
+    // An operation outside this principal's scope is not observable either.
+    if provider_queries::oauth_owner(database, id)
+        .await?
+        .as_deref()
+        != Some(principal)
+    {
+        return Err(AccountOperationNotObserved.into());
+    }
     let attempt = provider_queries::connection_attempt(database, id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("Account operation has no accepted receipt."))?;
+        .ok_or(AccountOperationNotObserved)?;
     anyhow::ensure!(
         matches!(
             attempt.auth_kind.as_str(),
@@ -1003,41 +1066,57 @@ pub async fn oauth_status(
         .ok_or_else(|| anyhow::anyhow!("Provider sign-in was not found."))
 }
 
+/// Setup needs credential presence, not a model catalog or a viewer projection.
+pub(crate) async fn has_connected_account(
+    database: &Database,
+    principal: &str,
+) -> anyhow::Result<bool> {
+    let mut check_claude_code = false;
+    for (provider, method, present) in
+        provider_queries::enabled_account_credentials(database, principal).await?
+    {
+        if kanto_contracts::providers::inventory::find_provider(&provider).is_none() {
+            continue;
+        }
+        if !present
+            && !crate::providers::adapters::find_adapter(&provider, &method)
+                .is_some_and(|adapter| !adapter.requires_credential())
+        {
+            continue;
+        }
+        if provider == "claude" && method == "claude_code" {
+            check_claude_code = true;
+        } else {
+            return Ok(true);
+        }
+    }
+    Ok(check_claude_code
+        && crate::providers::adapters::claude::claude_code::readiness()
+            .await
+            .is_ok())
+}
+
 /// Accounts visible to the principal, with claim state and credential presence.
 pub async fn list_account_views(
     database: &Database,
     principal: &str,
     provider_id: &str,
 ) -> anyhow::Result<Vec<ProviderAccountView>> {
-    let mut views = Vec::new();
-    for account in provider_queries::list_accounts(database, provider_id).await? {
-        let owner = provider_queries::account_owner(database, &account.id).await?;
-        if owner.as_deref().is_some_and(|id| id != principal) {
-            continue;
-        }
+    let rows = provider_queries::list_account_settings(database, principal, provider_id).await?;
+    let mut views = Vec::with_capacity(rows.len());
+    let mut claude_readiness = None;
+    for row in rows {
+        let (account, revision, signed_in_as, plan) = row.into_parts();
         let mut view = account_view(account);
-        view.claim_required = owner.is_none();
-        if !view.claim_required {
-            view.revision =
-                account_effects::revision(database, principal, provider_id, &view.id).await?;
-            let observation = provider_queries::publication_payload(database, principal, &view.id)
-                .await?
-                .and_then(|(_, _, payload)| payload)
-                .and_then(|payload| serde_json::from_str::<Observation>(&payload).ok());
-            if let Some(observation) = observation {
-                view.signed_in_as = observation.account_label;
-                if let kanto_contracts::providers::quota::Status::Available(quota) =
-                    observation.usage.subscription_quota
-                {
-                    view.plan = quota.plan.filter(|plan| !plan.trim().is_empty());
-                }
-            }
-        }
+        view.claim_required = revision.is_none();
+        view.revision = revision;
+        view.signed_in_as = signed_in_as;
+        view.plan = plan.filter(|plan| !plan.trim().is_empty());
         if provider_id == "claude" && view.method == "claude_code" {
-            if let Err(error) = crate::providers::adapters::claude::claude_code::readiness().await {
-                view.credential_present = false;
-                view.connection_message = Some(error.to_string());
+            if claude_readiness.is_none() {
+                claude_readiness = Some(claude_code_connection_message().await);
             }
+            view.connection_message = claude_readiness.clone().flatten();
         }
         views.push(view);
     }
@@ -1068,6 +1147,7 @@ pub async fn list_models(
             .map(str::to_owned);
         views.push(CatalogModelView {
             selection_notice,
+            family: payload.family(),
             id: payload.id,
             label: payload.name,
             protocol: payload.protocol,
@@ -1122,11 +1202,7 @@ pub async fn load_usage(
                 anyhow::anyhow!("Account observation is unavailable; refresh metadata.")
             })?;
     let payload = payload.ok_or_else(|| anyhow::anyhow!("Account observation is unavailable."))?;
-    anyhow::ensure!(
-        payload.len() <= 4 * 1024 * 1024,
-        "Account observation exceeds 4 MiB."
-    );
-    let observation: Observation = serde_json::from_str(&payload)?;
+    let observation = Observation::from_persisted(&payload)?;
     Ok(ProviderUsageView {
         provider_id: provider_id.to_owned(),
         account_id: account_id.to_owned(),
@@ -1143,9 +1219,16 @@ pub async fn update_account(
     caller: &AuthenticatedCaller,
 ) -> anyhow::Result<ProviderAccountView> {
     let result = update_owned(database, principal, request, caller).await;
+    if result
+        .as_ref()
+        .is_err_and(|error| error.is::<AccountRevisionConflict>())
+    {
+        return result;
+    }
     account_result(
         database,
         &format!("account-metadata:{}", request.operation_id),
+        true,
         result,
     )
     .await
@@ -1219,30 +1302,189 @@ async fn update_owned(
     let mut view = account_view(account);
     view.revision = Some(revision);
     view.operation_id = Some(request.operation_id.clone());
+    if view.provider_id == "claude" && view.method == "claude_code" {
+        drop(_refresh);
+        drop(_operation);
+        view.connection_message = claude_code_connection_message().await;
+    }
     Ok(view)
+}
+
+/// Preview the number of routes that would be removed with this account.
+pub async fn account_removal_impact(
+    caller: &AuthenticatedCaller,
+    provider_id: &str,
+    account_id: &str,
+) -> anyhow::Result<kanto_contracts::providers::accounts::AccountRemoval> {
+    let database = &caller.resources().store.database;
+    let principal = caller.principal().user_id();
+    let mut tx = database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    if !provider_queries::owns_account_in(&mut tx, principal, provider_id, account_id).await? {
+        return Err(super::scoped::ScopeDenied.into());
+    }
+    let pool_routes = provider_queries::pools::account_route_count_in(
+        &mut tx,
+        principal,
+        provider_id,
+        account_id,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(kanto_contracts::providers::accounts::AccountRemoval { pool_routes })
 }
 
 /// Delete one owned account, its stored secret and the files it keeps outside the database.
 pub async fn delete_account(
     database: &Database,
     custody: &CredentialCustody,
-    principal: &str,
+    caller: &AuthenticatedCaller,
     provider_id: &str,
     account_id: &str,
     data_dir: &std::path::Path,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<kanto_contracts::providers::accounts::AccountRemoval> {
+    use kanto_contracts::providers::accounts::AccountRemoval;
+    let principal = caller.principal().user_id();
+    caller.require_resources(database, principal, custody)?;
     // The account's own lock, taken before anything is read: no refresh, tool
     // call or edit of this account is running, and none can start, until its
     // rows are gone. The rows, including the observation, go in one transaction.
     let _refresh = custody.try_lock_account(account_id)?;
-    own_account(database, principal, provider_id, account_id).await?;
+    let mut tx = database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    if !provider_queries::owns_account_in(&mut tx, principal, provider_id, account_id).await? {
+        let removed =
+            provider_queries::account_removal_in(&mut tx, principal, provider_id, account_id)
+                .await?;
+        tx.commit().await?;
+        return match removed {
+            Some((pending, pool_routes)) => {
+                if pending {
+                    clean_deleted_account(database, principal, provider_id, account_id, data_dir)
+                        .await;
+                }
+                Ok(AccountRemoval { pool_routes })
+            }
+            None => Err(super::scoped::ScopeDenied.into()),
+        };
+    }
+    let lost_tools = provider_queries::account_bound_tools_in(&mut tx, account_id).await?;
+    let pool_routes = provider_queries::pools::remove_account_in(
+        &mut tx,
+        principal,
+        provider_id,
+        account_id,
+        now(),
+    )
+    .await?;
     anyhow::ensure!(
-        crate::credentials::service::delete_account(database, custody, provider_id, account_id)
-            .await?,
+        provider_queries::delete_account_in(&mut tx, provider_id, account_id, pool_routes).await?,
         "Provider account was not found."
     );
-    crate::providers::adapters::remove_account_files(data_dir, provider_id, account_id)?;
+    if !lost_tools.is_empty() {
+        super::scoped::rebind_tools_after_delete_in(&mut tx, principal, provider_id, lost_tools)
+            .await?;
+    }
+    tx.commit().await?;
+    clean_deleted_account(database, principal, provider_id, account_id, data_dir).await;
+    Ok(AccountRemoval { pool_routes })
+}
+
+async fn remove_deleted_claude_files(
+    database: &Database,
+    data_dir: &std::path::Path,
+    account_id: &str,
+) -> anyhow::Result<()> {
+    // Keep account creation out between the alias check and local removal.
+    let mut tx = database.write_transaction().await?;
+    if !provider_queries::claude_account_path_in_use(&mut tx, account_id).await? {
+        crate::providers::adapters::remove_account_files(data_dir, "claude", account_id)?;
+    }
+    tx.commit().await
+}
+
+/// Retry file cleanup for accounts deleted before cleanup could finish.
+pub async fn recover_deleted_account_files(
+    database: &Database,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    for id in provider_queries::deleted_account_ids_without_live_claude_path(database).await? {
+        if let Err(error) = remove_deleted_claude_files(database, data_dir, &id).await {
+            tracing::warn!(%error, "Deleted provider account files could not be removed yet.");
+        }
+    }
     Ok(())
+}
+
+async fn clean_deleted_account(
+    database: &Database,
+    principal: &str,
+    provider_id: &str,
+    account_id: &str,
+    data_dir: &std::path::Path,
+) {
+    let cleanup = async {
+        if provider_id == "claude" {
+            remove_deleted_claude_files(database, data_dir, account_id).await?;
+        }
+        provider_queries::finish_deleted_account_cleanup(
+            database,
+            principal,
+            provider_id,
+            account_id,
+        )
+        .await
+    };
+    if let Err(error) = cleanup.await {
+        tracing::warn!(%error, provider_id, account_id, "Deleted provider account cleanup is pending");
+    }
+}
+
+async fn retry_deleted_account_cleanup(
+    resources: &crate::resources::RuntimeResources,
+) -> anyhow::Result<()> {
+    let database = &resources.store.database;
+    for (principal, provider_id, account_id) in
+        provider_queries::pending_deleted_account_cleanup(database).await?
+    {
+        let Ok(_account) = resources.credentials.try_lock_account(&account_id) else {
+            continue;
+        };
+        clean_deleted_account(
+            database,
+            &principal,
+            &provider_id,
+            &account_id,
+            &resources.data_dir,
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// Retry scoped file cleanup at daemon startup and while the installation is running.
+pub fn start_deleted_account_cleanup(resources: &crate::resources::RuntimeResources) {
+    let owned = resources.clone();
+    let lifecycle = &resources.handles.lifecycle;
+    let _cleanup = lifecycle.spawn(OwnedWork::Effect, None, async move {
+        let lifecycle = &owned.handles.lifecycle;
+        loop {
+            tokio::select! {
+                biased;
+                _ = lifecycle.wait_for_stop() => break,
+                result = retry_deleted_account_cleanup(&owned) => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "Could not read pending provider account cleanup");
+                    }
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = lifecycle.wait_for_stop() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+            }
+        }
+    });
 }
 
 pub async fn claim_account(
@@ -1298,8 +1540,17 @@ pub fn validated_loopback_callback(
             anyhow::bail!("OAuth redirect state does not match")
         }
     }
-    if !submitted_query.contains_key("code") && !submitted_query.contains_key("error") {
-        anyhow::bail!("OAuth redirect contains no authorization result")
+    {
+        let mut results = submitted
+            .query_pairs()
+            .filter(|(key, _)| matches!(key.as_ref(), "code" | "error"));
+        anyhow::ensure!(
+            results
+                .next()
+                .is_some_and(|(_, value)| !value.trim().is_empty())
+                && results.next().is_none(),
+            "OAuth redirect must contain exactly one authorization result"
+        );
     }
     Ok(submitted)
 }
@@ -1307,7 +1558,7 @@ pub fn validated_loopback_callback(
 #[cfg(test)]
 mod credential_edit_tests;
 #[cfg(test)]
-mod late_authorization_tests;
+pub(super) mod late_authorization_tests;
 #[cfg(test)]
 mod rotation_tests;
 #[cfg(test)]

@@ -43,16 +43,30 @@ pub(in crate::tui) fn draw(
                 owner.server == index,
                 false,
             );
+            if owner.server == index {
+                rows.action_notice(&owner.status);
+                rows.action_notice(owner.read_error);
+            }
             rows.text("");
         }
-        if owner.loaded && owner.page.is_empty() {
-            rows.notice("No servers");
+        if owner.page.is_empty() {
+            rows.action_notice(&owner.status);
+            rows.action_notice(owner.read_error);
+            if !owner.loaded && owner.pending.is_some() {
+                rows.notice("Loading servers…");
+            } else if owner.loaded {
+                rows.notice("No servers");
+            }
         }
         let mut hints = Vec::new();
         if !owner.page.is_empty() {
             hints.extend([("↑↓ move", 0), ("Enter edit", 0)]);
         }
-        hints.extend([("Ctrl+N add", 0), ("r add remote", 0), ("Esc back", 0)]);
+        hints.extend([("F5 refresh", 0), ("Ctrl+N add", 1), ("r add remote", 2)]);
+        if owner.next_after.is_some() {
+            hints.push(("F6 next page", 0));
+        }
+        hints.push(("Esc back", 0));
         rows.draw(frame, area, footer, &hints, false, no_color);
         return;
     }
@@ -87,18 +101,38 @@ pub(in crate::tui) fn draw(
             rows.field_preview(
                 label,
                 names.unwrap_or_default(),
-                owner.fields[i].text() != owner.baseline[i],
+                owner.fields[i].text() != owner.baseline[i] || !owner.rebind.is_empty(),
             );
         } else {
             rows.field(
                 label,
                 &owner.fields[i],
                 selected,
-                owner.fields[i].text() != owner.baseline[i],
+                owner.fields[i].text() != owner.baseline[i]
+                    || (i == owner.secret_field() && !owner.rebind.is_empty()),
             );
         }
         if selected {
             rows.action_notice(&owner.status);
+            rows.action_notice(owner.read_error);
+            if i == owner.secret_field() && owner.loaded {
+                let project = owner.fields[5].text();
+                let mut changed = false;
+                let mut unavailable = false;
+                for (slot, saved) in owner.saved_bindings() {
+                    match owner.current_secret(saved, project, slot) {
+                        Some(current) if saved != current => changed = true,
+                        None => unavailable = true,
+                        _ => {}
+                    }
+                }
+                if unavailable {
+                    rows.notice("A saved secret is unavailable.");
+                }
+                if changed && owner.rebind.is_empty() {
+                    rows.notice("Secret changed. F7 selects the current version.");
+                }
+            }
         }
         rows.text("");
     }
@@ -110,16 +144,18 @@ pub(in crate::tui) fn draw(
             }
         }
     }
-    let mut hints = vec![("↑↓ move", 0), ("Ctrl+S save", 0)];
+    let mut hints = vec![("↑↓ move", 0), ("F5 refresh", 1)];
+    if owner.view.is_none() || owner.definition_dirty() {
+        hints.push(("Ctrl+S save server", 0));
+    }
     if owner.view.is_some() && !owner.dirty() {
         hints.push(("Ctrl+R remove", 1));
     }
     if owner.view.is_some() && !owner.definition_dirty() {
-        if owner.selected == 7 {
-            hints.push(("Ctrl+G save allowed tools", 1));
-        } else {
-            hints.extend([("Ctrl+E on/off", 2), ("Ctrl+L find tools", 3)]);
+        if owner.selected == 7 || owner.fields[7].text() != owner.baseline[7] {
+            hints.push(("Ctrl+G save allowed tools", 0));
         }
+        hints.extend([("Ctrl+E on/off", 2), ("Ctrl+L find tools", 2)]);
     }
     hints.push(("Esc back", 0));
     if owner.confirm.is_some() {
@@ -135,21 +171,36 @@ pub(in crate::tui) fn draw(
     );
     if let Some(operation) = &owner.confirm {
         let remove = matches!(operation, Operation::Remove(_));
-        let question = if remove {
-            format!(
+        let question = match operation {
+            Operation::Remove(_) => format!(
                 "Remove {}? Its tools stop working.",
                 owner
                     .view
                     .as_ref()
                     .map(|view| view.definition.label.as_str())
                     .unwrap_or_default()
-            )
-        } else {
-            "Discovery runs the server's command (not sandboxed) or connects over HTTPS.".into()
+            ),
+            Operation::Discover(_) if owner.local => {
+                "Find tools? This runs the server's command outside the sandbox.".into()
+            }
+            Operation::Discover(_) => "Find tools? This connects to the server over HTTPS.".into(),
+            Operation::Configure(change) => match owner.view.as_ref() {
+                Some(view) if view.enabled != change.enabled => {
+                    if change.enabled {
+                        "Enable this server?"
+                    } else {
+                        "Disable this server?"
+                    }
+                }
+                _ => "Change allowed tools?",
+            }
+            .into(),
+            Operation::Load(_) | Operation::Save(_) => unreachable!("not confirmed here"),
         };
         let modal = super::super::hub::Modal::Info {
             title: "Confirm".into(),
             lines: vec![question],
+            scroll: 0,
         };
         let hint = match (remove, owner.confirm_cancel) {
             (true, false) => "› Remove / Cancel",

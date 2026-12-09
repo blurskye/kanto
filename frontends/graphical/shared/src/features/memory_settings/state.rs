@@ -14,7 +14,6 @@ pub(super) struct SettingsFlight {
 pub(super) struct SettingsDraft {
     pub base: MemorySettingsSnapshot,
     pub value: MemorySettings,
-    pub budget: String,
     /// Name of the pool alias picked in this session; saved settings only hold ids.
     pub agent_model_label: Option<String>,
     pub edit: u64,
@@ -29,7 +28,6 @@ impl SettingsDraft {
     pub(super) fn new(base: MemorySettingsSnapshot) -> Self {
         Self {
             value: base.settings.clone(),
-            budget: base.settings.context_budget_tokens.to_string(),
             base,
             agent_model_label: None,
             edit: 0,
@@ -47,24 +45,13 @@ impl SettingsDraft {
             .checked_add(1)
             .expect("memory Settings generation exhausted");
     }
-    /// The budget only applies while memory is on, so it is hidden, and ignored
-    /// here, when the mode is Off.
-    pub(super) fn budget_shown(&self) -> bool {
-        self.value.mode.enabled()
-    }
     pub(super) fn dirty(&self) -> bool {
         self.value != self.base.settings
-            || (self.budget_shown()
-                && self.budget != self.base.settings.context_budget_tokens.to_string())
-    }
-    pub(super) fn numbers_valid(&self) -> bool {
-        !self.budget_shown() || budget_tokens(&self.budget).is_some()
     }
     pub(super) fn request(&self) -> Option<MemorySettingsSnapshot> {
         if self.pending
             || self.composing
             || !self.dirty()
-            || !self.numbers_valid()
             || (self
                 .value
                 .embedding_descriptor
@@ -74,15 +61,9 @@ impl SettingsDraft {
         {
             return None;
         }
-        let mut settings = self.value.clone();
-        settings.context_budget_tokens = if self.budget_shown() {
-            budget_tokens(&self.budget)?
-        } else {
-            self.base.settings.context_budget_tokens
-        };
         Some(MemorySettingsSnapshot {
             revision: self.base.revision,
-            settings,
+            settings: self.value.clone(),
         })
     }
     pub(super) fn owns(&self, flight: &SettingsFlight) -> bool {
@@ -95,11 +76,33 @@ impl SettingsDraft {
             && !self.composing
             && self.base.revision == flight.request.revision
     }
+    pub(super) fn use_reviewed(&mut self, saved: MemorySettingsSnapshot, keep_edits: bool) {
+        let old = &self.base.settings;
+        let mut value = saved.settings.clone();
+        if keep_edits && self.value.layers != old.layers {
+            value.layers = self.value.layers;
+        }
+        if keep_edits && self.value.agent_model != old.agent_model {
+            value.agent_model = self.value.agent_model.clone();
+        } else {
+            self.agent_model_label = None;
+        }
+        // Consent belongs to the selected embedding model, not to the new
+        // snapshot's model if another device changed that selection.
+        if keep_edits
+            && (self.value.embedding_descriptor != old.embedding_descriptor
+                || self.value.provider_embedding != old.provider_embedding)
+        {
+            value.embedding_descriptor = self.value.embedding_descriptor.clone();
+            value.provider_embedding = self.value.provider_embedding.clone();
+        }
+        self.base = saved;
+        self.value = value;
+        self.edited();
+    }
     /// A confirmed save becomes the new base. What was typed or composed since
     /// the save started stays exactly as it is.
     pub(super) fn accept(&mut self, saved: MemorySettingsSnapshot) {
-        // The budget editor is `budget`, not this scalar; keep only the metadata in sync.
-        self.value.context_budget_tokens = saved.settings.context_budget_tokens;
         self.base = saved;
     }
 }
@@ -108,6 +111,7 @@ impl SettingsDraft {
 pub(super) struct OriginalOperation {
     pub source: run_view::Source,
     pub submitted: SubmitMemoryOperation,
+    pub project_edit: Option<Edit>,
 }
 
 #[derive(Clone)]
@@ -143,8 +147,6 @@ impl EmbeddingIntent {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct ScopedOwner(pub RequestOwner);
 #[derive(Clone)]
 pub(super) struct RecordFlight {
     pub identity: Edit,
@@ -280,12 +282,12 @@ impl RecordEditor {
         self.fields().problem()
     }
     /// The edited fields as one full replacement of the saved version.
-    pub(super) fn correction(&self, chat_id: i64, mutation_id: String) -> UpdateMemoryRequest {
+    pub(super) fn correction(
+        &self,
+        chat_id: i64,
+        mutation_id: String,
+    ) -> Result<UpdateMemoryRequest, &'static str> {
         self.fields().correction(&self.base, chat_id, mutation_id)
-    }
-    /// The saved version with only the pin flipped; unsaved edits are not part of it.
-    pub(super) fn pin_toggle(&self, chat_id: i64, mutation_id: String) -> UpdateMemoryRequest {
-        pin_toggle(&self.base, chat_id, mutation_id)
     }
     pub(super) fn owns(&self, flight: &RecordFlight) -> bool {
         self.flight
@@ -309,14 +311,20 @@ pub(super) struct RetainedRecord {
 #[derive(Clone, Default)]
 pub(super) struct RecordPages {
     pub query: String,
+    pub error: Option<String>,
+    pub after: Option<String>,
     pub page: Option<MemoryPage>,
     pub retained: Vec<RetainedRecord>,
 }
 impl RecordPages {
     pub(super) fn can_append(&self, query: &str) -> bool {
-        self.query == query && self.page.as_ref().is_some_and(|page| page.more)
+        self.query == query
+            && self.after.is_some()
+            && self.page.as_ref().is_some_and(|page| page.more)
     }
     pub(super) fn publish(&mut self, next: MemoryPage, append: bool, owner: ScopeId) {
+        self.error = None;
+        self.after = next.records.last().map(|memory| memory.id.clone());
         for memory in &next.records {
             match self
                 .retained
@@ -343,12 +351,4 @@ impl RecordPages {
             self.page = Some(next);
         }
     }
-}
-#[derive(Clone)]
-pub(super) struct ExportPage {
-    pub owner: RequestOwner,
-    pub generation: u64,
-    pub text: String,
-    pub after: Option<String>,
-    pub more: bool,
 }

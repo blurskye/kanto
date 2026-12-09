@@ -1,13 +1,14 @@
-use super::*;
 use kanto_contracts::configuration::TailFile;
-use kanto_contracts::conversations::sessions::StoredMessage;
-use kanto_contracts::runs::{AgentChatIntent, AgentEvent};
-use kanto_runtime::runs::{lifecycle, service};
+use kanto_contracts::runs::{AgentChatIntent, AgentEvent, RunLifecycleState};
+use kanto_runtime::conversations::StoredMessage;
+use kanto_runtime::runs::{children, lifecycle, service, tail::Tail};
 
 #[tokio::test]
-#[cfg(unix)]
 async fn tail_is_authorized_bounded_persistent_and_never_replaces_a_human_boundary() {
-    use dioxus::server::axum::{routing::get, Json, Router};
+    use dioxus::server::axum::{
+        routing::{get, post},
+        Json, Router,
+    };
     use kanto_contracts::projects::ProjectTarget;
     use kanto_contracts::providers::accounts::ConnectProviderAccountRequest;
     use kanto_runtime::identity::caller::AuthenticatedCaller;
@@ -49,7 +50,7 @@ async fn tail_is_authorized_bounded_persistent_and_never_replaces_a_human_bounda
     .unwrap();
     let grant = project.directory.unwrap().id;
 
-    // Admission resolves a real account and model, but never calls inference.
+    // Only the delegated worker executes against this loopback provider.
     for key in ["NO_PROXY", "no_proxy"] {
         if std::env::var_os(key).is_none() {
             std::env::set_var(key, "localhost,127.0.0.1,::1");
@@ -67,6 +68,26 @@ async fn tail_is_authorized_bounded_persistent_and_never_replaces_a_human_bounda
                 "tool_call":true,
                 "reasoning":false
             }]}))
+        }),
+    )
+    .route(
+        "/chat/completions",
+        post(|Json(body): Json<serde_json::Value>| async move {
+            let messages = body["messages"].as_array().unwrap();
+            assert!(messages.iter().any(|message| message["content"]
+                .as_str()
+                .is_some_and(|text| text.ends_with("Only the delegated task sees this"))));
+            assert!(messages.iter().all(|message| message["content"]
+                .as_str()
+                .is_none_or(|text| !text.contains("Periodic agent tail file: tail.md"))));
+            (
+                [("content-type", "text/event-stream")],
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Worker saw its tail.\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ),
+            )
         }),
     );
     let provider =
@@ -100,6 +121,22 @@ async fn tail_is_authorized_bounded_persistent_and_never_replaces_a_human_bounda
         .unwrap();
     config.agents[0].tail = Some(TailFile::default());
     let agent = config.agents[0].id.clone();
+    config.preferences.subagents_enabled = true;
+    let worker = "tail-fixture-worker";
+    let mut worker_profile = config.agents[0].clone();
+    worker_profile.id = worker.into();
+    worker_profile.name = "Tail fixture worker".into();
+    worker_profile.is_main_agent = false;
+    worker_profile.is_subagent = true;
+    worker_profile.provider = "custom".into();
+    worker_profile.model = "tail-fixture-model".into();
+    worker_profile.model_selection = None;
+    worker_profile.default_thinking_variant = "Default".into();
+    worker_profile.tail = Some(TailFile {
+        path: "worker-tail.md".into(),
+        ..Default::default()
+    });
+    config.agents.push(worker_profile);
     kanto_runtime::configuration::service::save_verified(&resources, &caller, config)
         .await
         .unwrap();
@@ -123,7 +160,7 @@ async fn tail_is_authorized_bounded_persistent_and_never_replaces_a_human_bounda
     };
 
     // Ordinary chats get a scratch directory; bots can still start in Auto.
-    kanto_runtime::bots::migrate_bots(&store.database)
+    kanto_runtime::storage::db::migrations::bots::migrate(&store.database)
         .await
         .unwrap();
     let bot = kanto_runtime::bots::create(
@@ -261,62 +298,69 @@ async fn tail_is_authorized_bounded_persistent_and_never_replaces_a_human_bounda
         assert_eq!(resumed.completed, 10);
         assert_eq!(Tail::load(&store.database, &request).await?.last, Some(10));
 
-        std::fs::write(root.join("tail.md"), "Only the delegated task sees this")?;
-        let child_chat = store.create_chat("Independent worker").await?;
-        kanto_runtime::configuration::queue_saved_chat_fixture(
+        std::fs::write(
+            root.join("worker-tail.md"),
+            "Only the delegated task sees this",
+        )?;
+        let answer = children::delegate(
             &context,
-            intent(child_chat, Some(grant.clone())),
-            "tail-child",
+            "tail-bound",
+            chat,
+            0,
+            children::Delegate::Subagent(worker),
+            "Read the worker's own tail context.",
+            false,
+            false,
+            None,
         )
         .await?;
+        assert_eq!(answer.output, "Worker saw its tail.");
+        let children = kanto_runtime::storage::db::queries::runs::descendant_agent_runs(
+            &store.database,
+            "tail-bound",
+        )
+        .await?;
+        assert_eq!(children.len(), 1);
+        let child = service::inspect(&store.database, &children[0])
+            .await?
+            .unwrap();
+        assert_eq!(child.status, RunLifecycleState::Completed);
+        assert_eq!(child.parent_run_id.as_deref(), Some("tail-bound"));
+        assert_ne!(child.chat_id, chat);
         let (_, child_request, _, _, _) =
-            service::load_execution_fixture(&store.database, "tail-child")
+            service::load_execution_fixture(&store.database, &child.run_id)
                 .await?
                 .unwrap();
-        assert!(lifecycle::mark_running(&store.database, "tail-child").await?);
+        let child_tail = Tail::load(&store.database, &child_request).await?;
+        assert_eq!(child_tail.agent, worker);
+        assert_eq!(
+            child_tail
+                .config
+                .as_ref()
+                .map(|config| config.path.as_str()),
+            Some("worker-tail.md")
+        );
+        assert_eq!(child_tail.last, Some(0));
+        let (child_replay, _) = kanto_runtime::runs::context::transcript(
+            &store.database,
+            &root,
+            blobs,
+            &child_request,
+            String::new(),
+        )
+        .await?;
         assert!(
-            kanto_runtime::runs::context::transcript(
-                &store.database,
-                &root,
-                blobs,
-                &child_request,
-                String::new(),
-            )
-            .await?
-            .0
-            .iter()
-            .all(|m| !m.content.contains("Periodic agent tail file:")),
+            child_replay
+                .iter()
+                .all(|m| !m.content.contains("Periodic agent tail file: tail.md")),
             "A child chat does not inherit the parent's tail replay"
         );
-        let mut child_messages = Vec::new();
-        Tail::load(&store.database, &child_request)
-            .await?
-            .inject(
-                &context,
-                "tail-child",
-                &child_request,
-                child_chat,
-                0,
-                &mut child_messages,
-            )
-            .await?;
         assert!(
-            kanto_runtime::runs::context::transcript(
-                &store.database,
-                &root,
-                blobs,
-                &child_request,
-                String::new(),
-            )
-            .await?
-            .0
-            .iter()
-            .any(|m| m.content.contains("Only the delegated task sees this")),
+            child_replay
+                .iter()
+                .any(|m| m.content.ends_with("Only the delegated task sees this")),
             "Workers retain their own durable tail replay"
         );
-        assert!(child_messages[0]
-            .content
-            .ends_with("Only the delegated task sees this"));
         assert!(
             !kanto_runtime::runs::context::transcript(
                 &store.database,
@@ -330,15 +374,6 @@ async fn tail_is_authorized_bounded_persistent_and_never_replaces_a_human_bounda
             .iter()
             .any(|m| m.content.contains("Only the delegated task sees this")),
             "Child context is inspectable but never becomes the parent's direct replay"
-        );
-        assert!(
-            lifecycle::settle(
-                &store.database,
-                "tail-child",
-                lifecycle::TerminalStatus::Completed,
-                None
-            )
-            .await?
         );
 
         for path in ["missing.md", "oversized.md", "symlink.md"] {

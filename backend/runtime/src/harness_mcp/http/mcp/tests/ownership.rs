@@ -19,6 +19,7 @@ async fn close_waits_for_registered_preclaim_and_precommit_owners_without_fabric
         let probe = probe(&tools, stage).await;
         let caller = tokio::spawn({
             let proof = proof.clone();
+            let session = session.clone();
             async move {
                 proof
                     .receive(
@@ -35,8 +36,27 @@ async fn close_waits_for_registered_preclaim_and_precommit_owners_without_fabric
         tokio::time::timeout(Duration::from_secs(10), probe.reached())
             .await
             .unwrap();
+        let mut other_requests = Vec::new();
+        for _ in 1..IN_FLIGHT_REQUESTS {
+            other_requests.push(proof.reserve_request(Some(&session)).await.unwrap());
+        }
+        let ping_body = rpc(3, "ping", json!({}));
+        let mut ping = Box::pin(proof.receive(&ping_body, Some(&session)));
+        assert!(futures_util::poll!(&mut ping).is_pending());
+        drop(other_requests.pop().unwrap());
+        let response = bounded(ping).await.unwrap().payload.unwrap();
+        assert_eq!(response["id"], 3);
+        assert_eq!(response["result"], json!({}));
+
+        other_requests.push(proof.reserve_request(Some(&session)).await.unwrap());
+        let mut queued = Box::pin(proof.reserve_request(Some(&session)));
+        assert!(futures_util::poll!(&mut queued).is_pending());
         let finish = tokio::spawn(tools.finish());
-        proof.wait_for_close().await;
+        assert!(
+            bounded(queued).await.is_err(),
+            "close wakes queued requests"
+        );
+        drop(other_requests);
         assert!(
             !finish.is_finished(),
             "close cannot report joined while the original claim owner is paused"
@@ -214,6 +234,7 @@ async fn accepted_unsettled_close_recovers_once_as_unknown_without_replay_refund
             &f.resources.store.database,
             request.chat_id(),
             &run,
+            crate::runs::lifecycle::TerminalStatus::Interrupted,
             "Run interrupted by a backend restart; accepted work was not replayed.",
         )
         .await
@@ -256,7 +277,8 @@ async fn codemode_native_invocation_surface_keeps_original_backend_declarations_
         crate::configuration::service::load(&f.resources.store.database, f.caller.principal())
             .await
             .unwrap();
-    config.preferences.codemode = kanto_contracts::configuration::Codemode::Only;
+    config.preferences.model_rules.all.codemode =
+        Some(kanto_contracts::configuration::Codemode::Only);
     // A fresh install offers the built-in coding agent as a worker. Turn subagents
     // off so the declared tools are the backend's own, without delegation.
     config.preferences.subagents_enabled = false;
@@ -266,23 +288,15 @@ async fn codemode_native_invocation_surface_keeps_original_backend_declarations_
     let mut intent = original::intent();
     intent.access_scope = kanto_contracts::runs::access::AccessScope::FullAccess;
     let (run, _, lease, tools) = owned(&f, "mcp-codemode-declarations", intent).await;
-    assert_eq!(
-        tools
-            .tools
-            .exposed
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["exec"]
-    );
+    assert_eq!(tools.offered_names(), ["exec"]);
     assert!(tools
         .tools
-        .declared
+        .catalog
         .iter()
         .any(|tool| tool.name == "list_projects"));
     assert!(!tools
         .tools
-        .declared
+        .catalog
         .iter()
         .any(|tool| matches!(tool.name.as_str(), "exec" | "call_tool" | "subagent_start")));
     let (proof, session) = ready(&f, &tools).await;
@@ -294,18 +308,22 @@ async fn codemode_native_invocation_surface_keeps_original_backend_declarations_
         .unwrap();
     assert_eq!(catalog["result"]["tools"][0]["name"], "exec");
     assert!(!catalog.to_string().contains("subagent_start"));
-    assert!(
-        proof
-            .receive(
-                &rpc(
-                    3,
-                    "tools/call",
-                    json!({"name":"list_projects","arguments":{}})
-                ),
-                Some(&session)
-            )
-            .await
-            .is_err(),
+    let denied = proof
+        .receive(
+            &rpc(
+                3,
+                "tools/call",
+                json!({"name":"list_projects","arguments":{}}),
+            ),
+            Some(&session),
+        )
+        .await
+        .unwrap()
+        .payload
+        .unwrap();
+    assert_eq!(denied["id"], 3);
+    assert_eq!(
+        denied["error"]["code"], -32602,
         "native bypass of the selected exec surface is refused"
     );
     // Declaration proof only; actual owned interpreter invocation is a separate
@@ -405,6 +423,14 @@ async fn canonical_oversize_result_is_retained_and_transport_stays_usable() {
             proof.receive(&body, Some(&session)).await.is_err(),
             "lost/oversized response cannot replay the original call"
         );
+        let ping = proof
+            .receive(&rpc(3, "ping", json!({})), Some(&session))
+            .await
+            .unwrap()
+            .payload
+            .unwrap();
+        assert_eq!(ping["id"], 3);
+        assert_eq!(ping["result"], json!({}));
         tools.finish().await.unwrap();
         let rows = crate::storage::db::queries::conversations::load_chat(
             &f.resources.store.database,
@@ -441,6 +467,7 @@ async fn canonical_oversize_result_is_retained_and_transport_stays_usable() {
             &f.resources.store.database,
             request.chat_id(),
             &run,
+            crate::runs::lifecycle::TerminalStatus::Interrupted,
             "Transport result unavailable",
         )
         .await
@@ -504,7 +531,6 @@ async fn missing_or_substituted_project_scope_cannot_reopen_a_current_equal_dire
             &accepted.run_id,
             &request,
             owner,
-            PluginEngine::ProviderSession,
             "native-original",
         )
         .await

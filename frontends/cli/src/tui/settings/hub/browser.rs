@@ -5,18 +5,24 @@ use super::{
 };
 use crate::tui::{Completion, RequestKind, TuiApp};
 use kanto_client::browser_sessions::BrowserSessionConnection;
-use kanto_contracts::browser::{BrowserProfileChange, BrowserProfiles, ChangeBrowserProfiles};
+use kanto_contracts::browser::{
+    BrowserProfileChange, BrowserProfileName, BrowserProfiles, BrowserResult, ChangeBrowserProfiles,
+};
 
 const SANDBOX: &str = "Sandbox (signed out)";
-const ADD_ERROR: &str = "Couldn't add the profile. Try again.";
-const DEFAULT_ERROR: &str = "Couldn't change the default profile. Try again.";
-const AGENT_ERROR: &str = "Couldn't change the Agent profile. Try again.";
+const ADD_ERROR: &str = "Couldn't add the profile.";
+const DEFAULT_ERROR: &str = "Couldn't change the default profile.";
+const AGENT_ERROR: &str = "Couldn't change the Agent profile.";
+const LOAD_ERROR: &str = "Couldn't load profiles.";
+const ADD_LOAD_ERROR: &str = "Couldn't load profiles. Press F5 to retry.";
 
 #[derive(Default)]
 pub(super) struct State {
     roster: Option<BrowserProfiles>,
     reading: bool,
     writing: Option<Id>,
+    needs_refresh: bool,
+    load_failed: bool,
 }
 
 impl State {
@@ -24,9 +30,19 @@ impl State {
         self.writing.is_some()
     }
 
+    fn busy(&self) -> bool {
+        self.reading || self.saving()
+    }
+
+    fn editable(&self) -> Option<&BrowserProfiles> {
+        self.roster
+            .as_ref()
+            .filter(|_| !self.busy() && !self.needs_refresh && !self.load_failed)
+    }
+
     pub(super) fn rows(&self) -> Vec<Row> {
         let control = |row: Row| {
-            if self.writing.as_ref() == Some(&row.id) || self.reading || self.roster.is_none() {
+            if self.editable().is_none() {
                 row.locked()
             } else {
                 row
@@ -37,6 +53,14 @@ impl State {
             Row::note("Each keeps its own cookies and sign-ins", ""),
             control(Row::new(Id::BrowserAdd, "Add profile", "", Control::Action)),
         ];
+        if self.load_failed {
+            rows.push(Row::new(
+                Id::BrowserReload,
+                "Reload profiles",
+                "",
+                Control::Action,
+            ));
+        }
         if let Some(roster) = &self.roster {
             rows.extend(roster.profiles.iter().map(|profile| {
                 let detail = if profile.id == roster.default_profile {
@@ -96,16 +120,20 @@ impl State {
         options
     }
 
+    fn create_request(&self, name: BrowserProfileName<'_>) -> Option<ChangeBrowserProfiles> {
+        let roster = self.editable()?;
+        Some(ChangeBrowserProfiles {
+            expected_revision: roster.revision,
+            change: BrowserProfileChange::Create {
+                name: name.as_str().into(),
+            },
+        })
+    }
+
     fn request(&self, change: BrowserProfileChange) -> Option<ChangeBrowserProfiles> {
-        if self.saving() || self.reading {
-            return None;
-        }
-        let roster = self.roster.as_ref()?;
+        let roster = self.editable()?;
         let exists = |id: &str| roster.profiles.iter().any(|profile| profile.id == id);
         let allowed = match &change {
-            BrowserProfileChange::Create { name } => {
-                !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
-            }
             BrowserProfileChange::SetDefault { id } => id != &roster.default_profile && exists(id),
             BrowserProfileChange::SetAgent { id } => {
                 id != &roster.agent_profile && id.as_deref().is_none_or(exists)
@@ -119,9 +147,11 @@ impl State {
     }
 }
 
+type RosterReply = Result<BrowserResult<BrowserProfiles>, ClientError>;
+
 pub(in crate::tui) enum Reply {
-    Load(Option<BrowserProfiles>),
-    Save(Id, Option<BrowserProfiles>),
+    Load(RosterReply),
+    Save(Id, RosterReply),
 }
 
 fn clear_errors(hub: &mut Owner) {
@@ -131,52 +161,56 @@ fn clear_errors(hub: &mut Owner) {
 }
 
 impl TuiApp {
+    pub(in crate::tui) fn refresh_active_browser_profiles(&mut self) -> anyhow::Result<()> {
+        let hub = &self.selected().transcript.settings.hub;
+        if hub.visible && hub.section() == Section::Browser && hub.browser.needs_refresh {
+            self.load_browser_profiles()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn load_browser_profiles(&mut self) -> anyhow::Result<()> {
-        let Some(runtime) = self.state.runtime.clone() else {
-            return Ok(());
-        };
-        let state = &mut self.selected_mut().transcript.settings.hub.browser;
-        if state.reading || state.saving() {
+        if self.selected().transcript.settings.hub.browser.busy() {
             return Ok(());
         }
         let owner = self
             .sessions
             .capture_request(self.selected_id(), RequestKind::Mutation)?;
-        self.selected_mut().transcript.settings.hub.browser.reading = true;
+        let hub = &mut self.selected_mut().transcript.settings.hub;
+        hub.browser.reading = true;
+        hub.browser.needs_refresh = false;
+        hub.browser.load_failed = false;
+        hub.clear_error(&Id::BrowserReload);
         let sender = self.sender.clone();
-        runtime.spawn(async move {
-            let view = owner
-                .session
-                .connection()
-                .browser_profiles()
-                .await
-                .ok()
-                .and_then(Result::ok);
-            let _ = sender.send(Completion::BrowserProfiles(owner, Reply::Load(view)));
-        });
+        if let Some(runtime) = self.state.runtime.clone() {
+            runtime.spawn(async move {
+                let view = owner.session.connection().browser_profiles().await;
+                let _ = sender.send(Completion::BrowserProfiles(owner, Reply::Load(view)));
+            });
+        } else {
+            self.browser_profiles_reply(owner, Reply::Load(Err(ClientError::Offline)));
+        }
         Ok(())
     }
 
     pub(super) fn browser_activate(&mut self, id: Id) -> anyhow::Result<()> {
+        if id == Id::BrowserReload {
+            return self.load_browser_profiles();
+        }
         let hub = &mut self.selected_mut().transcript.settings.hub;
-        if hub.browser.reading || hub.browser.saving() {
-            return Ok(());
-        }
-        if matches!(id, Id::BrowserAdd | Id::BrowserDefault | Id::BrowserAgent) {
-            clear_errors(hub);
-        }
-        let Some(roster) = &hub.browser.roster else {
+        let Some(roster) = hub.browser.editable() else {
             return Ok(());
         };
+        let default = roster.default_profile.clone();
+        let agent = roster.agent_profile.clone().unwrap_or_default();
+        clear_errors(hub);
         match id {
             Id::BrowserAdd => hub.open_text(id, "Add profile", "", false),
             Id::BrowserDefault => {
-                let value = roster.default_profile.clone();
-                hub.open_choice(id, "Default profile", Some(&value));
+                hub.open_choice(id, "Default profile", Some(&default));
             }
             Id::BrowserAgent => {
-                let value = roster.agent_profile.clone().unwrap_or_default();
-                hub.open_choice(id, "Agent profile", Some(&value));
+                hub.open_choice(id, "Agent profile", Some(&agent));
             }
             _ => {}
         }
@@ -184,19 +218,20 @@ impl TuiApp {
     }
 
     pub(super) fn add_browser_profile(&mut self, name: String) -> anyhow::Result<()> {
-        let name = name.trim();
-        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+        let Ok(name) = BrowserProfileName::parse(&name) else {
             self.selected_mut()
                 .transcript
                 .settings
                 .hub
                 .text_error(ADD_ERROR);
             return Ok(());
+        };
+        let hub = &mut self.selected_mut().transcript.settings.hub;
+        if hub.browser.load_failed {
+            hub.text_error(ADD_LOAD_ERROR);
         }
-        self.save_browser_profile(
-            Id::BrowserAdd,
-            BrowserProfileChange::Create { name: name.into() },
-        )
+        let request = hub.browser.create_request(name);
+        self.save_browser_profile(Id::BrowserAdd, request)
     }
 
     pub(super) fn browser_choose(&mut self, id: Id, value: String) -> anyhow::Result<()> {
@@ -207,18 +242,22 @@ impl TuiApp {
             },
             _ => return Ok(()),
         };
-        self.save_browser_profile(id, change)
-    }
-
-    fn save_browser_profile(&mut self, id: Id, change: BrowserProfileChange) -> anyhow::Result<()> {
-        let Some(request) = self
+        let request = self
             .selected()
             .transcript
             .settings
             .hub
             .browser
-            .request(change)
-        else {
+            .request(change);
+        self.save_browser_profile(id, request)
+    }
+
+    fn save_browser_profile(
+        &mut self,
+        id: Id,
+        request: Option<ChangeBrowserProfiles>,
+    ) -> anyhow::Result<()> {
+        let Some(request) = request else {
             return Ok(());
         };
         let owner = self
@@ -234,13 +273,11 @@ impl TuiApp {
                     .session
                     .connection()
                     .change_browser_profiles(request)
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
+                    .await;
                 let _ = sender.send(Completion::BrowserProfiles(owner, Reply::Save(id, view)));
             });
         } else {
-            self.browser_profiles_reply(owner, Reply::Save(id, None));
+            self.browser_profiles_reply(owner, Reply::Save(id, Err(ClientError::Offline)));
         }
         Ok(())
     }
@@ -251,16 +288,39 @@ impl TuiApp {
             match reply {
                 Reply::Load(view) if hub.browser.reading => {
                     hub.browser.reading = false;
-                    if let Some(view) = view {
-                        hub.browser.roster = Some(view);
+                    match view {
+                        Ok(Ok(view)) => {
+                            hub.clear_error(&Id::BrowserReload);
+                            hub.browser.load_failed = false;
+                            hub.browser.roster = Some(view);
+                            if let Some(Modal::Text {
+                                id: Id::BrowserAdd,
+                                error,
+                                error_scroll,
+                                ..
+                            }) = hub.modal.as_mut()
+                            {
+                                if error.as_deref() == Some(ADD_LOAD_ERROR) {
+                                    *error = None;
+                                    *error_scroll = 0;
+                                }
+                            }
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            hub.browser.load_failed = true;
+                            hub.set_error(Id::BrowserReload, LOAD_ERROR.into());
+                        }
                     }
                     false
                 }
                 Reply::Save(id, result) if hub.browser.writing.as_ref() == Some(&id) => {
                     hub.browser.writing = None;
-                    if let Some(view) = result {
+                    if let Ok(Ok(view)) = result {
                         clear_errors(hub);
+                        hub.clear_error(&Id::BrowserReload);
                         hub.browser.roster = Some(view);
+                        hub.browser.load_failed = false;
+                        hub.browser.needs_refresh = false;
                         if matches!(
                             hub.modal(),
                             Some(Modal::Text {
@@ -272,6 +332,7 @@ impl TuiApp {
                         }
                         return false;
                     }
+                    hub.browser.needs_refresh = true;
                     match id {
                         Id::BrowserAdd
                             if matches!(
@@ -296,7 +357,7 @@ impl TuiApp {
         let _ = self.sessions.finish_request(&owner);
         // Refresh after an ambiguous failure or changed roster; never repeat a write.
         if refresh == Some(true) && self.selected_id() == owner.tab {
-            let _ = self.load_browser_profiles();
+            let _ = self.refresh_active_browser_profiles();
         }
     }
 }
@@ -332,20 +393,22 @@ mod tests {
         app.open_settings_hub(Section::Browser).unwrap();
         state(&mut app).reading = true;
         let request = owner(&mut app);
-        app.browser_profiles_reply(request, Reply::Load(None));
-        assert!(!screen(&mut app, 80, 24).contains("Couldn't"));
+        app.browser_profiles_reply(request, Reply::Load(Err(ClientError::Offline)));
+        assert!(screen(&mut app, 80, 24).contains(LOAD_ERROR));
         let mut roster = BrowserProfiles {
             revision: 1,
             profiles: vec![SavedBrowserProfile {
+                folder_path: None,
                 id: "personal".into(),
                 name: "Personal".into(),
+                agent_grant: kanto_contracts::browser::BrowserGrant::None,
             }],
             default_profile: "personal".into(),
             agent_profile: None,
         };
         state(&mut app).reading = true;
         let request = owner(&mut app);
-        app.browser_profiles_reply(request, Reply::Load(Some(roster.clone())));
+        app.browser_profiles_reply(request, Reply::Load(Ok(Ok(roster.clone()))));
         assert!(screen(&mut app, 100, 32).contains(SANDBOX));
         capture(&mut app, "settings-browser-profiles");
 
@@ -387,12 +450,18 @@ mod tests {
             if row != Id::BrowserAdd {
                 app.selected_mut().transcript.settings.hub.set_modal(None);
             }
-            let request = state(&mut app).request(change.clone()).unwrap();
+            let build = |state: &State| match &change {
+                BrowserProfileChange::Create { name } => {
+                    state.create_request(BrowserProfileName::parse(name).unwrap())
+                }
+                _ => state.request(change.clone()),
+            };
+            let request = build(state(&mut app)).unwrap();
             assert_eq!(request.expected_revision, roster.revision);
             assert_eq!(request.change, change);
 
             state(&mut app).writing = Some(row.clone());
-            assert!(state(&mut app).request(change.clone()).is_none());
+            assert!(build(state(&mut app)).is_none());
             assert_eq!(
                 state(&mut app)
                     .rows()
@@ -400,11 +469,15 @@ mod tests {
                     .filter(|row| row.selectable() && !row.enabled)
                     .map(|row| row.id)
                     .collect::<Vec<_>>(),
-                [row.clone()]
+                [Id::BrowserAdd, Id::BrowserDefault, Id::BrowserAgent]
             );
             capture(&mut app, pending);
             let request = owner(&mut app);
-            app.browser_profiles_reply(request, Reply::Save(row.clone(), None));
+            app.browser_profiles_reply(
+                request,
+                Reply::Save(row.clone(), Err(ClientError::Offline)),
+            );
+            assert!(state(&mut app).editable().is_none());
             assert!(screen(&mut app, 100, 32).contains(error));
             capture(&mut app, failed);
 
@@ -412,8 +485,10 @@ mod tests {
             match change {
                 BrowserProfileChange::Create { name } => {
                     roster.profiles.push(SavedBrowserProfile {
+                        folder_path: None,
                         id: "work".into(),
                         name,
+                        agent_grant: kanto_contracts::browser::BrowserGrant::None,
                     })
                 }
                 BrowserProfileChange::SetDefault { id } => roster.default_profile = id,
@@ -422,7 +497,7 @@ mod tests {
             }
             state(&mut app).writing = Some(row.clone());
             let request = owner(&mut app);
-            app.browser_profiles_reply(request, Reply::Save(row, Some(roster.clone())));
+            app.browser_profiles_reply(request, Reply::Save(row, Ok(Ok(roster.clone()))));
             assert_eq!(state(&mut app).roster.as_ref(), Some(&roster));
             assert!(!screen(&mut app, 80, 24).contains(error));
             capture(&mut app, applied);

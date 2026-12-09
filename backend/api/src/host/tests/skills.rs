@@ -33,14 +33,27 @@ async fn listed(app: &Router, token: &str, name: &str) -> Option<SkillListingEnt
         .find(|entry| entry.target.name == name)
 }
 
-#[tokio::test]
-async fn skills_preview_install_switch_and_remove_over_http() {
+#[test]
+fn skills_preview_install_switch_and_remove_over_http() {
+    crate::test_directory::run_in_child(
+        "KANTO_SKILLS_INSTALL_FIXTURE",
+        "host::tests::skills::skills_preview_install_switch_and_remove_over_http",
+        &[],
+        |_| {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(check_preview_install_switch_and_remove())
+        },
+    );
+}
+
+async fn check_preview_install_switch_and_remove() {
     let (_root, store, app) = app().await;
     let now = kanto_runtime::storage::unix_timestamp().unwrap() as i64;
     let session = store.identity().issue_session("owner", now).await.unwrap();
     let token = session.token.as_str();
     let name = format!("http-skill-{:08x}", rand::random::<u32>());
-    let pack = std::env::temp_dir().join(format!("kanto-pack-{:032x}", rand::random::<u128>()));
+    let pack = crate::test_directory::TestDirectory::new("kanto-pack");
     std::fs::create_dir_all(pack.join(&name)).unwrap();
     std::fs::write(
         pack.join(&name).join("SKILL.md"),
@@ -92,7 +105,7 @@ async fn skills_preview_install_switch_and_remove_over_http() {
         kanto_client::connection::ClientError::Conflict
     ));
 
-    let install = json!({"request":{"source":source,"name":name,"scope":"personal","project_directory_id":null}});
+    let install = json!({"request":{"source":source,"name":name,"scope":"personal","project_directory_id":"unavailable-project"}});
     let (status, value) = post(&app, Some(token), "/api/settings/skills/install", install).await;
     assert_eq!(status, StatusCode::OK, "{value}");
     let skill = listed(&app, token, &name).await.unwrap();
@@ -122,7 +135,7 @@ async fn skills_preview_install_switch_and_remove_over_http() {
         "copying into a project needs a project: {value}"
     );
 
-    let target = json!({"target":{"name":name,"scope":"personal","project_directory_id":null}});
+    let target = json!({"target":{"name":name,"scope":"personal","project_directory_id":"unavailable-project"}});
     let (status, value) = post(
         &app,
         Some(token),
@@ -134,21 +147,46 @@ async fn skills_preview_install_switch_and_remove_over_http() {
     let (status, value) = post(&app, Some(token), "/api/settings/skills/remove", target).await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(listed(&app, token, &name).await.is_none());
-    let _ = std::fs::remove_dir_all(&pack);
 }
 
 #[cfg(all(unix, feature = "server"))]
-#[tokio::test]
-async fn skills_client_round_trips_every_scope_and_denies_another_users_project() {
+#[test]
+fn skills_client_round_trips_every_scope_and_denies_another_users_project() {
+    crate::test_directory::run_in_child(
+        "KANTO_SKILLS_LIST_FIXTURE",
+        "host::tests::skills::skills_client_round_trips_every_scope_and_denies_another_users_project",
+        &[],
+        |root| {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(check_skill_scopes(root))
+        },
+    );
+}
+
+#[cfg(all(unix, feature = "server"))]
+async fn check_skill_scopes(home: &std::path::Path) {
     use kanto_client::{
         connection::ClientError,
         in_process::{InProcessBody, InProcessConnection},
         skills::SkillsConnection,
     };
 
+    let personal_name = "fixture-personal";
+    let personal_skill = home.join(".agents/skills").join(personal_name);
+    std::fs::create_dir_all(&personal_skill).unwrap();
+    std::fs::write(
+        personal_skill.join("SKILL.md"),
+        "---\nname: fixture-personal\ndescription: From the fixture home.\n---\nSteps.\n",
+    )
+    .unwrap();
+
     let (root, store, app) = app().await;
     let now = crate::auth::http::now().unwrap();
-    sqlx::query("insert into users(id,username,role,enabled,created_at,updated_at) values('other','other','admin',true,1,1)")
+    // The installation owner was created first; the fixture's second admin
+    // must not win the owner lookup's timestamp/ID ordering.
+    sqlx::query("insert into users(id,username,role,enabled,created_at,updated_at) values('other','other','admin',true,$1,$1)")
+        .bind(now)
         .execute(store.database.sqlite_pool().unwrap()).await.unwrap();
     let owner = store.identity().issue_session("owner", now).await.unwrap();
     let other = store.identity().issue_session("other", now).await.unwrap();
@@ -199,12 +237,15 @@ async fn skills_client_round_trips_every_scope_and_denies_another_users_project(
         .list_skills(SkillListingScope::Personal.first_page())
         .await
         .unwrap();
-    assert!(personal
-        .entries
-        .iter()
-        .all(|entry| entry.target.scope == SkillScope::Personal));
+    let [personal_entry] = personal.entries.as_slice() else {
+        panic!("expected exactly one fixture personal skill");
+    };
+    assert_eq!(personal_entry.target.name, personal_name);
+    assert_eq!(personal_entry.target.scope, SkillScope::Personal);
+    assert!(personal.next_cursor.is_none());
     let allowed = SkillListingScope::Project(ids[0].clone());
     let project = client.list_skills(allowed.first_page()).await.unwrap();
+    assert!(project.entries.contains(personal_entry));
     let target = project
         .entries
         .iter()
@@ -215,17 +256,20 @@ async fn skills_client_round_trips_every_scope_and_denies_another_users_project(
         Some(ids[0].as_str())
     );
     let mut request = SkillListingScope::AllProjects.first_page();
-    loop {
-        let page = client.list_skills(request.clone()).await.unwrap();
-        if page.entries.contains(target) {
-            assert!(page.next_cursor.is_none());
-            break;
-        }
-        request.cursor = Some(
-            page.next_cursor
-                .expect("the allowed project follows personal skills"),
-        );
-    }
+    request.limit = 1;
+    let first = client.list_skills(request.clone()).await.unwrap();
+    assert_eq!(
+        first.entries.as_slice(),
+        std::slice::from_ref(personal_entry)
+    );
+    request.cursor = Some(
+        first
+            .next_cursor
+            .expect("the allowed project follows personal skills"),
+    );
+    let last = client.list_skills(request).await.unwrap();
+    assert_eq!(last.entries.as_slice(), std::slice::from_ref(target));
+    assert!(last.next_cursor.is_none());
     let denied = SkillListingScope::Project(ids[1].clone()).first_page();
     assert!(matches!(
         client.list_skills(denied).await,

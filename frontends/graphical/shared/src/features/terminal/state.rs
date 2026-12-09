@@ -6,7 +6,10 @@ use kanto_contracts::projects::terminal::{self as wire, *};
 use kanto_frontend_shared::terminal::{
     valid_paste, Call, NotSent, Outcome, TerminalReply, TerminalRequest, TerminalSession,
 };
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::HashMap,
+    rc::{Rc, Weak},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TerminalScope {
@@ -88,17 +91,19 @@ pub(crate) struct TerminalModel {
     pub outgoing: Option<TerminalRequest>,
     /// A request the driver has sent and not yet heard back about.
     pub in_flight: bool,
+    driver: Weak<()>,
     /// Stop was pressed while a call was in flight. It is sent once that call settles.
     pub stop_requested: bool,
     /// The session's read was dropped with a view that is gone, so it must be asked again.
     pub reread: bool,
-    /// The user agreed to full host access in this chat, so the dialog is shown once.
-    pub acknowledgement: bool,
-    pub error: Option<String>,
+    error: Option<String>,
+    /// A screen read or an acknowledgement for later queued keys cannot confirm this input.
+    input_warning: Option<String>,
     /// The grid the screen was last measured at. The next request asks the shell for it.
     pub grid: Option<TerminalSize>,
     pub capture_text: String,
     pub capture_base: String,
+    pub capture_rejected: Option<String>,
     pub capture_reset: bool,
     pub last_input_at: u128,
     pub composing: bool,
@@ -118,6 +123,22 @@ impl TerminalStore {
                 && model.busy()
         })
     }
+    pub(crate) fn workspace_tab_busy(
+        &self,
+        scope: &crate::features::workspace::Scope,
+        tab: u64,
+    ) -> bool {
+        self.models.iter().any(|(identity, model)| {
+            identity.target.runtime_id == scope.runtime_id
+                && identity.principal == scope.principal_id
+                && identity.target.chat_id == scope.chat_id
+                && scope.project_directory_id.as_deref()
+                    == Some(identity.target.project_directory_id.as_str())
+                && identity.owner == scope.owner
+                && identity.tab == tab
+                && model.busy()
+        })
+    }
     /// A tab can close only once its shell is stopped; nothing else would stop it.
     pub(crate) fn busy(&self, scope: &TerminalScope) -> bool {
         self.model(scope).is_some_and(TerminalModel::busy)
@@ -131,20 +152,38 @@ impl TerminalStore {
     pub fn activate(&mut self, scope: &TerminalScope, owner: Rc<()>) {
         let changed = self.binding.as_ref() != Some(scope)
             || !self.owner.as_ref().is_some_and(|v| Rc::ptr_eq(v, &owner));
-        self.binding = Some(scope.clone());
-        self.owner = Some(owner);
         if !changed {
             return;
         }
+        if let Some(previous) = self.binding.clone() {
+            self.model_mut(&previous).retire_sink();
+        }
+        self.binding = Some(scope.clone());
+        self.owner = Some(owner);
         let model = self.model_mut(scope);
-        model.in_flight = false;
-        model.capture_reset = false;
-        model.outgoing = None;
-        if model.session.pending().is_some() {
+        model.retire_sink();
+        if model.in_flight {
+            // Switching tabs doesn't unmount the driver or stop its reply.
+            if model.driver.upgrade().is_some() {
+                return;
+            }
+            model.in_flight = false;
+            model.session.lose_reply();
+        }
+        if model.session.checking_cleanup() && model.outgoing.is_none() {
+            // The old pane may have dropped the read. Resume checking without replaying the command.
+            model.outgoing = model.session.replace_read();
+        } else if model.session.pending().is_some() && model.outgoing.is_none() {
             // The call may or may not have run. Nothing repeats by itself; the user retries it.
             model.error = Some("Couldn't confirm the last action. Retry it.".into());
-        } else {
+        } else if model.outgoing.is_none() && !model.session.unavailable() {
             model.reread = true;
+        }
+    }
+    pub fn deactivate(&mut self, scope: &TerminalScope, owner: &Rc<()>) {
+        if self.current(scope, owner) {
+            self.model_mut(scope).retire_sink();
+            self.owner = None;
         }
     }
     pub fn current(&self, scope: &TerminalScope, owner: &Rc<()>) -> bool {
@@ -165,7 +204,7 @@ impl TerminalStore {
             return;
         }
         let model = self.model_mut(scope);
-        if !model.acknowledgement || model.in_flight || model.session.pending().is_some() {
+        if model.in_flight || model.session.pending().is_some() {
             return;
         }
         if model
@@ -183,6 +222,7 @@ impl TerminalStore {
             Ok(request) => {
                 model.outgoing = Some(request);
                 model.error = None;
+                model.input_warning = None;
             }
             Err(refused) => model.error = Some(refusal_text(refused).into()),
         }
@@ -193,21 +233,48 @@ impl TerminalStore {
             self.model_mut(scope).request_stop();
         }
     }
-    /// Sends typed text or a paste now, or holds it behind the call in flight.
-    pub fn input(&mut self, scope: &TerminalScope, text: String, paste: bool) {
-        if self.binding.as_ref() != Some(scope) || text.is_empty() {
+    /// Stops under retained authority, retrying only an outstanding Close.
+    pub fn stop_retained(&mut self, scope: &TerminalScope) {
+        if self.binding.as_ref() != Some(scope) {
             return;
         }
         let model = self.model_mut(scope);
-        if (paste && !valid_paste(&text)) || text.len() > MAX_INPUT_BYTES {
-            model.error = Some("Input over 16 KiB or with escape sequences wasn't sent.".into());
-            return;
+        if model.session.stopping() {
+            if !model.in_flight && model.outgoing.is_none() {
+                model.outgoing = model.session.retry();
+                model.error = None;
+            }
+        } else {
+            model.request_stop();
         }
-        model.last_input_at = crate::platform::clock::now_nanos();
+    }
+    /// Sends typed text or a paste now, or holds it behind the call in flight.
+    pub fn input(&mut self, scope: &TerminalScope, text: String, paste: bool) -> bool {
+        if self.binding.as_ref() != Some(scope) {
+            return false;
+        }
+        let model = self.model_mut(scope);
+        if text.is_empty() {
+            return true;
+        }
+        if (paste && !valid_paste(&text)) || text.len() > MAX_INPUT_BYTES {
+            model.input_warning =
+                Some("Input over 16 KiB or with escape sequences wasn't sent.".into());
+            return false;
+        }
         match model.session.input(text, paste) {
-            Ok(Some(request)) => model.outgoing = Some(request),
-            Ok(None) => {}
-            Err(refused) => model.error = Some(refusal_text(refused).into()),
+            Ok(request) => {
+                if let Some(request) = request {
+                    model.outgoing = Some(request);
+                }
+                model.last_input_at = crate::platform::clock::now_nanos();
+                model.input_warning = None;
+                true
+            }
+            Err(refused) => {
+                model.input_warning = Some(refusal_text(refused).into());
+                false
+            }
         }
     }
     /// Reads a missing terminal again without replaying its retained call; otherwise retries it.
@@ -237,19 +304,77 @@ impl TerminalModel {
             session: TerminalSession::new(target),
             outgoing: None,
             in_flight: false,
+            driver: Weak::new(),
             stop_requested: false,
             reread: false,
-            acknowledgement: false,
             error: None,
+            input_warning: None,
             grid: None,
             capture_text: String::new(),
             capture_base: String::new(),
+            capture_rejected: None,
             capture_reset: false,
             last_input_at: 0,
             composing: false,
             paste_next: false,
         }
     }
+    fn retire_sink(&mut self) {
+        self.capture_text.clear();
+        self.capture_base.clear();
+        self.capture_rejected = None;
+        self.capture_reset = false;
+        self.composing = false;
+        self.paste_next = false;
+        self.last_input_at = 0;
+        self.discard_outgoing();
+    }
+
+    fn discard_outgoing(&mut self) {
+        let Some(request) = self.outgoing.take() else {
+            return;
+        };
+        if matches!(
+            &request.call,
+            Call::Command(TerminalCommand {
+                action: TerminalAction::Close,
+                ..
+            })
+        ) {
+            self.outgoing = Some(request);
+            return;
+        }
+        if self.session.discard_unsent(&request)
+            && matches!(
+                &request.call,
+                Call::Command(TerminalCommand {
+                    action: TerminalAction::Input { .. },
+                    ..
+                })
+            )
+        {
+            self.input_warning = Some("Queued input wasn't sent.".into());
+        }
+    }
+
+    pub fn accept_native_edit(&mut self, value: String, accepted: bool) {
+        if accepted {
+            self.capture_text = value;
+        } else {
+            self.capture_rejected = Some(value);
+            self.capture_reset = true;
+        }
+    }
+
+    pub fn needs_request(&self, retired: bool) -> bool {
+        !self.in_flight
+            && (self.outgoing.is_some()
+                || (self.session.pending().is_none() && (self.reread || self.stop_requested))
+                || self
+                    .session
+                    .can_poll(self.grid.unwrap_or_else(|| self.session.size()), retired))
+    }
+
     /// Unknown Start/Close, EOF without cleanup and every queued or in-flight call mean the shell may
     /// still be running.
     fn busy(&self) -> bool {
@@ -274,27 +399,68 @@ impl TerminalModel {
             && self.session.queued_items() == 0
     }
     /// The request the driver sends next, if any. A request returned here is in flight until
-    /// `finish`. A retired root may only read or stop, so anything else waits for it to be current.
-    pub fn next_request(&mut self, retired: bool) -> Option<TerminalRequest> {
+    /// `finish`. A retired root may only read or stop.
+    pub fn next_request(&mut self, retired: bool, owner: &Rc<()>) -> Option<TerminalRequest> {
         if self.in_flight {
             return None;
         }
-        let request = match self.outgoing.take() {
-            Some(request) if !retired || reads_or_stops(&request) => Some(request),
-            Some(request) => {
-                self.outgoing = Some(request);
-                return None;
-            }
-            None => self.poll(retired),
-        };
+        if retired && self.outgoing.as_ref().is_some_and(|r| !reads_or_stops(r)) {
+            self.discard_outgoing();
+        }
+        let request = self.outgoing.take().or_else(|| self.poll(retired));
         self.in_flight = request.is_some();
+        if self.in_flight {
+            self.driver = Rc::downgrade(owner);
+        }
         request
     }
+    /// No shell asked for yet, or the last one vanished: the shown pane starts one.
+    /// A refusal or an ended shell is not fresh, so nothing restarts in a loop.
+    pub fn fresh(&self) -> bool {
+        let snapshot = self.session.snapshot();
+        let ended = snapshot.is_some_and(|s| s.status.cleanup_confirmed);
+        !self.in_flight
+            && self.outgoing.is_none()
+            && self.error.is_none()
+            && self.session.pending().is_none()
+            && (snapshot.is_none() || self.session.unavailable())
+            && !ended
+    }
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref().or(self.input_warning.as_deref())
+    }
+
     /// Applies the reply to the request this terminal sent. The engine checks that it answers that
     /// request. The screen is shown only by a view whose source is current.
     pub fn finish(&mut self, reply: TerminalReply) {
+        if !self.session.accepts(&reply.request) {
+            return;
+        }
         self.in_flight = false;
-        match self.session.apply(reply) {
+        let reading = matches!(&reply.request.call, Call::Read(_));
+        let input = sends_input(&reply.request.call);
+        let uncertain_input =
+            self.session.uncertain() && self.session.pending().is_some_and(sends_input);
+        let outcome = self.session.apply(reply);
+        if self.session.unavailable() {
+            // A remount probe or queued stop must not run after NotFound.
+            // Only the owner's explicit Retry or Start should make another call.
+            self.outgoing = None;
+            self.reread = false;
+            self.stop_requested = false;
+        }
+        let accepted = matches!(
+            &outcome,
+            Some(Outcome::Snapshot { .. } | Outcome::Superseded)
+        );
+        if accepted && uncertain_input {
+            if reading && self.session.pending().is_none() {
+                self.input_warning = Some("Couldn't confirm that the keys were sent.".into());
+            } else if input {
+                self.input_warning = None;
+            }
+        }
+        match outcome {
             Some(Outcome::Snapshot {
                 cleanup_confirmed,
                 unsent_input,
@@ -302,12 +468,23 @@ impl TerminalModel {
                 if cleanup_confirmed {
                     self.stop_requested = false;
                 }
-                self.error =
-                    unsent_input.then(|| "Terminal closed. Queued input wasn't run.".into());
+                self.error = unsent_input.then(|| {
+                    if reading && uncertain_input {
+                        "Couldn't confirm the last keys. Queued input wasn't run.".into()
+                    } else {
+                        "Terminal closed. Queued input wasn't run.".into()
+                    }
+                });
             }
             Some(Outcome::Superseded) => self.error = None,
-            Some(Outcome::Failed { message, .. }) => self.error = Some(message),
-            None => {}
+            Some(Outcome::Failed { message, kept }) if input && (kept || uncertain_input) => {
+                self.input_warning = Some(message);
+                self.error = None;
+            }
+            Some(Outcome::Failed { message, .. }) if !reading || self.input_warning.is_none() => {
+                self.error = Some(message);
+            }
+            _ => {}
         }
     }
     fn poll(&mut self, retired: bool) -> Option<TerminalRequest> {
@@ -330,7 +507,7 @@ impl TerminalModel {
         if !self.stoppable() {
             return;
         }
-        match self.session.close() {
+        match self.close_request() {
             Ok(request) => self.outgoing = Some(request),
             // The call in flight settles first; the stop follows it.
             Err(NotSent::Busy) => self.stop_requested = true,
@@ -338,7 +515,7 @@ impl TerminalModel {
         }
     }
     fn close(&mut self) -> Option<TerminalRequest> {
-        match self.session.close() {
+        match self.close_request() {
             Ok(request) => Some(request),
             Err(refused) => {
                 self.error = Some(refusal_text(refused).into());
@@ -346,8 +523,17 @@ impl TerminalModel {
             }
         }
     }
+    fn close_request(&mut self) -> Result<TerminalRequest, NotSent> {
+        let queued = self.session.queued_items();
+        let result = self.session.close();
+        if queued > self.session.queued_items() {
+            self.input_warning = Some("Queued input wasn't run.".into());
+        }
+        result
+    }
+
     /// A stop applies while the shell is starting or running.
-    fn stoppable(&self) -> bool {
+    pub fn stoppable(&self) -> bool {
         self.session.snapshot().is_some_and(|s| {
             matches!(
                 s.status.phase,
@@ -355,6 +541,16 @@ impl TerminalModel {
             )
         })
     }
+}
+
+fn sends_input(call: &Call) -> bool {
+    matches!(
+        call,
+        Call::Command(TerminalCommand {
+            action: TerminalAction::Input { .. },
+            ..
+        })
+    )
 }
 
 /// What a retired root may still send: a read, or a stop.
@@ -376,7 +572,7 @@ fn refusal_text(refused: NotSent) -> &'static str {
         NotSent::Stopping => "The terminal is stopping.",
         NotSent::NotReady => "The terminal isn't ready; input wasn't sent.",
         NotSent::TooMuchInput => "Too much input at once. This wasn't sent.",
-        NotSent::InvalidOwner => "Couldn't start the terminal. Try again.",
+        NotSent::InvalidOwner => "Couldn't start the terminal.",
         NotSent::Unavailable => "The terminal is gone. Start a new one.",
     }
 }
@@ -384,6 +580,7 @@ fn refusal_text(refused: NotSent) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kanto_frontend_shared::terminal::TerminalFailure;
 
     fn scope(epoch: u64) -> TerminalScope {
         TerminalScope {
@@ -444,13 +641,51 @@ mod tests {
     }
 
     #[test]
+    fn missing_read_drops_an_unsent_stop_and_allows_restart() {
+        let mut store = TerminalStore::default();
+        let scope = scope(1);
+        store.activate(&scope, Rc::new(()));
+        answer_start(
+            &mut store,
+            &scope,
+            snapshot(&scope, TerminalPhase::Running, false, 1, 1),
+        );
+        let model = store.model_mut(&scope);
+        let read = model.next_request(false, &Rc::new(())).unwrap();
+        assert!(matches!(read.call, Call::Read(_)));
+        model.request_stop();
+        assert!(model.outgoing.is_some());
+        model.finish(TerminalReply {
+            request: read,
+            result: Err(TerminalFailure {
+                message: "Not found".into(),
+                definite: true,
+                missing: true,
+                not_running: false,
+            }),
+        });
+        assert!(model.next_request(false, &Rc::new(())).is_none());
+        assert!(!model.in_flight);
+        store.start(&scope);
+        let start = store
+            .model_mut(&scope)
+            .next_request(false, &Rc::new(()))
+            .unwrap();
+        assert!(matches!(start.call, Call::Start(_)));
+    }
+
+    #[test]
     fn a_b_a_rejects_stale_owner_and_epoch_but_retains_one_model() {
         let mut store = TerminalStore::default();
         let one = Rc::new(());
         let other = Rc::new(());
         let a = scope(1);
         store.activate(&a, one.clone());
-        store.model_mut(&a).capture_text = "draft".into();
+        let model = store.model_mut(&a);
+        model.capture_text = "draft".into();
+        model.capture_base = "draft".into();
+        model.composing = true;
+        model.paste_next = true;
         let mut b = scope(2);
         b.target.runtime_id = "b".into();
         store.activate(&b, other.clone());
@@ -459,7 +694,11 @@ mod tests {
         assert!(!store.current(&a, &one));
         assert!(!store.current(&again, &one));
         assert!(store.current(&again, &other));
-        assert_eq!(store.model(&again).unwrap().capture_text, "draft");
+        let model = store.model(&again).unwrap();
+        assert!(model.capture_text.is_empty());
+        assert!(model.capture_base.is_empty());
+        assert!(!model.composing);
+        assert!(!model.paste_next);
         assert_eq!(store.models.len(), 2);
     }
 
@@ -488,15 +727,44 @@ mod tests {
     }
 
     #[test]
-    fn opening_or_reloading_a_pane_never_requests_start() {
+    fn returning_to_a_mounted_pane_keeps_its_start_refusal() {
+        let mut store = TerminalStore::default();
+        let a = scope(1);
+        let mut b = scope(2);
+        b.tab += 1;
+        let owner = Rc::new(());
+        store.activate(&a, owner.clone());
+        store.start(&a);
+        let request = store.model_mut(&a).next_request(false, &owner).unwrap();
+
+        store.deactivate(&a, &owner);
+        store.activate(&b, Rc::new(()));
+        store.activate(&a, owner.clone());
+        assert!(store.model(&a).unwrap().in_flight);
+        store.model_mut(&a).finish(TerminalReply {
+            request,
+            result: Err(TerminalFailure {
+                message: "Busy".into(),
+                definite: true,
+                missing: false,
+                not_running: false,
+            }),
+        });
+        let model = store.model(&a).unwrap();
+        assert_eq!(model.error(), Some("Busy"));
+        assert!(model.session.pending().is_none());
+        assert!(!store.blocks_retirement());
+    }
+
+    #[test]
+    fn activating_asks_for_nothing_and_a_second_start_sends_one_request() {
         let mut store = TerminalStore::default();
         let scope = scope(1);
         store.activate(&scope, Rc::new(()));
         assert!(store.model(&scope).unwrap().outgoing.is_none());
+        assert!(store.model(&scope).unwrap().fresh());
         store.start(&scope);
-        assert!(store.model(&scope).unwrap().outgoing.is_none());
-        store.model_mut(&scope).acknowledgement = true;
-        store.start(&scope);
+        assert!(!store.model(&scope).unwrap().fresh());
         let request = store.model(&scope).unwrap().outgoing.clone();
         assert!(request.is_some());
         store.start(&scope);
@@ -511,16 +779,30 @@ mod tests {
     }
 
     #[test]
-    fn the_confirmation_stays_for_the_chat_after_a_start() {
+    fn remounting_after_a_start_does_not_start_again() {
+        // A start the pane sent: remounting keeps waiting for its reply, and
+        // neither the new pane nor a second Start asks for another shell.
         let mut store = TerminalStore::default();
         let scope = scope(1);
+        let pane = Rc::new(());
+        store.activate(&scope, pane.clone());
+        store.start(&scope);
+        let sent = store.model_mut(&scope).next_request(false, &pane);
+        assert!(sent.is_some());
         store.activate(&scope, Rc::new(()));
-        store.model_mut(&scope).acknowledgement = true;
+        assert!(!store.model(&scope).unwrap().fresh());
+        store.start(&scope);
+        assert!(store.model(&scope).unwrap().outgoing.is_none());
+
+        // A start that never left the old pane is dropped with it: no shell
+        // was asked for, so nothing is pending and the new pane may start one.
+        let mut store = TerminalStore::default();
+        store.activate(&scope, Rc::new(()));
         store.start(&scope);
         assert!(store.model(&scope).unwrap().outgoing.is_some());
-        // Remounting the pane for the same chat keeps the confirmation.
         store.activate(&scope, Rc::new(()));
-        assert!(store.model(&scope).unwrap().acknowledgement);
+        assert!(store.model(&scope).unwrap().outgoing.is_none());
+        assert!(store.model(&scope).unwrap().session.pending().is_none());
     }
 
     #[test]
@@ -543,7 +825,15 @@ mod tests {
             &b,
             snapshot(&b, TerminalPhase::Running, false, 1, 1),
         );
-        store.owner = None;
+        store.input(&b, "pwd\r".into(), false);
+        let closed_owner = Rc::new(());
+        store.activate(&b, closed_owner.clone());
+        let input = store
+            .model_mut(&b)
+            .next_request(false, &closed_owner)
+            .unwrap();
+        store.deactivate(&b, &closed_owner);
+        drop(closed_owner);
         assert!(
             store.blocks_retirement(),
             "closing the view never stops its retained sessions"
@@ -586,18 +876,57 @@ mod tests {
             "the other terminal is still running"
         );
         store.activate(&b, owner.clone());
+        store.retry(&b);
+        let retried = store.model_mut(&b).next_request(false, &owner).unwrap();
+        assert!(retried.call == input.call);
+        store.model_mut(&b).finish(TerminalReply {
+            request: retried,
+            result: Err(TerminalFailure {
+                message: "The terminal is not running.".into(),
+                definite: true,
+                missing: false,
+                not_running: true,
+            }),
+        });
+        let closing_owner = Rc::new(());
+        store.activate(&b, closing_owner.clone());
+        let abandoned = store
+            .model_mut(&b)
+            .next_request(false, &closing_owner)
+            .unwrap();
+
+        // Closing and reopening the panel drops the old driver but keeps the session.
+        store.deactivate(&b, &closing_owner);
+        drop(closing_owner);
+        let reopened_owner = Rc::new(());
+        store.activate(&b, reopened_owner.clone());
+        let read = store
+            .model_mut(&b)
+            .next_request(false, &reopened_owner)
+            .unwrap();
+        assert!(matches!(&read.call, Call::Read(_)));
+        assert!(read.call == abandoned.call);
+        store.model_mut(&b).finish(TerminalReply {
+            request: abandoned,
+            result: Ok(snapshot(&b, TerminalPhase::Closed, true, 2, 2)),
+        });
+        assert!(store.model(&b).unwrap().in_flight);
+        assert!(store.blocks_retirement());
+
         let wrong = {
             let mut wrong = snapshot(&b, TerminalPhase::Closed, true, 2, 2);
             wrong.session_id = "unrelated".into();
             wrong
         };
-        let read = store.model_mut(&b).session.read().unwrap();
         store.model_mut(&b).finish(TerminalReply {
             request: read,
             result: Ok(wrong),
         });
         assert!(store.blocks_retirement());
-        let read = store.model_mut(&b).session.read().unwrap();
+        let read = store
+            .model_mut(&b)
+            .next_request(false, &reopened_owner)
+            .unwrap();
         store.model_mut(&b).finish(TerminalReply {
             request: read,
             result: Ok(snapshot(&b, TerminalPhase::Closed, true, 2, 2)),

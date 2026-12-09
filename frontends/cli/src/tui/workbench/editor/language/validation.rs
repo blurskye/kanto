@@ -50,20 +50,19 @@ pub(super) fn proposal(proposal: &BufferEditProposal, buffer: &Buffer) -> bool {
 pub(super) fn result(request: &OperationRequest, result: &LanguageResult, buffer: &Buffer) -> bool {
     let shape = matches!(
         (&request.operation, result),
-        (_, LanguageResult::Unavailable { .. })
-            | (
-                LanguageOperation::Hover { .. },
-                LanguageResult::Hover { .. }
-            )
-            | (
-                LanguageOperation::Completion { .. },
-                LanguageResult::Completion { .. }
-            )
-            | (
-                LanguageOperation::Definitions { .. },
-                LanguageResult::Definitions(_)
-            )
-            | (LanguageOperation::Symbols, LanguageResult::Symbols(_))
+        (
+            _,
+            LanguageResult::Pending { .. } | LanguageResult::Unavailable { .. }
+        ) | (
+            LanguageOperation::Hover { .. },
+            LanguageResult::Hover { .. }
+        ) | (
+            LanguageOperation::Completion { .. },
+            LanguageResult::Completion { .. }
+        ) | (
+            LanguageOperation::Definitions { .. },
+            LanguageResult::Definitions(_)
+        ) | (LanguageOperation::Symbols, LanguageResult::Symbols(_))
             | (
                 LanguageOperation::Diagnostics,
                 LanguageResult::Diagnostics { .. }
@@ -83,7 +82,7 @@ pub(super) fn result(request: &OperationRequest, result: &LanguageResult, buffer
         bytes <= MAX_RESULT_BYTES
     };
     match result {
-        LanguageResult::Unavailable { reason } => text(reason),
+        LanguageResult::Pending { reason } | LanguageResult::Unavailable { reason } => text(reason),
         LanguageResult::Hover { contents, range: r } => {
             contents.len() <= 64
                 && r.is_none_or(|r| range(buffer, r))

@@ -1,88 +1,148 @@
-/* Wide dashboard: Needs you, today, then what got done with what still runs
-   beside it. Sizes, spacing and colours from the crisp mock's dashboard.css;
-   the kind hues are tokens in desktop-dark.css and desktop-light.css. */
-.dash { display: flex; flex-direction: column; height: 100%; min-height: 0; container-type: inline-size; color: var(--text); font-size: var(--text-base, 13px); }
+/* Wide dashboard: Needs you and Upkeep, Running beside Scheduled, today as a
+   timeline, then what got done. Sizes, spacing and colours from the crisp
+   mock's dashboard.css and needs.css; lists are cards of the one settings Row
+   (the mock's sk-surface). The kind hues are tokens in desktop-dark.css and
+   desktop-light.css. */
+.dash { --mark: 12px;
+  display: flex; flex-direction: column; height: 100%; min-height: 0; container-type: inline-size; color: var(--text); font-size: var(--text-base, 13px); }
 .dash [data-kind=chat] { --kind: var(--kind-chat); } .dash [data-kind=subagent] { --kind: var(--kind-subagent); } .dash [data-kind=bot] { --kind: var(--kind-bot); } .dash [data-kind=workflow] { --kind: var(--kind-workflow); }
 .dash button { font: inherit; cursor: pointer; }
-.dash button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-
-/* Buttons, as the mock's controls. */
-.dash-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: var(--row); height: var(--row); padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: transparent; color: var(--text); font-size: var(--text-small) !important; font-weight: 500 !important; white-space: nowrap; }
-.dash-button:hover:enabled { background: var(--hover); }
-.dash-reset { transition: background .12s ease, color .12s ease; }
-.kanto-main-track[data-reduced=true] .dash-reset { transition: none; }
-.dash-button:disabled { opacity: .5; cursor: default; }
+.dash :is(button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .dash-icon { display: inline-grid; place-items: center; flex: none; width: var(--row); height: var(--row); padding: 0; border: 0; border-radius: var(--radius); background: transparent; color: var(--secondary); }
 .dash-icon:hover { background: var(--hover); color: var(--text); }
 .dash svg.dash-glyph { flex: none; }
 
-/* One title row. */
-.dash-bar { display: flex; align-items: center; gap: 10px; height: 48px; flex: none; padding: 0 16px 0 12px; border-bottom: 1px solid var(--line); }
-.dash-bar h1 { margin: 0; font-size: 13px; font-weight: 600; line-height: 1; letter-spacing: -.005em; }
-.dash-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-
 .dash-scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
-.dash-page { display: grid; gap: 36px; max-width: 1240px; margin: 0 auto; padding: 24px 32px 48px; }
-.dash-notice { margin: 0 0 -24px; color: var(--secondary); font-size: 12px; }
+/* Sections carry their own bottom space, so one that folds away takes its gap with it. */
+.dash-page { display: flex; flex-direction: column; max-width: 1240px; margin: 0 auto; padding: 24px 32px 16px; }
+.dash-section { min-width: 0; margin-bottom: 32px; }
+.dash-fold > .dash-fold-body > .dash-section { margin-bottom: 0; padding-bottom: 32px; }
+.dash-pair { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); column-gap: 24px; align-items: start; }
+.dash-notice { margin: -8px 0 20px; color: var(--secondary); font-size: 12px; }
 
-.dash-label { display: flex; align-items: baseline; gap: 10px; margin: 0 0 10px; color: var(--text); font-size: 14px; font-weight: 600; letter-spacing: -.01em; }
+.dash .sk-page-title { margin: 0 0 20px; color: var(--text); font-size: 20px; font-weight: 600; line-height: 28px; letter-spacing: -.015em; }
+.dash-label { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; color: var(--text); font-size: 13px; font-weight: 600; line-height: 20px; }
 .dash-label span { color: var(--muted); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
-.dash-meta { color: var(--muted); font-size: 12px; }
-.dash-none { margin: 0; color: var(--muted); font-size: 12px; }
-.dash-link { min-width: 0; padding: 0; border: 0; overflow: hidden; background: none; color: var(--text); font-weight: 500 !important; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
-.dash-link:hover { text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
-.dash-name { color: var(--text); font-weight: 500; white-space: nowrap; }
+.dash-none { margin: 0; padding: 0; border: 0; background: none; color: var(--muted); font-size: 12px !important; text-align: left; }
+.dash-none-link:hover { color: var(--text); }
+.dash-partial { margin-bottom: 8px; }
+.dash-history { margin-bottom: 8px; }
 .dash-card { border: 1px solid var(--line); border-radius: var(--radius-panel, 10px); background: var(--content); overflow: visible; }
-.dash-kind { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--kind, var(--muted)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--kind, var(--muted)) 25%, transparent); }
 
-/* Who a row is about: a bot's face, an icon, or nothing for an agent run. */
-.dash-actor { display: grid; place-items: center; flex: none; width: 28px; height: 28px; }
-.dash-actor-icon { display: grid; place-items: center; width: 100%; height: 100%; border: 1px solid var(--line); border-radius: 8px; color: var(--secondary); }
-.dash-actor-icon > svg { width: 15px; height: 15px; }
-.dash-actor-icon.error { border-color: color-mix(in srgb, var(--red) 30%, transparent); color: var(--red); }
-.dash-actor-icon .settings-provider-mark { width: 100%; height: 100%; }
+/* The settings kit, as the mock's desktop settings draw it. */
+.dash .sk-card { border: 1px solid var(--line); border-radius: var(--radius-panel, 10px); background: var(--panel); }
+.dash .sk-row { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 7px 12px; border-bottom: 1px solid var(--line); box-sizing: border-box; }
+.dash .sk-row:has(.sk-row-meta) { min-height: 56px; }
+.dash .sk-row:first-child { border-radius: 9px 9px 0 0; }
+.dash .sk-row:last-child { border-bottom: 0; border-radius: 0 0 9px 9px; }
+.dash .sk-row:only-child { border-radius: 9px; }
+.dash-rows > .dash-fold:first-child .sk-row { border-top-left-radius: 9px; border-top-right-radius: 9px; }
+.dash-rows > .dash-fold:not(:last-child) .sk-row:only-child { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.dash-rows > .dash-fold:not(:first-child) .sk-row:only-child { border-top-left-radius: 0; border-top-right-radius: 0; }
+@media (hover: hover) { .dash .sk-row.clickable:hover { background: var(--hover); } }
+.dash .sk-row-main { display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; padding: 0; border: 0; background: none; color: inherit; text-align: left; }
+.dash button.sk-row-main:focus-visible { outline: 0; }
+.dash .sk-row:has(button.sk-row-main:focus-visible) { background: var(--hover); }
+.dash .sk-row-icon { display: grid; flex: none; place-items: center; width: 16px; height: 16px; color: var(--secondary); }
+/* A face is 20px and overflows the 16px slot evenly, so titles keep one column. */
+.dash .sk-row-icon > :is(.bot-avatar, .bot-cluster) { flex: none; margin: -2px; }
+.dash .sk-row-icon > svg { width: 16px; height: 16px; }
+.dash .sk-row-icon > .k-spinner, .dash .sk-row-icon > svg.k-mark { width: var(--mark); height: var(--mark); }
+.dash .sk-row-face { overflow: visible; }
+.dash .sk-row-text { display: grid; flex: 1; gap: 0; min-width: 0; }
+.dash .sk-row-title { overflow: hidden; color: var(--text); font-size: 14px; font-weight: 500; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
+.dash .sk-row-meta { overflow: hidden; color: var(--muted); font-size: 12.5px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+.dash .sk-row-end { display: flex; flex: none; align-items: center; gap: 8px; color: var(--secondary); font-size: var(--text-small); }
+.dash .sk-chevron { display: inline-flex; flex: none; color: var(--muted); }
+.dash .sk-row.clickable:hover .sk-chevron { color: var(--text); }
+.dash .sk-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: var(--row); height: var(--row); padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: transparent; color: var(--text); font-size: var(--text-small) !important; font-weight: 500 !important; white-space: nowrap; transition: background .12s ease; }
+@media (hover: hover) { .dash .sk-btn:hover:not(:disabled) { background: var(--hover); } }
+.dash .sk-btn:disabled { opacity: .5; cursor: default; }
+.dash .sk-chip { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; padding: 0 8px; border: 0; border-radius: 999px; background: var(--raised); color: var(--secondary); font-size: 11.5px; font-weight: 500; line-height: 1; white-space: nowrap; }
+.dash .sk-chip.bad { background: color-mix(in srgb, #e5534b 16%, transparent); color: #e5534b; }
+.dash .sk-input { width: 100%; min-width: 0; min-height: var(--row); height: var(--row); padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: transparent; box-shadow: none; color: var(--text); font-size: var(--text-base); }
+.dash .sk-input:focus, .dash .sk-input:focus-visible { outline: 0; border-color: var(--secondary); box-shadow: none; }
+.dash .sk-input::placeholder { color: var(--muted); }
+.dash .sk-more-row { display: flex; align-items: center; gap: 4px; width: 100%; min-height: 40px; padding: 0 14px 0 40px; border: 0; border-top: 1px solid var(--line); border-radius: 0 0 9px 9px; background: none; color: var(--muted); font-size: 13px !important; text-align: left; }
+@media (hover: hover) { .dash .sk-more-row:hover { background: var(--hover); color: var(--text); } }
+.dash .sk-more-chevron { display: inline-grid; }
 
-/* Needs you. */
-.dash-needs { display: flex; flex-direction: column; min-width: 0; }
-.dash-group { overflow: hidden; }
-.dash-band { margin: 0; padding: 10px 14px 4px; color: var(--muted); font: 500 10px/16px var(--mono-font); letter-spacing: .08em; text-transform: uppercase; }
-.dash-group + .dash-group { border-top: 1px solid var(--line); }
-.need { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; grid-template-rows: auto auto; column-gap: 12px; row-gap: 3px; align-items: center; padding: 10px 14px; transition: background .15s; }
-.need + .need { border-top: 1px solid var(--line); }
-.need:hover { background: var(--hover); }
-.need > .dash-actor { grid-row: 1 / span 2; align-self: start; margin-top: 1px; }
-.need-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; line-height: 20px; }
-.need-line .dash-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.need-age { grid-column: 3; justify-self: end; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; line-height: 20px; }
-.need-detail { grid-column: 2; display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--secondary); line-height: 20px; }
-.need-detail > span, .need-detail > code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.need-detail > code { padding: 0; border: 0; background: none; font: 12px var(--mono-font); color: var(--text); }
-.need-detail > svg { flex: none; width: 12px; height: 12px; color: var(--red); }
-/* A bot copy's diff: the counts, then a hairline split by added vs removed. */
-.need-diff { display: inline-flex; align-items: center; gap: 5px; flex: none; font: 500 12px var(--mono-font); font-variant-numeric: tabular-nums; }
-.need-diff b { color: var(--green); font-weight: 500; } .need-diff s { color: var(--red); text-decoration: none; }
-.need-diff i { width: 44px; height: 4px; margin-left: 2px; border-radius: 2px; background: linear-gradient(90deg, var(--green) calc(var(--add) * 100%), var(--red) 0); opacity: .85; }
-.need-actions { grid-column: 3; grid-row: 2; display: flex; justify-content: flex-end; gap: 6px; }
-.need-actions .dash-button { height: 26px; min-height: 26px; padding: 0 10px; }
-.dash-chip { min-width: 44px; justify-content: center; }
-.need:not(:has(.need-age)) .need-actions { grid-row: 1 / span 2; }
-/* What the machine said when an action on the row was refused. */
-.need-note { grid-column: 2 / span 2; margin: 2px 0 0; color: var(--red); font-size: 12px; line-height: 18px; }
+/* The one working indicator and the ring it closes into, as the mock's spinner.css. */
+.k-spinner { display: inline-block; flex: none; box-sizing: border-box; width: var(--mark, 12px); height: var(--mark, 12px); border: calc(var(--mark, 12px) / 8) solid var(--mark-track, color-mix(in srgb, var(--muted) 40%, transparent)); border-top-color: var(--accent); border-radius: 50%; animation: k-spin .9s linear infinite; }
+@keyframes k-spin { to { transform: rotate(360deg); } }
+.k-mark { flex: none; width: var(--mark, 12px); height: var(--mark, 12px); overflow: visible; fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.k-mark[data-state=failed] { stroke: var(--red); }
 
-.dash-empty { display: grid; place-content: center; gap: 4px; min-height: 120px; padding: 24px; border: 1px dashed var(--line-strong, var(--line)); border-radius: var(--radius-panel, 10px); text-align: center; }
-.dash-empty p { margin: 0; line-height: 1.5; }
-.dash-empty p:first-child { color: var(--secondary); font-size: 14px; }
-.dash-empty p + p { color: var(--muted); font-size: 12px; }
+/* Rows come and go by folding: open, sliding open, or sliding shut. */
+.dash-fold { display: grid; grid-template-rows: 1fr; min-width: 0; transition: grid-template-rows .22s cubic-bezier(.33, 1, .68, 1); }
+.dash-fold-body { min-width: 0; min-height: 0; }
+.dash-fold:not([data-fold=open]) > .dash-fold-body { overflow: hidden; }
+.dash-fold[data-fold=shut] { grid-template-rows: 0fr; pointer-events: none; }
+.dash-fold[data-fold=enter] { animation: dash-fold-in .22s cubic-bezier(.33, 1, .68, 1); }
+@keyframes dash-fold-in { from { grid-template-rows: 0fr; } }
+/* Now slides sideways in the day row. */
+.dash-fold.dash-now-fold { grid-template-rows: none; grid-template-columns: 1fr; transition-property: grid-template-columns; }
+.dash-fold.dash-now-fold[data-fold=shut] { grid-template-columns: 0fr; }
+.dash-fold.dash-now-fold[data-fold=enter] { animation-name: dash-fold-side; }
+@keyframes dash-fold-side { from { grid-template-columns: 0fr; } }
 
-/* The list past its first rows folds behind one button; nothing urgent is ever folded (bands sort first). */
-.dash-more { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; padding: 9px 14px; border: 0; border-top: 1px solid var(--line); border-radius: 0 0 var(--radius-panel, 10px) var(--radius-panel, 10px); background: none; color: var(--secondary); font-size: 12px !important; }
-.dash-more:hover { background: var(--hover); color: var(--text); }
-.dash-more svg { width: 14px; height: 14px; transition: transform .16s; } .dash-more[aria-expanded=true] svg { transform: rotate(180deg); }
+/* Needs you: one row per request (the mock's NeedsRow). */
+.needs-list { overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-panel, 10px); background: var(--content); }
+.needs-list > .need-item + .need-item > .dash-fold-body { border-top: 1px solid var(--line); }
+.need-row { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto auto; grid-template-areas: "lead head ago actions" "lead text ago actions" ". answer answer answer"; grid-template-rows: 20px 20px auto; align-items: center; column-gap: 12px; row-gap: 0; min-height: 56px; padding: 8px 14px; box-sizing: border-box; }
+@media (hover: hover) { .need-row:hover { background: var(--hover); } }
+.need-lead { grid-area: lead; display: grid; place-items: center; width: 20px; height: 20px; color: var(--secondary); }
+.need-lead > svg { width: 16px; height: 16px; }
+.need-lead.bad { color: var(--red); }
+.need-head { grid-area: head; display: flex; align-items: baseline; gap: 8px; min-width: 0; line-height: 20px; white-space: nowrap; }
+.need-who { flex: none; max-width: 70%; padding: 0; border: 0; background: none; overflow: hidden; color: var(--text); font-size: 14px !important; font-weight: 500 !important; text-align: left; text-overflow: ellipsis; }
+button.need-who:hover { text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 3px; }
+.need-where { min-width: 0; overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; }
+.need-ago { grid-area: ago; justify-self: end; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; line-height: 20px; }
+.need-text { grid-area: text; display: flex; gap: 6px; min-width: 0; color: var(--secondary); font-size: 13px; line-height: 20px; }
+.need-text > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.need-text > .need-what { flex: none; }
+.need-text code { padding: 0 5px; border-radius: 5px; background: var(--raised); color: var(--text); font-family: var(--mono-font, ui-monospace, monospace); font-size: 12px; }
+.need-buttons { grid-area: actions; display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-height: 26px; }
+.need-buttons .sk-btn { min-height: 26px; height: 26px; padding: 0 10px; font-size: 12.5px !important; }
+/* What you chose, in the buttons' place, until the row leaves. */
+.need-settled { display: inline-flex; align-items: center; gap: 5px; color: var(--secondary); font-size: 12.5px; white-space: nowrap; animation: need-settled .14s ease-out; }
+@keyframes need-settled { from { opacity: 0; } }
+.need-settled svg { color: var(--green); }
+/* Sign in's dialog sits over the page; its wrapper only lends the settings dialog styles. */
+.need-sign-in-dialog { display: contents; }
+.need-sign-in { margin: 0; color: var(--secondary); font-size: 13px; line-height: 1.5; }
+.need-row.settled :is(.need-head, .need-text, .need-lead, .need-ago) { opacity: .55; transition: opacity .2s; }
+.need-answer { grid-area: answer; display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.need-answer .sk-input { flex: 1 1 180px; width: auto; min-height: 30px; height: 30px; }
+.need-answer .sk-btn { min-height: 30px; height: 30px; }
+.need-row.answering { background: var(--hover); }
+/* "Show all N" is the kit MoreRow: its label on the rows' title column. */
+.needs-all .sk-more-row { padding-left: calc(14px + 20px + 12px); }
 
-/* The day row: step days, the day's counts, Now when away from the clock, zoom. */
+/* Lists: a card of the one Row. The face fills the 20px icon slot, so titles share the column. */
+.dash-when { color: var(--secondary); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dash-row.stopped .sk-row-title { color: var(--secondary); }
+/* Upkeep: the word on the right says where it gets fixed. */
+.dash .dash-act { min-height: 26px; height: 26px; padding: 0 10px; font-size: 12.5px !important; pointer-events: none; }
+/* Stop sits where the timer is, on hover or focus. */
+.dash .dash-stop { display: none; place-items: center; width: 28px; height: 28px; margin: 0 -6px 0 -4px; padding: 0; border: 0; border-radius: 6px; background: none; }
+.dash-stop i { width: 9px; height: 9px; border-radius: 2px; background: var(--text); }
+.dash .dash-stop:hover:enabled { background: var(--selected); }
+.dash .dash-stop:disabled { opacity: .5; cursor: default; }
+.dash-row:is(:hover, :focus-within) .dash-stop { display: grid; }
+.dash-row:is(:hover, :focus-within) .dash-when:has(+ .dash-stop) { display: none; }
+
+/* A fresh install: one line and where to start. */
+.dash-start { display: grid; justify-items: center; gap: 6px; margin: 8px 0 32px; padding: 44px 24px; border: 1px dashed var(--line-strong, var(--line)); border-radius: var(--radius-panel, 10px); text-align: center; }
+.dash-start h2 { margin: 0; color: var(--text); font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
+.dash-start p { margin: 0; color: var(--muted); }
+.dash-start div { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 14px; }
+
+/* The day row: step days, Now when away from the clock, zoom. */
 .dash-dayrow { align-items: center; }
 .dash-days { display: inline-flex; align-items: center; gap: 2px; margin-left: -6px; }
-.dash-days h2 { min-width: 64px; margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -.01em; text-align: center; }
+.dash-days h2 { min-width: 64px; margin: 0; color: var(--text); font-size: 13px; font-weight: 600; text-align: center; }
 .dash-days .dash-icon, .dash-zoom .dash-icon { width: 24px; height: 24px; border-radius: 6px; color: var(--muted); }
 .dash-days .dash-icon:first-child svg { transform: rotate(180deg); }
 .dash-days .dash-icon:hover:enabled, .dash-zoom .dash-icon:hover { color: var(--text); }
@@ -173,72 +233,94 @@
 /* While a drag moves: a sheet over the page that keeps the pointer. */
 .tl-capture { position: fixed; inset: 0; z-index: 90; cursor: grabbing; }
 
-/* Done feed and the running rail. */
-.dash-lower { display: grid; grid-template-columns: minmax(0, 1fr) clamp(240px, 24%, 320px); gap: 40px; align-items: start; }
-.dash-lower.single { grid-template-columns: minmax(0, 1fr); }
-.dash-done-grid { columns: 2 300px; column-gap: 14px; }
-.dash-done-grid > * { break-inside: avoid; margin-bottom: 14px; }
-.dash-done-group { display: flex; flex-direction: column; padding: 4px 0 6px; overflow: hidden; }
-.dash-done-group h3 { display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 8px 14px 6px; font-size: 12px; font-weight: 600; }
-.dash-done-group h3 small { color: var(--muted); font-weight: 400; font-size: 11px; }
-.dash-done-row { display: grid; grid-template-columns: 38px 18px minmax(0, 1fr) auto; align-items: center; column-gap: 10px; width: 100%; padding: 7px 14px; border: 0; background: none; color: var(--text); text-align: left; transition: background .15s; }
-.dash-done-row:hover { background: var(--hover); }
-.dash-done-row time { color: var(--muted); font: 500 11px var(--mono-font); font-variant-numeric: tabular-nums; }
-.dash-done-row > .dash-kind, .dash-done-row > .bot-avatar, .dash-done-row > .bot-cluster { justify-self: center; }
-.dash-done-main { display: grid; gap: 1px; min-width: 0; }
-.dash-done-main strong, .dash-done-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dash-done-main strong { font-weight: 500; line-height: 18px; }
-.dash-done-main small { color: var(--secondary); font-size: 12px; line-height: 16px; }
-.dash-done-row em { color: var(--muted); font-size: 11px; font-style: normal; }
-.dash-done-row.stopped strong { color: var(--secondary); } .dash-done-row.stopped small { color: var(--muted); font-style: italic; }
+/* Usage: what each account has left, then what was used. */
+.dash-usage { display: grid; grid-template-columns: minmax(0, 1fr) 316px; gap: 12px; align-items: stretch; }
+.dash-usage.alone { grid-template-columns: minmax(0, 1fr); }
+.dash-left { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.dash-accounts { display: flex; flex: 1; flex-wrap: wrap; gap: 12px; }
+.dash-account, .dash-used { display: flex; flex-direction: column; align-items: stretch; padding: 14px 16px 14px; text-align: left; transition: border-color .15s, background .15s; }
+.dash-account { flex: 1 1 208px; min-width: 0; }
+@media (hover: hover) { :is(.dash-account, .dash-used):hover { border-color: var(--line-strong, var(--line)); background: color-mix(in srgb, var(--text) 2.5%, var(--content)); } }
+/* Pay as you go: no limit that resets, just what is left, so these share one strip. */
+.dash-prepaid { display: flex; flex-wrap: wrap; padding: 4px; }
+.dash-pay { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; padding: 10px 12px 12px; border-radius: 7px; text-align: left; }
+@media (hover: hover) { .dash-pay:hover { background: var(--hover); } }
+.dash-figure.small { margin-top: 8px; }
+.dash-figure.small b { font-size: 17px; line-height: 22px; letter-spacing: -.02em; }
+.dash-pay .dash-meter { margin-top: 8px; }
+.dash-account-head { display: flex; align-items: center; gap: 7px; min-width: 0; height: 20px; }
+.dash-account-head .settings-provider-mark { width: 16px; height: 16px; color: var(--text); }
+.dash-account-head .provider-mask { width: 15px; height: 15px; }
+.dash-account-head strong { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.dash-account-sub { overflow: hidden; margin-top: 1px; color: var(--muted); font-size: 12px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+/* The one big number on a tile: proportional figures, so "121" doesn't sit loose. */
+.dash-figure { display: flex; align-items: baseline; gap: 6px; margin-top: 14px; white-space: nowrap; }
+.dash-figure b { color: var(--text); font-size: 28px; font-weight: 600; line-height: 30px; letter-spacing: -.03em; }
+.dash-figure i { color: var(--muted); font-size: 12px; font-style: normal; }
+/* The meter drains: its fill is what is left. Colour only once a limit is close (the accent) or used up (red). */
+.dash-meter { display: block; height: 6px; margin-top: 10px; border-radius: 3px; background: color-mix(in srgb, var(--text) 10%, transparent); overflow: hidden; }
+.dash-meter i { display: block; height: 100%; min-width: 3px; border-radius: 3px; background: color-mix(in srgb, var(--text) 70%, transparent); transition: width .4s cubic-bezier(.2, .7, .2, 1); }
+.dash-meter.thin { height: 3px; margin: 0; }
+.dash-account-note { overflow: hidden; margin-top: 8px; color: var(--secondary); font-size: 12px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dash-window { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dash-window > span:last-child { color: var(--secondary); }
+[data-level=low] > .dash-figure b, .dash-window[data-level=low] > span:last-child { color: var(--accent); }
+[data-level=low] > .dash-meter i, .dash-window[data-level=low] .dash-meter i { background: var(--accent); }
+[data-level=out] > .dash-figure b, .dash-window[data-level=out] > span:last-child { color: var(--red); }
+[data-level=out] > .dash-meter, .dash-window[data-level=out] .dash-meter { background: color-mix(in srgb, var(--red) 30%, transparent); }
+[data-level=out] > .dash-meter i, .dash-window[data-level=out] .dash-meter i { min-width: 0; }
+.dash-connect { display: inline-flex; border: 0; background: none; cursor: pointer; align-items: center; gap: 4px; padding: 0; color: var(--secondary); font-size: 12px; }
+.dash-connect:hover { color: var(--text); }
 
-.dash-running { display: grid; align-content: start; min-width: 0; }
-.dash-run { display: flex; align-items: flex-start; gap: 10px; padding: 9px 0; }
-.dash-run + .dash-run { border-top: 1px solid var(--line); }
-.dash-run > .bot-avatar, .dash-run > .bot-cluster, .dash-run > .dash-kind { flex: none; margin-top: 2px; }
-.dash-run > .dash-kind { margin: 7px 6px 0; animation: dash-breathe 2.4s ease-in-out infinite; }
-@keyframes dash-breathe { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--kind, var(--muted)) 12%, transparent); } }
-.dash-run-main { flex: 1; min-width: 0; display: grid; gap: 1px; }
-.dash-run-main .dash-link { line-height: 20px; }
-.dash-step { overflow: hidden; color: var(--secondary); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-.dash-run .dash-meta { font-variant-numeric: tabular-nums; }
-.dash-stop { flex: none; height: 24px; margin-top: -2px; padding: 0 6px; border: 0; border-radius: var(--radius); background: none; color: var(--muted); font-size: var(--text-small) !important; }
-.dash-stop:hover:enabled { background: var(--hover); color: var(--text); }
-.dash-stop:disabled { opacity: .5; cursor: default; }
+/* Used: the day's figure, the week as bars split by provider with the usual day as a line, and who used it. */
+.dash-used-title { height: 20px; color: var(--text); font-weight: 600; line-height: 20px; }
+.dash-used .dash-figure { margin-top: 15px; }
+.dash-bars { position: relative; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); flex: 1; min-height: 104px; max-height: 190px; margin-top: 14px; }
+.dash-bar { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; min-width: 0; }
+.dash-stack { display: flex; flex-direction: column-reverse; gap: 2px; width: min(22px, 62%); border-radius: 4px 4px 0 0; overflow: hidden; opacity: .5; transition: opacity .15s, height .4s cubic-bezier(.2, .7, .2, 1); }
+.dash-stack i { display: block; flex-basis: 0; min-height: 1px; }
+.dash-bar.on .dash-stack { opacity: 1; }
+.dash-bar small { height: 18px; padding-top: 4px; color: var(--muted); font-size: 11.5px; line-height: 14px; }
+.dash-bar.on small { color: var(--text); font-weight: 600; }
+/* A usual day: one hairline across the week, named once at its end. */
+.dash-usual { position: absolute; left: 0; right: 0; height: 1px; background: var(--line-strong, var(--line)); pointer-events: none; }
+.dash-usual i { position: absolute; right: 0; bottom: 3px; color: var(--muted); font-size: 11.5px; font-style: normal; line-height: 13px; }
+.dash-legend { display: grid; gap: 5px; margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--line); }
+.dash-legend > span { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: 8px; color: var(--secondary); font-size: 12px; line-height: 16px; }
+.dash-legend i { width: 8px; height: 8px; border-radius: 2px; }
+.dash-legend span span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dash-legend b { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
+.dash-account, .dash-used, .dash-pay { color: var(--text); font: inherit; cursor: pointer; }
+.dash-pay { border: 0; background: none; }
+.dash-account-head .settings-provider-mark svg { width: 15px; height: 15px; }
 
-/* Popovers: the menu surface, anchored to their button. */
-.dash-anchor { position: relative; display: inline-flex; }
-.dash-popover { position: absolute; z-index: 80; top: calc(100% + 4px); right: 0; padding: 4px; border: 1px solid var(--line-strong); border-radius: var(--menu-radius); background: var(--panel); box-shadow: var(--menu-shadow); color: var(--text); }
-.dash-other { display: grid; gap: 2px; width: 240px; }
-.dash-other input { width: 100%; min-height: 28px; height: 28px; margin: 0 0 4px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: transparent; color: var(--text); font-size: var(--text-base); }
-.dash-other input:focus-visible { border-color: var(--secondary); box-shadow: none; outline: 0; }
-.dash-other button { display: flex; align-items: center; gap: 8px; width: 100%; height: var(--row); padding: 0 8px; border: 0; border-radius: 4px; background: transparent; color: var(--text); font-size: var(--text-base) !important; text-align: left; }
-.dash-other button > svg { flex: none; width: 14px; height: 14px; color: var(--muted); }
-.dash-other button:hover:enabled, .dash-other button:focus-visible { outline: 0; background: var(--hover); }
-.dash-other button:disabled { opacity: .5; cursor: default; }
-.dash-dismiss { position: fixed; inset: 0; z-index: 79; padding: 0; border: 0; background: transparent; cursor: default; }
-
-/* Narrow: one column. */
-@container (max-width: 959px) {
-  .dash-page { gap: 30px; padding: 20px 20px 36px; }
-  .dash-lower { grid-template-columns: minmax(0, 1fr); gap: 30px; }
+/* Narrower panels: Used drops under the accounts as a wide card. */
+@container (max-width: 900px) {
+  .dash-usage { grid-template-columns: minmax(0, 1fr); }
+  .dash-used { display: grid; grid-template-columns: minmax(150px, auto) minmax(0, 1fr) minmax(170px, auto); grid-template-areas: "title bars legend" "figure bars legend" "note bars legend" ". bars legend"; column-gap: 28px; align-items: start; }
+  .dash-used-title { grid-area: title; } .dash-used .dash-figure { grid-area: figure; } .dash-used .dash-account-note { grid-area: note; }
+  .dash-used .dash-bars { grid-area: bars; height: 120px; margin-top: 0; }
+  .dash-used .dash-legend { grid-area: legend; align-self: center; margin-top: 0; padding-top: 0; border-top: 0; }
+}
+@container (max-width: 820px) {
+  .dash-page { padding: 20px 20px 8px; }
+  .dash-pair { grid-template-columns: minmax(0, 1fr); }
   .tl { --label: 96px; --gap: 10px; }
 }
-@container (max-width: 560px) {
-  .need-actions { grid-column: 2 / span 2; grid-row: 3; justify-content: flex-start; margin-top: 6px; }
-  .need:not(:has(.need-age)) .need-actions { grid-row: 3; }
+@container (max-width: 620px) {
+  .dash-used { display: flex; }
+  .dash-used .dash-bars { height: auto; margin-top: 14px; }
+  .dash-used .dash-legend { margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--line); }
   .tl { --label: 72px; --gap: 8px; }
 }
-/* Clip the sliding panels without giving focus/scroll-into-view a horizontal
-   scroll container. The active panel has no transform, so fixed menus still
-   place against the window. */
+/* Reduced motion: things appear and go at once. */
+.kanto-main-track[data-reduced=true] :is(.dash-fold, .need-settled, .k-spinner, .dash-now i, .dash .sk-btn, .need-row.settled :is(.need-head, .need-text, .need-lead, .need-ago)) { transition: none; animation: none; }
+.kanto-main-track[data-reduced=true] :is(.dash-meter i, .dash-stack, .dash-account, .dash-used) { transition: none; }
+.kanto-main-track[data-reduced=true] .k-spinner { border-style: dotted; border-color: var(--accent); }
+/* The page tabs' views stack over the chat; only the tab in front shows. */
 .kanto-main-views { display:contents; }
 .kanto-main-track { position:relative; display:flex; flex:1; min-height:0; min-width:0; overflow:clip; }
-.kanto-main-panel { position:absolute; inset:0; display:flex; flex-direction:column; min-width:0; overflow:hidden; transition:transform 340ms cubic-bezier(.22,1,.36,1); }
+.kanto-main-panel { position:absolute; inset:0; display:flex; flex-direction:column; min-width:0; overflow:hidden; }
 .kanto-main-dashboard { overflow:clip; }
-.kanto-main-dashboard, .kanto-main-scheduled { transform:translateX(-100%); }
-.kanto-main-track[data-view=dashboard] .kanto-main-dashboard, .kanto-main-track[data-view=scheduled] .kanto-main-scheduled { transform:none; animation:kanto-main-in 340ms cubic-bezier(.22,1,.36,1); }
-/* A view mounted on open has no earlier place to slide from. */
-@keyframes kanto-main-in { from { transform:translateX(-100%); } }
-.kanto-main-track:not([data-view=chat]) .kanto-main-chat { transform:translateX(100%); }
-.kanto-main-track[data-reduced=true] .kanto-main-panel { transition:none; animation:none; }
+.kanto-main-panel:is(.kanto-main-dashboard, .kanto-main-scheduled)[hidden] { display:none; }
+.kanto-main-chat[data-dashboard-focused=true], .kanto-main-track[data-view=scheduled] .kanto-main-chat { visibility:hidden; }

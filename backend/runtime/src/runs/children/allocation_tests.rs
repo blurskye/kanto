@@ -2,10 +2,9 @@
 //! No child preparation/admission/provider/cleanup future below is polled. The
 //! existing child_execution_tests owns the real cancellation journey.
 use super::*;
+use crate::accepted_fixture;
 use crate::storage::db::test_support::{self, Fixture};
 use std::mem::size_of_val;
-#[path = "../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
 
 fn layout<F: Future + ?Sized>(label: &str, future: &F) {
     // For a dyn Future this measures the actual heap object's dynamic layout,

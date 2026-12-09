@@ -1,22 +1,31 @@
 //! Plain-language names, limits and edit rules for memory, shared by both clients.
 
-pub mod file;
 pub mod result;
 
 use kanto_contracts::{
     memory::{
-        MemoryKind, MemoryMode, MemoryScope, MemorySettings, StoredMemory, UpdateMemoryRequest,
+        parse_record_fields, parse_record_folder, MemoryKind, MemoryLayers, MemoryScope,
+        MemorySettings, StoredMemory, UpdateMemoryRequest,
     },
     providers::pools::ModelSelection,
 };
 
 /// The modes in the order the picker lists them.
-pub const MODES: [MemoryMode; 4] = [
-    MemoryMode::Off,
-    MemoryMode::File,
-    MemoryMode::Direct,
-    MemoryMode::Agent,
+pub const MODES: [MemoryLayers; 4] = [
+    MemoryLayers::OFF,
+    MemoryLayers::FOLDER,
+    MemoryLayers::LEARNER,
+    MemoryLayers::BOTH,
 ];
+
+pub const fn layers_value(layers: MemoryLayers) -> &'static str {
+    match layers {
+        MemoryLayers::OFF => "off",
+        MemoryLayers::FOLDER => "file",
+        MemoryLayers::LEARNER => "agent",
+        MemoryLayers::BOTH => "both",
+    }
+}
 
 /// The kinds in the order the record editor lists them.
 pub const KINDS: [MemoryKind; 4] = [
@@ -26,27 +35,23 @@ pub const KINDS: [MemoryKind; 4] = [
     MemoryKind::Decision,
 ];
 
-/// The memory budgets the memory service accepts, in tokens.
-pub const BUDGET_TOKENS: std::ops::RangeInclusive<u32> = 256..=8192;
-
-/// What the memory agent's model is called when none is chosen.
-pub const SAME_AS_CHAT: &str = "Same as the chat";
-
-pub const fn mode_label(mode: MemoryMode) -> &'static str {
+pub const fn mode_label(mode: MemoryLayers) -> &'static str {
     match mode {
-        MemoryMode::Off => "Off",
-        MemoryMode::File => "Memory file only",
-        MemoryMode::Direct => "Main agent handles memory",
-        MemoryMode::Agent => "Dedicated memory agent",
+        MemoryLayers::OFF => "Off",
+        MemoryLayers::FOLDER => "Memory file only",
+        MemoryLayers::BOTH => "Memory folder + Memory agent",
+        MemoryLayers::LEARNER => "Dedicated memory agent",
     }
 }
 
-pub const fn mode_help(mode: MemoryMode) -> &'static str {
+pub const fn mode_help(mode: MemoryLayers) -> &'static str {
     match mode {
-        MemoryMode::Off => "Nothing is saved or remembered.",
-        MemoryMode::File => "One memory file that every chat reads. The main agent can edit it.",
-        MemoryMode::Direct => "The main agent saves and searches memories itself.",
-        MemoryMode::Agent => "A separate agent saves and searches memories for the main agent.",
+        MemoryLayers::OFF => "Nothing is saved or remembered.",
+        MemoryLayers::FOLDER => {
+            "One memory file that every chat reads. The main agent can edit it."
+        }
+        MemoryLayers::BOTH => "The agent keeps its folder and uses the memory agent.",
+        MemoryLayers::LEARNER => "A separate agent saves and searches memories for the main agent.",
     }
 }
 
@@ -55,21 +60,15 @@ pub const fn scope_label(scope: MemoryScope) -> &'static str {
         MemoryScope::Session => "This chat",
         MemoryScope::Project => "This project",
         MemoryScope::User => "All my chats",
+        MemoryScope::Bot => "This bot",
     }
-}
-
-/// A typed memory budget, or None when it is not a number the service accepts.
-pub fn budget_tokens(text: &str) -> Option<u32> {
-    text.parse()
-        .ok()
-        .filter(|tokens| BUDGET_TOKENS.contains(tokens))
 }
 
 /// The memory agent's model in words. Saved settings only hold ids, so a model
 /// picked in this session passes the name it was picked by.
 pub fn agent_model_name(settings: &MemorySettings, label: Option<&str>) -> String {
     match &settings.agent_model {
-        None => SAME_AS_CHAT.into(),
+        None => kanto_contracts::memory::DEFAULT_MEMORY_MODEL_LABEL.into(),
         Some(ModelSelection::PoolAlias { .. }) => label.unwrap_or("Saved pool alias").into(),
         Some(ModelSelection::Direct { model_id, .. }) => label.unwrap_or(model_id).into(),
     }
@@ -100,7 +99,7 @@ pub fn pin_toggle(base: &StoredMemory, chat_id: i64, mutation_id: String) -> Upd
         content: base.content.clone(),
         pinned: !base.pinned,
         mutation_id,
-        provenance: Some("user correction".into()),
+        provenance: None,
     }
 }
 
@@ -119,7 +118,7 @@ impl RecordFields<'_> {
     /// Folder and when are saved trimmed (and the folder lowercase), so they
     /// are compared that way.
     pub fn folder_changed(&self, base: &StoredMemory) -> bool {
-        canonical_folder(self.folder)
+        parse_record_folder(self.folder)
             .as_deref()
             .unwrap_or(self.folder)
             != base.folder
@@ -139,21 +138,9 @@ impl RecordFields<'_> {
 
     /// What is wrong with the edited fields, in words the user can act on.
     pub fn problem(&self) -> Option<&'static str> {
-        if self.title.trim().is_empty() {
-            Some("Add a title.")
-        } else if self.title.len() > 160 {
-            Some("Make the title shorter.")
-        } else if self.content.trim().is_empty() {
-            Some("Add the memory text.")
-        } else if self.content.len() > 16 * 1024 {
-            Some("Make the memory text shorter.")
-        } else if canonical_folder(self.folder).is_none() {
-            Some("Use letters, numbers, - and _ in up to four folders, like personal/health.")
-        } else if self.when.trim().len() > 300 {
-            Some("Make the note on when it applies shorter.")
-        } else {
-            None
-        }
+        parse_record_fields(self.title, self.content, self.folder, Some(self.when))
+            .err()
+            .map(|error| error.message())
     }
 
     /// The edited fields as one full replacement of the saved version.
@@ -162,37 +149,23 @@ impl RecordFields<'_> {
         base: &StoredMemory,
         chat_id: i64,
         mutation_id: String,
-    ) -> UpdateMemoryRequest {
-        UpdateMemoryRequest {
+    ) -> Result<UpdateMemoryRequest, &'static str> {
+        let parsed = parse_record_fields(self.title, self.content, self.folder, Some(self.when))
+            .map_err(|error| error.message())?;
+        Ok(UpdateMemoryRequest {
             chat_id,
             id: base.id.clone(),
             expected_version: base.version,
             title: self.title.to_owned(),
-            folder: canonical_folder(self.folder).unwrap_or_else(|| self.folder.to_owned()),
+            folder: parsed.folder,
             kind: self.kind,
-            when: Some(self.when.trim().to_owned()).filter(|when| !when.is_empty()),
+            when: parsed.when.map(str::to_owned),
             content: self.content.to_owned(),
             pinned: base.pinned,
             mutation_id,
             provenance: Some("user correction".into()),
-        }
+        })
     }
-}
-
-/// The folder as the memory store keeps it: trimmed, lowercase, up to four
-/// segments of letters, digits, `-` and `_`. Empty is the top level.
-fn canonical_folder(text: &str) -> Option<String> {
-    let folder = text.trim().to_ascii_lowercase();
-    let valid = folder.is_empty()
-        || (folder.len() <= 120
-            && folder.split('/').count() <= 4
-            && folder.split('/').all(|segment| {
-                !segment.is_empty()
-                    && segment.chars().all(|c| {
-                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'
-                    })
-            }));
-    valid.then_some(folder)
 }
 
 #[cfg(test)]
@@ -238,8 +211,8 @@ mod tests {
             [
                 "Off",
                 "Memory file only",
-                "Main agent handles memory",
-                "Dedicated memory agent"
+                "Dedicated memory agent",
+                "Memory folder + Memory agent"
             ]
         );
         assert_eq!(
@@ -258,19 +231,9 @@ mod tests {
     }
 
     #[test]
-    fn budget_must_be_a_whole_number_in_range() {
-        assert_eq!(budget_tokens("2000"), Some(2000));
-        assert_eq!(budget_tokens("256"), Some(256));
-        assert_eq!(budget_tokens("8192"), Some(8192));
-        for bad in ["", "255", "8193", "-1", "20.5", "lots"] {
-            assert_eq!(budget_tokens(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
     fn a_direct_model_is_named_by_its_label_or_model() {
         let mut settings = MemorySettings::default();
-        assert_eq!(agent_model_name(&settings, None), "Same as the chat");
+        assert_eq!(agent_model_name(&settings, None), "DeepSeek V4.1 Flash");
         settings.agent_model = Some(ModelSelection::Direct {
             provider_id: "provider".into(),
             account_id: "account".into(),
@@ -297,6 +260,7 @@ mod tests {
         assert_eq!(request.chat_id, 9);
         assert_eq!(request.expected_version, 7);
         assert!(request.pinned);
+        assert_eq!(request.provenance, None);
         assert_eq!(
             (
                 request.title,
@@ -321,10 +285,11 @@ mod tests {
         fields.when = "  ";
         assert!(fields.problem().is_none());
         assert!(fields.changed(&base));
-        let request = fields.correction(&base, 4, "mutation".into());
+        let request = fields.correction(&base, 4, "mutation".into()).unwrap();
         assert_eq!(request.folder, "work/deploy");
         assert_eq!(request.when, None);
         assert!(request.pinned);
+        assert_eq!(request.provenance.as_deref(), Some("user correction"));
         assert_eq!(request.expected_version, 7);
         fields.folder = "no spaces/allowed";
         assert!(fields.problem().is_some());
@@ -343,5 +308,10 @@ mod tests {
         assert!(!fields.changed(&base));
         fields.title = "";
         assert_eq!(fields.problem(), Some("Add a title."));
+        fields.title = "Title\0";
+        assert_eq!(
+            fields.problem(),
+            Some("Remove the invalid character from the title.")
+        );
     }
 }

@@ -21,13 +21,14 @@ fn default_main_agent_is_sisyphus_else_the_first_main_agent() {
 }
 
 #[test]
-fn machine_name_is_additive_and_bounded_without_repurposing_owner_name() {
+fn machine_name_is_required_and_bounded_without_repurposing_owner_name() {
     let mut value = serde_json::to_value(Configuration::default()).unwrap();
-    value.as_object_mut().unwrap().remove("machine_name");
     value["preferences"]["display_name"] = "Owner".into();
-    let old: Configuration = serde_json::from_value(value).unwrap();
-    assert_eq!(old.machine_name, None);
-    assert_eq!(old.preferences.display_name, "Owner");
+    let snapshot: Configuration = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(snapshot.machine_name, None);
+    assert_eq!(snapshot.preferences.display_name, "Owner");
+    value.as_object_mut().unwrap().remove("machine_name");
+    assert!(serde_json::from_value::<Configuration>(value).is_err());
     for invalid in [
         "".to_owned(),
         "   ".into(),
@@ -43,40 +44,43 @@ fn machine_name_is_additive_and_bounded_without_repurposing_owner_name() {
 #[test]
 fn compaction_is_defaulted_and_rejects_unknown_policies() {
     let mut value = serde_json::to_value(AppPreferences::default()).unwrap();
-    value.as_object_mut().unwrap().remove("compaction");
+    value.as_object_mut().unwrap().remove("model_rules");
+    let preferences = serde_json::from_value::<AppPreferences>(value.clone()).unwrap();
     assert_eq!(
-        serde_json::from_value::<AppPreferences>(value.clone())
-            .unwrap()
-            .compaction,
-        CompactionMode::Harness
+        preferences.model_rules.all.compaction(),
+        CompactionMode::Kanto
     );
-    value["compaction"] = "native".into();
+    value["model_rules"] = serde_json::json!({"*": {"compaction": "provider"}});
+    let preferences = serde_json::from_value::<AppPreferences>(value.clone()).unwrap();
     assert_eq!(
-        serde_json::from_value::<AppPreferences>(value.clone())
-            .unwrap()
-            .compaction,
-        CompactionMode::Native
+        preferences.model_rules.all.compaction(),
+        CompactionMode::Provider
     );
-    value["compaction"] = "silently-fallback".into();
+    value["model_rules"]["*"]["compaction"] = "silently-fallback".into();
     assert!(serde_json::from_value::<AppPreferences>(value).is_err());
 }
 #[test]
 fn codemode_defaults_to_only_and_refuses_retired_names() {
     let mut value = serde_json::to_value(AppPreferences::default()).unwrap();
-    value.as_object_mut().unwrap().remove("codemode");
     assert_eq!(
-        serde_json::from_value::<AppPreferences>(value.clone())
-            .unwrap()
-            .codemode,
+        AppPreferences::default().model_rules.all.codemode(),
         Codemode::Only
     );
-    for name in ["on", "only"] {
-        value["codemode"] = name.into();
-        assert!(serde_json::from_value::<AppPreferences>(value.clone()).is_ok());
+    for (name, mode) in [
+        ("off", Codemode::Off),
+        ("on", Codemode::On),
+        ("only", Codemode::Only),
+    ] {
+        value["model_rules"] = serde_json::json!({"*": {"codemode": name}});
+        let preferences = serde_json::from_value::<AppPreferences>(value.clone()).unwrap();
+        assert_eq!(preferences.model_rules.all.codemode(), mode);
+        assert_eq!(
+            serde_json::to_value(preferences).unwrap()["model_rules"]["*"]["codemode"],
+            name
+        );
     }
-    // Earlier spellings were never released; no alias maps them to a mode.
     for retired in ["json", "hybrid", "scripts_only"] {
-        value["codemode"] = retired.into();
+        value["model_rules"]["*"]["codemode"] = retired.into();
         assert!(
             serde_json::from_value::<AppPreferences>(value.clone()).is_err(),
             "{retired} must not load"
@@ -124,10 +128,8 @@ fn tail_defaults_and_validation_do_not_grant_arbitrary_filesystem_access() {
 }
 
 #[test]
-fn agent_saved_with_the_removed_engine_key_still_loads() {
-    // Agents saved before standalone engines were removed still carry this key.
-    let agent: StoredAgent = serde_json::from_value(serde_json::json!({
-        "engine": "codex",
+fn stored_agent_uses_the_current_configuration_shape() {
+    let mut value = serde_json::json!({
         "id": "lead",
         "name": "Lead",
         "description": "",
@@ -136,7 +138,12 @@ fn agent_saved_with_the_removed_engine_key_still_loads() {
         "model": "",
         "default_thinking_variant": "",
         "prompt": ""
-    }))
-    .unwrap();
+    });
+    let agent: StoredAgent = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(agent.id, "lead");
+    assert!(agent.is_main_agent);
+    assert!(!agent.is_subagent);
+    assert!(serde_json::to_value(agent).unwrap().get("engine").is_none());
+    value["engine"] = "codex".into();
+    assert!(serde_json::from_value::<StoredAgent>(value).is_err());
 }

@@ -7,7 +7,10 @@ use super::tool_copy::ClipboardRequest;
 use kanto_contracts::runs::{history::RunPage, RunLifecycleState};
 use kanto_contracts::{
     attention::{AttentionFeed, AttentionKind},
-    conversations::{browse::ChatGroup, sessions::StoredChatSummary},
+    conversations::{
+        browse::{ChatCursor, ChatGroup, ChatPageRequest},
+        sessions::StoredChatSummary,
+    },
 };
 use kanto_frontend_shared::presentation::row_status::{self, RowStatus, Shown};
 use ratatui::layout::Rect;
@@ -20,91 +23,59 @@ pub(super) struct ChatMetadata {
 
 pub(crate) struct BotChat {
     pub chat: kanto_contracts::conversations::sessions::StoredChatSummary,
-    pub preview: String,
+    pub solo_bot: Option<String>,
     pub active: bool,
     pub status: RowStatus,
 }
 
-async fn bot_catalog(
+pub(super) async fn bot_catalog(
     session: &crate::connection::Session,
-    bots: Vec<kanto_contracts::bots::Bot>,
+    after: Option<ChatCursor>,
 ) -> Result<super::palette::PickerData, ClientError> {
-    use kanto_client::conversations::ConversationConnection;
-    use kanto_contracts::conversations::transcript::{TranscriptRequest, PAGE_SIZE};
-    use kanto_frontend_shared::presentation::relative_time::parse_timestamp;
-    let mut summaries = session.connection().all_chats().await?;
-    summaries.sort_by_key(|chat| std::cmp::Reverse((parse_timestamp(&chat.updated_at), chat.id)));
-    let mut latest = std::collections::HashSet::new();
-    let mut chats = Vec::new();
-    for chat in summaries {
-        let needed = bots
-            .iter()
-            .filter(|bot| chat.bot_ids.contains(&bot.id))
-            .fold(false, |needed, bot| latest.insert(bot.id.clone()) || needed);
-        if !needed && chat.bot_ids.len() <= 1 {
-            continue;
-        }
-        let active = session
-            .active_run(chat.id)
-            .await
-            .into_current(session)?
-            .is_some_and(|run| run.status.is_active());
-        let mut before = None;
-        let preview = loop {
-            let page = session
-                .connection()
-                .transcript_page(TranscriptRequest {
-                    chat_id: chat.id,
-                    before,
-                    through: i64::MAX,
-                    limit: PAGE_SIZE,
-                })
-                .await?;
-            if let Some(preview) = latest_preview(&page) {
-                break preview;
-            }
-            match page.next_before {
-                Some(cursor) if before.is_none_or(|before| cursor < before) => {
-                    before = Some(cursor)
-                }
-                Some(_) => return Err(ClientError::InvalidResponse),
-                None => break "No chats yet".into(),
-            }
-        };
-        chats.push(BotChat {
-            chat,
-            preview,
-            active,
-            status: RowStatus::Idle,
-        });
-    }
-    Ok(super::palette::PickerData::SidebarBots(bots, chats))
-}
+    use kanto_client::{bots::BotConnection, conversations::ConversationConnection};
 
-fn latest_preview(
-    page: &kanto_contracts::conversations::transcript::TranscriptPage,
-) -> Option<String> {
-    page.entries.iter().rev().find_map(|entry| {
-        let message = &entry.message;
-        if !matches!(message.role.as_str(), "user" | "assistant")
-            || message.tool_name.is_some()
-            || message.content.trim().is_empty()
-        {
-            return None;
-        }
-        let plain: String = message
-            .content
-            .chars()
-            .filter(|ch| !matches!(ch, '#' | '*' | '_' | '`' | '>' | '[' | ']'))
-            .collect();
-        let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!plain.is_empty()).then_some(plain)
-    })
+    let connection = session.connection();
+    let (bots, page, runs) = tokio::join!(
+        connection.bots(),
+        connection.chat_page(ChatPageRequest {
+            group: ChatGroup::BotThreads,
+            query: String::new(),
+            after,
+            limit: 100,
+        }),
+        recent_runs(session),
+    );
+    let bots = bots?;
+    // The bot list still works when chat metadata or group browsing is unavailable.
+    let page = page.unwrap_or_default();
+    let runs = runs.unwrap_or_default();
+    let chats = page
+        .chats
+        .into_iter()
+        .chain(page.solo_threads)
+        .filter_map(|chat| {
+            let solo_bot = match chat.bot_ids.as_slice() {
+                [bot] => Some(bot.clone()),
+                [_, _, ..] => None,
+                [] => return None,
+            };
+            let active = chat_state(&runs, chat.id).is_some_and(RunLifecycleState::is_active);
+            Some(BotChat {
+                chat,
+                solo_bot,
+                active,
+                status: RowStatus::Idle,
+            })
+        })
+        .collect();
+    Ok(super::palette::PickerData::SidebarBots(
+        bots, chats, page.next,
+    ))
 }
 
 struct SidebarPush {
     session: crate::connection::Session,
-    updates: tokio::sync::mpsc::Receiver<()>,
+    updates: tokio::sync::mpsc::Receiver<Result<(), ClientError>>,
     _cancel: tokio::sync::oneshot::Sender<()>,
 }
 
@@ -118,6 +89,7 @@ async fn recent_runs(session: &crate::connection::Session) -> Result<RunPage, Cl
             to: now().saturating_add(1),
             before: None,
             limit: MAX_PAGE,
+            active_only: false,
         })
         .await
 }
@@ -153,7 +125,16 @@ fn now() -> i64 {
         .map_or(0, |time| time.as_secs() as i64)
 }
 
-pub(super) const BOT_OPEN_FAILURE: &str = "Couldn't open the chat. Try again.";
+pub(super) fn local_date(timestamp: i64, zone: &jiff::tz::TimeZone) -> Option<jiff::civil::Date> {
+    Some(
+        jiff::Timestamp::from_second(timestamp)
+            .ok()?
+            .to_zoned(zone.clone())
+            .date(),
+    )
+}
+
+pub(super) const BOT_OPEN_FAILURE: &str = "Couldn't open the chat.";
 pub(super) const SECTION_LABELS: [&str; 3] = ["Bots", "Projects", "Chats"];
 pub(super) const SECTIONS: [PickerScope; 3] = [
     PickerScope::Bots,
@@ -170,11 +151,24 @@ struct RowStatuses {
     clock: Option<std::time::Instant>,
     loading: bool,
     dirty: bool,
-    seen: Option<(super::TabId, u64, i64)>,
+    seen: Option<SeenChat>,
     seen_through: i64,
     seen_failures: HashSet<String>,
+    refused_through: i64,
+    refused_failures: HashSet<String>,
+    seen_pending: bool,
+    seen_retry_at: Option<std::time::Instant>,
     spinner: usize,
     reduced_motion: bool,
+}
+
+type SeenChat = (super::TabId, u64, i64);
+
+pub(super) struct SeenReply {
+    session: crate::connection::Session,
+    chat: SeenChat,
+    through: Option<(i64, Result<(), ClientError>)>,
+    failures: Vec<(String, Result<(), ClientError>)>,
 }
 
 pub(super) struct Sidebar {
@@ -197,6 +191,7 @@ pub(super) struct Sidebar {
     pub bot_chats: HashMap<String, i64>,
     statuses: RowStatuses,
     push: Option<SidebarPush>,
+    stopped_push: Option<crate::connection::Session>,
     dirty: bool,
     refreshing: bool,
     generation: u64,
@@ -223,6 +218,7 @@ impl Default for Sidebar {
             bot_chats: HashMap::new(),
             statuses: RowStatuses::default(),
             push: None,
+            stopped_push: None,
             dirty: false,
             refreshing: false,
             generation: 0,
@@ -260,29 +256,37 @@ impl Sidebar {
         self.back
             .push((self.scope, self.group.clone(), self.group_title.clone()));
     }
-    fn day(&self, index: usize, now: i64) -> Option<&'static str> {
+    fn day(&self, index: usize, now: i64, zone: &jiff::tz::TimeZone) -> Option<&'static str> {
         use kanto_frontend_shared::presentation::relative_time::parse_timestamp;
         if self.scope != PickerKind::Chats.into() {
             return None;
         }
         let chat = self.chats.get(&self.palette.sidebar_chat_id(index)?)?;
         let timestamp = parse_timestamp(&chat.summary.updated_at)?;
-        Some(
-            match now
-                .div_euclid(86400)
-                .saturating_sub(timestamp.div_euclid(86400))
-            {
-                ..=0 => "Today",
-                1 => "Yesterday",
-                _ => "Earlier",
-            },
-        )
+        let today = local_date(now, zone)?;
+        let date = local_date(timestamp, zone)?;
+        Some(if date >= today {
+            "Today"
+        } else if date.checked_add(jiff::Span::new().days(1)).ok() == Some(today) {
+            "Yesterday"
+        } else {
+            "Earlier"
+        })
     }
 
     pub(super) fn row_slots(
         &self,
         height: u16,
         now: i64,
+    ) -> Vec<(u16, Option<&'static str>, usize)> {
+        self.row_slots_in(height, now, &jiff::tz::TimeZone::system())
+    }
+
+    pub(super) fn row_slots_in(
+        &self,
+        height: u16,
+        now: i64,
+        zone: &jiff::tz::TimeZone,
     ) -> Vec<(u16, Option<&'static str>, usize)> {
         let row_height = if self.scope == PickerScope::Bots {
             2
@@ -293,7 +297,7 @@ impl Sidebar {
         let mut offset = 0;
         let mut previous = None;
         for (index, _) in self.palette.rows().iter().enumerate() {
-            let day = self.day(index, now);
+            let day = self.day(index, now, zone);
             let header = day.filter(|day| Some(*day) != previous);
             if offset + row_height + u16::from(header.is_some()) > height {
                 break;
@@ -311,6 +315,9 @@ impl Sidebar {
             ""
         } else {
             let status = self.palette.sidebar_status();
+            if self.stopped_push.is_some() && matches!(status, "" | "Nothing here yet") {
+                return "Live updates unavailable. Press F5 to retry.";
+            }
             // Empty copy belongs to this scoped list, not the shared picker.
             if status == "Nothing here yet" {
                 match self.scope {
@@ -556,6 +563,9 @@ impl TuiApp {
         if !self.sidebar.visible {
             return Ok(());
         }
+        if self.independent_attention() {
+            self.sidebar.statuses.dirty = true;
+        }
         self.sidebar_subscribe();
         self.sidebar.refreshing = false;
         self.sidebar_invalidate_bot();
@@ -583,54 +593,20 @@ impl TuiApp {
             let sender = self.sender.clone();
             if let Some(runtime) = self.state.runtime.clone() {
                 runtime.spawn(async move {
-                    use kanto_client::{
-                        attention::AttentionConnection, conversations::ConversationConnection,
-                    };
-                    use kanto_contracts::conversations::browse::ChatPageRequest;
+                    use kanto_client::attention::AttentionConnection;
                     let session = request.ticket.owner.session.clone();
                     let mut reply = request.load().await;
-                    if let Ok(super::palette::PickerData::Bots(bots)) = reply.result {
-                        reply.result = bot_catalog(&session, bots).await;
-                    }
-                    if let Ok(super::palette::PickerData::ProjectRecords(projects)) = reply.result {
-                        reply.result = async {
-                            let mut branches = Vec::new();
-                            for project in projects {
-                                let page = session
-                                    .connection()
-                                    .chat_page(ChatPageRequest {
-                                        group: ChatGroup::Project(project.id),
-                                        query: String::new(),
-                                        after: None,
-                                        limit: 2,
-                                    })
-                                    .await?;
-                                branches.push((project, page));
-                            }
-                            let recent = session
-                                .connection()
-                                .chat_page(ChatPageRequest {
-                                    group: ChatGroup::Unassigned,
-                                    query: String::new(),
-                                    after: None,
-                                    limit: 10,
-                                })
-                                .await?;
-                            Ok(super::palette::PickerData::SidebarProjects(
-                                branches,
-                                recent,
-                                recent_runs(&session).await.unwrap_or_default(),
-                            ))
-                        }
-                        .await;
-                    }
                     if let Ok(super::palette::PickerData::Chats(page)) = reply.result {
                         // One bounded read per catalog refresh, never per row. Missing
                         // history (including an omitted older run) stays unknown.
                         let runs = recent_runs(&session).await.unwrap_or_default();
                         reply.result = Ok(super::palette::PickerData::SidebarChats(page, runs));
                     }
-                    let feed = if reply.result.is_ok() {
+                    let feed = if matches!(
+                        &reply.result,
+                        Ok(super::palette::PickerData::SidebarBots(..)
+                            | super::palette::PickerData::SidebarChats(..))
+                    ) {
                         session.connection().attention().await.ok()
                     } else {
                         None
@@ -710,13 +686,10 @@ impl TuiApp {
                 }
                 let mut bot_chats = HashMap::new();
                 let metadata = match &mut reply.result {
-                    Ok(super::palette::PickerData::SidebarBots(bots, chats)) => {
-                        for bot in bots {
-                            if let Some(chat) = chats
-                                .iter()
-                                .find(|chat| chat.chat.bot_ids.contains(&bot.id))
-                            {
-                                bot_chats.insert(bot.id.clone(), chat.chat.id);
+                    Ok(super::palette::PickerData::SidebarBots(_, chats, _)) => {
+                        for chat in chats.iter() {
+                            if let Some(bot) = &chat.solo_bot {
+                                bot_chats.insert(bot.clone(), chat.chat.id);
                             }
                         }
                         let effective = feed.as_ref().or(self.sidebar.statuses.feed.as_ref());
@@ -760,22 +733,6 @@ impl TuiApp {
                             )
                         })
                         .collect(),
-                    Ok(super::palette::PickerData::SidebarProjects(projects, recent, runs)) => {
-                        projects
-                            .iter()
-                            .flat_map(|(_, page)| page.chats.iter().take(2))
-                            .chain(recent.chats.iter())
-                            .map(|chat| {
-                                (
-                                    chat.id,
-                                    ChatMetadata {
-                                        summary: chat.clone(),
-                                        state: chat_state(runs, chat.id),
-                                    },
-                                )
-                            })
-                            .collect()
-                    }
                     _ => HashMap::new(),
                 };
                 if self
@@ -896,7 +853,16 @@ impl TuiApp {
                     self.close_sidebar();
                 }
             }
-            PaletteAction::OpenBot(id) => self.open_bot_chat(id)?,
+            PaletteAction::OpenBot(id) => {
+                if let Some(chat) = self.sidebar.bot_chats.get(&id).copied() {
+                    self.open_chat(chat)?;
+                    if narrow {
+                        self.close_sidebar();
+                    }
+                } else {
+                    self.open_bot_chat(id)?;
+                }
+            }
             _ => {
                 self.close_sidebar();
                 self.status("Not available");
@@ -939,6 +905,15 @@ impl TuiApp {
         {
             return;
         }
+        if self
+            .sidebar
+            .stopped_push
+            .as_ref()
+            .is_some_and(|stopped| stopped.reply(Ok(())).into_current(&session).is_ok())
+        {
+            return;
+        }
+        self.sidebar.stopped_push = None;
         self.sidebar.push = None;
         self.sidebar.statuses = RowStatuses::default();
         let Some(runtime) = self.state.runtime.clone() else {
@@ -962,14 +937,30 @@ impl TuiApp {
                 _ = &mut closed => {},
                 _ = async {
                     while let Some(update) = events.next().await {
-                        if let Update::Event(AppEvent::WorkersChanged { chat_id }) = &update {
-                            let _ = completions.send(Completion::WorkersChanged(session.clone(), *chat_id));
+                        if let Update::Ended(error) = update {
+                            let _ = sender.send(Err(error)).await;
+                            break;
                         }
-                        if let Update::Event(AppEvent::RunChanged { chat_id, run_id, .. }) = &update {
-                            let _ = completions.send(Completion::RunChanged(session.clone(), *chat_id, run_id.clone()));
+                        match &update {
+                            Update::Event(AppEvent::WorkersChanged { chat_id }) => {
+                                let _ = completions.send(Completion::WorkersChanged(
+                                    session.clone(),
+                                    Some(*chat_id),
+                                ));
+                            }
+                            Update::Event(AppEvent::DataChanged { domain: ChangeDomain::All }) => {
+                                let _ = completions.send(Completion::WorkersChanged(
+                                    session.clone(),
+                                    None,
+                                ));
+                            }
+                            Update::Event(AppEvent::RunChanged { chat_id, run_id, .. }) => {
+                                let _ = completions.send(Completion::RunChanged(session.clone(), *chat_id, run_id.clone()));
+                            }
+                            _ => {}
                         }
                         if matches!(update, Update::Event(AppEvent::RunChanged { .. } | AppEvent::RunSettled { .. } | AppEvent::AttentionChanged { .. } | AppEvent::DataChanged { domain: ChangeDomain::Sidebar | ChangeDomain::All }))
-                            && sender.send(()).await.is_err() {
+                            && sender.send(Ok(())).await.is_err() {
                             break;
                         }
                     }
@@ -985,14 +976,14 @@ impl TuiApp {
         feed: Option<AttentionFeed>,
         runs: Option<RunPage>,
     ) {
-        if !self
-            .sidebar
-            .push
-            .as_ref()
-            .is_some_and(|push| session.reply(Ok(())).into_current(&push.session).is_ok())
+        if session
+            .reply(Ok(()))
+            .into_current(self.selected().session())
+            .is_err()
         {
             return;
         }
+        let use_feed = self.independent_attention();
         let statuses = &mut self.sidebar.statuses;
         statuses.loading = false;
         if let Some(chats) = chats {
@@ -1001,13 +992,17 @@ impl TuiApp {
         if let Some(runs) = runs {
             statuses.runs = runs;
         }
-        if let Some(feed) = feed.filter(|_| !self.sidebar.visible) {
+        if let Some(feed) = feed.filter(|_| use_feed) {
             statuses.feed = Some(feed);
         }
     }
 
+    fn independent_attention(&self) -> bool {
+        !self.sidebar.visible || self.sidebar.scope == PickerKind::Projects.into()
+    }
+
     fn update_row_statuses(&mut self, now: std::time::Instant) {
-        use kanto_client::{attention::AttentionConnection, conversations::ConversationConnection};
+        use kanto_client::attention::AttentionConnection;
         let session = self.selected().session().clone();
         let mounted: HashMap<_, _> = self
             .sessions
@@ -1039,13 +1034,18 @@ impl TuiApp {
             .content
             .last_key_value()
             .map_or(0, |(&id, _)| id);
-        let reduced_motion = selected.transcript.settings.reduced_motion();
+        let reduced_motion = self.terminal_motion.reduced();
+        let load_feed = self.independent_attention();
         let statuses = &mut self.sidebar.statuses;
         statuses.reduced_motion = reduced_motion;
         if statuses.seen != Some(key) {
             statuses.seen = Some(key);
             statuses.seen_through = 0;
             statuses.seen_failures.clear();
+            statuses.refused_through = 0;
+            statuses.refused_failures.clear();
+            statuses.seen_pending = false;
+            statuses.seen_retry_at = None;
             statuses.dirty = true;
         }
         if !mounted.is_empty() && statuses.dirty && !statuses.loading {
@@ -1054,11 +1054,10 @@ impl TuiApp {
                 statuses.loading = true;
                 let sender = self.sender.clone();
                 let session = session.clone();
-                let load_feed = !self.sidebar.visible;
                 runtime.spawn(async move {
                     let connection = session.connection();
                     let (chats, feed, runs) = tokio::join!(
-                        connection.list_chats(),
+                        connection.all_chats(),
                         async {
                             if load_feed {
                                 connection.attention().await.ok()
@@ -1078,9 +1077,15 @@ impl TuiApp {
             }
         }
         // Advance only to a message that the accepted transcript has actually loaded.
-        if key.2 > 0 {
+        if key.2 > 0
+            && !statuses.seen_pending
+            && statuses
+                .seen_retry_at
+                .is_none_or(|retry_at| retry_at <= now)
+        {
             if let Some(runtime) = &self.state.runtime {
-                let through = (last_loaded > statuses.seen_through).then_some(last_loaded);
+                let through = (last_loaded > statuses.seen_through.max(statuses.refused_through))
+                    .then_some(last_loaded);
                 let failed: Vec<_> = statuses
                     .feed
                     .iter()
@@ -1090,25 +1095,33 @@ impl TuiApp {
                             && !row.seen
                             && matches!(row.kind, AttentionKind::FailedRun { .. })
                     })
-                    .filter_map(|row| {
-                        statuses
-                            .seen_failures
-                            .insert(row.event_id.clone())
-                            .then(|| row.event_id.clone())
+                    .filter(|row| {
+                        !statuses.seen_failures.contains(&row.event_id)
+                            && !statuses.refused_failures.contains(&row.event_id)
                     })
+                    .map(|row| row.event_id.clone())
                     .collect();
                 if through.is_some() || !failed.is_empty() {
-                    if let Some(through) = through {
-                        statuses.seen_through = through;
-                    }
+                    statuses.seen_pending = true;
+                    let sender = self.sender.clone();
                     runtime.spawn(async move {
                         let connection = session.connection();
-                        if let Some(through) = through {
-                            let _ = connection.mark_seen(key.2, through).await;
-                        }
+                        let through = if let Some(through) = through {
+                            Some((through, connection.mark_read(key.2, through).await))
+                        } else {
+                            None
+                        };
+                        let mut failures = Vec::with_capacity(failed.len());
                         for event in failed {
-                            let _ = connection.dismiss_attention(event).await;
+                            let result = connection.dismiss_attention(event.clone()).await;
+                            failures.push((event, result));
                         }
+                        let _ = sender.send(Completion::Seen(SeenReply {
+                            session,
+                            chat: key,
+                            through,
+                            failures,
+                        }));
                     });
                 }
             }
@@ -1148,6 +1161,50 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn seen_reply(&mut self, reply: SeenReply) {
+        let selected = self.selected();
+        let chat = (
+            selected.id(),
+            selected.selection_generation(),
+            selected.chat_id(),
+        );
+        if chat != reply.chat
+            || reply
+                .session
+                .reply(Ok(()))
+                .into_current(selected.session())
+                .is_err()
+        {
+            return;
+        }
+        let statuses = &mut self.sidebar.statuses;
+        if statuses.seen != Some(reply.chat) {
+            return;
+        }
+        statuses.seen_pending = false;
+        let mut retry = false;
+        if let Some((through, result)) = reply.through {
+            match result {
+                Ok(()) => statuses.seen_through = through,
+                Err(error) if error.definitely_rejected() => statuses.refused_through = through,
+                Err(_) => retry = true,
+            }
+        }
+        for (event, result) in reply.failures {
+            match result {
+                Ok(()) => {
+                    statuses.seen_failures.insert(event);
+                }
+                Err(error) if error.definitely_rejected() => {
+                    statuses.refused_failures.insert(event);
+                }
+                Err(_) => retry = true,
+            }
+        }
+        statuses.seen_retry_at =
+            retry.then(|| std::time::Instant::now() + std::time::Duration::from_secs(2));
+    }
+
     pub(super) fn prepare_navigation_draw(&mut self, area: Rect) {
         self.sidebar.draw_time = now();
         if self.state.runtime.is_some()
@@ -1158,9 +1215,23 @@ impl TuiApp {
             self.sidebar_subscribe();
         }
         if let Some(push) = &mut self.sidebar.push {
-            while push.updates.try_recv().is_ok() {
-                self.sidebar.dirty = self.sidebar.visible;
-                self.sidebar.statuses.dirty = true;
+            use tokio::sync::mpsc::error::TryRecvError;
+            loop {
+                match push.updates.try_recv() {
+                    Ok(Ok(())) => {
+                        self.sidebar.dirty = self.sidebar.visible;
+                        self.sidebar.statuses.dirty = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    result => {
+                        if let Ok(Err(error)) = result {
+                            log::debug!("{error} (following live updates)");
+                        }
+                        self.sidebar.stopped_push = Some(push.session.clone());
+                        self.sidebar.push = None;
+                        break;
+                    }
+                }
             }
         }
         // Coalesce pushes behind the current catalog read. Existing tickets
@@ -1284,18 +1355,25 @@ impl TuiApp {
                         return Ok(true);
                     }
                     if self.clipboard_copy
-                        && x.saturating_add(14) >= self.selected().transcript.painted.0.right()
+                        && self
+                            .selected()
+                            .transcript
+                            .painted_copy
+                            .iter()
+                            .any(|(rect, anchor)| *anchor == source && contains(*rect, x, y))
                     {
-                        if let Some(text) =
-                            self.selected().transcript.transcript.fenced_source(source)
+                        if let Some(text) = self
+                            .selected()
+                            .transcript
+                            .transcript
+                            .fenced_source(source)
+                            .filter(|text| text.len() <= 1024 * 1024)
                         {
-                            if text.len() <= 1024 * 1024 {
-                                self.clipboard_request = Some(ClipboardRequest {
-                                    text: text.into(),
-                                    label: "Copy".into(),
-                                });
-                                return Ok(true);
-                            }
+                            self.clipboard_request = Some(ClipboardRequest {
+                                text: text.into(),
+                                label: "Copy".into(),
+                            });
+                            return Ok(true);
                         }
                     }
                     if let Some(target) = self
@@ -1552,21 +1630,18 @@ impl TuiApp {
                 return Ok(true);
             }
             if key.code == KeyCode::F(5) {
+                self.sidebar.stopped_push = None;
                 self.refresh_sidebar()?;
                 return Ok(true);
             }
             // Model/agent/help/command shortcuts still open the ordinary TOP
             // surface while navigation owns focus; no second settings store.
-            if let Some((name, shift)) = super::terminal_shortcut_key(key) {
+            if let Some(chord) = super::leader::chord(key) {
                 if let Some(action) = super::resolve_shortcut(
                     super::ShortcutSurface::Tui,
                     super::tui_shortcut_platform(),
                     super::ShortcutContext::default(),
-                    &name,
-                    key.modifiers.contains(KeyModifiers::CONTROL),
-                    key.modifiers.contains(KeyModifiers::SUPER),
-                    key.modifiers.contains(KeyModifiers::ALT),
-                    shift,
+                    chord.effective(),
                 ) {
                     self.handle_shortcut(action)?;
                     return Ok(true);
@@ -1584,12 +1659,21 @@ impl TuiApp {
                     .geometry(self.viewport)
                     .rail
                     .is_some_and(|rail| {
-                        RailGeometry::calculate(rail).rows.height
-                            < if self.sidebar.scope == PickerScope::Bots {
-                                2
-                            } else {
-                                1
-                            }
+                        let rows = self.sidebar.palette.rows();
+                        self.sidebar
+                            .palette
+                            .projection(&rows)
+                            .is_some_and(|projection| {
+                                !rows.is_empty()
+                                    && !self
+                                        .sidebar
+                                        .row_slots(
+                                            RailGeometry::calculate(rail).rows.height,
+                                            self.sidebar.draw_time,
+                                        )
+                                        .iter()
+                                        .any(|(_, _, index)| *index == projection.selected)
+                            })
                     })
             {
                 self.status(

@@ -8,6 +8,7 @@ pub(crate) fn CopyButton(
     content: String,
     label: &'static str,
     copied_label: &'static str,
+    #[props(default)] copy_until_ms: Option<f64>,
     #[props(default)] show_label: bool,
     #[props(
         default = "grid size-7 cursor-pointer place-items-center rounded-md border-0 bg-transparent text-kanto-muted hover:bg-kanto-hover hover:text-kanto-primary focus-visible:outline-2 focus-visible:outline-kanto-accent max-[768px]:size-11"
@@ -17,7 +18,7 @@ pub(crate) fn CopyButton(
     let clipboard = use_context::<Clipboard>();
     let mut busy = use_signal(|| false);
     let mut copied = use_signal(|| false);
-    let mut error = use_signal(|| None::<&'static str>);
+    let notices = crate::features::notice::use_notices();
     let mut generation = use_signal(|| 0_u64);
     rsx! {
         Button {
@@ -26,13 +27,14 @@ pub(crate) fn CopyButton(
             aria_label: if copied() { copied_label } else { label },
             title: if copied() { copied_label } else { label },
             onclick: move |_| {
-                if *busy.peek() { return; }
+                if *busy.peek() || copy_until_ms.is_some_and(|end| crate::platform::frame::now() >= end) {
+                    return;
+                }
                 let operation = clipboard.write(content.clone());
                 let request = generation.peek().wrapping_add(1);
                 generation.set(request);
                 busy.set(true);
                 copied.set(false);
-                error.set(None);
                 spawn(async move {
                     let result = operation.await;
                     busy.set(false);
@@ -43,7 +45,7 @@ pub(crate) fn CopyButton(
                             futures_timer::Delay::new(std::time::Duration::from_millis(1600)).await;
                             if *generation.peek() == request { copied.set(false); }
                         }
-                        Err(message) => error.set(Some(message)),
+                        Err(message) => notices.show(message),
                     }
                 });
             },
@@ -56,9 +58,6 @@ pub(crate) fn CopyButton(
                 }
             }
             if show_label { span { if copied() { "{copied_label}" } else { "{label}" } } }
-        }
-        if let Some(message) = error() {
-            span { class: "min-w-0 flex-1 max-w-max text-xs text-kanto-danger", role: "alert", "{message}" }
         }
     }
 }

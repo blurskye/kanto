@@ -1,7 +1,7 @@
 //! Wide row for a `subagent_start` call, opening
 //! the agent in the Subagents panel.
-use crate::components::shared::avatar::AgentFace;
 use crate::features::conversations::state::{ToolCallDisplay, ToolStatus};
+use crate::features::conversations::subagent_bar::AgentLead;
 use crate::features::tool_message::{parse_tool_presentation, tool_status_label};
 use crate::models::AppState;
 use crate::primitives::controls::{Button, Div};
@@ -11,7 +11,7 @@ use kanto_client::connection::{ClientError, RuntimeConnection};
 use kanto_contracts::runs::workers::Worker;
 use kanto_frontend_shared::{
     conversations::run_projection::{child_run_label, UNKNOWN_CHILD_NAME},
-    presentation::tool_views::{self, agent_matches, SpawnedAgent as Spawn},
+    presentation::tool_views::{self, clock, SpawnedAgent as Spawn},
 };
 
 #[derive(Clone, Copy)]
@@ -52,29 +52,14 @@ pub(in super::super) fn provide_workers(app: Signal<AppState>, has_calls: bool) 
     });
 }
 
-pub(super) fn worker_face(app: Signal<AppState>, spawn: &Spawn) -> (String, String) {
+fn worker_label(app: Signal<AppState>, spawn: &Spawn) -> (String, bool) {
     let workers = try_consume_context::<Workers>();
     let workers = workers.as_ref().map(|Workers(workers)| workers.read());
     let worker = workers
         .as_deref()
         .and_then(Option::as_ref)
         .filter(|(source, _)| source.current())
-        .and_then(|(_, workers)| {
-            let mut matches = workers.iter().filter(|worker| {
-                worker.parent_run_id.is_some()
-                    && agent_matches(
-                        spawn,
-                        &tool_views::Worker {
-                            run_id: &worker.run_id,
-                            agent_id: worker.agent_id.as_deref(),
-                            assignment: &worker.assignment,
-                            assignment_truncated: worker.assignment_truncated,
-                        },
-                    )
-            });
-            let first = matches.next()?;
-            matches.next().is_none().then_some(first)
-        });
+        .and_then(|(_, workers)| crate::features::workspace::spawned_worker(spawn, workers));
     let state = app.read();
     let name = worker
         .map(|worker| worker.name.as_str())
@@ -102,34 +87,20 @@ pub(super) fn worker_face(app: Signal<AppState>, spawn: &Spawn) -> (String, Stri
         short.push('…');
     }
     let label = child_run_label(Some(name), Some(&short));
-    (name.to_owned(), label)
-}
-
-/// Seconds as the mock's clock: "0:22", "1:05:09".
-fn clock(milliseconds: u64) -> String {
-    let total = milliseconds / 1000;
-    let (hours, minutes, seconds) = (total / 3600, total % 3600 / 60, total % 60);
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes}:{seconds:02}")
-    }
+    (
+        label,
+        worker.is_some_and(|worker| worker.status.is_active()),
+    )
 }
 
 #[component]
 pub(super) fn SpawnedAgent(tool: ToolCallDisplay, minimal: bool) -> Element {
     let app = use_context::<Signal<AppState>>();
     let spawn = tool_views::spawned_agent(&tool);
-    let (name, label) = worker_face(app, &spawn);
-    let Spawn {
-        agent,
-        task,
-        background,
-        run_id: run,
-        ..
-    } = spawn;
+    let (label, active) = worker_label(app, &spawn);
+    let agent = spawn.agent.clone();
     let presentation = parse_tool_presentation(&tool);
-    let running = matches!(tool.status, ToolStatus::Pending | ToolStatus::Running);
+    let running = active || tool.status.is_running();
     let failed = matches!(
         tool.status,
         ToolStatus::Failed | ToolStatus::Interrupted | ToolStatus::Cancelled | ToolStatus::Unknown
@@ -139,9 +110,8 @@ pub(super) fn SpawnedAgent(tool: ToolCallDisplay, minimal: bool) -> Element {
         .duration_ms
         .or_else(|| presentation.as_ref().and_then(|p| p.duration_ms))
         .map(clock);
-    let tag = if background { "background" } else { "waits" };
     // An agent that never started has nothing to open; the row says why instead.
-    let openable = !failed && !agent.is_empty();
+    let openable = spawn.run_id.is_some() || (!failed && !agent.is_empty());
     let note = (failed && !tool.details.trim().is_empty()).then(|| {
         tool.details
             .lines()
@@ -150,23 +120,16 @@ pub(super) fn SpawnedAgent(tool: ToolCallDisplay, minimal: bool) -> Element {
             .unwrap_or_default()
             .to_owned()
     });
-    let summary = format!(
-        "Spawned agent {label}, {status}{}",
-        if minimal {
-            String::new()
-        } else {
-            format!(", {tag}")
-        }
-    );
+    let summary = format!("{label}, {status}");
     rsx! {
-        article { class: if minimal { "tool transcript-tool work-card minimal" } else { "tool transcript-tool work-card" }, aria_label: "{summary}",
+        article { class: if minimal { "tool transcript-tool work-card minimal" } else { "tool transcript-tool work-card" }, aria_label: "{summary}", "data-agent-working": running.to_string(),
             if openable {
                 Button { class: "tool-head spawned-agent-open", title: "Open this agent’s conversation in the workspace",
-                    onclick: { let agent = agent.clone(); move |_| crate::features::workspace::open_subagent(app, run.clone(), agent.clone(), task.clone()) },
-                    Face { name, agent, label, tag, minimal, running, failed, status, elapsed, openable }
+                    onclick: move |_| crate::features::workspace::open_subagent(app, spawn.clone()),
+                    Face { label, minimal, running, failed, status, elapsed, openable }
                 }
             } else {
-                Div { class: "tool-head", Face { name, agent, label, tag, minimal, running, failed, status, elapsed, openable } }
+                Div { class: "tool-head", Face { label, minimal, running, failed, status, elapsed, openable } }
             }
             if let Some(note) = note { p { class: "work-note", "{note}" } }
         }
@@ -175,10 +138,7 @@ pub(super) fn SpawnedAgent(tool: ToolCallDisplay, minimal: bool) -> Element {
 
 #[component]
 fn Face(
-    name: String,
-    agent: String,
     label: String,
-    tag: &'static str,
     minimal: bool,
     running: bool,
     failed: bool,
@@ -187,35 +147,15 @@ fn Face(
     openable: bool,
 ) -> Element {
     rsx! {
-        if !agent.is_empty() {
-            AgentFace { name, agent_id: Some(agent), size: 16 }
-        } else {
-            span { class: if running { "tool-icon tool-spinner" } else if failed { "tool-icon tool-failed" } else { "tool-icon" },
-                if running { super::super::codemode::LoaderIcon {} } else if failed { super::super::codemode::ErrorIcon {} } else { BotIcon {} }
-            }
+        AgentLead { working: running }
+        span { class: "tool-summary", title: "{label}",
+            if let Some((role, task)) = label.split_once(" · ") {
+                span { class: "agent-transcript-role", "{role}" }
+                span { class: "tool-dim", " · {task}" }
+            } else { span { class: "agent-transcript-role", "{label}" } }
         }
-        span { class: "tool-summary", title: "{label}", "Spawned agent "
-            span { class: "tool-dim", "·" }
-            " "
-            span { class: "tool-target", "{label}" }
-            if !minimal { " " span { class: "tool-tag", "{tag}" } }
-        }
-        if !minimal || failed { span { class: if failed { "tool-status tool-failed" } else { "tool-status" }, "{status}" } }
+        if failed { span { class: "tool-status tool-failed", "{status}" } }
         if !minimal { if let Some(elapsed) = elapsed { span { class: "tool-duration", "{elapsed}" } } }
-        if openable { span { class: "tool-open", PanelRightIcon {} } }
+        if openable { span { class: "tool-open", aria_hidden: "true" } }
     }
-}
-
-#[component]
-fn BotIcon() -> Element {
-    rsx! { svg { width: "15", height: "15", view_box: "0 0 24 24", style: crate::components::shared::icons::OUTLINE_ICON_STYLE, "aria-hidden": "true",
-        path { d: "M12 8V4H8" } rect { x: "4", y: "8", width: "16", height: "12", rx: "2" } path { d: "M2 14h2M20 14h2M15 13v2M9 13v2" }
-    } }
-}
-
-#[component]
-fn PanelRightIcon() -> Element {
-    rsx! { svg { width: "13", height: "13", view_box: "0 0 24 24", style: crate::components::shared::icons::OUTLINE_ICON_STYLE, "aria-hidden": "true",
-        rect { x: "3", y: "3", width: "18", height: "18", rx: "2" } path { d: "M15 3v18" }
-    } }
 }

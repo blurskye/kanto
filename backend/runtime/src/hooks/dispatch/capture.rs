@@ -2,9 +2,19 @@
 
 use super::*;
 
+fn valid_for_capture(hook: &q::StoredHook) -> Result<bool> {
+    let draft = &hook.definition.draft;
+    match validation::validate(draft) {
+        Ok(()) => Ok(true),
+        Err(_) if draft.failure_policy == HookFailurePolicy::Warn => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Admission's transaction must encompass accepted run AND its capture.
 /// Each actual engine declares exact observable events; empty/unknown fails closed.
-pub(crate) async fn freeze(
+#[cfg(test)]
+pub(super) async fn freeze(
     tx: &mut Transaction<'_>,
     principal: &Principal,
     capture_id: &str,
@@ -42,52 +52,17 @@ pub(crate) async fn freeze(
         directory_id,
         bot_id,
         connectors,
+        valid_for_capture,
     )
     .await?;
     for hook in captured.hooks {
         configuration::authority(tx, principal, &hook.definition.draft).await?;
-        validation::validate(&hook.definition.draft)?;
         ensure!(
             hook.definition.draft.failure_policy != HookFailurePolicy::Required
                 || observable.contains(&hook.definition.draft.event),
             "Engine cannot enforce required hook {}. Reject before admission/provider dispatch.",
             hook.definition.id
         );
-    }
-    Ok(())
-}
-/// Common admission uses this installed-action preflight in its SAME writer.
-/// `freeze` alone remains useful for engine coverage tests; it is not an action
-/// support claim. No required action is accepted with an uninstalled adapter.
-pub(crate) async fn freeze_installed(
-    tx: &mut Transaction<'_>,
-    principal: &Principal,
-    run_id: String,
-    directory_id: Option<String>,
-    bot_id: Option<String>,
-    connectors: Vec<HookConnectorBinding>,
-    observable: &[HookEventKind],
-    installation: &HookInstallation,
-) -> Result<()> {
-    let capture_id = super::run_capture_id(&run_id);
-    freeze(
-        tx,
-        principal,
-        &capture_id,
-        run_id,
-        directory_id,
-        bot_id,
-        connectors,
-        observable,
-    )
-    .await?;
-    let captured = q::load_capture(tx, principal.user_id(), &capture_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Accepted hook capture unavailable."))?;
-    for hook in captured.hooks {
-        if hook.definition.draft.failure_policy == HookFailurePolicy::Required {
-            validation::require_installation(&hook.definition.draft, installation)?;
-        }
     }
     Ok(())
 }
@@ -113,66 +88,106 @@ pub(crate) async fn freeze_prepared(
         request.execution_principal.as_deref() == Some(principal.user_id()),
         "Prepared hook request has another principal."
     );
-    let mut connectors = connectors;
-    for hook in q::applicable(
+    validation::id(run_id)?;
+    let capture_id = super::run_capture_id(run_id);
+    validation::id(&capture_id)?;
+    ensure!(
+        principal.is_admin()
+            && q::scope_authorized(tx, principal.user_id(), &HookScope::Machine).await?,
+        "Hook admission authority unavailable."
+    );
+    ensure!(
+        connectors.len() <= MAX_HOOKS
+            && connectors.iter().all(|binding| {
+                Some(&binding.bot_id) == request.bot_id.as_ref()
+                    && binding.principal_id == principal.user_id()
+                    && binding.binding_revision > 0
+                    && binding.work_run_id.as_deref() == Some(run_id)
+            }),
+        "Connector capture must belong to the admitted durable Bot/principal."
+    );
+    let mut hooks = q::applicable(
         tx,
         principal.user_id(),
         request.project_directory_id.as_deref(),
         request.bot_id.as_deref(),
         Some(run_id),
     )
-    .await?
-    {
+    .await?;
+    // Machine and project hooks may observe a specific Bot, but never other runs.
+    hooks.retain(|hook| match &hook.definition.draft.action {
+        HookAction::ConnectorNotification { bot_id, .. } => {
+            request.bot_id.as_ref() == Some(bot_id)
+                && !matches!(
+                    &hook.definition.draft.scope,
+                    HookScope::Bot { bot_id: scoped } if scoped != bot_id
+                )
+        }
+        _ => true,
+    });
+    let mut validated = Vec::with_capacity(hooks.len());
+    for hook in hooks {
+        if valid_for_capture(&hook)? {
+            validated.push(hook);
+        }
+    }
+    let hooks = validated;
+    let mut connectors = connectors;
+    for hook in &hooks {
+        let draft = &hook.definition.draft;
         if let HookAction::ConnectorNotification {
             bot_id,
             destination,
-        } = hook.definition.draft.action
+        } = &draft.action
         {
-            ensure!(
-                request.bot_id.as_deref() == Some(bot_id.as_str()),
-                "Notification Bot does not match the admitted run."
-            );
-            if connectors
+            if !connectors
                 .iter()
-                .any(|binding| binding.bot_id == bot_id && binding.destination == destination)
+                .any(|binding| &binding.bot_id == bot_id && &binding.destination == destination)
             {
-                continue;
+                // Without an original binding the action can only warn, never send.
+                if let Ok(binding) = crate::integrations::communication::capture_notification_in(
+                    tx,
+                    principal,
+                    bot_id,
+                    destination.clone(),
+                    Some(run_id),
+                )
+                .await
+                {
+                    connectors.push(binding);
+                }
             }
-            let binding = crate::integrations::communication::capture_notification_in(
-                tx,
-                principal,
-                &bot_id,
-                destination,
-                Some(run_id),
-            )
-            .await?;
-            connectors.push(binding);
+            continue;
+        }
+        configuration::authority(tx, principal, draft).await?;
+        if draft.failure_policy == HookFailurePolicy::Required {
+            ensure!(
+                observable.contains(&draft.event),
+                "Engine cannot enforce required hook {}. Reject before admission/provider dispatch.",
+                hook.definition.id
+            );
+            validation::require_installation(draft, installation)?;
+            validation::require_attempt(draft, request)?;
         }
     }
-    freeze_installed(
+    q::insert_capture(
         tx,
-        principal,
-        run_id.into(),
-        request.project_directory_id.clone(),
-        request.bot_id.clone(),
-        connectors,
-        observable,
-        installation,
+        &q::CaptureRecord {
+            id: capture_id,
+            principal_id: principal.user_id().into(),
+            run_id: Some(run_id.into()),
+            is_test: false,
+            directory_id: request.project_directory_id.clone(),
+            bot_id: request.bot_id.clone(),
+            connectors,
+            hooks,
+        },
     )
-    .await?;
-    let capture = q::load_capture(tx, principal.user_id(), &super::run_capture_id(run_id))
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Prepared hook capture unavailable."))?;
-    for hook in capture.hooks {
-        if hook.definition.draft.failure_policy == HookFailurePolicy::Required {
-            validation::require_attempt(&hook.definition.draft, request)?;
-        }
-    }
-    Ok(())
+    .await
 }
-/// SAME delegated acceptance writer. No Principal is constructed for sender.
-/// Active hooks are rejected until their concrete actions can intersect the
-/// sealed file/inference-only grant; empty captures may run normally.
+
+/// The delegated writer refuses required gates. Optional hooks are skipped:
+/// their effects cannot borrow a login principal from the sealed sender grant.
 pub(crate) async fn freeze_delegated(
     tx: &mut Transaction<'_>,
     request: &crate::runs::context::AdmittedRunRequest,
@@ -186,26 +201,29 @@ pub(crate) async fn freeze_delegated(
         request.execution_principal.as_deref() == Some(delegated.owner_id.as_str()),
         "Delegated capture owner mismatch."
     );
-    let capture = q::capture(
+    q::insert_capture(
         tx,
-        &delegated.owner_id,
-        &super::run_capture_id(run),
-        Some(run.into()),
-        request.project_directory_id.clone(),
-        request.bot_id.clone(),
-        vec![],
+        &q::CaptureRecord {
+            id: super::run_capture_id(run),
+            principal_id: delegated.owner_id.clone(),
+            run_id: Some(run.into()),
+            is_test: false,
+            directory_id: request.project_directory_id.clone(),
+            bot_id: request.bot_id.clone(),
+            connectors: vec![],
+            hooks: vec![],
+        },
     )
-    .await?;
-    ensure!(capture.hooks.is_empty(),"Enabled hooks require action-specific sealed sender grants; this combination is unavailable before admission.");
-    Ok(())
+    .await
 }
+
 /// Context constructed only from a protected stored run and its persisted capture.
 /// Terminal events use current grants but do not require a terminal run to be Running.
 pub(crate) async fn for_run(
     resources: &RuntimeResources,
     request: &crate::runs::context::AdmittedRunRequest,
     run_id: &str,
-    capture_id: &str,
+    capture: Arc<q::CaptureRecord>,
     event: HookEventKind,
     background_job: bool,
     reserve: HookBudgetReservation,
@@ -226,20 +244,14 @@ pub(crate) async fn for_run(
         .ok_or_else(|| anyhow::anyhow!("Hook principal is unavailable."))?;
     ensure!(role == "admin", "Hook principal was revoked.");
     let principal = Principal::verified(principal_id.into(), role);
-    let mut tx = resources.store.database.transaction().await?;
-    let capture = q::load_capture(&mut tx, principal_id, capture_id)
-        .await?
-        .ok_or_else(|| {
-            anyhow::anyhow!("Required hook snapshot is missing. No effect may bypass admission.")
-        })?;
     ensure!(
-        !capture.is_test
+        capture.principal_id == principal_id
+            && !capture.is_test
             && capture.run_id.as_deref() == Some(run_id)
             && capture.directory_id == request.project_directory_id
             && capture.bot_id == request.bot_id,
         "Hook capture does not match durable run provenance."
     );
-    tx.rollback().await?;
     let tool_policy_revision = request.tool_policy_revision.unwrap_or(0);
     let database = resources.store.database.clone();
     let request = request.clone();
@@ -287,8 +299,13 @@ pub(crate) async fn for_run(
     Ok(HookContext {
         background_job,
         checkout,
+        #[cfg(unix)]
+        project_copy: None,
+        #[cfg(unix)]
+        run_sandbox: None,
         resources: resources.clone(),
         principal,
+        file_directory_id: capture.directory_id.clone(),
         capture,
         live,
         reserve,

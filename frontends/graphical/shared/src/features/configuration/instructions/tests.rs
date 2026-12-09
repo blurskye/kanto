@@ -25,25 +25,27 @@ fn configuration() -> Configuration {
         ],
         ..Default::default()
     };
-    configuration.preferences.custom_instructions = "Keep answers concise.".into();
+    configuration.set_primary_agent_prompt_text("Keep answers concise.".into());
     configuration.preferences.display_name = "Owner".into();
     configuration
 }
 
 #[test]
 fn move_preserves_other_settings_and_combines_in_existing_prompt_order() {
-    let original = configuration();
+    let mut original = configuration();
+    original.set_primary_agent_prompt_text("    Keep answers concise. ".into());
+    original.agents[0].prompt = " Cite primary sources.\n".into();
     let proposal = InstructionMove::prepare(&original, "research").unwrap();
     assert_eq!(
         proposal.prompt,
-        "Keep answers concise.\n\nCite primary sources."
+        "    Keep answers concise. \n\n Cite primary sources.\n"
     );
     let mut moved = original.clone();
     assert!(proposal.apply(&mut moved));
-    assert!(moved.preferences.custom_instructions.is_empty());
+    assert!(moved.primary_agent_prompt_text().is_empty());
     assert_eq!(moved.agents[0].prompt, proposal.prompt);
     // Restoring just the two intended fields must recover the exact original.
-    moved.preferences.custom_instructions = original.preferences.custom_instructions.clone();
+    moved.set_primary_agent_prompt_text(original.primary_agent_prompt_text().to_owned());
     moved.agents[0].prompt = original.agents[0].prompt.clone();
     assert_eq!(moved, original);
 }
@@ -54,7 +56,7 @@ fn stale_or_missing_targets_fail_without_partial_mutation() {
     let proposal = InstructionMove::prepare(&original, "research").unwrap();
     let mut cases = vec![original.clone(); 4];
     cases[0].revision += 1;
-    cases[1].preferences.custom_instructions = "New source".into();
+    cases[1].set_primary_agent_prompt_text("New source".into());
     cases[2].agents[0].prompt = "New target".into();
     cases[3].agents.remove(0);
     for mut configuration in cases {
@@ -78,15 +80,23 @@ fn a_confirmed_move_cannot_be_applied_twice() {
 
 #[test]
 fn empty_or_identical_agent_prompt_does_not_duplicate_the_shared_text() {
-    for target in ["", "  ", "Keep answers concise.", " Keep answers concise. "] {
+    for target in ["", "  ", "Keep answers concise."] {
         let mut configuration = configuration();
         configuration.agents[0].prompt = target.into();
         let proposal = InstructionMove::prepare(&configuration, "research").unwrap();
-        assert_eq!(proposal.prompt.trim(), "Keep answers concise.");
+        assert_eq!(proposal.prompt, "Keep answers concise.");
     }
+    let mut spaced = configuration();
+    spaced.agents[0].prompt = " Keep answers concise. ".into();
+    let proposal = InstructionMove::prepare(&spaced, "research").unwrap();
+    assert_eq!(
+        proposal.prompt,
+        "Keep answers concise.\n\n Keep answers concise. "
+    );
+
     for source in ["", " \n "] {
         let mut configuration = configuration();
-        configuration.preferences.custom_instructions = source.into();
+        configuration.set_primary_agent_prompt_text(source.into());
         assert!(InstructionMove::prepare(&configuration, "research").is_none());
     }
     let mut unloaded = configuration();
@@ -116,15 +126,19 @@ fn migration_does_not_overwrite_instruction_drafts_or_unrelated_fields() {
     app.agents.items[0].prompt = "Unfinished edit".into();
     assert!(!proposal.matches_draft(&app));
     app.agents.items[0].prompt = proposal.previous_prompt.clone();
-    app.preferences.custom_instructions = "New shared draft".into();
+    app.preferences
+        .prompts
+        .set_personal_text("research", "New shared draft".into());
     assert!(!proposal.matches_draft(&app));
-    app.preferences.custom_instructions = proposal.source.clone();
+    app.preferences
+        .prompts
+        .set_personal_text("research", proposal.source.clone());
     app.agents.items[1].prompt = "Unrelated draft".into();
     app.preferences.display_name = "Unsaved name".into();
     assert!(proposal.matches_draft(&app));
     proposal.accept(&mut app);
     assert_eq!(app.agents.items[0].prompt, proposal.prompt);
-    assert!(app.preferences.custom_instructions.is_empty());
+    assert!(app.preferences.prompts.personal_text("research").is_empty());
     assert_eq!(app.agents.items[1].prompt, "Unrelated draft");
     assert_eq!(app.preferences.display_name, "Unsaved name");
 }
@@ -149,11 +163,7 @@ fn mounted(control: Control) -> Element {
     rsx! { InstructionMigration { app } }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn rejected_save_preserves_both_copies_and_does_not_retry() {
     use super::super::operations::tests::{mount, pump, Transport};
@@ -204,7 +214,7 @@ async fn rejected_save_preserves_both_copies_and_does_not_retry() {
     );
     assert_eq!(app.peek().configuration.as_ref().unwrap(), &configuration());
     assert_eq!(
-        app.peek().preferences.custom_instructions,
+        app.peek().preferences.prompts.personal_text("research"),
         "Keep answers concise."
     );
     assert_eq!(app.peek().agents.items[0].prompt, "Cite primary sources.");
@@ -249,7 +259,7 @@ fn migration_is_explicit_and_does_not_render_when_there_is_nothing_to_move() {
         "confirmation requires a separate preview action"
     );
     let mut empty = configuration();
-    empty.preferences.custom_instructions.clear();
+    empty.set_primary_agent_prompt_text(String::new());
     let mut dom = VirtualDom::new_with_props(fixture, empty);
     dom.rebuild_in_place();
     assert!(!dioxus::ssr::render(&dom).contains("Move shared instructions"));

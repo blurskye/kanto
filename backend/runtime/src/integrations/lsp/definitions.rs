@@ -1,7 +1,7 @@
 //! Only this process's synchronized retained document has a grounded revision.
 //! Even another retained file was not synchronized to this per-document server;
 //! do not turn its disk-derived locations into guessed unsaved-buffer offsets.
-use super::positions::Encoding;
+use super::positions::{Encoding, Lines};
 use anyhow::{ensure, Context, Result};
 use kanto_contracts::projects::language::*;
 use serde_json::Value;
@@ -26,6 +26,7 @@ pub(super) fn parse(
         std::slice::from_ref(response)
     };
     ensure!(values.len() <= 512, "Definition result limit exceeded.");
+    let lines = Lines::new(text);
     let mut result = Vec::new();
     for value in values {
         let link = value.get("targetUri").is_some();
@@ -37,18 +38,18 @@ pub(super) fn parse(
             return Ok(LanguageResult::Unavailable { reason: "Definition target is not synchronized to this exact retained document revision; cross-document targets are unavailable.".into() });
         }
         let range = if link {
-            let target_range = encoding.range(text, &value["targetRange"])?;
-            let selection = encoding.range(text, &value["targetSelectionRange"])?;
+            let target_range = lines.range(encoding, &value["targetRange"])?;
+            let selection = lines.range(encoding, &value["targetSelectionRange"])?;
             ensure!(
                 selection.start >= target_range.start && selection.end <= target_range.end,
                 "Definition selection is outside its target range."
             );
             if let Some(origin) = value.get("originSelectionRange") {
-                encoding.range(text, origin)?;
+                lines.range(encoding, origin)?;
             }
             selection
         } else {
-            encoding.range(text, &value["range"])?
+            lines.range(encoding, &value["range"])?
         };
         result.push(DefinitionLocation {
             document: document.clone(),

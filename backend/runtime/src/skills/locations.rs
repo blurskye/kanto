@@ -1,5 +1,8 @@
 //! Where skills, agent files and instruction files are looked for.
+#[cfg(unix)]
+use super::files::Entry;
 use super::files::Root;
+#[cfg(unix)]
 use anyhow::Context;
 use kanto_contracts::skills::SkillScope;
 use std::path::{Path, PathBuf};
@@ -19,9 +22,7 @@ impl Locations {
     pub fn current(data_dir: &Path, project: Option<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.to_owned(),
-            home: std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|home| home.is_absolute()),
+            home: home_folder().filter(|home| home.is_absolute()),
             project,
             opened_project: None,
         }
@@ -35,8 +36,8 @@ impl Locations {
     }
 
     /// Existing folders holding skills, best first. The first one is where
-    /// Kanto installs. A folder inside a project that is a link is left out.
-    pub fn skill_roots(&self, scope: SkillScope) -> Vec<Root> {
+    /// Kanto installs and is marked true. A linked project folder is left out.
+    pub(super) fn skill_roots(&self, scope: SkillScope) -> Vec<(Root, bool)> {
         match scope {
             SkillScope::Personal => {
                 let mut paths = vec![self.data_dir.join("skills")];
@@ -44,9 +45,22 @@ impl Locations {
                     paths.push(home.join(".claude/skills"));
                     paths.push(home.join(".agents/skills"));
                 }
-                paths.iter().filter_map(|path| Root::new(path)).collect()
+                paths
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, path)| Some((Root::new(path)?, index == 0)))
+                    .collect()
             }
-            SkillScope::Project => self.project_folders([".agents/skills", ".claude/skills"]),
+            SkillScope::Project => self
+                .project_root()
+                .into_iter()
+                .flat_map(|project| {
+                    [".agents/skills", ".claude/skills"]
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(move |(index, path)| Some((project.child(path)?, index == 0)))
+                })
+                .collect(),
         }
     }
 
@@ -73,7 +87,45 @@ impl Locations {
             .collect()
     }
 
+    /// Reject an unavailable project destination before fetching, without creating it.
+    #[cfg(unix)]
+    pub(super) fn check_project_install_root(&self) -> anyhow::Result<()> {
+        use rustix::fs::{accessat, Access, AtFlags};
+
+        let mut parent = self
+            .project_root()
+            .context("Choose a project first to use This project.")?;
+        for name in [".agents", "skills"] {
+            match parent.state(name) {
+                Entry::Missing => break,
+                Entry::Dir => {
+                    parent = parent
+                        .child(name)
+                        .with_context(|| format!("{name} is not an accessible folder."))?;
+                }
+                _ => anyhow::bail!("{name} is a link or not an accessible folder."),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let flags = AtFlags::EACCESS;
+        #[cfg(target_os = "android")]
+        let flags = AtFlags::empty();
+        accessat(
+            parent.directory()?,
+            ".",
+            Access::WRITE_OK | Access::EXEC_OK,
+            flags,
+        )
+        .with_context(|| {
+            format!(
+                "Cannot create a skill folder in {}.",
+                parent.path().display()
+            )
+        })
+    }
+
     /// The folder new skills of this scope are written to, created when missing.
+    #[cfg(unix)]
     pub fn install_root(&self, scope: SkillScope) -> anyhow::Result<Root> {
         match scope {
             SkillScope::Personal => {
@@ -87,10 +139,16 @@ impl Locations {
                 .ensure_child(".agents/skills"),
         }
     }
+}
 
-    /// The personal instructions file. It lives in Kanto's own data folder; other
-    /// tools' personal files (such as `~/.claude/CLAUDE.md`) are not read.
-    pub fn personal_instruction_files(&self) -> Vec<PathBuf> {
-        vec![self.data_dir.join("AGENTS.md")]
+/// The signed-in person's home folder.
+fn home_folder() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+    #[cfg(windows)]
+    {
+        dirs::home_dir()
     }
 }

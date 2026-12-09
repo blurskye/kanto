@@ -8,6 +8,9 @@ pub(crate) struct SettingsPanelProps {
     pub(crate) app: Signal<AppState>,
     pub(crate) active: bool,
     pub(crate) compact: bool,
+    pub(crate) skills_project: Option<String>,
+    /// The phone's open list item (`settings/bots/<id>`), for sections that open items.
+    pub(crate) item: Option<String>,
     pub(crate) on_navigate: EventHandler<SettingsTab>,
 }
 pub(crate) type SettingsPanelRenderer = fn(SettingsPanelProps) -> Element;
@@ -28,16 +31,11 @@ pub(crate) struct SettingsPanelAssembly {
     pub(crate) connectors: Option<SettingsPanelRenderer>,
     pub(crate) hooks: Option<SettingsPanelRenderer>,
     pub(crate) schedules: Option<SettingsPanelRenderer>,
-    pub(crate) connected_machines: Option<SettingsPanelRenderer>,
-    pub(crate) access_devices: Option<SettingsPanelRenderer>,
     pub(crate) secrets: Option<SettingsPanelRenderer>,
     pub(crate) network_proxies: Option<SettingsPanelRenderer>,
     pub(crate) storage_data: Option<SettingsPanelRenderer>,
     pub(crate) backup_import: Option<SettingsPanelRenderer>,
-    pub(crate) notifications: Option<SettingsPanelRenderer>,
-    pub(crate) keyboard_shortcuts: Option<SettingsPanelRenderer>,
     pub(crate) diagnostics: Option<SettingsPanelRenderer>,
-    pub(crate) about_updates: Option<SettingsPanelRenderer>,
 }
 impl SettingsPanelAssembly {
     pub(crate) fn renderer(&self, tab: SettingsTab) -> Option<SettingsPanelRenderer> {
@@ -55,17 +53,13 @@ impl SettingsPanelAssembly {
             Connectors => self.connectors,
             Hooks => self.hooks,
             Schedules => self.schedules,
-            Machines => self.connected_machines,
-            Devices => self.access_devices,
             Secrets => self.secrets,
             NetworkProxies => self.network_proxies,
             Storage => self.storage_data,
             BackupImport => self.backup_import,
-            Notifications => self.notifications,
-            Shortcuts => self.keyboard_shortcuts,
             Diagnostics => self.diagnostics,
-            AboutUpdates => self.about_updates,
-            App | Appearance | ModelOverrides | Skills | Browser => None,
+            App | Appearance | ModelOverrides | Serving | Bots | Prompts | Skills | Browser
+            | Machines | Projects | Devices | Notifications | Shortcuts | AboutUpdates => None,
         }
     }
 }
@@ -75,7 +69,9 @@ pub(super) fn AssembledPanel(tab: SettingsTab, props: SettingsPanelProps) -> Ele
     // Capture the constructor for this mounted destination. Updating assembly is
     // not a refresh mechanism: it must not dispose a mounted unsaved editor.
     let renderer = use_hook(|| {
-        try_consume_context::<SettingsPanelAssembly>().and_then(|assembly| assembly.renderer(tab))
+        try_consume_context::<SettingsPanelAssembly>()
+            .and_then(|assembly| assembly.renderer(tab))
+            .or_else(|| super::release::release_panels().renderer(tab))
     });
     match renderer {
         Some(render) => rsx! {

@@ -6,9 +6,13 @@ use super::{
     input,
     operations::{self, Client, Outcome, Ticket},
     state::{Audio, Frame, Link, State},
+    view::WorkspaceCommand,
 };
 use crate::{
-    features::errors::{self, Error},
+    features::{
+        errors::{self, Error},
+        workspace::{BrowserPage as DraftPage, PageDraft, Tool},
+    },
     platform::browser_video::{self, LiveVideo, VideoEvent},
 };
 use dioxus::{core::Task, prelude::*};
@@ -17,7 +21,8 @@ use futures_util::StreamExt;
 use kanto_client::{browser_sessions::BrowserEvents, connection::ClientError};
 use kanto_contracts::browser::{
     BrowserCommand, BrowserControl, BrowserError, BrowserInput, BrowserInputEvent,
-    BrowserInputLease, BrowserPhase, BrowserSessionAction, BrowserStreamEvent,
+    BrowserInputLease, BrowserPage, BrowserPhase, BrowserSessionAction, BrowserStreamEvent,
+    BrowserVideoRequest,
 };
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Duration};
 
@@ -27,19 +32,99 @@ const INPUT_QUEUE_LIMIT: usize = 64;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Handles {
     pub state: Signal<State>,
+    pub frame: Signal<Option<Frame>>,
     pub visible: Signal<bool>,
     pub generation: Signal<u64>,
     pub run: Signal<Option<Run>>,
     /// The picture area. The page follows its size without taking input.
     pub surface: Signal<Option<Rc<MountedData>>>,
     /// Text composed for the page, cleared only after acceptance.
-    pub draft: Signal<String>,
+    pub draft: PageText,
     /// Live video, once connected.
     pub video: Signal<Option<Rc<LiveVideo>>>,
     /// The `canvas` element live video is drawn in.
     pub video_element: Signal<Option<Rc<MountedData>>>,
-    /// Whether live video has drawn its first picture, so it replaces the picture stream.
-    pub video_shown: Signal<bool>,
+    /// Live video can replace the still stream once it shows a picture and accepts input.
+    pub video_ready: Signal<bool>,
+    /// The page (session, tab) the canvas last drew. The canvas keeps that picture while
+    /// the decoder waits for its next key picture, so the page never blanks or flashes.
+    pub painted: Signal<Option<(u64, u32)>>,
+    /// The last picture of each page left, shown at once when it is shown again.
+    pub snapshots: Signal<std::collections::HashMap<(u64, u32), String>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct PageText {
+    pub app: Signal<crate::models::AppState>,
+    pub pane: u64,
+    pub tab: u64,
+}
+impl PageText {
+    pub fn get(self, app: &crate::models::AppState) -> Option<&PageDraft> {
+        app.workspace
+            .entries
+            .iter()
+            .find(|entry| entry.id == self.pane)
+            .and_then(|entry| entry.tab(self.tab))
+            .and_then(|tab| tab.page_text.as_ref())
+    }
+
+    pub fn edit(self, shown: &State, text: String) {
+        let (target, url) = match self.get(&self.app.peek()) {
+            Some(draft) if draft_matches_active_page(shown, draft) => {
+                (draft.target.clone(), draft.url.clone())
+            }
+            Some(_) => return,
+            None => {
+                let Some(view) = shown.view.as_ref().filter(|_| shown.running()) else {
+                    return;
+                };
+                let Some(tab) = view.tabs.iter().find(|tab| tab.active) else {
+                    return;
+                };
+                let target = DraftPage {
+                    profile: view.profile.clone(),
+                    session: view.session,
+                    tab: tab.id,
+                };
+                (target, tab.url.clone())
+            }
+        };
+        self.set((!text.is_empty()).then_some(PageDraft { target, url, text }));
+    }
+
+    pub fn clear(self) {
+        self.set(None);
+    }
+
+    fn set(mut self, draft: Option<PageDraft>) {
+        let mut app = self.app.write();
+        if let Some(tab) = app
+            .workspace
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == self.pane)
+            .and_then(|entry| entry.tabs.iter_mut().find(|tab| tab.id == self.tab))
+            .filter(|tab| tab.tool == Tool::Browser)
+        {
+            tab.page_text = draft;
+        }
+    }
+}
+
+/// A draft belongs to the URL it was composed for, not just to the tab.
+pub(super) fn draft_matches_active_page(shown: &State, draft: &PageDraft) -> bool {
+    let target = &draft.target;
+    shown.view.as_ref().is_some_and(|view| {
+        shown.profile == target.profile
+            && view.profile == target.profile
+            && view.session == target.session
+            && view.phase == BrowserPhase::Running
+            && view
+                .tabs
+                .iter()
+                .any(|tab| tab.id == target.tab && tab.active && tab.url == draft.url)
+    })
 }
 
 /// A client session compared by identity, so a new machine, account or sign-in restarts the run.
@@ -59,12 +144,23 @@ pub(super) enum Job {
         lease: BrowserInputLease,
         command: BrowserCommand,
     },
+    Navigate {
+        lease: BrowserInputLease,
+        url: String,
+        page: Option<(u64, u32)>,
+    },
+    Workspace(WorkspaceCommand),
+    PageText {
+        lease: BrowserInputLease,
+        draft: PageDraft,
+    },
     /// A pointer position in the picture surface, mapped against the surface's size
     /// when the job runs, so a resize between press and send cannot shift the click.
     Click {
         lease: Option<BrowserInputLease>,
         point: (f64, f64),
-        frame: (f64, f64),
+        page: (u64, u32),
+        size: (f64, f64),
         surface: Rc<MountedData>,
     },
     /// Sizes the page to the picture area, measured when the job runs.
@@ -72,8 +168,10 @@ pub(super) enum Job {
         lease: BrowserInputLease,
         surface: Rc<MountedData>,
     },
-    Control(BrowserControl),
+    Take,
     AutoTake,
+    /// Gives the lease this page holds back, so the agent can use the browser again.
+    HandBack,
     Live(BrowserInputEvent),
     AutoInput(BrowserCommand),
     Resize {
@@ -90,12 +188,16 @@ pub(super) struct Run {
     queue: Rc<InputQueue>,
 }
 
-struct InputQueue {
+pub(super) struct InputQueue {
     closed: std::cell::Cell<bool>,
     pending: RefCell<VecDeque<Job>>,
     wake: RefCell<Sender<()>>,
 }
 impl InputQueue {
+    pub(super) fn is_live(&self) -> bool {
+        !self.closed.get()
+    }
+
     fn close(&self) {
         self.closed.set(true);
         self.pending.borrow_mut().clear();
@@ -106,11 +208,7 @@ impl InputQueue {
             return false;
         }
         let mut pending = self.pending.borrow_mut();
-        if matches!(&job, Job::Control(BrowserControl::Release { .. })) {
-            // The in-flight request still settles. Discard actions that have not
-            // been sent so Release follows it, rather than a stale input backlog.
-            pending.clear();
-        } else if matches!(&job, Job::Fit { .. })
+        if matches!(&job, Job::Fit { .. })
             && pending
                 .iter()
                 .any(|queued| matches!(queued, Job::Fit { .. }))
@@ -118,7 +216,15 @@ impl InputQueue {
             // One queued fit measures the latest size, so a resize drag sends one request.
             return true;
         } else if pending.len() >= INPUT_QUEUE_LIMIT {
-            return false;
+            // Leave one extra slot for the release of a press already queued.
+            if pending.len() > INPUT_QUEUE_LIMIT
+                || !matches!(
+                    &job,
+                    Job::Live(BrowserInputEvent::Button { down: false, .. })
+                )
+            {
+                return false;
+            }
         }
         pending.push_back(job);
         let _ = self.wake.borrow_mut().try_send(());
@@ -127,7 +233,10 @@ impl InputQueue {
 }
 
 pub(super) fn is_current(handles: Handles, generation: u64) -> bool {
-    *handles.generation.peek() == generation
+    handles
+        .generation
+        .try_peek()
+        .is_ok_and(|current| *current == generation)
 }
 
 /// Whether this projection belongs to the exact currently authorized client and profile.
@@ -137,6 +246,18 @@ pub(super) fn follows(handles: Handles, live: &Live, profile: &str) -> bool {
         .read()
         .as_ref()
         .is_some_and(|run| Rc::ptr_eq(&run.ticket.client, &live.0) && run.profile == profile)
+}
+
+pub(super) fn input_queue(handles: Handles, ticket: &Ticket) -> Option<Rc<InputQueue>> {
+    if handles.state.peek().link != Link::Live || !is_current(handles, ticket.generation) {
+        return None;
+    }
+    handles
+        .run
+        .peek()
+        .as_ref()
+        .filter(|run| Rc::ptr_eq(&run.ticket.client, &ticket.client) && run.queue.is_live())
+        .map(|run| run.queue.clone())
 }
 
 /// A ticket for a direct request. It is valid only while the current run is.
@@ -149,7 +270,7 @@ pub(super) fn ticket(handles: Handles, live: &Live) -> Ticket {
 
 /// Starts a run for `profile` on `client`. The caller stopped any previous run first.
 pub(super) fn start(
-    handles: Handles,
+    mut handles: Handles,
     client: Rc<Client>,
     profile: String,
     target: Option<u32>,
@@ -160,7 +281,7 @@ pub(super) fn start(
     generation.set(next);
     // Every run re-reads the session, so the previous projection is never shown again.
     let mut state = handles.state;
-    state.write().reset_projection();
+    state.write().reset_projection(&mut handles.frame.write());
     state.write().target = target;
     let ticket = Ticket {
         client,
@@ -222,21 +343,18 @@ pub(super) fn stop(handles: Handles, audio: Audio) {
     state.link = Link::Idle;
     state.held = None;
     state.busy = false;
+    state.saving_grant = false;
 }
 
 /// Hands one human input or control to the active run. False when no run is live.
 pub(super) fn send(handles: Handles, job: Job) -> bool {
-    let releasing = matches!(&job, Job::Control(BrowserControl::Release { .. }));
-    let automatic = matches!(&job, Job::Fit { .. } | Job::Resize { .. } | Job::AutoTake);
+    let automatic = matches!(&job, Job::Fit { .. } | Job::Resize { .. } | Job::AutoTake)
+        || matches!(&job, Job::Workspace(job) if !job.requested());
     let sent = handles
         .run
         .peek()
         .as_ref()
         .is_some_and(|run| run.queue.push(job));
-    if sent && releasing {
-        let mut state = handles.state;
-        state.write().held = None;
-    }
     if !sent && !automatic {
         let mut state = handles.state;
         state.write().error = Some(
@@ -248,7 +366,7 @@ pub(super) fn send(handles: Handles, job: Job) -> bool {
 
 /// Applies a direct request's reply (view or refusal) to the state of the current run.
 pub(super) fn request_view(
-    handles: Handles,
+    mut handles: Handles,
     generation: u64,
     outcome: Outcome<kanto_contracts::browser::BrowserSessionView>,
     requested: bool,
@@ -259,9 +377,9 @@ pub(super) fn request_view(
     let mut state = handles.state;
     match outcome {
         Ok(Ok(view)) => {
-            state.write().apply_view(view);
-            if requested {
-                state.write().error = None;
+            let mut shown = state.write();
+            if shown.apply_current_view(view, &mut handles.frame.write()) && requested {
+                shown.error = None;
             }
         }
         Ok(Err(error)) if requested => state.write().error = refusal(&error),
@@ -287,7 +405,7 @@ pub(super) fn client_error(error: &ClientError) -> Option<Error> {
     }
 }
 
-async fn release(ticket: Ticket, profile: String, lease: BrowserInputLease) {
+pub(super) async fn release(ticket: Ticket, profile: String, lease: BrowserInputLease) {
     let request = operations::session(
         &ticket,
         profile,
@@ -302,7 +420,7 @@ async fn release(ticket: Ticket, profile: String, lease: BrowserInputLease) {
 }
 
 async fn run_stream(
-    handles: Handles,
+    mut handles: Handles,
     ticket: Ticket,
     profile: String,
     queue: Rc<InputQueue>,
@@ -314,15 +432,21 @@ async fn run_stream(
     if !is_current(handles, generation) {
         return;
     }
-    state.write().loaded = true;
     match outcome {
         Ok(Ok(view)) => {
             let running = view.phase == BrowserPhase::Running;
-            state.write().apply_view(view);
+            state.write().apply_view(view, &mut handles.frame.write());
             if !running || !is_current(handles, generation) {
                 state.write().link = Link::Idle;
                 return;
             }
+        }
+        Ok(Err(BrowserError::NotRunning)) => {
+            let mut shown = state.write();
+            shown.view = None;
+            shown.session_missing = true;
+            shown.link = Link::Idle;
+            return;
         }
         _ => {
             state.write().link = Link::Idle;
@@ -343,18 +467,6 @@ async fn run_stream(
         }
     };
     state.write().link = Link::Live;
-    // The runtime answers live video only for a client that is watching, so it
-    // connects once the stream is open.
-    if browser_video::supported() {
-        let video = spawn(run_video(handles, ticket.clone(), profile.clone()));
-        let current = is_current(handles, generation);
-        let mut run = handles.run;
-        let mut slot = run.write();
-        match slot.as_mut() {
-            Some(run) if current => run.tasks.push(video),
-            _ => video.cancel(),
-        }
-    }
     loop {
         let next = BrowserEvents::next(&mut events).await;
         if !is_current(handles, generation) {
@@ -362,6 +474,30 @@ async fn run_stream(
         }
         match next {
             Ok(Some(event)) => {
+                let live_viewer = match &event {
+                    BrowserStreamEvent::Status {
+                        view,
+                        viewer: Some(viewer),
+                    } if view.phase == BrowserPhase::Running && browser_video::supported() => {
+                        Some((view.session, *viewer))
+                    }
+                    _ => None,
+                };
+                if let Some((session, viewer)) = live_viewer {
+                    let video = spawn(run_video(
+                        handles,
+                        ticket.clone(),
+                        profile.clone(),
+                        session,
+                        viewer,
+                    ));
+                    let mut run = handles.run;
+                    let mut slot = run.write();
+                    match slot.as_mut() {
+                        Some(run) => run.tasks.push(video),
+                        None => video.cancel(),
+                    }
+                }
                 if !apply_event(handles, event) {
                     break;
                 }
@@ -379,46 +515,61 @@ async fn run_stream(
     end_video(handles);
     let mut shown = state.write();
     shown.link = Link::Lost;
+    shown.loading = false;
+    shown.busy = false;
     if let Some(view) = shown.view.as_mut() {
         view.phase = BrowserPhase::Ended;
     }
-    shown.frame = None;
+    handles.frame.set(None);
 }
 
 /// Returns false when the stream has ended.
-fn apply_event(handles: Handles, event: BrowserStreamEvent) -> bool {
+fn apply_event(mut handles: Handles, event: BrowserStreamEvent) -> bool {
     let mut state = handles.state;
     match event {
-        BrowserStreamEvent::Status { view } => {
+        BrowserStreamEvent::Status { view, .. } => {
             let running = view.phase == BrowserPhase::Running;
-            state.write().apply_view(view);
-            if !running {
+            let accepted = state.write().apply_view(view, &mut handles.frame.write());
+            if accepted && !running {
                 return false;
             }
         }
-        // Live video already shows the page.
-        BrowserStreamEvent::Frame { .. } if *handles.video_shown.peek() => {}
         BrowserStreamEvent::Frame {
             sequence,
             tab,
             width,
             height,
+            fallback,
             data,
             ..
         } => {
-            state.write().apply_frame(Frame {
-                tab,
-                sequence,
-                width,
-                height,
-                data,
-            });
+            state.peek().apply_frame(
+                &mut handles.frame.write(),
+                Frame {
+                    tab,
+                    sequence,
+                    width,
+                    height,
+                    data,
+                },
+            );
         }
         BrowserStreamEvent::Video {
-            part, hidden, data, ..
+            part,
+            hidden,
+            data,
+            scroll,
+            timing,
+            ..
         } => {
             if let Some(video) = handles.video.peek().as_ref() {
-                video.picture(part, hidden, &data);
+                video.picture(part, hidden, &data, scroll, timing);
+            }
+        }
+        BrowserStreamEvent::Wheel(_) => {}
+        BrowserStreamEvent::Layer { hidden, data } => {
+            if let Some(video) = handles.video.peek().as_ref() {
+                video.layer(hidden, &data);
             }
         }
         BrowserStreamEvent::Sound { data } => {
@@ -433,10 +584,10 @@ fn apply_event(handles: Handles, event: BrowserStreamEvent) -> bool {
         }
         BrowserStreamEvent::Ended { .. } => {
             let mut shown = state.write();
+            shown.session_missing = true;
             if let Some(view) = shown.view.as_mut() {
                 view.phase = BrowserPhase::Ended;
             }
-            shown.frame = None;
             shown.link = Link::Lost;
             return false;
         }
@@ -444,12 +595,11 @@ fn apply_event(handles: Handles, event: BrowserStreamEvent) -> bool {
     true
 }
 
-/// Connects live video for this run and connects again when it is refused or drops, since
-/// the desktop panel shows only the live picture. Retries back off while it keeps failing.
-async fn run_video(handles: Handles, ticket: Ticket, profile: String) {
+/// Connects live video for this subscription, backing off if it is refused or drops.
+async fn run_video(handles: Handles, ticket: Ticket, profile: String, session: u64, viewer: u64) {
     let mut wait = VIDEO_RETRY;
     loop {
-        let shown = connect_video(handles, &ticket, profile.clone()).await;
+        let shown = connect_video(handles, &ticket, profile.clone(), session, viewer).await;
         if !is_current(handles, ticket.generation) || handles.state.peek().link != Link::Live {
             return;
         }
@@ -470,7 +620,13 @@ const VIDEO_RETRY: Duration = Duration::from_millis(500);
 const VIDEO_RETRY_MAX: Duration = Duration::from_secs(8);
 
 /// One live video connection. True once it showed the page.
-async fn connect_video(handles: Handles, ticket: &Ticket, profile: String) -> bool {
+async fn connect_video(
+    handles: Handles,
+    ticket: &Ticket,
+    profile: String,
+    session: u64,
+    viewer: u64,
+) -> bool {
     let generation = ticket.generation;
     let Ok((video, input_offer)) = LiveVideo::offer().await else {
         return false;
@@ -484,7 +640,16 @@ async fn connect_video(handles: Handles, ticket: &Ticket, profile: String) -> bo
     }
     let mut slot = handles.video;
     slot.set(Some(video.clone()));
-    let answer = operations::video(ticket, profile, input_offer).await;
+    let answer = operations::video(
+        ticket,
+        BrowserVideoRequest {
+            profile,
+            session,
+            viewer,
+            input_offer,
+        },
+    )
+    .await;
     if !is_current(handles, generation) {
         return false;
     }
@@ -499,20 +664,37 @@ async fn connect_video(handles: Handles, ticket: &Ticket, profile: String) -> bo
     let mut state = handles.state;
     state.write().audio = Audio::Playing;
     let mut shown = false;
-    while let Some(VideoEvent::Shown) = video.next_event().await {
-        shown = true;
-        let mut video_shown = handles.video_shown;
-        video_shown.set(true);
+    let mut ready = handles.video_ready;
+    while let Some(event) = video.next_event().await {
+        if !is_current(handles, generation) || state.peek().link != Link::Live {
+            break;
+        }
+        match event {
+            VideoEvent::Shown => {
+                if video.picture_shown() {
+                    shown = true;
+                    ready.set(video.input_open());
+                    mark_painted(handles);
+                }
+            }
+            VideoEvent::WaitingForPicture => ready.set(false),
+            VideoEvent::InputOpened => ready.set(video.picture_shown()),
+            VideoEvent::Closed => break,
+        }
     }
     shown
 }
 
 /// Drops live video, so the picture stream shows again.
-fn end_video(handles: Handles) {
+fn end_video(mut handles: Handles) {
     let mut video = handles.video;
-    let mut shown = handles.video_shown;
+    let mut ready = handles.video_ready;
     let had_video = video.write().take().is_some();
-    shown.set(false);
+    if *ready.peek() {
+        // The page may have navigated while still updates were ignored.
+        handles.frame.set(None);
+    }
+    ready.set(false);
     // Sound that came from the video stopped with it.
     if had_video && handles.state.peek().audio == Audio::Playing {
         let mut state = handles.state;
@@ -529,7 +711,48 @@ pub(super) fn set_visible(handles: Handles, visible: bool) {
     }
 }
 
+/// The page now drawn in the canvas, as (session, tab).
+fn mark_painted(handles: Handles) {
+    let page = shown_page(&handles.state.peek());
+    let mut painted = handles.painted;
+    if *painted.peek() != page {
+        painted.set(page);
+    }
+}
+
+/// The page this panel shows: its target, or the session's active tab.
+pub(super) fn shown_page(shown: &State) -> Option<(u64, u32)> {
+    let view = shown.view.as_ref()?;
+    let id = shown
+        .target
+        .or_else(|| view.tabs.iter().find(|tab| tab.active).map(|tab| tab.id))?;
+    Some((view.session, id))
+}
+
+/// Most pages a panel keeps a last picture of.
+const SNAPSHOT_LIMIT: usize = 16;
+
 pub(super) fn set_target(handles: Handles, target: u32) {
+    // Keep the page being left as a picture, so going back to it shows it at once.
+    let leaving = *handles.painted.peek();
+    if let Some(page) = leaving.filter(|page| {
+        handles.state.peek().target.is_some_and(|id| id != target)
+            && Some(*page) == shown_page(&handles.state.peek())
+    }) {
+        if let Some(picture) = handles
+            .video
+            .peek()
+            .as_ref()
+            .and_then(|video| video.snapshot())
+        {
+            let mut snapshots = handles.snapshots;
+            let mut kept = snapshots.write();
+            if kept.len() >= SNAPSHOT_LIMIT && !kept.contains_key(&page) {
+                kept.clear();
+            }
+            kept.insert(page, picture);
+        }
+    }
     let mut state = handles.state;
     let mut shown = state.write();
     // An address typed on one page is not carried to another.
@@ -538,17 +761,6 @@ pub(super) fn set_target(handles: Handles, target: u32) {
         shown.address_edited = false;
     }
     shown.target = Some(target);
-}
-
-/// Mutes or unmutes live video. False when no live video is connected.
-pub(super) fn mute_video(handles: Handles, muted: bool) -> bool {
-    let Some(video) = handles.video.peek().clone() else {
-        return false;
-    };
-    video.set_muted(muted);
-    let mut state = handles.state;
-    state.write().audio = if muted { Audio::Off } else { Audio::Playing };
-    true
 }
 
 /// Sends one pointer or key event over live video under the lease held right now.
@@ -562,8 +774,7 @@ pub(super) fn wheel_live(
     y: f64,
     delta: dioxus::html::geometry::WheelDelta,
 ) -> bool {
-    let (dx, dy) = super::input::wheel_pixels(delta);
-    send_live_input(handles, BrowserInputEvent::Wheel { x, y, dx, dy })
+    send_live_input(handles, super::input::live_wheel((x, y), delta))
 }
 
 /// Without a lease, the first gesture queues behind an automatic Take.
@@ -576,7 +787,7 @@ fn send_live_input(handles: Handles, event: BrowserInputEvent) -> bool {
         if gesture && handles.state.peek().can_auto_take() {
             let mut state = handles.state;
             state.write().busy = true;
-            if !send(handles, Job::Control(BrowserControl::Take)) {
+            if !send(handles, Job::Take) {
                 return false;
             }
         } else if !handles.state.peek().busy {
@@ -597,7 +808,21 @@ pub(super) fn auto_control(handles: Handles) -> bool {
     }
     let mut state = handles.state;
     state.write().busy = true;
-    send(handles, Job::Control(BrowserControl::Take))
+    send(handles, Job::Take)
+}
+
+/// Gives the browser back to the agent: the lease this page holds is released.
+pub(super) fn hand_back(handles: Handles) -> bool {
+    if handles.state.peek().busy || handles.state.peek().input_lease().is_none() {
+        return false;
+    }
+    let mut state = handles.state;
+    state.write().busy = true;
+    if send(handles, Job::HandBack) {
+        return true;
+    }
+    state.write().busy = false;
+    false
 }
 
 fn send_live_held(handles: Handles, event: BrowserInputEvent) -> bool {
@@ -610,7 +835,11 @@ fn send_live_held(handles: Handles, event: BrowserInputEvent) -> bool {
     if event.validate().is_err() {
         return false;
     }
-    video.send(BrowserInput { lease, event })
+    video.send(BrowserInput {
+        lease,
+        event,
+        trace: None,
+    })
 }
 
 pub(super) fn stop_audio(handles: Handles, status: Audio) {
@@ -622,7 +851,7 @@ pub(super) fn stop_audio(handles: Handles, status: Audio) {
 }
 
 async fn run_jobs(
-    handles: Handles,
+    mut handles: Handles,
     queue: Rc<InputQueue>,
     mut wake: Receiver<()>,
     ticket: Ticket,
@@ -647,19 +876,52 @@ async fn run_jobs(
         if !is_current(handles, ticket.generation) {
             return;
         }
-        let (control, taken, released) = match &job {
-            Job::Control(BrowserControl::Take) | Job::AutoTake => (true, true, None),
-            Job::Control(BrowserControl::Release { lease }) => (true, false, Some(*lease)),
-            _ => (false, false, None),
+        let taken = matches!(&job, Job::Take | Job::AutoTake);
+        let handing = matches!(&job, Job::HandBack);
+        let sent = if let Job::PageText { lease, draft } = &job {
+            let ready = {
+                let shown = state.peek();
+                draft.target.profile == profile
+                    && draft_matches_active_page(&shown, draft)
+                    && shown.input_lease() == Some(*lease)
+                    && *handles.visible.peek()
+                    && handles.draft.get(&handles.draft.app.peek()) == Some(draft)
+            };
+            if !ready {
+                state.write().busy = false;
+                continue;
+            }
+            Some(draft.clone())
+        } else {
+            None
         };
-        let sent = match &job {
-            Job::Input {
-                command: BrowserCommand::Type { text },
-                ..
-            } => Some(text.clone()),
-            _ => None,
+        let uploaded_files = if let Job::Input {
+            command:
+                BrowserCommand::ChooseFiles {
+                    project_directory_id,
+                    attachment_ids,
+                    chooser,
+                },
+            ..
+        } = &job
+        {
+            state
+                .peek()
+                .uploaded_files
+                .as_ref()
+                .filter(|saved| {
+                    saved.profile == profile
+                        && saved.scope.project_directory_id.as_ref() == Some(project_directory_id)
+                        && &saved.chooser == chooser
+                        && &saved.attachment_ids == attachment_ids
+                })
+                .cloned()
+        } else {
+            None
         };
-        let navigation = matches!(&job, Job::Input { command, .. } if input::navigates(command));
+        let address = matches!(&job, Job::Navigate { .. });
+        let navigation =
+            address || matches!(&job, Job::Input { command, .. } if input::navigates(command));
         let auto_take = matches!(&job, Job::AutoTake);
         let automatic = auto_take || matches!(&job, Job::Fit { .. } | Job::Resize { .. });
         let outcome = match job {
@@ -690,6 +952,31 @@ async fn run_jobs(
                 )
                 .await
             }
+            Job::Workspace(job) => {
+                job.run(handles, &ticket, &queue).await;
+                continue;
+            }
+            Job::Navigate { lease, url, page } => {
+                let matches_page = page.is_none_or(|page| state.peek().active_page() == Some(page));
+                if !matches_page || state.peek().input_lease() != Some(lease) {
+                    let mut shown = state.write();
+                    shown.loading = false;
+                    shown.busy = false;
+                    continue;
+                }
+                operations::session(
+                    &ticket,
+                    profile.clone(),
+                    BrowserSessionAction::Input {
+                        lease,
+                        command: BrowserCommand::Navigate {
+                            url,
+                            target: page.map(|(session, tab)| BrowserPage { session, tab }),
+                        },
+                    },
+                )
+                .await
+            }
             Job::Input { lease, command } => {
                 operations::session(
                     &ticket,
@@ -698,28 +985,54 @@ async fn run_jobs(
                 )
                 .await
             }
+            Job::PageText { lease, draft } => {
+                operations::session(
+                    &ticket,
+                    profile.clone(),
+                    BrowserSessionAction::Input {
+                        lease,
+                        command: BrowserCommand::Type { text: draft.text },
+                    },
+                )
+                .await
+            }
             Job::Click {
                 lease,
                 point,
-                frame,
+                page,
+                size,
                 surface,
             } => {
                 let Some(lease) = lease.or_else(|| state.peek().input_lease()) else {
                     continue;
                 };
-                if !state.peek().picture_current(frame) {
+                let current = || {
+                    let shown = state.peek();
+                    !*handles.video_ready.peek()
+                        && shown.active_page() == Some(page)
+                        && shown.picture_current(size)
+                        && handles
+                            .frame
+                            .peek()
+                            .as_ref()
+                            .is_some_and(|frame| frame.tab == page.1 && frame.size() == size)
+                };
+                if !current() {
                     continue;
                 }
                 let rect = surface.get_client_rect().await;
                 if queue.closed.get() {
                     return;
                 }
+                if !current() {
+                    continue;
+                }
                 let Ok(rect) = rect else {
                     state.write().error = Some("The picture is not on screen.".into());
                     continue;
                 };
-                let size = (rect.size.width, rect.size.height);
-                let Some((x, y)) = input::frame_point(point, size, frame) else {
+                let surface_size = (rect.size.width, rect.size.height);
+                let Some((x, y)) = input::frame_point(point, surface_size, size) else {
                     // A click in the letterbox is not part of the page.
                     continue;
                 };
@@ -734,7 +1047,14 @@ async fn run_jobs(
                 .await
             }
             Job::Fit { lease, surface } => {
-                let Ok(rect) = surface.get_client_rect().await else {
+                let rect = surface.get_client_rect().await;
+                if !queue.is_live() || !is_current(handles, ticket.generation) {
+                    return;
+                }
+                if state.peek().input_lease() != Some(lease) {
+                    continue;
+                }
+                let Ok(rect) = rect else {
                     continue;
                 };
                 let Some((width, height)) = input::viewport_size(rect.size.width, rect.size.height)
@@ -755,7 +1075,7 @@ async fn run_jobs(
                 )
                 .await
             }
-            Job::AutoTake | Job::Control(BrowserControl::Take) => {
+            Job::AutoTake | Job::Take => {
                 operations::session(
                     &ticket,
                     profile.clone(),
@@ -765,15 +1085,32 @@ async fn run_jobs(
                 )
                 .await
             }
-            Job::Control(control) => {
+            Job::HandBack => {
+                let Some(lease) = state.peek().input_lease() else {
+                    state.write().busy = false;
+                    continue;
+                };
                 operations::session(
                     &ticket,
                     profile.clone(),
-                    BrowserSessionAction::Control { control },
+                    BrowserSessionAction::Control {
+                        control: BrowserControl::Release { lease },
+                    },
                 )
                 .await
             }
         };
+        // Stream loss also closes the queue, but the mounted pane can still
+        // receive the acknowledgement for a command already sent.
+        if let Some(upload) = uploaded_files {
+            if matches!(&outcome, Ok(Ok(_))) && is_current(handles, ticket.generation) {
+                if let Ok(mut shown) = state.try_write() {
+                    if shown.uploaded_files.as_ref() == Some(&upload) {
+                        shown.uploaded_files = None;
+                    }
+                }
+            }
+        }
         if queue.closed.get() {
             if taken {
                 if let Ok(Ok(view)) = outcome {
@@ -790,34 +1127,41 @@ async fn run_jobs(
         match outcome {
             Ok(Ok(view)) => {
                 let lease = view.input_lease;
-                state.write().apply_view(view);
+                let same_session = state.peek().same_session(&view);
+                state
+                    .write()
+                    .apply_current_view(view, &mut handles.frame.write());
                 if taken {
-                    state.write().hold(lease);
-                    let surface = handles.surface.peek().clone();
-                    if let (Some(lease), Some(surface)) = (lease, surface) {
-                        queue.push(Job::Fit { lease, surface });
+                    let current = state.peek().view.as_ref().and_then(|view| view.input_lease);
+                    if same_session && current == lease {
+                        state.write().hold(lease);
+                        let surface = handles.surface.peek().clone();
+                        if let (Some(lease), Some(surface)) = (lease, surface) {
+                            queue.push(Job::Fit { lease, surface });
+                        }
+                    } else if let Some(lease) = lease {
+                        release(ticket.clone(), profile.clone(), lease).await;
+                        if !queue.is_live() || !is_current(handles, ticket.generation) {
+                            return;
+                        }
                     }
-                }
-                if released.is_some() {
-                    state.write().held = None;
                 }
                 if !automatic {
                     state.write().error = None;
                 }
-                if let Some(text) = &sent {
-                    let mut draft = handles.draft;
-                    if draft.peek().as_str() == text.as_str() {
-                        draft.set(String::new());
+                if let Some(sent) = &sent {
+                    let draft = handles.draft;
+                    let matching = draft.get(&draft.app.peek()) == Some(sent);
+                    if matching {
+                        draft.clear();
                     }
                 }
             }
             Ok(Err(error)) if !automatic => {
                 state.write().error = refusal(&error);
-                keep_lease_after_failed_release(state, released);
             }
             Err(error) if !automatic => {
                 state.write().error = client_error(&error);
-                keep_lease_after_failed_release(state, released);
             }
             _ if auto_take => state.write().auto_take_failed = true,
             _ => {}
@@ -825,22 +1169,9 @@ async fn run_jobs(
         if navigation {
             state.write().loading = false;
         }
-        if control || sent.is_some() {
+        if taken || handing || sent.is_some() || address {
             state.write().busy = false;
         }
-    }
-}
-
-/// A Release that failed may still leave the runtime holding its lease. The lease comes back
-/// for a retry only while the shown view still carries it, so input is never re-enabled for
-/// a lease the runtime has already moved past.
-fn keep_lease_after_failed_release(mut state: Signal<State>, released: Option<BrowserInputLease>) {
-    let Some(lease) = released else {
-        return;
-    };
-    let shown = state.peek().view.as_ref().and_then(|view| view.input_lease);
-    if shown == Some(lease) {
-        state.write().held = Some(lease);
     }
 }
 
@@ -850,6 +1181,59 @@ mod tests {
 
     fn lease() -> BrowserInputLease {
         serde_json::from_value(serde_json::json!(vec![7_u8; 16])).expect("lease fixture")
+    }
+
+    #[test]
+    fn page_text_needs_the_original_profile_session_tab_and_url() {
+        let mut shown = State::for_profile("sandbox".into());
+        shown.view = Some(
+            serde_json::from_value(serde_json::json!({
+                "profile": "sandbox", "session": 7, "revision": 1, "phase": "running", "detail": null,
+                "agent_grant": "read_only", "input_owner": "agent", "input_lease": null,
+                "file_chooser": null,
+                "url": "about:blank", "title": "", "viewport_width": 1280, "viewport_height": 800,
+                "tabs": [
+                    {"id": 1, "url": "about:blank", "title": "", "active": true},
+                    {"id": 2, "url": "about:blank", "title": "", "active": false}
+                ]
+            }))
+            .expect("browser view fixture"),
+        );
+        let draft = PageDraft {
+            target: DraftPage {
+                profile: "sandbox".into(),
+                session: 7,
+                tab: 1,
+            },
+            url: "about:blank".into(),
+            text: "unsent".into(),
+        };
+        assert!(draft_matches_active_page(&shown, &draft));
+        for target in [
+            DraftPage {
+                profile: "default".into(),
+                ..draft.target.clone()
+            },
+            DraftPage {
+                session: 8,
+                ..draft.target.clone()
+            },
+            DraftPage {
+                tab: 2,
+                ..draft.target.clone()
+            },
+        ] {
+            let other = PageDraft {
+                target,
+                ..draft.clone()
+            };
+            assert!(!draft_matches_active_page(&shown, &other));
+        }
+
+        let view = shown.view.as_mut().expect("browser view fixture");
+        view.url = "https://example.com/".into();
+        view.tabs[0].url = view.url.clone();
+        assert!(!draft_matches_active_page(&shown, &draft));
     }
 
     fn wheel_job() -> Job {
@@ -874,7 +1258,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_queue_refuses_input_but_release_is_never_refused_and_drops_the_backlog() {
+    fn a_full_queue_refuses_input() {
         let (wake, _jobs) = futures_channel::mpsc::channel(1);
         let queue = InputQueue {
             closed: std::cell::Cell::new(false),
@@ -888,11 +1272,6 @@ mod tests {
             !queue.push(wheel_job()),
             "input beyond the bound is refused"
         );
-        assert!(queue.push(Job::Control(BrowserControl::Release { lease: lease() })));
-        assert_eq!(
-            queue.pending.borrow().len(),
-            1,
-            "only the Release remains queued"
-        );
+        assert_eq!(queue.pending.borrow().len(), INPUT_QUEUE_LIMIT);
     }
 }

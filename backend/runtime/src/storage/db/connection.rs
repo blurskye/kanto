@@ -32,6 +32,10 @@ pub struct Database {
     lease: Arc<OnceLock<Arc<StoreLease>>>,
     /// Told after a change commits; shared by every clone.
     signals: Arc<super::signals::Signals>,
+    vault: Arc<OnceLock<Arc<crate::credentials::vault::Vault>>>,
+    vault_path: Option<std::path::PathBuf>,
+    vault_data_dir: Arc<OnceLock<std::path::PathBuf>>,
+    pub(crate) pinned_secrets: crate::credentials::scrub::PinnedSecrets,
 }
 
 impl Database {
@@ -64,7 +68,8 @@ impl Database {
         let options = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
             .foreign_keys(true)
-            .busy_timeout(std::time::Duration::from_secs(30));
+            .busy_timeout(std::time::Duration::from_secs(30))
+            .pragma("secure_delete", "ON");
         // Every connection to an in-memory database must see the same schema.
         let options = if file.is_none() {
             options.shared_cache(true)
@@ -102,6 +107,10 @@ impl Database {
             git_owner_token: uuid::Uuid::new_v4().to_string(),
             lease: Arc::new(OnceLock::new()),
             signals: Arc::default(),
+            vault: Arc::default(),
+            vault_path: file.clone(),
+            vault_data_dir: Arc::default(),
+            pinned_secrets: Default::default(),
         };
         if let Some(lease) = lease {
             match super::queries::credentials::sqlite_database_file(&database).await? {
@@ -121,16 +130,52 @@ impl Database {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         }
+        if database.vault_path.is_none() {
+            database
+                .vault
+                .get_or_init(|| Arc::new(crate::credentials::vault::Vault::temporary()));
+        }
+        #[cfg(test)]
+        database.initialize_vault(false).await?;
         Ok(database)
+    }
+
+    pub(crate) fn set_vault_data_dir(&self, path: &std::path::Path) {
+        let _ = self.vault_data_dir.set(path.to_owned());
+    }
+
+    pub(crate) async fn initialize_vault(&self, has_ciphertext: bool) -> anyhow::Result<()> {
+        if self.vault.get().is_none() {
+            let file = self
+                .vault_path
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("The credential vault key is unavailable."))?;
+            let data = self
+                .vault_data_dir
+                .get()
+                .map(std::path::PathBuf::as_path)
+                .or_else(|| file.parent())
+                .ok_or_else(|| anyhow::anyhow!("The credential vault key is unavailable."))?
+                .to_owned();
+            let vault = tokio::task::spawn_blocking(move || {
+                crate::credentials::vault::Vault::open(&file, &data, has_ciphertext)
+            })
+            .await?
+            .map_err(|_| anyhow::anyhow!("The credential vault key is unavailable."))?;
+            let _ = self.vault.set(Arc::new(vault));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn vault(&self) -> anyhow::Result<&Arc<crate::credentials::vault::Vault>> {
+        self.vault
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("The credential vault key is unavailable."))
     }
 
     /// Where committed changes are announced and where devices listen for them.
     pub fn signals(&self) -> &super::signals::Signals {
         &self.signals
-    }
-
-    pub(super) fn shared_signals(&self) -> Arc<super::signals::Signals> {
-        self.signals.clone()
     }
 
     /// Attaches the physical lease composed for this database. The shared slot
@@ -183,6 +228,12 @@ impl Database {
             git_owner_token: uuid::Uuid::new_v4().to_string(),
             lease: Arc::new(OnceLock::new()),
             signals: Arc::default(),
+            vault: Arc::new(OnceLock::from(Arc::new(
+                crate::credentials::vault::Vault::temporary(),
+            ))),
+            vault_path: None,
+            vault_data_dir: Arc::default(),
+            pinned_secrets: Default::default(),
         }
     }
 }

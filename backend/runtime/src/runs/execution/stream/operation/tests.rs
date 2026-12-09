@@ -2,6 +2,7 @@
 //! their physical provider cleanup owners. No catalog shrinking/default cap.
 use super::*;
 mod allowance;
+use crate::accepted_fixture;
 use crate::{
     identity::caller::AuthenticatedCaller,
     resources::RuntimeResources,
@@ -13,8 +14,6 @@ use kanto_contracts::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[path = "../../../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
 #[path = "../../../admission/delegated_connectors/tests/positive_fixture.rs"]
 mod original_fixture;
 const PROMPT: &str = "bound regression Ω\r\n你好🙂\n\n";
@@ -68,7 +67,7 @@ async fn setup(fixture: &Fixture, origin: &str) -> (RuntimeResources, Authentica
     );
     network
         .save(
-            caller.principal(),
+            &caller,
             kanto_contracts::network_settings::SaveNetworkSettingsRequest {
                 expected_revision: 0,
                 configuration: kanto_contracts::network_settings::NetworkConfiguration {
@@ -76,7 +75,6 @@ async fn setup(fixture: &Fixture, origin: &str) -> (RuntimeResources, Authentica
                     ..Default::default()
                 },
             },
-            crate::storage::unix_timestamp().unwrap() as i64,
         )
         .await
         .unwrap();
@@ -124,6 +122,66 @@ fn intent(agent: Option<&str>) -> AgentChatIntent {
         worktree: None,
     }
 }
+#[tokio::test]
+async fn pending_usage_denial_rolls_back_the_entire_shared_route_reservation() {
+    let f = original_fixture::fixture().await;
+    let accepted = f.queue("pending-usage-rollback").await;
+    let context = f.context();
+    let database = context.database;
+    crate::runs::lifecycle::mark_running(database, &accepted.run_id)
+        .await
+        .unwrap();
+    let runtime = crate::runs::coordinator::resolve_runtimes(
+        &context,
+        "owner",
+        Some("custom"),
+        Some("original-model"),
+        Some("original-account"),
+    )
+    .await
+    .unwrap()
+    .pop()
+    .unwrap();
+    let counts = crate::storage::db::queries::providers::pools::tests::consumer_reservation_counts;
+    assert_eq!(counts(database).await, (0, 0));
+
+    // The label bound is 4096 bytes, not the 256-byte usage ID bound.
+    let label = "界".repeat(1365) + "x";
+    for (account_label, should_reserve) in [(label.clone() + "x", false), (label, true)] {
+        sqlx::query("update provider_accounts set label=$1 where id='original-account'")
+            .bind(account_label)
+            .execute(database.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+        let operation = LogicalOperation::load(
+            &context,
+            &runtime,
+            "original-model",
+            "original-account",
+            &accepted.run_id,
+            &[],
+            &[],
+            None,
+            crate::runs::execution::TurnPurpose::Answer,
+        )
+        .await
+        .unwrap();
+        let result = operation.reserve_once(&context, &accepted.run_id).await;
+        if should_reserve {
+            let (_, receipt) = result.unwrap();
+            assert_eq!(counts(database).await, (1, 1));
+            receipt.not_sent(database).await.unwrap();
+        } else {
+            let error = result
+                .err()
+                .expect("oversized usage label must be rejected");
+            assert_eq!(error.to_string(), "Invalid usage label size");
+            assert_eq!(counts(database).await, (0, 0));
+        }
+    }
+    f.close().await;
+}
+
 async fn await_reasoning(resources: &RuntimeResources, run: &str, posts: &AtomicUsize) {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
@@ -219,7 +277,7 @@ async fn cleanup(
         {
             assert!(!ok);
             assert_eq!(*outcome, Some(kanto_contracts::runs::ToolOutcome::Unknown));
-            assert!(output.starts_with("Interrupted:"));
+            assert!(output.starts_with("Result unknown:"));
         }
     }
 }
@@ -234,7 +292,6 @@ async fn finite_native_direct_root_reaches_original_provider_and_cleanup_without
     let peer = tokio::spawn(provider(listener, posts.clone(), hold.clone()));
     let (resources, caller) = setup(&fixture, &origin).await;
     let request = accepted_fixture::queue(&resources, &caller, intent(None), "bounds-root").await;
-    assert!(request.model_settings.max_output_tokens.is_none());
     let context = accepted_fixture::context(&resources, &caller);
     crate::runs::coordinator::ensure_run_started(&context, "bounds-root")
         .await
@@ -338,7 +395,7 @@ async fn finite_native_direct_child_shares_original_root_debit_and_cleanup_owner
             .await
             .unwrap();
     configuration.preferences.subagents_enabled = true;
-    configuration.preferences.custom_instructions = original_fixture::CUSTOM.into();
+    configuration.set_primary_agent_prompt_text(original_fixture::CUSTOM.into());
     for (id, main, instructions) in [
         ("bounds-lead", true, "lead only"),
         ("bounds-worker", false, original_fixture::WORKER),
@@ -424,26 +481,23 @@ async fn finite_native_direct_child_shares_original_root_debit_and_cleanup_owner
     assert_eq!(stored.execution_principal(), Some("owner"));
     assert_eq!(
         stored.instructions.as_deref().unwrap().as_bytes(),
-        original_fixture::worker_instructions(original_fixture::CUSTOM, original_fixture::WORKER)
-            .as_bytes()
+        original_fixture::worker_instructions(&[original_fixture::WORKER]).as_bytes()
     );
     assert_eq!(
         stored
             .configuration
             .as_ref()
             .unwrap()
-            .preferences
-            .custom_instructions
+            .primary_agent_prompt_text()
             .as_bytes(),
         original_fixture::CUSTOM.as_bytes()
     );
     assert_eq!(stored.prompt.as_bytes(), PROMPT.as_bytes());
     assert_eq!(stored.bot_id(), None);
-    assert!(stored.model_settings.max_output_tokens.is_none());
     assert!(stored
         .memory_settings
         .as_ref()
-        .is_none_or(|memory| !memory.settings.mode.enabled()));
+        .is_none_or(|memory| !memory.settings.layers.agent));
     cleanup(&resources, &child, "bounds-parent", &hold, &posts).await;
     let result = runner.await.unwrap();
     assert!(result.is_err(), "interrupted child is not success");
@@ -462,13 +516,11 @@ async fn native_reservations_in_one_single_slot_pool_wait_and_cancel() {
     let f = original_fixture::fixture().await;
     let database = &f.resources.store.database;
     let pool = pools::save(
-        database,
-        "owner",
+        &f.caller,
         SavePool {
             pool_id: None,
             expected_revision: 0,
             draft: PoolDraft {
-                queue_deadline_seconds: 5,
                 // This fixture tests capacity waits, not provider quota ranking.
                 strategy: RoutingStrategy::Ordered,
                 slug: "single-slot".into(),
@@ -527,7 +579,7 @@ async fn native_reservations_in_one_single_slot_pool_wait_and_cancel() {
     let operation = |request: AdmittedRunRequest| {
         let selected = request.selected_pool.clone().unwrap();
         LogicalOperation {
-            wait_deadline: Instant::now() + selected.queue_wait(CAPACITY_WAIT),
+            wait_deadline: Instant::now() + CAPACITY_WAIT,
             required: selected.requirements(),
             selected,
             request,
@@ -645,24 +697,23 @@ async fn native_reservations_in_one_single_slot_pool_wait_and_cancel() {
     crate::tasks::limits::reserve_model(database, &deadline_run.run_id)
         .await
         .unwrap();
-    let deadline_op = operation(
+    let mut deadline_op = operation(
         crate::runs::service::load_execution(database, &deadline_run.run_id)
             .await
             .unwrap()
             .unwrap()
             .1,
     );
-    let began = Instant::now();
+    deadline_op.wait_deadline = Instant::now() + Duration::from_millis(200);
     let deadline_error = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(5),
         deadline_op.reserve(&context, &deadline_run.run_id),
     )
     .await
-    .expect("saved five-second queue deadline bounds the wait")
+    .expect("bounded queue expires")
     .err()
-    .expect("held capacity expires");
+    .expect("capacity is still held");
     assert!(waits_for_capacity(&deadline_error));
-    assert!(began.elapsed() >= Duration::from_secs(5));
     held.not_sent(database).await.unwrap();
     crate::runs::lifecycle::settle(
         database,

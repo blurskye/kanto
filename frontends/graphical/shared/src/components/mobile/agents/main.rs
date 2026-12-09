@@ -70,7 +70,7 @@ pub(crate) fn MobileAgentDrawer(
             provider,
             model,
             model_selection: None,
-            default_thinking_variant: ThinkingVariant::Default,
+            default_thinking_variant: ThinkingVariant::Default.label().into(),
             prompt: String::new(),
             tail: None,
         };
@@ -114,7 +114,7 @@ pub(crate) fn MobileAgentDrawer(
                         agents: snapshot.agents.items.clone(),
                         selected_id: snapshot.effective_agent_id(),
                         on_open: move |id: String| page.set(AgentPage::Detail(id)),
-                        on_activate: move |id: String| activate_agent(&mut app, &id),
+                        on_activate: move |id: String| { app.with_mut(|state| state.select_chat_agent(&id)); },
                         on_create: move |_| create_agent(),
                         on_close: move |_| on_close.call(()),
                     }
@@ -201,6 +201,7 @@ fn MobileAgentList(
                     AgentListCard {
                         agent: agent.clone(),
                         active: selected_id == agent.id,
+                        available: app.read().published_agents().iter().any(|profile| profile.id == agent.id && profile.is_main_agent),
                         on_open: move |id: String| on_open.call(id),
                         on_activate: move |id: String| on_activate.call(id),
                     }
@@ -218,6 +219,7 @@ fn MobileAgentList(
 fn AgentListCard(
     agent: AgentConfig,
     active: bool,
+    available: bool,
     on_open: EventHandler<String>,
     on_activate: EventHandler<String>,
 ) -> Element {
@@ -228,9 +230,6 @@ fn AgentListCard(
     rsx! {
         Div { class: class_name,
             Button { class: "mobile-agent-card-main flex min-h-11 min-w-0 flex-1 items-center gap-3 border-0 bg-transparent px-2 py-2 text-left text-kanto-primary hover:bg-kanto-hover", onclick: move |_| on_open.call(open_id.clone()),
-                Div { class: "grid size-5 shrink-0 place-items-center text-kanto-secondary",
-                    crate::features::avatars::Avatar { value: agent.icon.clone() }
-                }
                 Div { class: "flex min-w-0 flex-1 flex-col gap-1",
                     Div { class: "mobile-agent-card-name-row flex flex-wrap items-center gap-2",
                         span { class: "min-w-0 flex-1 truncate text-[14px] font-medium text-kanto-primary", "{agent.name}" }
@@ -250,7 +249,7 @@ fn AgentListCard(
                             svg { view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2",
                                 path { d: "M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z" }
                             }
-                            "{agent.default_thinking_variant.label()}"
+                            "{agent.default_thinking_variant}"
                         }
                     } }
                 }
@@ -258,7 +257,7 @@ fn AgentListCard(
                     path { d: "M9 5l7 7-7 7" }
                 }
             }
-            if !active && agent.is_main_agent {
+            if !active && available {
                 Div { class: "shrink-0",
                     Button {
                         class: "kanto-button bg-transparent text-kanto-secondary hover:bg-kanto-hover", aria_label: "Use {agent.name}",
@@ -287,7 +286,6 @@ fn AgentDetailPage(
     let subagent_role_id = agent_id.clone();
     let description_id = agent_id.clone();
     let prompt_id = agent_id.clone();
-    let icon_id = agent_id.clone();
     let model_agent_id = agent_id.clone();
     let provider_models = use_memo(move || {
         app.read()
@@ -296,7 +294,7 @@ fn AgentDetailPage(
             .flat_map(|(provider_id, models)| {
                 models.into_iter().map(move |model| {
                     crate::components::shared::dropdown::DropdownOption {
-                        value: crate::features::settings_controls::settings_model_value(
+                        value: crate::features::settings_controls::model_picker_value(
                             &provider_id,
                             &model.id,
                         ),
@@ -314,6 +312,13 @@ fn AgentDetailPage(
     });
     let provider_models = provider_models.read();
     let thinking_options = thinking_options_for_model(&app.read(), &agent.provider, &agent.model);
+    let saved_effort = &agent.default_thinking_variant;
+    let supported_label = agent.thinking_variant().label() == saved_effort;
+    let available = app
+        .read()
+        .published_agents()
+        .iter()
+        .any(|profile| profile.id == agent.id && profile.is_main_agent);
     let description = if agent.description.trim().is_empty() {
         "No description yet".to_owned()
     } else {
@@ -326,20 +331,17 @@ fn AgentDetailPage(
             Div { class: "mb-4", crate::features::configuration::ConfigurationActions { app, agents: true } }
             fieldset { class: "m-0 min-w-0 border-0 p-0", disabled: app.read().configuration_pending,
             Section { class: "mobile-agent-summary mb-4 flex flex-wrap items-center gap-3 border-b border-kanto-border pb-3",
-                Div { class: "grid size-6 shrink-0 place-items-center text-kanto-secondary",
-                    crate::features::avatars::Avatar { value: agent.icon.clone() }
-                }
                 Div { class: "min-w-0 flex-1 [&_h2]:m-0 [&_h2]:text-base [&_h2]:font-medium [&_p]:m-0 [&_p]:text-xs [&_p]:text-kanto-muted",
                     h2 { "{agent.name}" }
                     p { "{description}" }
                 }
-                if agent.is_main_agent && !is_active {
+                if available && !is_active {
                     Button {
                         class: "kanto-button bg-kanto-primary text-kanto-inverse",
-                        onclick: move |_| activate_agent(&mut app, &activate_id),
+                        onclick: move |_| { app.with_mut(|state| state.select_chat_agent(&activate_id)); },
                         "Set as Active"
                     }
-                } else if agent.is_main_agent {
+                } else if available {
                     span { class: "text-xs text-kanto-muted", "Active" }
                 }
             }
@@ -375,7 +377,8 @@ fn AgentDetailPage(
                                         draft.is_main_agent = enabled;
                                     });
                                 },
-                                crate::features::agents::AgentRoleLabel { main: true, enabled: agent.is_main_agent }
+                                strong { class: "min-w-0 flex-1 text-sm font-medium", "Main agent" }
+                                span { class: "text-xs text-kanto-muted", if agent.is_main_agent { "Enabled" } else { "Disabled" } }
                             }
                             Button {
                                 class: "agent-role",
@@ -393,7 +396,8 @@ fn AgentDetailPage(
                                         });
                                     }
                                 },
-                                crate::features::agents::AgentRoleLabel { main: false, enabled: agent.is_subagent }
+                                strong { class: "min-w-0 flex-1 text-sm font-medium", "Subagent" }
+                                span { class: "text-xs text-kanto-muted", if agent.is_subagent { "Enabled" } else { "Disabled" } }
                             }
                         }
                     }
@@ -411,9 +415,6 @@ fn AgentDetailPage(
                             }
                         }
                     }
-                    {rsx!{crate::features::avatars::AvatarEditor { key:"{agent_id}",app,value:agent.icon.clone(),disabled:app.read().configuration_pending,
-                        on_change:move |value|update_agent(&mut app,&icon_id,|agent|agent.icon=value)
-                    }}}
                 }
             }
 
@@ -430,10 +431,10 @@ fn AgentDetailPage(
                     p { class: "mb-3 text-xs text-kanto-muted", "Model used for delegated work. Direct chats use the model selected in the chat." }
                     crate::components::shared::dropdown::Dropdown {
                         aria_label: "Subagent model".to_owned(), searchable: true,
-                        value: crate::features::settings_controls::settings_model_value(&agent.provider, &agent.model),
+                        value: crate::features::settings_controls::model_picker_value(&agent.provider, &agent.model),
                         options: provider_models.clone(),
                         on_change: move |value: String| {
-                            if let Some((provider, model)) = crate::features::settings_controls::parse_settings_model_value(&value) {
+                            if let Some((provider, model)) = crate::features::settings_controls::parse_model_picker_value(&value) {
                                 update_agent(&mut app, &model_agent_id, |agent| { agent.provider = provider; agent.model = model; });
                             }
                         },
@@ -453,13 +454,20 @@ fn AgentDetailPage(
                 }
                 Div { class: "mobile-agent-section-body",
                     Div { class: "mobile-agent-chip-grid flex flex-wrap [gap:8px]",
+                        if !supported_label {
+                            span { class: "text-xs text-kanto-muted", "Unsupported: {saved_effort}" }
+                            if thinking_options.is_empty() {
+                                ThinkingChoice { app, agent_id: agent_id.clone(),
+                                    label: "Default".to_owned(), variant: ThinkingVariant::Default, selected: false }
+                            }
+                        }
                         for option in thinking_options {
                             ThinkingChoice {
                                 app,
                                 agent_id: agent_id.clone(),
                                 label: option.label,
                                 variant: option.variant,
-                                selected: agent.default_thinking_variant == option.variant,
+                                selected: saved_effort == option.variant.label(),
                             }
                         }
                     }
@@ -503,53 +511,15 @@ fn ThinkingChoice(
         Button {
             class: format!("{}{}", "mobile-agent-chip min-h-11 [padding:8px_16px] [border:1px_solid_var(--border-subtle)] [border-radius:10px] [background:var(--surface-0)] [color:var(--text-secondary)] [font-size:14px] [font-weight:500] cursor-pointer [transition:all_0.15s_ease] active:[transform:scale(0.95)] [&.selected]:[border-color:var(--accent-primary)] [&.selected]:[background:var(--surface-2)] [&.selected]:[color:var(--text-primary)]", if selected { " selected" } else { "" }),
             aria_pressed: selected,
-            onclick: move |_| update_agent(&mut app, &agent_id, move |agent| agent.default_thinking_variant = variant),
-            if selected { "✓ " }
+            onclick: move |_| update_agent(&mut app, &agent_id, move |agent| agent.default_thinking_variant = variant.label().into()),
+            if selected { crate::components::shared::icons::LineIcon { size: 14, path { d: "M20 6 9 17l-5-5" } } }
             "{label}"
         }
     }
 }
 
-fn activate_agent(app: &mut Signal<AppState>, agent_id: &str) {
-    let Some(agent) = app
-        .read()
-        .agents
-        .items
-        .iter()
-        .find(|agent| agent.id == agent_id)
-        .cloned()
-    else {
-        return;
-    };
-
-    app.with_mut(|state| state.select_agent_runtime(agent));
-}
-
 fn update_agent(app: &mut Signal<AppState>, agent_id: &str, update: impl FnOnce(&mut AgentConfig)) {
-    if app.peek().configuration_pending {
-        return;
-    }
-    let updated = {
-        let mut state = app.write();
-        let updated = {
-            let Some(agent) = state
-                .agents
-                .items
-                .iter_mut()
-                .find(|agent| agent.id == agent_id)
-            else {
-                return;
-            };
-            update(agent);
-            agent.clone()
-        };
-
-        state.sync_runtime_from_updated_agent(&updated);
-
-        updated
-    };
-
-    persist_agent(*app, updated);
+    crate::features::agents::edit_agent(app, agent_id, update);
 }
 
 fn focus_agent_list() {

@@ -25,8 +25,30 @@ pub(crate) enum SendOutcome {
     Sent(String),
     Rejected,
     RateLimited(u64),
+    Blocked,
     Unknown,
 }
+/// Canonical outbox key shared by HTTP dispatch and authenticated echo matching.
+#[derive(Clone, Copy)]
+pub(crate) struct DeliveryId<'a>(&'a str);
+
+impl<'a> DeliveryId<'a> {
+    pub(crate) fn parse(id: &'a str) -> anyhow::Result<Self> {
+        let valid = id.strip_prefix("send_").is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        anyhow::ensure!(valid, "Saved delivery ID is invalid.");
+        Ok(Self(id))
+    }
+
+    fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
 pub(crate) type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 const MAX_WIRE: usize = 1024 * 1024;
@@ -50,13 +72,14 @@ pub(crate) async fn json_response(mut response: reqwest::Response) -> anyhow::Re
 #[derive(Debug)]
 pub(crate) enum CheckError {
     Rejected,
+    CredentialRejected,
     RetryAfter(u64),
     Transient,
 }
 impl std::fmt::Display for CheckError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Rejected => "Platform rejected credentials or destination permissions; check credentials, membership and scopes, then reconnect.",
+            Self::Rejected | Self::CredentialRejected => "Platform rejected credentials or destination permissions; check credentials, membership and scopes, then reconnect.",
             Self::RetryAfter(_) => "Platform rate limited metadata checks; the message is queued for retry.",
             Self::Transient => "Platform metadata is temporarily unavailable; the message is queued for retry.",
         })
@@ -64,16 +87,43 @@ impl std::fmt::Display for CheckError {
 }
 impl std::error::Error for CheckError {}
 
-fn retry_delay(response: &reqwest::Response) -> Option<u64> {
-    response
+fn bounded_retry_delay(seconds: f64) -> Option<u64> {
+    (seconds.is_finite() && seconds > 0.0).then(|| seconds.ceil().min(86400.0) as u64)
+}
+
+fn retry_after_header(response: &reqwest::Response) -> Option<u64> {
+    let seconds = response
         .headers()
         .get("retry-after")?
         .to_str()
         .ok()?
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|v| v.ceil().clamp(1.0, 86400.0) as u64)
+        .parse()
+        .ok()?;
+    bounded_retry_delay(seconds)
+}
+
+fn retry_delay(header: Option<u64>, body: &Value) -> u64 {
+    header
+        .or_else(|| body["retry_after"].as_f64().and_then(bounded_retry_delay))
+        .or_else(|| {
+            body["parameters"]["retry_after"]
+                .as_f64()
+                .and_then(bounded_retry_delay)
+        })
+        .unwrap_or(30)
+}
+
+async fn rate_limited_response(response: reqwest::Response) -> u64 {
+    if let Some(delay) = retry_after_header(&response) {
+        return delay;
+    }
+    let body = json_response(response).await.unwrap_or(Value::Null);
+    retry_delay(None, &body)
+}
+
+fn rate_limited_envelope(value: &Value) -> bool {
+    value["ok"] == false
+        && (value["error"] == "ratelimited" || value["error_code"].as_i64() == Some(429))
 }
 
 pub(crate) async fn metadata_request(
@@ -85,7 +135,10 @@ pub(crate) async fn metadata_request(
         .await
         .map_err(|_| CheckError::Transient)?;
     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(CheckError::RetryAfter(retry_delay(&response).unwrap_or(30)).into());
+        return Err(CheckError::RetryAfter(rate_limited_response(response).await).into());
+    }
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(CheckError::CredentialRejected.into());
     }
     if response.status().is_client_error() {
         return Err(CheckError::Rejected.into());
@@ -107,28 +160,30 @@ pub(crate) async fn metadata_request(
         .map(str::to_owned)
         .take(64)
         .collect();
+    let retry_after = retry_after_header(&response);
     let value = json_response(response)
         .await
         .map_err(|_| CheckError::Transient)?;
+    if rate_limited_envelope(&value) {
+        return Err(CheckError::RetryAfter(retry_delay(retry_after, &value)).into());
+    }
     // Slack uses HTTP 200 for API errors; Telegram normally uses 4xx, but
     // can also return an error envelope through a successful HTTP response.
     if value["ok"] == false {
         let error = match (value["error"].as_str(), value["error_code"].as_i64()) {
-            (Some("ratelimited"), _) | (_, Some(429)) => CheckError::RetryAfter(
-                value["parameters"]["retry_after"]
-                    .as_u64()
-                    .unwrap_or(30)
-                    .clamp(1, 86400),
-            ),
             (
                 Some(
                     "invalid_auth" | "not_authed" | "token_revoked" | "account_inactive"
-                    | "missing_scope" | "not_in_channel" | "channel_not_found" | "is_archived"
-                    | "restricted_action",
+                    | "missing_scope",
                 ),
                 _,
             )
-            | (_, Some(400 | 401 | 403 | 404)) => CheckError::Rejected,
+            | (_, Some(401)) => CheckError::CredentialRejected,
+            (
+                Some("not_in_channel" | "channel_not_found" | "is_archived" | "restricted_action"),
+                _,
+            )
+            | (_, Some(400 | 403 | 404)) => CheckError::Rejected,
             _ => CheckError::Transient,
         };
         return Err(error.into());
@@ -145,27 +200,14 @@ pub(crate) async fn send_request(
         .await
     {
         Ok(response) => response,
-        Err(_) => return SendOutcome::Unknown,
+        Err(error) if error.is::<crate::configuration::network::RequestOutcomeUnknown>() => {
+            return SendOutcome::Unknown;
+        }
+        Err(_) => return SendOutcome::Blocked,
     };
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        let header = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<f64>().ok());
-        let body = json_response(response).await.ok();
-        let seconds = header
-            .or_else(|| {
-                body.as_ref().and_then(|v| {
-                    v["retry_after"]
-                        .as_f64()
-                        .or_else(|| v["parameters"]["retry_after"].as_f64())
-                })
-            })
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(30.0);
-        return SendOutcome::RateLimited(seconds.ceil().clamp(1.0, 300.0) as u64);
+        return SendOutcome::RateLimited(rate_limited_response(response).await);
     }
     // Only actual 4xx response rejection proves no message accepted. 5xx/EOF/
     // timeout/invalid success remain unknown, not a generic transient retry.
@@ -175,10 +217,14 @@ pub(crate) async fn send_request(
     if !status.is_success() {
         return SendOutcome::Unknown;
     }
+    let retry_after = retry_after_header(&response);
     let value = match json_response(response).await {
         Ok(value) => value,
         Err(_) => return SendOutcome::Unknown,
     };
+    if rate_limited_envelope(&value) {
+        return SendOutcome::RateLimited(retry_delay(retry_after, &value));
+    }
     match service {
         ConnectorService::Discord => value["id"]
             .as_str()
@@ -254,17 +300,15 @@ pub(crate) async fn socket_next(
     http: &ConnectorTransport,
     socket: &mut Socket,
 ) -> anyhow::Result<Option<Message>> {
-    // tungstenite may flush queued protocol control frames while polling. Gate
-    // every polling entry, then recheck after the actual receive wait before
-    // handing untrusted data to event/ACK owners.
+    // Tungstenite may flush control frames while polling. Gate the read here
+    // and recheck in the caller after it wins select, so cancelling the read
+    // cannot drop a frame already taken from the socket.
     http.socket_effect().await?;
-    let frame = socket
+    socket
         .next()
         .await
         .transpose()
-        .map_err(|_| anyhow::anyhow!("Platform WebSocket receive failed."))?;
-    http.socket_effect().await?;
-    Ok(frame)
+        .map_err(|_| anyhow::anyhow!("Platform WebSocket receive failed."))
 }
 pub(crate) async fn socket_json(
     http: &ConnectorTransport,
@@ -326,7 +370,7 @@ pub(crate) async fn send(
     credentials: &Credentials,
     destination: &ExternalDestination,
     text: &str,
-    operation: &str,
+    operation: DeliveryId<'_>,
 ) -> SendOutcome {
     match service {
         ConnectorService::Discord => {
@@ -343,6 +387,7 @@ pub(crate) async fn listen(
     http: &ConnectorTransport,
     record: &db::ConnectionRecord,
     binding_revision: i64,
+    listener: &super::network::CurrentConnector,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let credentials = runtime.resolve(record).await?;
@@ -355,9 +400,10 @@ pub(crate) async fn listen(
         ConnectorService::Discord => {
             discord::listen(
                 runtime,
-                &http,
+                http,
                 record,
                 binding_revision,
+                listener,
                 &credentials,
                 &metadata,
                 stop,
@@ -367,9 +413,10 @@ pub(crate) async fn listen(
         ConnectorService::Telegram => {
             telegram::listen(
                 runtime,
-                &http,
+                http,
                 record,
                 binding_revision,
+                listener,
                 &credentials,
                 &metadata,
                 stop,
@@ -379,9 +426,10 @@ pub(crate) async fn listen(
         ConnectorService::Slack => {
             slack::listen(
                 runtime,
-                &http,
+                http,
                 record,
                 binding_revision,
+                listener,
                 &credentials,
                 &metadata,
                 stop,

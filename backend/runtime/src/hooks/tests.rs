@@ -25,12 +25,13 @@ pub(crate) fn event(kind: HookEventKind) -> super::dispatch::HookEvent {
     super::dispatch::HookEvent {
         id: "event".into(),
         kind,
-        origin: super::dispatch::HookOrigin::Native,
         tool_kind: Some("file_patch".into()),
+        command: None,
         file: None,
         file_target: None,
         intent_fingerprint: None,
         file_targets_observable: true,
+        file_absent: false,
         original_outcome: (!kind.is_gate()).then_some(HookOriginalOutcome::Succeeded),
         needs_you: None,
     }
@@ -47,6 +48,11 @@ fn file_filtered_reads_are_refused_before_admission() {
             ..Default::default()
         };
         assert!(!super::support(&draft, &installation).available);
+        draft.filter.tool_kinds.clear();
+        assert_eq!(
+            super::validation::validate(&draft).is_err(),
+            event == HookEventKind::BeforeTool
+        );
         draft.filter.tool_kinds = vec!["file_patch".into()];
         super::validation::validate(&draft).unwrap();
     }
@@ -59,7 +65,7 @@ fn disabled_import_intent_has_no_enable_or_authority_fields() {
     assert!(serde_json::from_value::<HookDraft>(value).is_err());
 }
 #[test]
-fn bounds_order_filters_and_failure_policy_are_validated_at_runtime() {
+fn draft_checks_timeout_filter_bounds_and_failure_policy() {
     let mut draft = draft(HookEventKind::AfterFileEdit);
     draft.failure_policy = HookFailurePolicy::Required;
     assert!(super::validation::validate(&draft).is_err());
@@ -70,6 +76,19 @@ fn bounds_order_filters_and_failure_policy_are_validated_at_runtime() {
     draft.filter.file_globs = vec!["../outside/*".into()];
     assert!(super::validation::validate(&draft).is_err());
     draft.filter.file_globs = vec!["**/*.rs".into()];
+    draft.filter.tool_kinds = vec!["file_patch".into(); 32];
+    draft.filter.file_globs = vec!["**/*.rs".into(); 32];
+    draft.filter.outcomes = vec![HookOriginalOutcome::Succeeded; 4];
     assert!(super::validation::validate(&draft).is_ok());
+
+    draft.filter.tool_kinds.push("file_patch".into());
+    assert!(super::validation::validate(&draft).is_err());
+    draft.filter.tool_kinds.pop();
+    draft.filter.file_globs.push("**/*.rs".into());
+    assert!(super::validation::validate(&draft).is_err());
+    draft.filter.file_globs.pop();
+    draft.filter.outcomes.push(HookOriginalOutcome::Succeeded);
+    assert!(super::validation::validate(&draft).is_err());
+    draft.filter.outcomes.pop();
     assert!(!super::support(&draft, &super::HookInstallation::default()).available);
 }

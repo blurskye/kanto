@@ -1,12 +1,12 @@
 //! Reusable adapter for API-key providers using supported wire protocols.
 
 use crate::providers::adapter::{
-    unsupported_media, HeaderPair, MediaCall, MediaFuture, PreparedRequest, ProviderAdapter,
-    ProviderFuture, ProviderRemoteState,
+    unsupported_media, EmbeddingInput, HeaderPair, MediaCall, MediaFuture, PreparedRequest,
+    ProviderAdapter, ProviderFuture, ProviderRemoteState,
 };
 use crate::providers::discovery::{
-    capabilities_from_metadata, discover_openai_catalog, fetch_authenticated_json,
-    merge_capabilities, set_reasoning_wire_format,
+    discover_openai_catalog, fetch_authenticated_json, merge_capabilities,
+    set_reasoning_wire_format,
 };
 use crate::providers::operations::media::OutputFile;
 use crate::providers::protocols::{
@@ -15,7 +15,7 @@ use crate::providers::protocols::{
 use kanto_contracts::media_settings::{
     ImageOptions, MediaUsage, SpeechOptions, TranscriptionOptions, TranscriptionResult,
 };
-use kanto_contracts::providers::catalog::{ModelCapabilities, ModelProtocol, ReasoningWireFormat};
+use kanto_contracts::providers::catalog::{ModelProtocol, ReasoningWireFormat};
 use kanto_contracts::providers::metadata::{Model, Provider, ProviderCapability};
 use kanto_contracts::providers::operations::ProviderOperation;
 use kanto_contracts::providers::wire::{ChatRequest, ChatResponse, ToolDefinition};
@@ -71,13 +71,22 @@ impl SubscriptionQuotaProbe {
 pub struct PaygProbe {
     endpoint: &'static str,
     authorization: ProbeAuthorization,
-    parse: fn(&Value) -> anyhow::Result<super::payg::Snapshot>,
+    parse: PaygParser,
+    regional_parse: Option<(&'static str, PaygParser)>,
 }
 
+type PaygParser = fn(&Value) -> anyhow::Result<super::payg::Snapshot>;
+
 impl PaygProbe {
-    /// The same probe against another endpoint, such as a region's own host.
-    const fn at(self, endpoint: &'static str) -> Self {
-        Self { endpoint, ..self }
+    fn for_region(self, region: &kanto_contracts::providers::metadata::Region) -> Self {
+        Self {
+            endpoint: region.usage_url.unwrap_or(self.endpoint),
+            parse: self
+                .regional_parse
+                .filter(|(id, _)| *id == region.id)
+                .map_or(self.parse, |(_, parse)| parse),
+            ..self
+        }
     }
 
     pub const fn bearer(
@@ -88,7 +97,17 @@ impl PaygProbe {
             endpoint,
             authorization: ProbeAuthorization::Bearer,
             parse,
+            regional_parse: None,
         }
+    }
+
+    pub(crate) const fn with_region_parser(
+        mut self,
+        region: &'static str,
+        parse: PaygParser,
+    ) -> Self {
+        self.regional_parse = Some((region, parse));
+        self
     }
 }
 
@@ -115,7 +134,6 @@ pub struct ApiKeyProtocolAdapter {
     model_metadata: Option<ModelMetadataSource>,
     reasoning_wire_override: Option<ReasoningWireFormat>,
     capability_override: Option<fn(&mut [Model])>,
-    thinking_controls: Option<fn(&Model) -> crate::providers::model_settings::ThinkingControls>,
     cache_policy: Option<fn(&kanto_contracts::providers::wire::ChatRequest, &mut Value)>,
     request_headers: Option<fn(&ChatRequest) -> Vec<HeaderPair>>,
     /// Refines the operations of each discovered model.
@@ -132,8 +150,7 @@ pub struct MediaHooks {
         for<'a> fn(
             &'a ApiKeyProtocolAdapter,
             MediaCall<'a>,
-            &'a [String],
-            usize,
+            EmbeddingInput<'a>,
         ) -> MediaFuture<'a, crate::providers::adapter::EmbeddingOutput>,
     >,
     pub generate_image: Option<
@@ -203,7 +220,6 @@ impl ApiKeyProtocolAdapter {
             model_metadata: Some(ModelMetadataSource::new(Self::MODELS_DEV_ENDPOINT, spec.id)),
             reasoning_wire_override: None,
             capability_override: None,
-            thinking_controls: None,
             cache_policy: None,
             model_operations: None,
             media: None,
@@ -252,7 +268,6 @@ impl ApiKeyProtocolAdapter {
             model_metadata: Some(ModelMetadataSource::new(Self::MODELS_DEV_ENDPOINT, spec.id)),
             reasoning_wire_override: None,
             capability_override: None,
-            thinking_controls: None,
             cache_policy: None,
             model_operations: None,
             media: None,
@@ -271,7 +286,6 @@ impl ApiKeyProtocolAdapter {
             model_metadata: Some(ModelMetadataSource::new(Self::MODELS_DEV_ENDPOINT, spec.id)),
             reasoning_wire_override: None,
             capability_override: None,
-            thinking_controls: None,
             cache_policy: None,
             model_operations: None,
             media: None,
@@ -311,14 +325,6 @@ impl ApiKeyProtocolAdapter {
 
     pub const fn with_reasoning_wire_format(mut self, wire_format: ReasoningWireFormat) -> Self {
         self.reasoning_wire_override = Some(wire_format);
-        self
-    }
-
-    pub const fn with_thinking_controls(
-        mut self,
-        controls: fn(&Model) -> crate::providers::model_settings::ThinkingControls,
-    ) -> Self {
-        self.thinking_controls = Some(controls);
         self
     }
 
@@ -608,9 +614,12 @@ pub async fn enrich_model_metadata(
                 response.status().is_success(),
                 "Model metadata request failed"
             );
-            let bytes =
-                crate::providers::discovery::read_bounded_bytes(response, MAX_MODEL_METADATA_BYTES)
-                    .await?;
+            let bytes = crate::providers::inference::network::read_bounded_bytes(
+                response,
+                MAX_MODEL_METADATA_BYTES,
+                None,
+            )
+            .await?;
             serde_json::from_slice::<Value>(&bytes).map_err(anyhow::Error::from)
         }
         .await;
@@ -650,11 +659,10 @@ fn apply_model_metadata(models: &mut [Model], raw: &Value, supplemental_provider
             .metadata
             .pointer("/metadata_source/provider")
             .and_then(Value::as_str);
-        let discovered = capabilities_from_metadata(remote, model.protocol);
         if previous_source.is_some_and(|provider_id| provider_id != supplemental_provider_id) {
-            model.capabilities = ModelCapabilities::default();
+            model.capabilities = Default::default();
         }
-        merge_capabilities(&mut model.capabilities, discovered);
+        merge_capabilities(&mut model.capabilities, remote, model.protocol);
         if !super::discovery::advertises_conversation(&model.metadata, &model.capabilities)
             || !super::discovery::advertises_conversation(remote, &model.capabilities)
         {
@@ -693,14 +701,6 @@ fn optional_usage_error<T>(error: anyhow::Error, unavailable: T) -> anyhow::Resu
 }
 
 impl ProviderAdapter for ApiKeyProtocolAdapter {
-    fn thinking_controls(
-        &self,
-        model: &Model,
-    ) -> crate::providers::model_settings::ThinkingControls {
-        self.thinking_controls
-            .map_or_else(Default::default, |controls| controls(model))
-    }
-
     fn session_websocket(&self, model: &Model) -> bool {
         self.session_websocket && model.protocol == ModelProtocol::OpenAiResponses
     }
@@ -727,11 +727,10 @@ impl ProviderAdapter for ApiKeyProtocolAdapter {
     fn embed<'a>(
         &'a self,
         call: MediaCall<'a>,
-        texts: &'a [String],
-        dimensions: usize,
+        input: EmbeddingInput<'a>,
     ) -> MediaFuture<'a, crate::providers::adapter::EmbeddingOutput> {
         match self.media.and_then(|hooks| hooks.embed) {
-            Some(run) => run(self, call, texts, dimensions),
+            Some(run) => run(self, call, input),
             None => unsupported_media(),
         }
     }
@@ -792,7 +791,7 @@ impl ProviderAdapter for ApiKeyProtocolAdapter {
     }
 
     fn output_limit_field(&self, model: &Model) -> Option<&'static str> {
-        crate::providers::model_settings::protocol_output_field(self.spec().id, model.protocol)
+        crate::providers::response_budget::protocol_output_field(self.spec().id, model.protocol)
     }
 
     fn prepare_request(
@@ -803,12 +802,17 @@ impl ProviderAdapter for ApiKeyProtocolAdapter {
     ) -> anyhow::Result<PreparedRequest> {
         let mut model = model.clone();
         if let Some(wire) = self.reasoning_wire_override {
-            set_reasoning_wire_format(&mut model.capabilities, wire);
+            set_reasoning_wire_format(&mut model, wire);
         }
         if let Some(apply) = self.capability_override {
             apply(std::slice::from_mut(&mut model));
         }
         let mut body = body_for_model(&model, request, self.connection_method(), stream)?;
+        if self.spec.id == crate::providers::adapters::mistral::CONFIG.id
+            && model.protocol == ModelProtocol::OpenAiCompatible
+        {
+            crate::providers::adapters::mistral::lower_tool_history(request, &mut body)?;
+        }
         if let Some(apply) = self.cache_policy {
             apply(request, &mut body);
         }
@@ -898,7 +902,7 @@ impl ProviderAdapter for ApiKeyProtocolAdapter {
             }
             if let Some(wire_format) = self.reasoning_wire_override {
                 for model in &mut *models {
-                    set_reasoning_wire_format(&mut model.capabilities, wire_format);
+                    set_reasoning_wire_format(model, wire_format);
                 }
             }
             if let Some(apply) = self.capability_override {
@@ -926,7 +930,8 @@ impl ProviderAdapter for ApiKeyProtocolAdapter {
             self.enrich_cached_models(client, &mut models, region)
                 .await?;
             // A region may point its balance probe at its own host.
-            let usage_url = self.region_spec(region).and_then(|r| r.usage_url);
+            let region_spec = self.region_spec(region);
+            let usage_url = region_spec.and_then(|region| region.usage_url);
             let subscription_quota = match self
                 .subscription_quota
                 .map(|probe| usage_url.map_or(probe, |url| probe.at(url)))
@@ -945,7 +950,7 @@ impl ProviderAdapter for ApiKeyProtocolAdapter {
             };
             let payg = match self
                 .payg
-                .map(|probe| usage_url.map_or(probe, |url| probe.at(url)))
+                .map(|probe| region_spec.map_or(probe, |region| probe.for_region(region)))
             {
                 Some(probe) => fetch_authenticated_json(
                     client,
@@ -965,6 +970,7 @@ impl ProviderAdapter for ApiKeyProtocolAdapter {
                 payg,
                 account_label: None,
                 updated_credential: None,
+                codex_usage: None,
             })
         })
     }

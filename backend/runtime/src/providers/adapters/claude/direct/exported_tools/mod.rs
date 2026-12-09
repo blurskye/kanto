@@ -1,9 +1,9 @@
-use super::super::{ProviderExportedTool, ToolDefinition};
+use super::super::{
+    oauth, ExportedToolContext, ExportedToolResult, Model, ModelProtocol, ProviderExportedTool,
+    ToolDefinition,
+};
 use kanto_contracts::tools::ToolPresentationKind;
-use serde_json::json;
-
-use super::super::{ExportedToolContext, ExportedToolResult};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const WEB_SEARCH: &str = "anthropic__web_search";
 const WEB_FETCH: &str = "anthropic__web_fetch";
@@ -56,16 +56,6 @@ pub(super) async fn execute(
     context: ExportedToolContext,
     stored_credential: &str,
 ) -> anyhow::Result<ExportedToolResult> {
-    let mut credential: super::super::oauth::Credential = serde_json::from_str(stored_credential)?;
-    let rotated = super::super::oauth::refresh(client, &mut credential, super::super::oauth::REQUEST_MARGIN_SECONDS).await?;
-    client.finish_authentication();
-    let model = search_model(client, &credential.access_token).await?;
-    let max_tokens = context
-        .models
-        .iter()
-        .find(|candidate| candidate.id == model && candidate.is_selectable())
-        .and_then(|model| model.capabilities.max_output_tokens.value().copied())
-        .ok_or_else(|| anyhow::anyhow!("Claude model output limit is unavailable"))?;
     let (prompt, tool) = match tool_name {
         WEB_SEARCH => {
             let query = required_string(arguments, "query")?;
@@ -111,25 +101,30 @@ pub(super) async fn execute(
         }
         _ => anyhow::bail!("Claude Subscription does not export tool `{tool_name}`"),
     };
-    let response = client
+    let (model, max_tokens) = search_model(&context.models)
+        .ok_or_else(|| anyhow::anyhow!("Claude account has no usable web tool model"))?;
+    let mut credential = oauth::Credential::parse(stored_credential)?;
+    let rotated = oauth::refresh(client, &mut credential, oauth::REQUEST_MARGIN_SECONDS).await?;
+    client.finish_authentication();
+    let headers = crate::providers::inference::headers_from_pairs(oauth::oauth_headers(
+        &credential.access_token,
+    ))?;
+    let request = client
         .post(super::MESSAGES_URL)
-        .headers(crate::providers::inference::headers_from_pairs(super::super::oauth::oauth_headers(&credential.access_token))?)
+        .headers(headers)
         .json(&json!({
             "model":model,
             "max_tokens":max_tokens,
             "messages":[{"role":"user","content":prompt}],
             "tools":[tool]
-        }))
-        .send()
-        .await?;
+        }));
+    let response = client.send_tool(request).await?;
     let status = response.status();
-    let raw = super::read_bounded_json(response).await?;
-    if !status.is_success() {
-        anyhow::bail!(
-            "Claude web tool returned HTTP {status}: {}",
-            if matches!(status.as_u16(), 401 | 403) { "Authentication rejected".to_owned() } else { crate::providers::inference::provider_error_detail(&raw).unwrap_or_else(|| "Request failed".into()) }
-        )
+    if matches!(status.as_u16(), 401 | 403) {
+        anyhow::bail!("Claude web tool returned HTTP {status}: Authentication rejected");
     }
+    anyhow::ensure!(status.is_success(), "Claude web tool returned HTTP {status}");
+    let raw = super::read_bounded_json(response).await?;
     let records = raw.get("content").and_then(Value::as_array).into_iter().flatten()
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("web_search_tool_result"))
         .flat_map(|block| block.get("content").and_then(Value::as_array).into_iter().flatten())
@@ -142,28 +137,32 @@ pub(super) async fn execute(
         updated_credential: rotated
             .then(|| serde_json::to_string(&credential))
             .transpose()?,
-    })
+    }
+    .redact_credential(&credential.access_token))
 }
 
-async fn search_model(client: &crate::providers::data::AdapterClient, token: &str) -> anyhow::Result<String> {
-    let raw = crate::providers::discovery::read_anthropic_catalog(
-        client, super::MODELS_URL, super::super::oauth::oauth_headers(token),
-    ).await?;
-    let mut ids = raw
-        .get("data")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|model| model.get("id").and_then(Value::as_str))
-        .filter(|id| id.starts_with("claude-"))
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    ids.sort_by(|left, right| right.cmp(left));
-    ids.iter()
-        .find(|id| id.contains("sonnet"))
-        .or_else(|| ids.first())
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("Claude account returned no usable search model"))
+fn search_model(models: &[Model]) -> Option<(&str, u64)> {
+    models
+        .iter()
+        .filter(|model| model.protocol == ModelProtocol::AnthropicMessages && model.is_selectable())
+        .filter_map(|model| {
+            let max_tokens = *model.capabilities.max_output_tokens.value()?;
+            let declared = [
+                model.metadata.get("tool_call").and_then(Value::as_bool),
+                model
+                    .metadata
+                    .pointer("/models_dev/tool_call")
+                    .and_then(Value::as_bool),
+            ];
+            if max_tokens == 0 || declared.contains(&Some(false)) {
+                return None;
+            }
+            let supports_tools = model.supports_forced_tool_choice || declared.contains(&Some(true));
+            let id = model.id.as_str();
+            Some(((supports_tools, id.contains("sonnet"), id), max_tokens))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|((_, _, id), max_tokens)| (id, max_tokens))
 }
 
 fn response_output(raw: &Value, tool_name: &str) -> (bool, String) {

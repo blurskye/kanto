@@ -3,24 +3,29 @@
 use super::*;
 use crate::identity::IdentityService;
 use crate::integrations::lsp;
-use crate::projects::language::{LanguageService, LiveLanguageCaller, CHAT_DOCUMENTS};
+use crate::projects::language::{
+    LanguageRequestCancelled, LanguageService, LiveLanguageCaller, RunLanguageProject,
+    CHAT_DOCUMENTS,
+};
 use anyhow::{Context, Result};
-use futures_util::{stream::FuturesUnordered, StreamExt};
+use futures_util::{future::BoxFuture, stream, StreamExt};
+use kanto_contracts::hooks::HookOriginalOutcome;
 use kanto_contracts::projects::language::{
     LanguageDiagnostic, LanguageOperation, LanguageResult, LocateTarget, Place,
 };
 use kanto_contracts::tools::project::FileChange;
 use serde::Deserialize;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio::time::{timeout_at, Instant};
 
 /// A cold language server may need to index before it answers.
 const TOOL_WAIT: Duration = Duration::from_secs(30);
-/// After an edit, errors are worth a short wait and not more.
-const DIAGNOSTICS_WAIT: Duration = Duration::from_secs(5);
+/// One budget for live authorization, cold language-server startup and all edited files.
+const DIAGNOSTICS_WAIT: Duration = Duration::from_secs(10);
 const MAX_DIAGNOSTICS: usize = 20;
 const MAX_PLACES: usize = 100;
 
-pub(crate) const DESCRIPTION: &str = "Ask the project's language server about code. definition and references list where a symbol is defined or used, hover shows its type and documentation, and rename changes a symbol everywhere in the project in one step. Give the file and the position of the symbol: line and column both start at 1 and the column counts characters. Positions are those of the file as it is on disk.";
+pub(crate) const DESCRIPTION: &str = "Ask the project's language server about code. definition and references list where a symbol is defined or used, hover shows its type and documentation, and rename changes a symbol only when all the server's edits are in the given file. Give the file and the position of the symbol: line and column both start at 1 and the column counts characters. Positions are those of the file as it is on disk.";
 
 pub(crate) fn schema() -> Value {
     serde_json::json!({
@@ -45,9 +50,8 @@ fn switched_on(request: &AdmittedRunRequest) -> bool {
         .is_some_and(|configuration| configuration.preferences.editor.code_tools)
 }
 
-/// Whether this run gets code tools. They read the project itself, so an
-/// isolated worktree, a connector sender and a bot do not: a bot's copy is not
-/// what these tools read yet, so they would see the owner's live folder instead.
+/// Code tools start trusted language servers on the host. Connector senders,
+/// isolated worktrees and bots running in non-host engines don't get them.
 pub(crate) fn enabled(request: &AdmittedRunRequest) -> bool {
     switched_on(request)
         && request
@@ -55,7 +59,11 @@ pub(crate) fn enabled(request: &AdmittedRunRequest) -> bool {
             .is_some_and(kanto_contracts::runs::access::AccessScope::permits_unconfined_tools)
         && request.worktree.is_none()
         && request.connector_delegation.is_none()
-        && request.bot_id.is_none()
+        && (request.bot_id().is_none()
+            || matches!(
+                request.engine(),
+                Some(kanto_contracts::bots::EngineConfig::Host)
+            ))
 }
 
 #[derive(Deserialize)]
@@ -74,6 +82,12 @@ enum Operation {
     References,
     Hover,
     Rename,
+}
+
+/// The parsed input path for a rename that failed before publication.
+pub(super) fn rename_input(call: &ToolCall) -> Option<String> {
+    let arguments: Arguments = serde_json::from_value(call.arguments.clone()).ok()?;
+    matches!(arguments.operation, Operation::Rename).then_some(arguments.path)
 }
 
 struct Servers {
@@ -95,7 +109,7 @@ async fn servers(
     );
     anyhow::ensure!(
         enabled(request),
-        "Code tools require Full access and are unavailable in isolated worktrees or connector runs."
+        "Code tools require Full host access and are unavailable in isolated worktrees or connector runs."
     );
     let service = handles
         .language
@@ -104,13 +118,19 @@ async fn servers(
         .context("No language server is running here.")?;
     let user = authorize(database, request, chat_id).await?;
     let inherited = crate::tools::dispatch::current_effect_authority();
+    let (project, directory) = crate::projects::lease::captured_project()?;
+    anyhow::ensure!(
+        !crate::projects::lease::is_container_home(&project),
+        "Choose a project before using code tools."
+    );
     let db = database.clone();
-    let admitted = request.clone();
+    let admitted = Arc::new(request.clone());
+    let live_request = Arc::clone(&admitted);
     let run = run_id.to_owned();
     let lifecycle = handles.lifecycle.clone();
     let live: crate::projects::effect::LiveAuthority = Arc::new(move || {
         let db = db.clone();
-        let admitted = admitted.clone();
+        let admitted = live_request.clone();
         let run = run.clone();
         let lifecycle = lifecycle.clone();
         let inherited = inherited.clone();
@@ -132,10 +152,13 @@ async fn servers(
         user,
         request.access_scope(),
         live,
+        RunLanguageProject {
+            request: admitted,
+            id: project.clone(),
+            directory,
+        },
     )
     .await?;
-    let project = crate::projects::lease::selected_id()?
-        .context("Choose a project before using code tools.")?;
     Ok(Servers {
         service,
         caller,
@@ -153,12 +176,105 @@ pub(super) async fn lsp(
     call: &ToolCall,
 ) -> Result<ProjectToolResult> {
     let arguments: Arguments = serde_json::from_value(call.arguments.clone())?;
+    let rename_call = matches!(arguments.operation, Operation::Rename);
+    let answer = lsp_answer(database, handles, request, chat_id, run_id, &arguments).await;
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(error) if rename_call => {
+            return Ok(rename_failure(
+                database,
+                handles,
+                request,
+                run_id,
+                call,
+                arguments.path,
+                error,
+            )
+            .await);
+        }
+        Err(error) => return Err(error),
+    };
+    match answer {
+        LanguageResult::Pending { reason } | LanguageResult::Unavailable { reason } => {
+            if rename_call {
+                gates::after_rename_without_edits(
+                    database,
+                    handles,
+                    request,
+                    run_id,
+                    call,
+                    arguments.path,
+                    HookOriginalOutcome::Failed,
+                )
+                .await;
+            }
+            Ok(failed(reason))
+        }
+        LanguageResult::Places(places) if !rename_call => Ok(text(describe_places(&places))),
+        LanguageResult::Hover { contents, .. } if !rename_call && contents.is_empty() => {
+            Ok(text("The server has nothing on this symbol.".into()))
+        }
+        LanguageResult::Hover { contents, .. } if !rename_call => Ok(text(contents.join("\n\n"))),
+        LanguageResult::Rename(changes) if rename_call && changes.is_empty() => {
+            gates::after_rename_without_edits(
+                database,
+                handles,
+                request,
+                run_id,
+                call,
+                arguments.path,
+                HookOriginalOutcome::Succeeded,
+            )
+            .await;
+            Ok(text("Nothing to rename here.".into()))
+        }
+        LanguageResult::Rename(changes) if rename_call => {
+            rename(
+                database,
+                handles,
+                request,
+                chat_id,
+                run_id,
+                call,
+                arguments.path,
+                changes,
+            )
+            .await
+        }
+        _ => {
+            let error = anyhow::anyhow!("The language server gave an unexpected answer.");
+            if rename_call {
+                Ok(rename_failure(
+                    database,
+                    handles,
+                    request,
+                    run_id,
+                    call,
+                    arguments.path,
+                    error,
+                )
+                .await)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+async fn lsp_answer(
+    database: &Database,
+    handles: &RuntimeHandles,
+    request: &AdmittedRunRequest,
+    chat_id: i64,
+    run_id: &str,
+    arguments: &Arguments,
+) -> Result<LanguageResult> {
     let servers = servers(database, handles, request, chat_id, run_id).await?;
     let (line, column, operation, new_name) = (
         arguments.line,
         arguments.column,
         arguments.operation,
-        arguments.new_name,
+        arguments.new_name.as_ref(),
     );
     // The saved lsp rules are read once for this call. A location they deny is
     // left out before its file is read; a rule change during the call fails it.
@@ -188,7 +304,7 @@ pub(super) async fn lsp(
                     Operation::Hover => LanguageOperation::Hover { offset },
                     Operation::Rename => LanguageOperation::Rename {
                         offset,
-                        new_name: new_name.context("rename needs new_name.")?,
+                        new_name: new_name.context("rename needs new_name.")?.clone(),
                     },
                 })
             },
@@ -199,18 +315,29 @@ pub(super) async fn lsp(
     policies
         .snapshot(&servers.user, Some(servers.project.as_str()), revision)
         .await?;
-    match answer {
-        LanguageResult::Unavailable { reason } => Ok(failed(reason)),
-        LanguageResult::Places(places) => Ok(text(describe_places(&places))),
-        LanguageResult::Hover { contents, .. } if contents.is_empty() => {
-            Ok(text("The server has nothing on this symbol.".into()))
-        }
-        LanguageResult::Hover { contents, .. } => Ok(text(contents.join("\n\n"))),
-        LanguageResult::Rename(changes) => {
-            rename(database, handles, request, chat_id, run_id, call, changes).await
-        }
-        _ => anyhow::bail!("The language server gave an unexpected answer."),
-    }
+    Ok(answer)
+}
+
+async fn rename_failure(
+    database: &Database,
+    handles: &RuntimeHandles,
+    request: &AdmittedRunRequest,
+    run: &str,
+    call: &ToolCall,
+    path: String,
+    error: anyhow::Error,
+) -> ProjectToolResult {
+    let outcome = if error.is::<crate::runs::cancellation::RunCancelled>()
+        || error.is::<LanguageRequestCancelled>()
+    {
+        HookOriginalOutcome::Cancelled
+    } else {
+        HookOriginalOutcome::Failed
+    };
+    // No file publication was attempted. Return the failure as a tool result
+    // so the generic project observer doesn't emit a second, uncertain event.
+    gates::after_rename_without_edits(database, handles, request, run, call, path, outcome).await;
+    failed(format!("{error:#}"))
 }
 
 /// Fails unless the person's tool rules let `tool` use this path.
@@ -271,41 +398,50 @@ async fn rename(
     chat_id: i64,
     run_id: &str,
     call: &ToolCall,
+    input_path: String,
     changes: Vec<FileChange>,
 ) -> Result<ProjectToolResult> {
-    if changes.is_empty() {
-        return Ok(text("Nothing to rename here.".into()));
-    }
     let paths: Vec<String> = changes.iter().map(|change| change.path.clone()).collect();
-    let user = authorize(database, request, chat_id).await?;
-    // Every file it changes must be one the person lets both tools touch.
-    for path in &paths {
-        for tool in ["file_patch", "lsp"] {
-            require_path(database, request, user, tool, path).await?;
+    let result = async {
+        let user = authorize(database, request, chat_id).await?;
+        // Every file it changes must be one the person lets both tools touch.
+        for path in &paths {
+            for tool in ["file_patch", "lsp"] {
+                require_path(database, request, user, tool, path).await?;
+            }
+        }
+        let gate = Box::pin(gates::before_files(
+            database, handles, request, run_id, call, paths,
+        ))
+        .await?
+        .map(Arc::new);
+        let authority = crate::projects::lease::RunFileAuthority::capture(
+            database, handles, request, chat_id, run_id,
+        )?;
+        publish(authority, gate, move |dir| {
+            // Like file_patch, check every file before the first write.
+            for change in &changes {
+                crate::projects::Directory::writable_parts(&change.path)?;
+                anyhow::ensure!(
+                    dir.read(&change.path)? == change.before,
+                    "{} changed while the rename was prepared. Nothing was renamed; try again.",
+                    change.path
+                );
+            }
+            // Publication reports partial effects in EditOutcome, not as Err.
+            Ok(dir.publish_edits(changes))
+        })
+        .await
+    }
+    .await;
+    match result {
+        Ok((done, _)) => Ok(done),
+        // A lost publication worker may have written before its outcome was lost.
+        Err(error) if error.is::<tokio::task::JoinError>() => Err(error),
+        Err(error) => {
+            Ok(rename_failure(database, handles, request, run_id, call, input_path, error).await)
         }
     }
-    let gate = Box::pin(gates::before_files(
-        database, handles, request, run_id, call, paths,
-    ))
-    .await?
-    .map(Arc::new);
-    let authority = crate::projects::lease::RunFileAuthority::capture(
-        database, handles, request, chat_id, run_id,
-    )?;
-    publish(authority, gate, move |dir| {
-        // Like file_patch, check every file before the first write.
-        for change in &changes {
-            crate::projects::Directory::writable_parts(&change.path)?;
-            anyhow::ensure!(
-                dir.read(&change.path)? == change.before,
-                "{} changed while the rename was prepared. Nothing was renamed; try again.",
-                change.path
-            );
-        }
-        Ok(dir.publish_edits(changes))
-    })
-    .await
-    .map(|(result, _)| result)
 }
 
 fn text(output: String) -> ProjectToolResult {
@@ -343,9 +479,7 @@ fn describe_places(places: &[Place]) -> String {
     lines.join("\n")
 }
 
-/// Adds the errors and warnings of every edited file to the result of the edit.
-/// Files are checked a few at a time within one overall wait. A server that is
-/// missing, slow or failing adds nothing.
+/// Adds available errors and warnings from the edited files within one short deadline.
 pub(super) async fn with_diagnostics(
     database: &Database,
     handles: &RuntimeHandles,
@@ -370,60 +504,43 @@ pub(super) async fn with_diagnostics(
     if paths.is_empty() {
         return result;
     }
-    let Ok(servers) = servers(database, handles, request, chat_id, run_id).await else {
+    let deadline = Instant::now() + DIAGNOSTICS_WAIT;
+    let Ok(Ok((servers, policy))) = timeout_at(deadline, async {
+        let servers = servers(database, handles, request, chat_id, run_id).await?;
+        let policy = crate::policy::settings::ToolPolicies::new(database.clone())
+            .snapshot(
+                &servers.user,
+                Some(&servers.project),
+                request.tool_policy_revision.unwrap_or(0),
+            )
+            .await?;
+        Ok::<_, anyhow::Error>((servers, policy))
+    })
+    .await
+    else {
         return result;
     };
-    let mut allowed = Vec::new();
-    for path in paths {
-        if require_path(database, request, &servers.user, "lsp", &path)
-            .await
-            .is_ok()
-        {
-            allowed.push(path);
-        }
+    let allowed: Vec<_> = paths
+        .iter()
+        .filter(|path| lsp_location_allowed(&policy, &servers.project, path))
+        .collect();
+    let mut checks: Vec<DiagnosticCheck<'_>> = Vec::with_capacity(allowed.len());
+    for (index, &path) in allowed.iter().enumerate() {
+        let servers = &servers;
+        checks.push(Box::pin(async move {
+            (index, check_file(servers, chat_id, path, deadline).await)
+        }));
     }
-    let paths = allowed;
-    // The wait covers getting the files ready for the servers too, not only their
-    // answers. Files not answered by then add nothing; the rest are still reported.
-    let mut reports = Vec::new();
-    let _ = tokio::time::timeout(DIAGNOSTICS_WAIT + Duration::from_secs(2), async {
-        // Each batch finishes before the next one opens its documents. A chat keeps
-        // only CHAT_DOCUMENTS open, so a check still waiting for its lock could
-        // otherwise have its document closed by the next batch.
-        for (batch_index, batch) in paths.chunks(CHAT_DOCUMENTS).enumerate() {
-            let index_base = batch_index * CHAT_DOCUMENTS;
-            let mut checks: FuturesUnordered<_> = batch
-                .iter()
-                .enumerate()
-                .map(|(offset, path)| {
-                    check_file(
-                        servers.service.clone(),
-                        servers.caller.clone(),
-                        servers.project.clone(),
-                        chat_id,
-                        index_base + offset,
-                        path.clone(),
-                    )
-                })
-                .collect();
-            // Reports arrive as their checks finish, so a finished check is kept even
-            // when an earlier one is still waiting.
-            while let Some(report) = checks.next().await {
-                reports.push(report);
-            }
-        }
-    })
-    .await;
-    // Put the reports back in edit order.
-    reports.sort_by_key(|(index, _)| *index);
-    let mut lines: Vec<String> = reports.into_iter().flat_map(|(_, lines)| lines).collect();
-    if lines.is_empty() {
+    let (reports, omitted) = collect_diagnostics(deadline, checks).await;
+    if reports.is_empty() {
         return result;
     }
-    if lines.len() > MAX_DIAGNOSTICS {
-        let more = lines.len() - MAX_DIAGNOSTICS;
-        lines.truncate(MAX_DIAGNOSTICS);
-        lines.push(format!("... and {more} more"));
+    let mut lines = Vec::new();
+    for (index, (file, items)) in reports {
+        append_diagnostics(allowed[index], &file, &items, &mut lines);
+    }
+    if omitted > 0 {
+        lines.push(format!("... and {omitted} more"));
     }
     result.output = format!(
         "{}\n\nErrors and warnings:\n{}",
@@ -433,63 +550,111 @@ pub(super) async fn with_diagnostics(
     result
 }
 
-/// The errors and warnings one edited file has, tagged with its edit index. The
-/// check owns everything it needs, so its future borrows nothing.
+type DiagnosticReport = (String, Vec<LanguageDiagnostic>);
+type DiagnosticCheck<'a> = BoxFuture<'a, (usize, Option<DiagnosticReport>)>;
+
+async fn collect_diagnostics(
+    deadline: Instant,
+    checks: Vec<DiagnosticCheck<'_>>,
+) -> (BTreeMap<usize, DiagnosticReport>, usize) {
+    // Busy documents are pinned by their operations. A completed check frees
+    // a slot immediately so a slow file cannot block the next batch.
+    let pending = stream::iter(checks).buffer_unordered(CHAT_DOCUMENTS);
+    tokio::pin!(pending);
+    let mut reports = BTreeMap::new();
+    let mut omitted = 0;
+    while Instant::now() < deadline {
+        let Ok(Some((index, report))) = timeout_at(deadline, pending.next()).await else {
+            break;
+        };
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Some((file, mut items)) = report else {
+            continue;
+        };
+        items.retain(reportable);
+        if items.is_empty() {
+            continue;
+        }
+        reports.insert(index, (file, items));
+        // Keep only the display allowance, in patch order, even if files
+        // complete out of order. Count dropped entries without rendering them.
+        let mut remaining = MAX_DIAGNOSTICS;
+        reports.retain(|_, (_, items)| {
+            omitted += items.len().saturating_sub(remaining);
+            items.truncate(remaining);
+            remaining -= items.len();
+            !items.is_empty()
+        });
+    }
+    (reports, omitted)
+}
+
 async fn check_file(
-    service: Arc<LanguageService>,
-    caller: LiveLanguageCaller,
-    project: String,
+    servers: &Servers,
     chat_id: i64,
-    index: usize,
-    path: String,
-) -> (usize, Vec<String>) {
-    let answer = service
+    path: &str,
+    deadline: Instant,
+) -> Option<DiagnosticReport> {
+    let answer = servers
+        .service
         .on_disk(
-            &caller,
-            &project,
+            &servers.caller,
+            &servers.project,
             chat_id,
-            &path,
+            path,
             |_| Ok(LanguageOperation::Diagnostics),
-            DIAGNOSTICS_WAIT,
+            deadline.saturating_duration_since(Instant::now()),
             // Diagnostics answers carry no locations, so the location filter is never used.
             &|_: &str| false,
         )
         .await;
-    let lines = match answer {
-        Ok((file, LanguageResult::Diagnostics { items, .. })) => {
-            describe_diagnostics(&path, &file, &items)
-        }
-        _ => Vec::new(),
-    };
-    (index, lines)
+    match answer {
+        Ok((file, LanguageResult::Diagnostics { items, .. })) => Some((file, items)),
+        _ => None,
+    }
 }
 
-fn describe_diagnostics(path: &str, file: &str, items: &[LanguageDiagnostic]) -> Vec<String> {
-    items
-        .iter()
-        // Information and hints are not what an edit needs to hear about.
-        .filter(|item| matches!(item.severity, None | Some(1 | 2)))
-        .map(|item| {
-            let (line, column) = lsp::line_column(file, item.range.start);
-            let kind = if item.severity == Some(2) {
-                "warning"
-            } else {
-                "error"
-            };
-            let message: String = item.message.trim().chars().take(300).collect();
-            let origin = [item.source.as_deref(), item.code.as_deref()]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let origin = if origin.is_empty() {
-                origin
-            } else {
-                format!(" [{origin}]")
-            };
-            format!("{path}:{line}:{column} {kind}: {message}{origin}")
-        })
-        .collect()
+fn reportable(item: &LanguageDiagnostic) -> bool {
+    // Information and hints are not what an edit needs to hear about.
+    matches!(item.severity, None | Some(1 | 2))
+}
+
+fn append_diagnostics(
+    path: &str,
+    file: &str,
+    items: &[LanguageDiagnostic],
+    lines: &mut Vec<String>,
+) -> usize {
+    let mut omitted = 0;
+    for item in items.iter().filter(|item| reportable(item)) {
+        if lines.len() >= MAX_DIAGNOSTICS {
+            omitted += 1;
+            continue;
+        }
+        let (line, column) = lsp::line_column(file, item.range.start);
+        let kind = if item.severity == Some(2) {
+            "warning"
+        } else {
+            "error"
+        };
+        let message: String = item.message.trim().chars().take(300).collect();
+        let origin = [item.source.as_deref(), item.code.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_empty())
+            .map(|part| part.chars().take(60).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let origin = if origin.is_empty() {
+            origin
+        } else {
+            format!(" [{origin}]")
+        };
+        lines.push(format!("{path}:{line}:{column} {kind}: {message}{origin}"));
+    }
+    omitted
 }
 
 #[cfg(test)]
@@ -512,7 +677,8 @@ mod tests {
 
     #[test]
     fn errors_and_warnings_are_listed_with_positions_and_hints_are_not() {
-        let lines = describe_diagnostics(
+        let mut lines = Vec::new();
+        let omitted = append_diagnostics(
             "src/a.rs",
             "fn a() {}\nlet 🙂x = 1;\n",
             &[
@@ -522,7 +688,9 @@ mod tests {
                 diagnostic(0, Some(4), "hint"),
                 diagnostic(0, None, "no severity"),
             ],
+            &mut lines,
         );
+        assert_eq!(omitted, 0);
         assert_eq!(
             lines,
             [
@@ -531,6 +699,32 @@ mod tests {
                 "src/a.rs:1:1 error: no severity [rustc E0308]",
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_slow_diagnostic_does_not_hold_later_files_past_the_shared_deadline() {
+        let deadline = Instant::now() + DIAGNOSTICS_WAIT;
+        let mut checks: Vec<DiagnosticCheck<'_>> = Vec::new();
+        for index in 0..=CHAT_DOCUMENTS {
+            checks.push(Box::pin(async move {
+                let wait = match index {
+                    0 => Duration::from_secs(2),
+                    1 => DIAGNOSTICS_WAIT * 2,
+                    _ => Duration::from_secs(1),
+                };
+                tokio::time::sleep(wait).await;
+                let report = (
+                    "x".into(),
+                    vec![diagnostic(0, Some(2), "warning"); MAX_DIAGNOSTICS / 2],
+                );
+                (index, Some(report))
+            }));
+        }
+        let (reports, omitted) = collect_diagnostics(deadline, checks).await;
+        assert!(Instant::now() < deadline + Duration::from_secs(1));
+        assert_eq!(reports.keys().copied().collect::<Vec<_>>(), [0, 2]);
+        // Includes the file queued behind the initial four occupied slots.
+        assert_eq!(omitted, (CHAT_DOCUMENTS - 2) * (MAX_DIAGNOSTICS / 2));
     }
 
     #[test]

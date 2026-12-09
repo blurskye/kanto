@@ -1,17 +1,21 @@
 //! Descriptor-authorized repository discovery and read capabilities. No new effects,
 //! locks, process runner or durable admission. Git paths are never grants.
+use super::super::repository::{
+    bytes, child_file, node, open_node, read_at, same_file, METADATA_LIMIT,
+};
 use super::*;
 use kanto_contracts::projects::git::context::*;
-use rustix::fs::{openat, Mode, OFlags};
-use std::{
-    collections::BTreeMap,
-    os::unix::fs::MetadataExt,
-    path::{Component, Path},
-};
-
-const METADATA_LIMIT: usize = 2 * 1024 * 1024;
+use std::{collections::BTreeMap, os::unix::fs::MetadataExt, path::Path};
 const SCAN_LIMIT: usize = 100_000;
+const LOOSE_REF_LIMIT: usize = 4096;
 const MINIMUM_GIT: (u32, u32, u32) = (2, 54, 0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutCheck {
+    Inspection,
+    Snapshot,
+    StandaloneWrite,
+}
 
 #[cfg(test)]
 mod config_and_object_tests {
@@ -43,6 +47,11 @@ mod config_and_object_tests {
         std::fs::write(&object, b"immutable object").unwrap();
         std::fs::hard_link(&object, root.join("shared-object")).unwrap();
         std::fs::rename(root.join("shared-object"), root.with_extension("object")).unwrap();
+        let pack = root.join("objects/pack");
+        std::fs::create_dir(&pack).unwrap();
+        let mtimes = pack.join(format!("pack-{}.mtimes", "c".repeat(40)));
+        std::fs::write(&mtimes, b"immutable sidecar").unwrap();
+        std::fs::hard_link(&mtimes, root.with_extension("mtimes")).unwrap();
         let directory = File::open(&root).unwrap();
         scan(&directory, "", &mut 0).unwrap();
         std::fs::write(root.join("config"), "[core]\nbare = false\n").unwrap();
@@ -50,22 +59,10 @@ mod config_and_object_tests {
         assert!(scan(&directory, "", &mut 0).is_err());
         std::fs::remove_file(root.with_extension("object")).unwrap();
         std::fs::remove_file(root.with_extension("config")).unwrap();
+        std::fs::remove_file(root.with_extension("mtimes")).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
-
-/// The selected folder holds no Git repository. The runtime does not search parent folders or
-/// create one, so the user has to pick a different folder or make the repository.
-#[derive(Debug)]
-pub struct NotARepository;
-
-impl std::fmt::Display for NotARepository {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("This folder is not a Git repository.")
-    }
-}
-
-impl std::error::Error for NotARepository {}
 
 pub(super) async fn authorize_scope(
     resources: &RuntimeResources,
@@ -103,198 +100,6 @@ pub(super) async fn authorize_scope(
     Ok(())
 }
 
-struct BoundDirectory {
-    grant_id: String,
-    grant: Directory,
-    relative: String,
-    file: File,
-    path: PathBuf,
-}
-pub(super) struct Repository {
-    git: BoundDirectory,
-    common: BoundDirectory,
-    layout: GitRepositoryLayout,
-    gitfile: Option<Vec<u8>>,
-    commondir: Option<Vec<u8>>,
-}
-
-fn descriptor_path(file: &File) -> Result<PathBuf> {
-    let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-    ensure!(
-        path.is_absolute() && !path.as_os_str().as_encoded_bytes().contains(&0),
-        "Repository descriptor has no absolute location."
-    );
-    Ok(path)
-}
-fn same_file(a: &File, b: &File) -> Result<bool> {
-    let a = a.metadata()?;
-    let b = b.metadata()?;
-    Ok(a.dev() == b.dev() && a.ino() == b.ino())
-}
-fn node(parent: &File, name: &std::ffi::OsStr) -> Result<Option<File>> {
-    open_node(parent, name, false)
-}
-fn open_node(parent: &File, name: &std::ffi::OsStr, shared_object: bool) -> Result<Option<File>> {
-    match openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => {
-            let file = File::from(fd);
-            let meta = file.metadata()?;
-            ensure!(
-                meta.is_file() || meta.is_dir(),
-                "Special/symlink Git metadata is unsupported."
-            );
-            ensure!(
-                !meta.is_file() || meta.nlink() == 1 || shared_object,
-                "Hard-linked Git metadata aliases require separate support."
-            );
-            Ok(Some(file))
-        }
-        Err(rustix::io::Errno::NOENT) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-fn child_file(root: &File, path: &str) -> Result<Option<File>> {
-    let parts = Directory::parts(path)?;
-    let (name, parents) = parts.split_last().context("Choose a metadata file")?;
-    let mut parent = root.try_clone()?;
-    for part in parents {
-        let Some(next) = node(&parent, part)? else {
-            return Ok(None);
-        };
-        ensure!(
-            next.metadata()?.is_dir(),
-            "Metadata parent is not a directory."
-        );
-        parent = next;
-    }
-    let file = node(&parent, name)?;
-    if let Some(file) = &file {
-        ensure!(
-            file.metadata()?.is_file(),
-            "Metadata is not a regular file."
-        );
-    }
-    Ok(file)
-}
-fn bytes(file: File, limit: usize) -> Result<Vec<u8>> {
-    ensure!(
-        file.metadata()?.is_file() && file.metadata()?.len() <= limit as u64,
-        "Git metadata exceeds its exact read bound."
-    );
-    let mut value = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut value)?;
-    ensure!(
-        value.len() <= limit,
-        "Git metadata grew beyond its exact read bound."
-    );
-    Ok(value)
-}
-fn read_at(root: &File, path: &str) -> Result<Option<Vec<u8>>> {
-    child_file(root, path)?
-        .map(|file| bytes(file, METADATA_LIMIT))
-        .transpose()
-}
-fn line(value: &[u8]) -> Result<&str> {
-    let value = std::str::from_utf8(value).context("Git metadata location must be exact UTF-8")?;
-    let value = value.strip_suffix('\n').unwrap_or(value);
-    ensure!(
-        !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control),
-        "Invalid Git metadata location line."
-    );
-    Ok(value)
-}
-/// Lexical resolution only. A normalized path is NOT authority: bind_directory
-/// must still walk it from a frozen principal grant without following symlinks.
-fn location(base: &Path, value: &str) -> Result<PathBuf> {
-    ensure!(
-        !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control),
-        "Invalid metadata location."
-    );
-    let joined = base.join(value);
-    let mut result = PathBuf::new();
-    for part in joined.components() {
-        match part {
-            Component::RootDir => result.push("/"),
-            Component::Normal(name) => result.push(name),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                ensure!(result.pop(), "Metadata location escapes filesystem root.");
-            }
-            _ => bail!("Unsupported Git location."),
-        }
-    }
-    ensure!(result.is_absolute(), "Metadata location is not absolute.");
-    Ok(result)
-}
-fn gitfile_location(root: &Path, value: &[u8]) -> Result<PathBuf> {
-    location(
-        root,
-        line(value)?
-            .strip_prefix("gitdir: ")
-            .context("Invalid .git file; expected gitdir: location")?,
-    )
-}
-async fn bind_directory(
-    projects: &Projects,
-    principal: &Principal,
-    target: &Path,
-) -> Result<BoundDirectory> {
-    let mut grants = projects.list(principal).await?;
-    ensure!(
-        grants.len() <= 1024,
-        "Too many project grants for bounded metadata resolution."
-    );
-    grants.retain(|grant| target.starts_with(Path::new(&grant.path)));
-    grants.sort_by_key(|grant| std::cmp::Reverse(grant.path.len()));
-    let grant = grants.first().context("Git metadata is outside authorized projects. Register its owning repository directory explicitly; a .git/commondir path is not a grant.")?;
-    projects.authorize(principal, &grant.id).await?;
-    let directory = projects.open_frozen(principal.user_id(), &grant.id).await?;
-    let relative = target
-        .strip_prefix(&grant.path)?
-        .to_str()
-        .context("Metadata path must be UTF-8")?
-        .to_owned();
-    let file = directory.listing_directory(&relative)?;
-    ensure!(
-        descriptor_path(&file)? == target,
-        "Git metadata location changed or contains a symlink alias."
-    );
-    Ok(BoundDirectory {
-        grant_id: grant.id.clone(),
-        grant: directory,
-        relative,
-        file,
-        path: target.into(),
-    })
-}
-impl BoundDirectory {
-    async fn authorize(&self, projects: &Projects, principal: &Principal) -> Result<()> {
-        projects.authorize(principal, &self.grant_id).await?;
-        let current = projects
-            .open_frozen(principal.user_id(), &self.grant_id)
-            .await?;
-        ensure!(
-            self.grant.same_directory(&current)?,
-            "Git metadata grant changed."
-        );
-        self.revalidate()
-    }
-    fn revalidate(&self) -> Result<()> {
-        let current = self.grant.listing_directory(&self.relative)?;
-        ensure!(
-            same_file(&self.file, &current)?
-                && descriptor_path(&self.file)? == self.path
-                && descriptor_path(&current)? == self.path,
-            "Resolved Git metadata was moved/replaced; reopen the repository."
-        );
-        Ok(())
-    }
-}
 impl Repository {
     pub(super) async fn open(
         projects: &Projects,
@@ -302,132 +107,49 @@ impl Repository {
         root: &Path,
         lease: &File,
     ) -> Result<std::sync::Arc<Self>> {
-        let marker = node(lease, std::ffi::OsStr::new(".git"))?;
-        let (git_path, gitfile, mut layout) = match marker {
-            Some(file) if file.metadata()?.is_dir() => {
-                (root.join(".git"), None, GitRepositoryLayout::Ordinary)
-            }
-            Some(file) => {
-                let value = bytes(file, 4096)?;
-                (
-                    gitfile_location(root, &value)?,
-                    Some(value),
-                    GitRepositoryLayout::Relocated,
-                )
-            }
-            None => (root.to_owned(), None, GitRepositoryLayout::Bare),
-        };
-        let git = bind_directory(projects, principal, &git_path).await?;
-        let commondir = read_at(&git.file, "commondir")?;
-        let common_path = match &commondir {
-            Some(value) => location(&git.path, line(value)?)?,
-            None => git.path.clone(),
-        };
-        let common = bind_directory(projects, principal, &common_path).await?;
+        let repository =
+            std::sync::Arc::new(Self::resolve(projects, principal, root, lease).await?);
+        let facts = repository
+            .safety(root, lease, LayoutCheck::Inspection)
+            .await?;
         ensure!(
-            read_at(&common.file, "commondir")?.is_none(),
-            "Chained/cyclic common directories are unsupported."
+            (repository.layout == GitRepositoryLayout::Bare) == facts.bare,
+            "Selected layout and core.bare disagree; implicit core.worktree relocation is unsupported."
         );
-        if commondir.is_some() {
-            ensure!(
-                gitfile.is_some(),
-                "Linked metadata needs an authorized worktree .git file."
-            );
-            let relative = git
-                .path
-                .strip_prefix(common.path.join("worktrees"))
-                .context("Linked Git directory is not common/worktrees/<id>")?;
-            ensure!(
-                relative.components().count() == 1
-                    && matches!(relative.components().next(), Some(Component::Normal(_))),
-                "Invalid linked Git directory."
-            );
-            let backlink =
-                read_at(&git.file, "gitdir")?.context("Linked Git directory has no backlink")?;
-            ensure!(location(&git.path, line(&backlink)?)? == root.join(".git"), "Worktree backlink does not identify the authorized checkout; explicit repair is required.");
-            layout = GitRepositoryLayout::LinkedWorktree;
-        }
-        if child_file(&git.file, "HEAD")?.is_none() {
-            return Err(NotARepository.into());
-        }
-        for name in ["objects", "refs"] {
-            let file = node(&common.file, std::ffi::OsStr::new(name))?
-                .context("Git common metadata is incomplete")?;
-            ensure!(
-                file.metadata()?.is_dir(),
-                "Git common metadata is not a directory."
-            );
-        }
-        let repository = std::sync::Arc::new(Self {
-            git,
-            common,
-            layout,
-            gitfile,
-            commondir,
-        });
-        let facts = repository.safety(root, lease).await?;
-        ensure!((layout == GitRepositoryLayout::Bare) == facts.bare, "Selected layout and core.bare disagree; implicit core.worktree relocation is unsupported.");
         Ok(repository)
     }
-    pub(super) async fn authorize(&self, projects: &Projects, principal: &Principal) -> Result<()> {
-        self.git.authorize(projects, principal).await?;
-        self.common.authorize(projects, principal).await
-    }
-    fn revalidate_links(&self, root: &Path, lease: &File) -> Result<()> {
-        self.git.revalidate()?;
-        self.common.revalidate()?;
-        match self.layout {
-            GitRepositoryLayout::Ordinary => {
-                let file =
-                    node(lease, std::ffi::OsStr::new(".git"))?.context(".git disappeared")?;
-                ensure!(same_file(&file, &self.git.file)?, ".git changed.");
-            }
-            GitRepositoryLayout::Bare => {
-                ensure!(
-                    node(lease, std::ffi::OsStr::new(".git"))?.is_none()
-                        && same_file(lease, &self.git.file)?,
-                    "Bare repository location changed."
-                );
-            }
-            GitRepositoryLayout::Relocated | GitRepositoryLayout::LinkedWorktree => {
-                ensure!(
-                    read_at(lease, ".git")? == self.gitfile,
-                    "Worktree .git pointer changed."
-                );
-            }
-        }
-        ensure!(
-            read_at(&self.git.file, "commondir")? == self.commondir,
-            "Repository common directory changed."
-        );
-        if self.layout == GitRepositoryLayout::LinkedWorktree {
-            let value = read_at(&self.git.file, "gitdir")?
-                .context("Linked worktree backlink disappeared")?;
-            ensure!(
-                location(&self.git.path, line(&value)?)? == root.join(".git"),
-                "Worktree backlink changed."
-            );
-        }
-        Ok(())
-    }
-    async fn safety(self: &std::sync::Arc<Self>, root: &Path, lease: &File) -> Result<ConfigFacts> {
+
+    async fn safety(
+        self: &std::sync::Arc<Self>,
+        root: &Path,
+        lease: &File,
+        check: LayoutCheck,
+    ) -> Result<ConfigFacts> {
         let repository = self.clone();
         let root = root.to_owned();
         // try_clone retains the same open-file description and its flock. A
         // cancelled waiter cannot release these owners while the scan continues.
         let lease = lease.try_clone()?;
-        tokio::task::spawn_blocking(move || repository.check_safety(&root, &lease))
+        tokio::task::spawn_blocking(move || repository.check_safety(&root, &lease, check))
             .await
             .context("Git metadata safety scan failed")?
     }
+
     pub(super) async fn recheck(
         self: &std::sync::Arc<Self>,
         root: &Path,
         lease: &File,
+        standalone_write: bool,
     ) -> Result<()> {
-        self.safety(root, lease).await.map(|_| ())
+        let check = if standalone_write {
+            LayoutCheck::StandaloneWrite
+        } else {
+            LayoutCheck::Inspection
+        };
+        self.safety(root, lease, check).await.map(|_| ())
     }
-    fn check_safety(&self, root: &Path, lease: &File) -> Result<ConfigFacts> {
+    fn check_safety(&self, root: &Path, lease: &File, check: LayoutCheck) -> Result<ConfigFacts> {
+        let standalone_write = check == LayoutCheck::StandaloneWrite;
         self.revalidate_links(root, lease)?;
         let mut count = 0;
         scan(&self.common.file, "", &mut count)?;
@@ -441,16 +163,45 @@ impl Repository {
             "objects/info/http-alternates",
             "info/grafts",
         ] {
-            ensure!(read_at(&self.common.file, path)?.is_none(), "Alternate objects/grafts require separately authorized semantics; no Git command started.");
+            ensure!(
+                read_at(&self.common.file, path)?.is_none(),
+                "Alternate objects/grafts require separately authorized semantics; no Git command started."
+            );
         }
         let config = read_at(&self.common.file, "config")?.context("Git config missing")?;
-        let mut facts = parse_config(std::str::from_utf8(&config)?, false)?;
+        let mut facts =
+            parse_config_policy(std::str::from_utf8(&config)?, false, standalone_write)?;
         if self.layout == GitRepositoryLayout::LinkedWorktree && !facts.worktree_config {
             facts.bare = false;
         }
         let private = read_at(&self.git.file, "config.worktree")?;
+        if standalone_write {
+            ensure!(
+                self.layout == GitRepositoryLayout::Ordinary,
+                "Bare/linked/relocated metadata is read-only for standalone mutations."
+            );
+            ensure!(
+                !self.has_linked_worktrees()?,
+                "Mutations with linked worktrees require the shared-repository lease; standalone writes remain disabled."
+            );
+            ensure!(
+                private.is_none(),
+                "Standalone mutations do not support per-worktree configuration."
+            );
+            ensure!(
+                !self.promisor_packs()?,
+                "Standalone mutations do not support partial repositories."
+            );
+        }
         if let Some(config) = private {
-            ensure!(facts.worktree_config, "config.worktree exists without its extension; explicit configuration review required.");
+            ensure!(
+                !standalone_write,
+                "Standalone mutations do not support per-worktree configuration."
+            );
+            ensure!(
+                facts.worktree_config,
+                "config.worktree exists without its extension; explicit configuration review required."
+            );
             let overlay = parse_config(std::str::from_utf8(&config)?, true)?;
             if let Some(value) = overlay.bare_override {
                 facts.bare = value;
@@ -469,8 +220,63 @@ impl Repository {
             (self.layout == GitRepositoryLayout::Bare) == facts.bare,
             "core.bare changed; reopen the repository."
         );
+        if check != LayoutCheck::Inspection {
+            self.check_snapshot_config(&facts)?;
+        }
         self.revalidate_links(root, lease)?;
         Ok(facts)
+    }
+    fn has_linked_worktrees(&self) -> Result<bool> {
+        let Some(file) = node(&self.common.file, std::ffi::OsStr::new("worktrees"))? else {
+            return Ok(false);
+        };
+        ensure!(
+            file.metadata()?.is_dir(),
+            "worktrees metadata is not a directory."
+        );
+        let mut entries = std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        Ok(entries.next().transpose()?.is_some())
+    }
+    fn promisor_packs(&self) -> Result<bool> {
+        let objects = node(&self.common.file, std::ffi::OsStr::new("objects"))?
+            .context("Object directory disappeared")?;
+        let Some(pack) = node(&objects, std::ffi::OsStr::new("pack"))? else {
+            return Ok(false);
+        };
+        ensure!(
+            pack.metadata()?.is_dir(),
+            "Object pack location is not a directory."
+        );
+        for entry in std::fs::read_dir(format!("/proc/self/fd/{}", pack.as_raw_fd()))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str().filter(|name| name.ends_with(".promisor")) {
+                let id = name
+                    .strip_prefix("pack-")
+                    .and_then(|name| name.strip_suffix(".promisor"))
+                    .context("Malformed promisor pack marker")?;
+                valid_oid(id)?;
+                for suffix in ["pack", "idx"] {
+                    ensure!(
+                        child_file(&pack, &format!("pack-{id}.{suffix}"))?.is_some(),
+                        "Incomplete promisor pack metadata; completeness cannot be inferred."
+                    );
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn check_snapshot_config(&self, facts: &ConfigFacts) -> Result<()> {
+        ensure!(
+            !facts.sparse && !facts.sparse_index,
+            "Sparse saved/index snapshots need a sparse-aware inventory; use Context/History. Missing paths are not deletions."
+        );
+        ensure!(
+            facts.promisor.is_empty() && !self.promisor_packs()?,
+            "Partial repository snapshots need missing-object-aware reads; use Context/History. No lazy fetch is allowed."
+        );
+        Ok(())
     }
     fn metadata_root(&self, path: &str) -> &File {
         if common_path(path) {
@@ -519,7 +325,10 @@ fn scan(root: &File, prefix: &str, count: &mut usize) -> Result<()> {
         if file.metadata()?.is_dir() {
             scan(&file, &path, count)?;
         } else if path.starts_with("refs/heads/") || path.starts_with("refs/tags/") {
-            ensure!(!bytes(file, 4096)?.starts_with(b"ref:"), "Indirect local branch/tag refs are unsupported; do not resolve aliases as direct operation targets.");
+            ensure!(
+                !bytes(file, 4096)?.starts_with(b"ref:"),
+                "Indirect local branch/tag refs are unsupported; do not resolve aliases as direct operation targets."
+            );
         }
     }
     Ok(())
@@ -539,7 +348,7 @@ fn immutable_object(path: &str) -> bool {
                 return name
                     .strip_prefix("pack-")
                     .is_some_and(|id| matches!(id.len(), 40 | 64) && hex(id))
-                    && matches!(extension, "pack" | "idx" | "rev" | "bitmap");
+                    && matches!(extension, "pack" | "idx" | "rev" | "bitmap" | "mtimes");
             }
         }
     }
@@ -621,6 +430,7 @@ fn config_value(value: &str) -> Result<String> {
             .into())
     }
 }
+#[cfg(test)]
 pub(super) fn validate_standalone_config(config: &str) -> Result<()> {
     parse_config_policy(config, false, true).map(|_| ())
 }
@@ -808,7 +618,10 @@ fn probe_path(output: &str, expected: &Path) -> Result<()> {
     let observed = output
         .strip_suffix('\n')
         .context("Incomplete Git path probe")?;
-    ensure!(Path::new(observed) == expected, "Git path resolution disagrees with authorized metadata; no path is adopted from Git output.");
+    ensure!(
+        Path::new(observed) == expected,
+        "Git path resolution disagrees with authorized metadata; no path is adopted from Git output."
+    );
     Ok(())
 }
 impl<'a, A, F> Workbench<'a, A>
@@ -821,6 +634,23 @@ where
     }
     pub(super) fn common_dir(&self) -> &Path {
         &self.repository.common.path
+    }
+    pub(super) async fn exclude_worktrees(&self) -> Result<()> {
+        self.authorize().await?;
+        let metadata = self.directory.subdirectory(".git", false)?;
+        ensure!(
+            same_file(&metadata.protection_root()?, &self.repository.common.file)?,
+            "Git metadata moved before the ignore rule could be saved."
+        );
+        crate::projects::effect::mutate_with_lease(
+            self.resources.handles.lifecycle.clone(),
+            None,
+            metadata,
+            self.lease.try_clone()?,
+            self.effect_authority(),
+            Directory::exclude_worktrees,
+        )
+        .await
     }
     pub(super) fn is_bare(&self) -> bool {
         self.repository.layout == GitRepositoryLayout::Bare
@@ -859,7 +689,9 @@ where
             // This already performs the same safety scan at this boundary.
             self.require_standalone_mutation().await?;
         } else {
-            self.repository.safety(&self.root, &self.lease).await?;
+            self.repository
+                .recheck(&self.root, &self.lease, false)
+                .await?;
         }
         // Authority may change while the blocking scan is queued or running.
         self.authorize().await
@@ -881,54 +713,12 @@ where
         }
         Ok(result)
     }
-    fn has_linked_worktrees(&self) -> Result<bool> {
-        let Some(file) = node(
-            &self.repository.common.file,
-            std::ffi::OsStr::new("worktrees"),
-        )?
-        else {
-            return Ok(false);
-        };
-        ensure!(
-            file.metadata()?.is_dir(),
-            "worktrees metadata is not a directory."
-        );
-        // Even empty administrative directory retains the existing write refusal.
-        Ok(true)
-    }
     async fn promisor_packs(&self) -> Result<bool> {
         let repository = self.repository.clone();
         let lease = self.lease.try_clone()?;
         tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            let objects = node(&repository.common.file, std::ffi::OsStr::new("objects"))?
-                .context("Object directory disappeared")?;
-            let Some(pack) = node(&objects, std::ffi::OsStr::new("pack"))? else {
-                return Ok(false);
-            };
-            ensure!(
-                pack.metadata()?.is_dir(),
-                "Object pack location is not a directory."
-            );
-            for entry in std::fs::read_dir(format!("/proc/self/fd/{}", pack.as_raw_fd()))? {
-                let entry = entry?;
-                let name = entry.file_name();
-                if let Some(name) = name.to_str().filter(|name| name.ends_with(".promisor")) {
-                    let id = name
-                        .strip_prefix("pack-")
-                        .and_then(|name| name.strip_suffix(".promisor"))
-                        .context("Malformed promisor pack marker")?;
-                    valid_oid(id)?;
-                    for suffix in ["pack", "idx"] {
-                        ensure!(
-                            child_file(&pack, &format!("pack-{id}.{suffix}"))?.is_some(),
-                            "Incomplete promisor pack metadata; completeness cannot be inferred."
-                        );
-                    }
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            repository.promisor_packs()
         })
         .await
         .context("Git promisor pack scan failed")?
@@ -947,28 +737,15 @@ where
             !self.is_bare(),
             "Bare repository has no saved/index snapshot. Open Context or History instead."
         );
-        let facts = self.repository.safety(&self.root, &self.lease).await?;
-        ensure!(!facts.sparse && !facts.sparse_index, "Sparse saved/index snapshots need a sparse-aware inventory; use Context/History. Missing paths are not deletions.");
-        ensure!(facts.promisor.is_empty() && !self.promisor_packs().await?, "Partial repository snapshots need missing-object-aware reads; use Context/History. No lazy fetch is allowed.");
+        self.repository
+            .safety(&self.root, &self.lease, LayoutCheck::Snapshot)
+            .await?;
         Ok(())
     }
     /// Retain the standalone writer's restrictions independently of read support.
     pub(super) async fn require_standalone_mutation(&self) -> Result<()> {
         self.require_snapshot_layout().await?;
-        ensure!(
-            self.repository.layout == GitRepositoryLayout::Ordinary,
-            "Bare/linked/relocated metadata is read-only for standalone mutations."
-        );
-        ensure!(!self.has_linked_worktrees()?, "Mutations with linked worktrees require the shared-repository lease; standalone writes remain disabled.");
-        ensure!(
-            self.metadata_bytes("config.worktree")?.is_none(),
-            "Standalone mutations do not support per-worktree configuration."
-        );
-        let config = self
-            .metadata_bytes("config")?
-            .context("Git config missing")?;
-        validate_config(std::str::from_utf8(&config)?)?;
-        Ok(())
+        self.repository.recheck(&self.root, &self.lease, true).await
     }
     fn identity(&self, file: &File, path: &Path) -> Result<GitMetadataIdentity> {
         let meta = file.metadata()?;
@@ -988,20 +765,25 @@ where
     }
     /// Extend existing graph guards with private config and descriptor identity.
     pub(super) fn context_guard_bytes(&self) -> Result<Vec<u8>> {
+        let (gitfile, commondir) = self.repository.metadata_pointers();
         Ok(serde_json::to_vec(&(
             self.metadata_identity()?,
             self.metadata_bytes("config.worktree")?,
-            &self.repository.gitfile,
-            &self.repository.commondir,
+            gitfile,
+            commondir,
         ))?)
     }
     pub(super) async fn repository_context(&self) -> Result<GitRepositoryContext> {
         self.authorize().await?;
         let before = self.context_observation().await?;
-        let config = self.repository.safety(&self.root, &self.lease).await?;
+        let config = self
+            .repository
+            .safety(&self.root, &self.lease, LayoutCheck::Inspection)
+            .await?;
         let version_policy = version_policy(&self.git_version);
         let mut head = GitHeadState::Unavailable;
         let mut facts = None;
+        let mut local_branches = None;
         if version_policy == GitVersionPolicy::Git254OrNewer {
             // Probe each supported fact; outputs never acquire filesystem authority.
             for (args, path) in [
@@ -1064,14 +846,7 @@ where
                 shallow == raw_shallow.is_some(),
                 "Git shallow observation changed."
             );
-            let refs = parse_refs(
-                &self
-                    .fixed(&[
-                        "for-each-ref",
-                        "--format=%(refname)%09%(objectname)%09%(*objectname)%09%(upstream)",
-                    ])
-                    .await?,
-            )?;
+            let refs = self.refs().await?;
             let head_bytes = self.metadata_bytes("HEAD")?.context("HEAD missing")?;
             let (reference, oid) = super::history::resolve_history_head(
                 std::str::from_utf8(&head_bytes)?,
@@ -1088,12 +863,7 @@ where
                         },
                     "HEAD object format mismatch."
                 );
-                ensure!(
-                    self.git(&["cat-file".into(), "-t".into(), oid.clone()])
-                        .await?
-                        == "commit\n",
-                    "HEAD does not identify a locally available commit; no implicit fetch."
-                );
+                self.require_commit(oid).await?;
             }
             ensure!(
                 shallow_ids.iter().all(|oid| oid.len()
@@ -1119,6 +889,11 @@ where
                 }
                 _ => bail!("Missing HEAD identity."),
             };
+            local_branches = Some(
+                refs.into_iter()
+                    .filter(|reference| reference.name.starts_with("refs/heads/"))
+                    .collect::<Vec<_>>(),
+            );
             facts = Some(GitRepositoryFacts {
                 object_format: format,
                 shallow,
@@ -1128,7 +903,7 @@ where
                 sparse_cone: config.cone,
                 sparse_index: config.sparse_index,
                 worktree_config: config.worktree_config,
-                has_linked_worktrees: self.has_linked_worktrees()?,
+                has_linked_worktrees: self.repository.has_linked_worktrees()?,
             });
         }
         self.authorize().await?;
@@ -1158,7 +933,7 @@ where
         );
         let mut result = GitRepositoryContext { scope: self.scope.clone(), state: String::new(), layout: self.repository.layout,
             worktree, git_directory, common_directory, index, installed_git: self.git_version.trim_end_matches('\n').into(), version_policy,
-            head, facts, active_operations, capabilities,
+            head, local_branches: None, facts, active_operations, capabilities,
             notices: vec!["Read eligibility is not mutation authority. No file inventory or cleanliness is implied; external writers do not obey Kanto's cooperative lease.".into(),
                 "System/global config, hooks, signing, fsmonitor, replacement objects and lazy fetch are disabled. Includes, aliases, filters, core.worktree, alternates, grafts and symlink/hardlink metadata remain unsupported.".into(),
                 "Metadata inspection is bounded to 100000 entries and 2 MiB per file; missing/oversized data is never treated as clean. Repository commands require Git 2.54.0 or newer.".into()] };
@@ -1168,10 +943,19 @@ where
             &before,
             &result,
         ))?);
+        let context_size = serde_json::to_vec(&result)?.len();
         ensure!(
-            serde_json::to_vec(&result)?.len() <= EVIDENCE_LIMIT,
+            context_size <= EVIDENCE_LIMIT,
             "Context response exceeds its exact bound."
         );
+        // The branch picker is optional; HEAD and capabilities still fit without it.
+        // The context's observation already binds the complete reference set.
+        if let Some(branches) = local_branches {
+            let branch_size = serde_json::to_vec(&branches)?.len();
+            if context_size - "null".len() + branch_size <= EVIDENCE_LIMIT {
+                result.local_branches = Some(branches);
+            }
+        }
         self.authorize().await?;
         self.metadata_safety().await?;
         ensure!(
@@ -1181,68 +965,86 @@ where
         self.authorize().await?;
         Ok(result)
     }
-    async fn context_observation(&self) -> Result<Vec<u8>> {
-        let paths = [
-            "HEAD",
-            "config",
-            "config.worktree",
-            "packed-refs",
-            "shallow",
-            "info/sparse-checkout",
-        ];
-        let metadata = paths
-            .iter()
-            .map(|path| self.metadata_bytes(path))
-            .collect::<Result<Vec<_>>>()?;
-        // Loose refs must also be bound. A direct HEAD update can leave HEAD and
-        // packed-refs untouched. Bounded descriptor reads never follow symrefs.
+    async fn context_observation(&self) -> Result<[u8; 32]> {
         let repository = self.repository.clone();
         let lease = self.lease.try_clone()?;
-        let mut refs = tokio::task::spawn_blocking(move || {
+        let operations = self.active_context_operations()?;
+        let guard = self.context_guard_bytes()?;
+        tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            let mut refs = Vec::new();
-            collect_refs(&repository.common.file, "refs", &mut refs)?;
-            Ok::<_, anyhow::Error>(refs)
+            let mut digest = Sha256::new();
+            hash_observation_field(&mut digest, &guard);
+            for path in [
+                "HEAD",
+                "config",
+                "config.worktree",
+                "packed-refs",
+                "shallow",
+                "info/sparse-checkout",
+            ] {
+                match read_at(repository.metadata_root(path), path)? {
+                    Some(bytes) => {
+                        digest.update([1]);
+                        hash_observation_field(&mut digest, &bytes);
+                    }
+                    None => digest.update([0]),
+                }
+            }
+            hash_observation_field(&mut digest, &serde_json::to_vec(&operations)?);
+            digest.update([
+                u8::from(repository.has_linked_worktrees()?),
+                u8::from(repository.promisor_packs()?),
+            ]);
+            // Loose refs can change without an update to HEAD or packed-refs.
+            if let Some(refs) = node(&repository.common.file, std::ffi::OsStr::new("refs"))? {
+                hash_refs(refs, "refs", &mut digest, &mut 0, &mut 0)?;
+            }
+            Ok(digest.finalize().into())
         })
         .await
-        .context("Git reference observation failed")??;
-        refs.sort();
-        Ok(serde_json::to_vec(&(
-            self.context_guard_bytes()?,
-            metadata,
-            refs,
-            self.active_context_operations()?,
-            self.has_linked_worktrees()?,
-            self.promisor_packs().await?,
-        ))?)
+        .context("Git reference observation failed")?
     }
 }
-fn collect_refs(root: &File, path: &str, result: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+
+fn hash_observation_field(digest: &mut Sha256, bytes: &[u8]) {
+    digest.update((bytes.len() as u64).to_le_bytes());
+    digest.update(bytes);
+}
+
+fn hash_refs(
+    file: File,
+    path: &str,
+    digest: &mut Sha256,
+    refs: &mut usize,
+    entries: &mut usize,
+) -> Result<()> {
     ensure!(
-        path.len() <= 4096 && path.split('/').count() <= 64 && result.len() <= 4096,
+        path.len() <= 4096 && path.split('/').count() <= 64,
         "Context ref observation exceeds its bound."
     );
-    let mut parent = root.try_clone()?;
-    for part in Directory::parts(path)? {
-        let Some(file) = node(&parent, part)? else {
-            return Ok(());
-        };
-        parent = file;
-    }
-    if parent.metadata()?.is_file() {
-        result.push((path.into(), bytes(parent, 4096)?));
+    if file.metadata()?.is_file() {
+        *refs += 1;
+        ensure!(
+            *refs <= LOOSE_REF_LIMIT,
+            "Context ref observation exceeds its bound."
+        );
+        hash_observation_field(digest, path.as_bytes());
+        hash_observation_field(digest, &bytes(file, 4096)?);
     } else {
-        for entry in std::fs::read_dir(format!("/proc/self/fd/{}", parent.as_raw_fd()))? {
-            let entry = entry?;
-            let name = entry.file_name();
-            collect_refs(
-                root,
-                &format!(
-                    "{path}/{}",
-                    name.to_str().context("Ref name must be UTF-8")?
-                ),
-                result,
-            )?;
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))? {
+            *entries += 1;
+            ensure!(
+                *entries <= SCAN_LIMIT,
+                "Context ref observation exceeds its bound."
+            );
+            names.push(entry?.file_name());
+        }
+        names.sort_unstable();
+        for name in names {
+            let child = node(&file, &name)?.context("Ref changed during observation.")?;
+            let name = name.to_str().context("Ref name must be UTF-8")?;
+            hash_refs(child, &format!("{path}/{name}"), digest, refs, entries)?;
         }
     }
     Ok(())
@@ -1276,7 +1078,7 @@ fn capabilities(
             C::StandaloneMutations if layout == GitRepositoryLayout::LinkedWorktree || facts.is_some_and(|f| f.has_linked_worktrees) => unavailable(R::RequiresSharedRepositoryLease, "Shared-repository mutation admission/lease is required. Worktree lock is not a concurrency lease."),
             C::StandaloneMutations if layout == GitRepositoryLayout::Relocated => unavailable(R::RelocatedMetadataReadOnly, "Relocated metadata is read-only in the standalone writer."),
             C::StandaloneMutations if active => unavailable(R::ActiveOperation, "Inspect the actual active operation; unrelated writes may not continue it."),
-            C::StandaloneMutations if standalone => available("Eligibility only. Every preview revalidates complete exact sources, attributes, conflicts, authority and confirmation; no buffer save."),
+            C::StandaloneMutations if standalone => available("Eligibility only. Every preview revalidates complete exact sources, attributes, conflicts, and authority; no buffer save."),
             C::StandaloneMutations => unavailable(R::ConfigurationReadOnly, "Sparse/partial/per-worktree or extended configuration needs its own mutation support. No config rewrite is performed."),
             _ => unavailable(R::NotImplemented, "This workflow remains required but is not implemented by repository inspection."),
         }};

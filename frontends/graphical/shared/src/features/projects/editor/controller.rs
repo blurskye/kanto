@@ -3,7 +3,7 @@ use super::{
     store::{Document, EditorScope, EditorStore},
 };
 use crate::{
-    features::{draft::Edit, run_view},
+    features::{draft::Edit, notice, run_view},
     models::AppState,
 };
 use dioxus::prelude::*;
@@ -28,12 +28,16 @@ pub(super) fn edit(
     }
     let document = &mut state.documents[index];
     if document.custody.is_some() {
-        document.error =
-            Some("Saving is not finished. Your text and Undo are kept until it is.".into());
+        drop(state);
+        notice::show(
+            app,
+            "Saving is not finished. Your text and Undo are kept until it is.",
+        );
         return;
     }
     if let Err(error) = operation(&mut document.buffer) {
-        document.error = Some(error.to_string());
+        drop(state);
+        notice::show(app, error.to_string());
     }
 }
 
@@ -45,24 +49,57 @@ pub(super) fn open_path(
     scope: EditorScope,
     path: String,
 ) -> bool {
-    open_at(app, store, scope, path, None)
+    open_file(app, store, scope, path, None, None)
+}
+
+pub(super) fn open_from_tree(
+    app: Signal<AppState>,
+    store: Signal<EditorStore>,
+    scope: EditorScope,
+    path: String,
+    close_explorer: Option<Signal<bool>>,
+) {
+    open_file(app, store, scope, path, None, close_explorer);
 }
 
 /// Opens a project file, or shows it when it is already open. `at` is a 1-based line and column
 /// for the caret, placed as soon as the file is shown.
 pub(super) fn open_at(
     app: Signal<AppState>,
-    mut store: Signal<EditorStore>,
+    store: Signal<EditorStore>,
     scope: EditorScope,
     path: String,
     at: Option<(u32, u32)>,
 ) -> bool {
-    if !scope.current(&app.peek())
-        || store
-            .peek()
-            .view(&scope)
-            .is_some_and(|w| w.pending_open.is_some())
-    {
+    open_file(app, store, scope, path, at, None)
+}
+
+fn open_file(
+    app: Signal<AppState>,
+    mut store: Signal<EditorStore>,
+    scope: EditorScope,
+    path: String,
+    at: Option<(u32, u32)>,
+    mut close_explorer: Option<Signal<bool>>,
+) -> bool {
+    if !scope.current(&app.peek()) {
+        return false;
+    }
+    let blocked = {
+        let state = store.peek();
+        if state.view(&scope).is_some_and(|w| w.pending_open.is_some()) {
+            Some("Wait for the file to finish opening.")
+        } else if state
+            .selected(&scope)
+            .is_some_and(|i| state.documents[i].buffer.composing())
+        {
+            Some("Finish composing before opening a file.")
+        } else {
+            None
+        }
+    };
+    if let Some(reason) = blocked {
+        notice::show(app, reason);
         return false;
     }
     let target = FileTarget {
@@ -70,8 +107,7 @@ pub(super) fn open_at(
         path,
     };
     if !target.valid() {
-        store.write().workspace(&scope).error =
-            Some("Choose a relative file path in this project.".into());
+        notice::show(app, "Choose a relative file path in this project.");
         return false;
     }
     // The Explorer shows the open file: its folders expand, so it can be seen.
@@ -83,11 +119,14 @@ pub(super) fn open_at(
     let existing = store.peek().index_of(&scope, &target);
     if let Some(index) = existing {
         // Opening an already retained model never reloads or discards its Undo.
-        store.write().reopen(index);
+        store.write().reopen(&scope, index);
         if let Some(at) = at {
             place_caret(&mut store.write().documents[index].buffer, at);
         }
         select(app, store, &scope, index);
+        if let Some(ref mut open) = close_explorer {
+            let _ = open.try_write().map(|mut open| *open = false);
+        }
         return true;
     }
     let ticket = Edit::default();
@@ -95,16 +134,18 @@ pub(super) fn open_at(
         let mut state = store.write();
         let workspace = state.workspace(&scope);
         workspace.pending_open = Some(ticket.clone());
-        workspace.error = None;
         workspace.selection_epoch.clone()
     };
     let source = run_view::capture(app);
     source.clone().spawn(async move {
         let result = async {
             source.revalidate().await?;
+            if !app.try_peek().is_ok_and(|s| scope.current(&s)) {
+                return Ok(None);
+            }
             let file = source.endpoint()?.open_file(target).await?;
             source.revalidate().await?;
-            Ok::<_, ClientError>(file)
+            Ok::<_, ClientError>(Some(file))
         }
         .await;
         let Ok(mut state) = store.try_write() else {
@@ -121,42 +162,47 @@ pub(super) fn open_at(
         if !source.current() || !app.try_peek().is_ok_and(|s| scope.current(&s)) {
             return;
         }
-        match result.and_then(|file| Buffer::open(file).map_err(|_| ClientError::ResponseTooLarge))
-        {
+        let result = match result {
+            Ok(None) => return,
+            Ok(Some(file)) => Buffer::open(file).map_err(|_| ClientError::ResponseTooLarge),
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(mut buffer) => {
-                // A native/retained model may have appeared during this read.
-                // Never replace it, its selections/IME or Undo with returned text.
-                if let Some(index) = state.documents.iter().position(|d| {
-                    d.resource == scope.resource() && d.buffer.target == buffer.target
-                }) {
-                    let workspace = state.workspace(&scope);
-                    if workspace.selection_epoch == selection_epoch {
-                        workspace.selected = Some(index);
+                // A model may have appeared during the read. Keep its text and Undo.
+                let index = match state.index_of(&scope, &buffer.target) {
+                    Some(index) => index,
+                    None => {
+                        if let Some(at) = at {
+                            place_caret(&mut buffer, at);
+                        }
+                        let index = state.documents.len();
+                        state.documents.push(Document {
+                            resource: scope.resource(),
+                            buffer,
+                            language: Default::default(),
+                            pending_save: None,
+                            pending_inspect: None,
+                            observed: None,
+                            save_conflict: false,
+                            custody: None,
+                            closed: false,
+                        });
+                        index
                     }
-                    return;
-                }
-                if let Some(at) = at {
-                    place_caret(&mut buffer, at);
-                }
-                let index = state.documents.len();
-                state.documents.push(Document {
-                    resource: scope.resource(),
-                    buffer,
-                    language: Default::default(),
-                    pending_save: None,
-                    pending_inspect: None,
-                    observed: None,
-                    error: None,
-                    custody: None,
-                    closed: false,
-                });
+                };
+                state.reopen(&scope, index);
                 let workspace = state.workspace(&scope);
                 if workspace.selection_epoch == selection_epoch {
                     workspace.selected = Some(index);
+                    if let Some(ref mut open) = close_explorer {
+                        let _ = open.try_write().map(|mut open| *open = false);
+                    }
                 }
             }
             Err(error) => {
-                state.workspace(&scope).error = Some(format!("File was not opened: {error}"))
+                drop(state);
+                notice::show(app, format!("File was not opened: {error}"));
             }
         }
     });
@@ -187,7 +233,7 @@ pub(super) fn select(
     workspace.selection_epoch = Edit::default();
 }
 
-/// The save message after the file changed on disk. The surface offers the disk actions for it.
+/// Shown independently of errors from checking or saving the file again.
 pub(super) const SAVE_CONFLICT: &str =
     "The file changed on disk. Your text was kept; compare before saving again.";
 
@@ -221,9 +267,12 @@ pub(super) fn inspect(
     source.clone().spawn(async move {
         let result = async {
             source.revalidate().await?;
+            if !app.try_peek().is_ok_and(|s| scope.current(&s)) {
+                return Ok(None);
+            }
             let file = source.endpoint()?.open_file(target).await?;
             source.revalidate().await?;
-            Ok::<_, ClientError>(file)
+            Ok::<_, ClientError>(Some(file))
         }
         .await;
         let Ok(mut state) = store.try_write() else {
@@ -241,11 +290,14 @@ pub(super) fn inspect(
             return;
         }
         match result {
-            Ok(file) => document.observed = Some(file),
+            Ok(None) => {}
+            Ok(Some(file)) => document.observed = Some(file),
             Err(error) => {
-                document.error = Some(format!(
-                    "Couldn't check the file: {error}. Your text was kept."
-                ))
+                drop(state);
+                notice::show(
+                    app,
+                    format!("Couldn't check the file: {error}. Your text was kept."),
+                );
             }
         }
     });
@@ -279,9 +331,12 @@ pub(super) fn adopt_checkpoint(
     match document.buffer.adopt_checkpoint(revision, file) {
         Ok(()) => {
             document.observed = None;
-            document.error = None;
+            document.save_conflict = false;
         }
-        Err(error) => document.error = Some(error.to_string()),
+        Err(error) => {
+            drop(state);
+            notice::show(app, error.to_string());
+        }
     }
 }
 
@@ -359,8 +414,7 @@ pub(super) fn request_close(
             close: true,
         });
     } else {
-        let retired = state.documents[index].language.forget();
-        state.close_document(&scope, index);
+        let retired = state.close_document(&scope, index);
         drop(state);
         if let Some(version) = retired {
             super::language::close_server_copy(app, version);
@@ -391,24 +445,27 @@ pub(super) fn save(
         let submitted = match document.buffer.save_ticket() {
             Ok(ticket) => ticket,
             Err(error) => {
-                document.error = Some(error.to_string());
+                drop(state);
+                notice::show(app, error.to_string());
                 return;
             }
         };
         document.pending_save = Some(ticket.clone());
-        document.error = None;
         submitted
     };
     let source = run_view::capture(app);
     source.clone().spawn(async move {
         let result = async {
             source.revalidate().await?;
+            if !app.try_peek().is_ok_and(|s| scope.current(&s)) {
+                return Ok(None);
+            }
             let outcome = source
                 .endpoint()?
                 .save_file(submitted.request.clone())
                 .await?;
             source.revalidate_runtime().await?;
-            Ok::<_, ClientError>(outcome)
+            Ok::<_, ClientError>(Some(outcome))
         }
         .await;
         let Ok(mut state) = store.try_write() else {
@@ -422,34 +479,45 @@ pub(super) fn save(
             return;
         }
         document.pending_save = None;
+        let result = match result {
+            Ok(None) => return,
+            Ok(Some(outcome)) => Ok(outcome),
+            Err(error) => Err(error),
+        };
         // Settle the original model even if the reader changed chat/file. A
         // changed authenticated session cannot adopt the old outcome. Never
         // redirect a captured save or retry an uncertain network mutation.
         if !source.runtime_current() {
-            document.error = Some(
-                "This save reply is from an earlier session. Check the file before saving again."
-                    .into(),
+            drop(state);
+            notice::show(
+                app,
+                "This save reply is from an earlier session. Check the file before saving again.",
             );
             return;
         }
         let mut saved = false;
+        let mut failure = None;
         match result {
             Ok(SaveOutcome::Saved { file }) if document.buffer.acknowledge(&submitted, &file) => {
+                document.save_conflict = false;
+                document.observed = None;
                 saved = true;
             }
             Ok(SaveOutcome::Conflict { .. }) | Err(ClientError::Conflict) => {
-                document.error = Some(SAVE_CONFLICT.into())
+                document.save_conflict = true;
+                document.observed = None;
             }
-            Ok(_) => {
-                document.error = Some("Couldn't confirm the save. Your edits were kept.".into())
-            }
+            Ok(_) => failure = Some("Couldn't confirm the save. Your edits were kept.".to_owned()),
             Err(error) => {
-                document.error = Some(format!(
+                failure = Some(format!(
                     "Couldn't confirm the save: {error} Your text was kept."
                 ))
             }
         }
         drop(state);
+        if let Some(message) = failure {
+            notice::show(app, message);
+        }
         if saved {
             super::language::request_diagnostics(app, store, &scope, index);
         }

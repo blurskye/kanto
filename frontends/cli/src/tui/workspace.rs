@@ -6,7 +6,6 @@ pub(super) struct WorkbenchOwner {
     pub(super) pane: Option<Workbench<NativeConnection>>,
     pub(super) subagents: Option<SubagentsPane<NativeConnection>>,
     pub(super) subagent_scope: Option<Session>,
-    pub(super) observations: std::collections::BTreeMap<String, RequestOwner>,
     pub(super) projectless_subagents_open: bool,
     pub(super) projectless_split: u16,
     /// Explicit backend-observed project binding; never ambient selected/cwd.
@@ -58,13 +57,11 @@ impl WorkbenchOwner {
         chat: i64,
         project: &str,
         tab: TabId,
-    ) -> Result<(), ClientError> {
+    ) -> Result<Vec<WorkbenchJob<NativeConnection>>, ClientError> {
         if let Some(pane) = &self.pane {
             if pane.project_id() == project || !pane.can_retire() {
-                return Ok(());
+                return Ok(Vec::new());
             }
-            self.pane = None;
-            self.scope = None;
         }
         if project.is_empty() || chat <= 0 {
             return Err(ClientError::InvalidRequest);
@@ -76,12 +73,12 @@ impl WorkbenchOwner {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| ClientError::InvalidRequest)?
             .as_nanos();
-        self.pane = Some(Workbench::new(
-            scope.clone(),
-            chat,
-            format!("cli-{}-{nonce:x}", tab.0),
-        )?);
+        let pane = Workbench::new(scope.clone(), chat, format!("cli-{}-{nonce:x}", tab.0))?;
         self.mount_subagents(session, chat)?;
+        let cleanup = self
+            .pane
+            .replace(pane)
+            .map_or_else(Vec::new, |mut old| old.retire_language());
         self.scope = Some(scope);
         if self.projectless_subagents_open {
             self.pane
@@ -90,7 +87,7 @@ impl WorkbenchOwner {
                 .open(WorkbenchSection::Subagents);
             self.projectless_subagents_open = false;
         }
-        Ok(())
+        Ok(cleanup)
     }
     pub(super) fn geometry(&self, content: Rect) -> workbench::WorkbenchGeometry {
         if let Some(pane) = &self.pane {
@@ -146,26 +143,98 @@ impl TuiApp {
         &mut self,
         jobs: Vec<WorkbenchJob<NativeConnection>>,
     ) -> anyhow::Result<()> {
-        let Some(runtime) = self.state.runtime.clone() else {
-            if let Some(pane) = self.selected_mut().workbench.pane.as_mut() {
-                for job in jobs {
-                    pane.reject_unsent_save(job);
-                }
-            }
-            return Ok(());
-        };
         for job in jobs {
-            let owner = self
-                .sessions
-                .capture_request(self.selected_id(), RequestKind::Mutation)?;
-            let sender = self.sender.clone();
-            runtime.spawn(async move {
-                let result = job.execute().await;
-                let _ = sender.send(Completion::Workbench(owner, result));
-            });
+            self.spawn_workbench_job(self.selected_id(), job)?;
         }
         Ok(())
     }
+    pub(super) fn spawn_workbench_for(
+        &mut self,
+        tab: TabId,
+        jobs: Vec<WorkbenchJob<NativeConnection>>,
+    ) -> anyhow::Result<()> {
+        for job in jobs {
+            self.spawn_workbench_job(tab, job)?;
+        }
+        Ok(())
+    }
+
+    fn spawn_workbench_job(
+        &mut self,
+        tab: TabId,
+        job: WorkbenchJob<NativeConnection>,
+    ) -> anyhow::Result<()> {
+        let Some(runtime) = self.state.runtime.clone() else {
+            if let Some(pane) = self
+                .sessions
+                .get_mut(tab)
+                .and_then(|chat| chat.workbench.pane.as_mut())
+            {
+                pane.reject_unsent_save(job);
+            }
+            return Ok(());
+        };
+        if job.is_language_close() {
+            self.close_retired_language([job]);
+            return Ok(());
+        }
+        let kind = if job.is_terminal_read() {
+            RequestKind::RetainedRead
+        } else {
+            RequestKind::Mutation
+        };
+        let owner = self.sessions.capture_request(tab, kind)?;
+        let sender = self.sender.clone();
+        runtime.spawn(async move {
+            let result = job.execute().await;
+            let _ = sender.send(Completion::Workbench(owner, result));
+        });
+        Ok(())
+    }
+    pub(super) fn poll_workbench_cleanup(&mut self) -> anyhow::Result<()> {
+        if self.state.runtime.is_none() {
+            return Ok(());
+        }
+        let tabs: Vec<_> = self
+            .sessions
+            .states()
+            .filter(|chat| chat.workbench.pane.is_some())
+            .map(|chat| chat.id())
+            .collect();
+        for tab in tabs {
+            let chat = self.sessions.get_mut(tab).unwrap();
+            if let Some(job) = chat
+                .workbench
+                .pane
+                .as_mut()
+                .and_then(Workbench::poll_terminal_cleanup)
+            {
+                self.spawn_workbench_job(tab, job)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn close_retired_language(
+        &self,
+        jobs: impl IntoIterator<Item = WorkbenchJob<NativeConnection>>,
+    ) {
+        if let Some(runtime) = &self.state.runtime {
+            for job in jobs {
+                runtime.spawn(async move {
+                    // Cleanup owns the captured session and version even if the
+                    // pane is gone. It must not keep a clean chat open.
+                    let mut job = job;
+                    let mut delay = std::time::Duration::from_millis(250);
+                    while let Some(retry) = job.execute().await.retired_language() {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(std::time::Duration::from_secs(30));
+                        job = retry;
+                    }
+                });
+            }
+        }
+    }
+
     pub(super) fn handle_workbench(&mut self, event: &Event) -> anyhow::Result<()> {
         let chat = self.selected_mut();
         let Some(pane) = &mut chat.workbench.pane else {
@@ -233,36 +302,67 @@ impl TuiApp {
             label: label.into(),
         });
     }
-    pub(super) fn refresh_subagent_bar(&mut self, changed: Option<i64>) -> anyhow::Result<()> {
-        let Some(runtime) = self.state.runtime.clone() else {
-            return Ok(());
-        };
+    pub(super) fn refresh_subagent_bar(&mut self) -> anyhow::Result<()> {
         let selected = self.selected();
-        let id = if let Some((owner, pick)) = self.capture_subagent_pick() {
-            if changed.is_none_or(|chat| chat == pick.main || pick.children.contains(&chat)) {
-                if changed.is_none() {
-                    return Ok(()); // The family's live read already covers this tab.
-                }
-                owner
-            } else {
-                return Ok(());
-            }
-        } else if selected.chat_id() > 0 && changed.is_none_or(|chat| chat == selected.chat_id()) {
-            selected.id()
-        } else {
+        if selected.chat_id() <= 0 || self.capture_subagent_pick().is_some() {
             return Ok(());
-        };
-        let chat = self.sessions.get_mut(id).unwrap();
+        }
+        self.refresh_subagents(selected.id())
+    }
+
+    pub(super) fn refresh_changed_workers(
+        &mut self,
+        session: &Session,
+        chat_id: Option<i64>,
+    ) -> anyhow::Result<()> {
+        let selected = self.selected_id();
+        let tabs: Vec<_> = self
+            .sessions
+            .states()
+            .filter(|chat| {
+                session.reply(Ok(())).into_current(chat.session()).is_ok()
+                    && match chat_id {
+                        Some(chat_id) => {
+                            (chat.chat_id() == chat_id && chat.id() == selected)
+                                || chat
+                                    .workbench
+                                    .subagents
+                                    .as_ref()
+                                    .is_some_and(|pane| pane.observes_chat(chat_id))
+                        }
+                        None => chat.workbench.subagents.is_some(),
+                    }
+            })
+            .map(|chat| chat.id())
+            .collect();
+        for tab in tabs {
+            self.refresh_subagents(tab)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_subagents(&mut self, tab: TabId) -> anyhow::Result<()> {
+        if self.state.runtime.is_none() {
+            return Ok(());
+        }
+        let chat = self.sessions.get_mut(tab).unwrap();
         let session = chat.session().clone();
         let chat_id = chat.chat_id();
         chat.workbench.mount_subagents(&session, chat_id)?;
-        let request = chat
-            .workbench
-            .subagents
-            .as_mut()
-            .unwrap()
-            .begin_bar_refresh();
-        let owner = self.sessions.capture_request(id, RequestKind::View)?;
+        let request = chat.workbench.subagents.as_mut().unwrap().begin_refresh();
+        self.spawn_subagent(tab, RequestKind::RetainedRead, request)
+    }
+
+    fn spawn_subagent(
+        &mut self,
+        tab: TabId,
+        kind: RequestKind,
+        request: subagents::SubagentRequest<NativeConnection>,
+    ) -> anyhow::Result<()> {
+        let Some(runtime) = self.state.runtime.clone() else {
+            return Ok(());
+        };
+        let owner = self.sessions.capture_request(tab, kind)?;
         let sender = self.sender.clone();
         runtime.spawn(async move {
             let outcome = subagents::execute(request).await;
@@ -279,8 +379,12 @@ impl TuiApp {
         if self.state.runtime.is_none() {
             if let Some(pane) = self.selected_mut().workbench.subagents.as_mut() {
                 if let Some(message) = match intent {
-                    SubagentIntent::Inspect(_) => Some("Couldn't open the worker. Try again."),
-                    SubagentIntent::Stop(_) => Some("Couldn't stop the worker. Try again."),
+                    SubagentIntent::Inspect(_) => Some("Couldn't open the worker."),
+                    SubagentIntent::Stop(_) => Some("Couldn't stop the worker."),
+                    SubagentIntent::Refresh => Some("Couldn't load workers. Press r to retry."),
+                    SubagentIntent::Updates(_) => {
+                        Some("Couldn't follow the worker. Press u to retry.")
+                    }
                     _ => None,
                 } {
                     pane.error = Some(message.into());
@@ -288,19 +392,15 @@ impl TuiApp {
             }
             return Ok(());
         }
-        let updates = match &intent {
-            SubagentIntent::Updates(id) => Some(id.clone()),
-            _ => None,
+        let kind = if matches!(&intent, SubagentIntent::Stop(_)) {
+            RequestKind::Mutation
+        } else {
+            RequestKind::RetainedRead
         };
-        if let Some(id) = &updates {
-            if let Some(owner) = self.selected_mut().workbench.observations.remove(id) {
-                let _ = self.sessions.finish_request(&owner);
-            }
-        }
         let pane = self.selected_mut().workbench.subagents.as_mut().unwrap();
         let request = match intent {
             SubagentIntent::Refresh => Some(pane.begin_refresh()),
-            SubagentIntent::Inspect(id) => Some(pane.begin_inspect(&id)?),
+            SubagentIntent::Inspect(id) => pane.begin_inspect(&id)?,
             SubagentIntent::Updates(id) => Some(pane.begin_updates(&id)?),
             SubagentIntent::Stop(id) => Some(pane.begin_stop(&id)?),
             SubagentIntent::OpenChat(id) => {
@@ -310,22 +410,7 @@ impl TuiApp {
             SubagentIntent::Copy(_) => unreachable!("copy is handled without a connection"),
         };
         if let Some(request) = request {
-            let owner = self
-                .sessions
-                .capture_request(self.selected_id(), RequestKind::Mutation)?;
-            if let Some(id) = updates {
-                self.selected_mut()
-                    .workbench
-                    .observations
-                    .insert(id, owner.clone());
-            }
-            if let Some(runtime) = self.state.runtime.clone() {
-                let sender = self.sender.clone();
-                runtime.spawn(async move {
-                    let result = subagents::execute(request).await;
-                    let _ = sender.send(Completion::Subagents(owner, result));
-                });
-            }
+            self.spawn_subagent(self.selected_id(), kind, request)?;
         }
         Ok(())
     }

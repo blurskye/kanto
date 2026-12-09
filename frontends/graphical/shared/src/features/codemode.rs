@@ -3,6 +3,18 @@ use crate::{models::AppState, primitives::controls::Select};
 use dioxus::prelude::*;
 use kanto_contracts::configuration::Codemode;
 
+const MODES: [(Codemode, &str, &str); 3] = [
+    (Codemode::Off, "off", "Off"),
+    (Codemode::On, "on", "On"),
+    (Codemode::Only, "only", "Only"),
+];
+
+fn change_mode(app: Signal<AppState>, value: &str) {
+    if let Some((mode, _, _)) = MODES.into_iter().find(|(_, key, _)| *key == value) {
+        super::configuration::set_codemode(app, mode);
+    }
+}
+
 #[component]
 pub(crate) fn ToolCallingSettings(
     app: Signal<AppState>,
@@ -22,7 +34,7 @@ pub(crate) fn ToolCallingSettings(
                 span {class:"grid size-7 place-items-center rounded-md bg-kanto-raised",crate::features::settings_controls::SettingsMenuIcon {name:"code"}}
                 span {span {class:"block text-[13px] font-medium","Codemode"}small {class:"text-xs text-kanto-muted","How the model calls tools"}}
             }
-            span {aria_hidden:"true","›"}
+            span {aria_hidden:"true",crate::features::settings_controls::SettingsChevronIcon {}}
         }
         if open() {
             crate::features::dialogs::SettingsDialog {title:"Codemode",desktop:!compact,on_close:move |_|open.set(false),ToolCallingOptions {app}}
@@ -39,22 +51,21 @@ pub(crate) fn ToolCallingOptions(
     let (mode, disabled) = {
         let state = app.read();
         (
-            state.preferences.codemode,
+            state.preferences.model_rules.all.codemode(),
             state.configuration_pending
                 || state.configuration_edit.composing
                 || state.configuration.is_none(),
         )
     };
-    let value = match mode {
-        Codemode::Off => "off",
-        Codemode::On => "on",
-        Codemode::Only => "only",
-    };
+    let (_, value, _) = MODES
+        .into_iter()
+        .find(|(choice, _, _)| *choice == mode)
+        .expect("every Codemode has an option");
     if desktop {
-        let options = [("off", "Off"), ("on", "On"), ("only", "Only")]
+        let options = MODES
             .into_iter()
             .map(
-                |(value, label)| crate::components::shared::dropdown::DropdownOption {
+                |(_, value, label)| crate::components::shared::dropdown::DropdownOption {
                     value: value.into(),
                     label: label.into(),
                 },
@@ -65,7 +76,7 @@ pub(crate) fn ToolCallingOptions(
                 div { class: "sk-field", span { "Codemode" }
                     div { inert: disabled.then_some(""),
                         crate::components::shared::dropdown::Dropdown { value: value.to_owned(), options, aria_label: "Codemode",
-                            on_change: move |next: String| super::configuration::set_codemode(app, match next.as_str() { "off" => Codemode::Off, "on" => Codemode::On, _ => Codemode::Only }) }
+                            on_change: move |next: String| change_mode(app, &next) }
                     }
                     small { "Only: every tool runs through one JavaScript exec. On: exec plus the usual tools. Off: the usual tools." }
                 }
@@ -75,11 +86,11 @@ pub(crate) fn ToolCallingOptions(
     rsx! {
         section {aria_label:"Codemode",
             label {class:"grid gap-1 text-sm","Codemode",
-                Select {class:"kanto-input",value,disabled,onchange:move |event:FormEvent| super::configuration::set_codemode(app,match event.value().as_str() {"off" => Codemode::Off,"only" => Codemode::Only,_ => Codemode::On}),
+                Select {class:"kanto-input",value,disabled,onchange:move |event:FormEvent| change_mode(app, &event.value()),
                     // Dioxus does not select an option from the select's value; mark it.
-                    option {value:"off",selected:value == "off","Off"}
-                    option {value:"on",selected:value == "on","On"}
-                    option {value:"only",selected:value == "only","Only"}
+                    for (_, key, label) in MODES {
+                        option { key: "{key}", value: key, selected: value == key, "{label}" }
+                    }
                 }
             }
             p {class:"mt-2 text-xs leading-relaxed text-kanto-muted","Only: every tool runs through one JavaScript exec. On: exec plus the usual tools. Off: the usual tools."}

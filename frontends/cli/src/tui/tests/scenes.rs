@@ -71,13 +71,13 @@ fn dump_scenes() {
     toasts.toasts.extend([
         terminal::ActionToast {
             tab,
-            message: "Couldn't copy. Try again.",
+            message: "Couldn't copy.",
             tone: theme::RED,
             expires: std::time::Instant::now() + std::time::Duration::from_secs(4),
         },
         terminal::ActionToast {
             tab,
-            message: "Copied",
+            message: "Copy request sent",
             tone: theme::ACCENT,
             expires: std::time::Instant::now() + std::time::Duration::from_secs(4),
         },
@@ -92,7 +92,7 @@ fn dump_scenes() {
     let mut projects = chat();
     projects.handle_command("/project").unwrap();
     pump(&mut projects, |app| {
-        app.selected().transcript.palette.status() == "Couldn't load the projects. Try again."
+        app.selected().transcript.palette.status() == "Couldn't load the projects."
     });
     dump_scene(dir, "project-load-failure", &mut projects);
     let mut models = chat();
@@ -174,7 +174,7 @@ fn model_picker_shows_a_retry_line_when_the_list_still_cannot_load() {
 
 fn check_model_load_failure(app: &mut TuiApp) {
     app.handle_command("/models").unwrap();
-    let message = "Couldn't load the models. Try again.";
+    let message = "Couldn't load the models.";
     pump(app, |app| {
         app.selected().transcript.palette.status() == message
     });
@@ -282,7 +282,10 @@ fn running_chat(running_tool: bool) -> TuiApp {
     ] {
         app.sessions
             .open_chat(&session, id, || {
-                (ChatView::new(&session, false), WorkbenchOwner::default())
+                (
+                    ChatView::new(&session, false, &Default::default()),
+                    WorkbenchOwner::default(),
+                )
             })
             .unwrap();
         app.selected_mut().set_title(title.into());
@@ -309,6 +312,8 @@ fn seed_scene_sidebar(app: &mut TuiApp, running: bool) {
         PickerReply {
             ticket: request.ticket,
             result: Ok(PickerData::Chats(ChatPage {
+                project_count: None,
+                solo_threads: Vec::new(),
                 chats: [
                     (7, "Review the chat screen", now),
                     (8, "Fix the login test", now.saturating_sub(120)),
@@ -318,6 +323,11 @@ fn seed_scene_sidebar(app: &mut TuiApp, running: bool) {
                 ]
                 .into_iter()
                 .map(|(id, title, timestamp)| StoredChatSummary {
+                    started_by: None,
+                    running_since: None,
+                    queued: false,
+                    unread: 0,
+                    order: None,
                     id,
                     title: title.into(),
                     updated_at: timestamp.to_string(),

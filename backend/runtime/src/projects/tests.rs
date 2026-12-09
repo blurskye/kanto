@@ -1,27 +1,72 @@
 use super::*;
 
 #[cfg(unix)]
+#[test]
+fn file_existence_checks_the_registered_descriptor_without_following_links() {
+    use std::{fs, os::unix::fs::symlink};
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("notes")).unwrap();
+    fs::write(root.path().join("notes/prompt.md"), "prompt").unwrap();
+    fs::write(outside.path().join("secret"), "outside").unwrap();
+    symlink(outside.path(), root.path().join("linked")).unwrap();
+    symlink(outside.path().join("secret"), root.path().join("leaf.md")).unwrap();
+    let dir = Directory::at(root.path()).unwrap();
+    assert!(dir.regular_file_exists("notes/prompt.md").unwrap());
+    for path in ["notes", "missing/prompt.md", "linked/secret", "leaf.md"] {
+        assert!(!dir.regular_file_exists(path).unwrap(), "{path}");
+    }
+    assert!(dir.regular_file_exists("../outside").is_err());
+}
+
+#[cfg(unix)]
+async fn create_project(
+    database: &Database,
+    principal: &Principal,
+    title: &str,
+    path: &str,
+) -> Result<ProjectSelection> {
+    let (title, directory) = selection::prepare_creation(principal, title, path)?;
+    let mut tx = database.write_transaction().await?;
+    let selection = selection::create_in(&mut tx, principal, &title, &directory).await?;
+    tx.commit().await?;
+    Ok(selection)
+}
+
+#[cfg(unix)]
 async fn saved_project() -> (
     crate::storage::db::test_support::TestDirectory,
     Projects,
-    Principal,
-    Principal,
+    AuthenticatedCaller,
+    AuthenticatedCaller,
     ProjectSelection,
     SavedProjectIdentity,
 ) {
     use crate::storage::db::test_support::{seed_user, TestDirectory};
+
     let folder = TestDirectory::new();
-    let database = crate::storage::installed::DurableStore::connect("sqlite::memory:")
-        .await
-        .unwrap()
-        .database;
-    seed_user(&database, "owner").await;
-    seed_user(&database, "other").await;
-    let owner = Principal::verified("owner".into(), "admin".into());
-    let other = Principal::verified("other".into(), "admin".into());
-    let saved = selection::create(&database, &owner, "Before", folder.to_str().unwrap())
+    let install = folder.join("install");
+    let store = crate::storage::installed::DurableStore::connect_at("sqlite::memory:", &install)
         .await
         .unwrap();
+    let database = store.database.clone();
+    seed_user(&database, "owner").await;
+    seed_user(&database, "other").await;
+    let resources = crate::resources::RuntimeResources::from_store(store, &install).unwrap();
+    let owner = crate::identity::caller::test_support::caller(&resources, "owner")
+        .await
+        .unwrap();
+    let other = crate::identity::caller::test_support::caller(&resources, "other")
+        .await
+        .unwrap();
+    let saved = selection::create(
+        &database,
+        owner.principal(),
+        "Before",
+        folder.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
     let project = SavedProjectIdentity {
         project_id: saved.record.as_ref().unwrap().id,
         directory_id: saved.directory.as_ref().unwrap().id.clone(),
@@ -34,6 +79,225 @@ async fn saved_project() -> (
         saved,
         project,
     )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relocate_keeps_the_directory_id_and_refuses_a_replacement_root() {
+    use kanto_contracts::projects::RelocateProject;
+    let (root, service, owner, other, _, _) = saved_project().await;
+    let from = root.join("before");
+    let to = root.join("after");
+    let unrelated = root.join("unrelated");
+    std::fs::create_dir(&from).unwrap();
+    std::fs::create_dir(&unrelated).unwrap();
+    std::fs::write(from.join("note"), "keep").unwrap();
+    let saved = create_project(
+        &service.database,
+        owner.principal(),
+        "Moved",
+        from.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    let directory = saved.directory.unwrap();
+    let project = SavedProjectIdentity {
+        project_id: saved.record.unwrap().id,
+        directory_id: directory.id.clone(),
+    };
+    let request = RelocateProject {
+        project: project.clone(),
+        expected_path: directory.path,
+        path: unrelated.to_str().unwrap().to_owned(),
+    };
+    assert!(Projects::relocate(&owner, request.clone()).await.is_err());
+    std::fs::rename(&from, &to).unwrap();
+    let request = RelocateProject {
+        path: to.to_str().unwrap().into(),
+        ..request
+    };
+    assert!(Projects::relocate(&other, request.clone()).await.is_err());
+    let result = Projects::relocate(&owner, request.clone()).await.unwrap();
+    assert_eq!(result.directory.as_ref().unwrap().id, project.directory_id);
+    assert_eq!(
+        result.record.as_ref().unwrap().location.as_deref(),
+        to.to_str()
+    );
+    assert!(Projects::relocate(&owner, request).await.is_err());
+    let registered = service
+        .register(owner.principal(), to.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(registered.id, project.directory_id);
+    assert_eq!(std::fs::read_to_string(to.join("note")).unwrap(), "keep");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn giving_a_personal_secret_keeps_the_original_and_can_be_undone_per_project() {
+    use crate::credentials::named::{Failure, NamedSecrets};
+    use kanto_contracts::secrets::*;
+    let (_root, service, owner, other, _, project) = saved_project().await;
+    let store = NamedSecrets::new(service.database.clone(), owner.custody());
+    let save = SaveSecretRequest {
+        id: "personal-secret".into(),
+        expected_revision: None,
+        definition: SecretDefinition {
+            name: "EXAMPLE_TOKEN".into(),
+            metadata: None,
+            owner: kanto_contracts::secrets::SecretOwner::You,
+            consumers: vec![SecretConsumer::shell()],
+            expires_at: None,
+        },
+        replacement: Some(SecretInput::new("fixture value".into())),
+    };
+    let original = store.save(owner.principal(), save, 1).await.unwrap();
+    let request = SetProjectSecretGrant {
+        reference: original.reference.clone(),
+        project: project.clone(),
+        granted: true,
+    };
+    let scoped_names = || {
+        crate::storage::db::queries::projects::secret_names(
+            &service.database,
+            project.project_id,
+            "owner",
+            &project.directory_id,
+        )
+    };
+    let names = vec!["EXAMPLE_TOKEN".to_owned()];
+    assert!(scoped_names().await.unwrap().is_empty());
+    assert!(store
+        .command_environment("owner", Some(&project.directory_id), &names, Some(&names))
+        .await
+        .is_err());
+    let mut stale = request.clone();
+    stale.reference.revision += 1;
+    assert!(matches!(
+        NamedSecrets::set_project_grant(&owner, stale).await,
+        Err(Failure::Conflict)
+    ));
+    assert!(matches!(
+        NamedSecrets::set_project_grant(&other, request.clone()).await,
+        Err(Failure::Forbidden)
+    ));
+    assert_eq!(
+        NamedSecrets::set_project_grant(&owner, request.clone())
+            .await
+            .unwrap(),
+        request
+    );
+    assert_eq!(
+        NamedSecrets::set_project_grant(&owner, request.clone())
+            .await
+            .unwrap(),
+        request
+    );
+    assert_eq!(
+        store
+            .list(owner.principal(), None, None, 2)
+            .await
+            .unwrap()
+            .items,
+        [original.clone()]
+    );
+    assert_eq!(
+        store
+            .list(owner.principal(), Some(&project.directory_id), None, 2)
+            .await
+            .unwrap()
+            .items,
+        [original.clone()]
+    );
+    assert_eq!(scoped_names().await.unwrap(), names);
+    assert!(store
+        .command_environment("owner", Some(&project.directory_id), &names, Some(&names))
+        .await
+        .is_ok());
+    let audit = store
+        .audit(owner.principal(), &original.reference.id, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        audit
+            .entries
+            .iter()
+            .filter(|row| row.action == SecretAuditAction::ProjectGranted)
+            .count(),
+        1
+    );
+    NamedSecrets::set_project_grant(
+        &owner,
+        SetProjectSecretGrant {
+            granted: false,
+            ..request
+        },
+    )
+    .await
+    .unwrap();
+    assert!(scoped_names().await.unwrap().is_empty());
+    // A previously admitted run's frozen name is no longer enough to resolve.
+    assert!(store
+        .command_environment("owner", Some(&project.directory_id), &names, Some(&names))
+        .await
+        .is_err());
+    assert!(store
+        .list(owner.principal(), Some(&project.directory_id), None, 2)
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+    assert_eq!(
+        store
+            .list(owner.principal(), None, None, 2)
+            .await
+            .unwrap()
+            .items,
+        [original]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tool_counts_only_read_the_selected_project() {
+    use crate::storage::db::test_support::execute;
+    let (root, service, owner, other, _, project) = saved_project().await;
+    for folder in [
+        ".agents/skills/one",
+        ".claude/skills/one",
+        ".agents/skills/broken",
+    ] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for folder in [".agents/skills/one", ".claude/skills/one"] {
+        // A metadata count does not parse or read the instructions.
+        std::fs::write(root.join(folder).join("SKILL.md"), b"\xff").unwrap();
+    }
+    // A directory above the skill manifest can itself be a link; skip it.
+    std::os::unix::fs::symlink(
+        root.join(".agents/skills/one"),
+        root.join(".agents/skills/linked"),
+    )
+    .unwrap();
+    execute(&service.database,
+        "insert into hook_definitions(id,principal_id,revision,activation,enabled,retired,scope_kind,scope_id,event_kind,sort_order,payload)
+         select 'project-count','owner',1,1,0,0,'project',directory_id,'fixture',0,'{}' from project_directories limit 1",
+    ).await.unwrap();
+    assert!(Projects::tool_counts(&other, project.clone())
+        .await
+        .is_err());
+    let counts = Projects::tool_counts(&owner, project.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            counts.project,
+            counts.hooks,
+            counts.skills,
+            counts.skills_truncated
+        ),
+        (project, 1, 1, false)
+    );
 }
 
 #[cfg(unix)]
@@ -51,24 +315,24 @@ async fn rename_changes_only_the_owned_title_and_rejects_stale_or_foreign_update
         expected_title: "Before".into(),
         title: " After ".into(),
     };
-    assert!(service.rename(&other, request.clone()).await.is_err());
+    assert!(Projects::rename(&other, request.clone()).await.is_err());
     assert!(events.try_recv().is_err());
     saved.record.as_mut().unwrap().title = "After".into();
     assert_eq!(
-        service.rename(&owner, request.clone()).await.unwrap(),
+        Projects::rename(&owner, request.clone()).await.unwrap(),
         saved
     );
     let event = events.try_recv().unwrap();
-    assert_eq!(event.principal, owner.user_id());
+    assert_eq!(event.principal, owner.principal().user_id());
     assert_eq!(
         event.event,
         AppEvent::DataChanged {
             domain: ChangeDomain::Sidebar
         }
     );
-    assert!(service.rename(&owner, request).await.is_err());
+    assert!(Projects::rename(&owner, request).await.is_err());
     assert_eq!(
-        selection::for_chat(&service.database, owner.user_id(), chat)
+        selection::for_chat(&service.database, owner.principal().user_id(), chat)
             .await
             .unwrap(),
         saved
@@ -77,69 +341,32 @@ async fn rename_changes_only_the_owned_title_and_rejects_stale_or_foreign_update
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
 #[tokio::test]
-async fn project_copy_method_round_trips_without_changing_the_default_or_allowing_stale_updates() {
-    use crate::storage::db::queries::configuration::load_configuration;
-    let (_folder, service, owner, other, _, project) = saved_project().await;
-    let before = load_configuration(&service.database)
-        .await
-        .unwrap()
-        .preferences
-        .bots;
-    assert_eq!(
-        service
-            .bot_copy_method(&owner, project.clone())
+async fn revoked_project_open_cannot_register_or_select_a_directory() {
+    use kanto_contracts::projects::ProjectTarget;
+
+    let (folder, service, owner, _, _, _) = saved_project().await;
+    let identity = owner.resources().store.identity();
+    let now = i64::try_from(crate::storage::unix_timestamp().unwrap()).unwrap();
+    let session = identity.issue_session("owner", now).await.unwrap();
+    let revoked =
+        AuthenticatedCaller::from_session(owner.resources().clone(), session.token.clone())
             .await
-            .unwrap()
-            .method,
-        None
-    );
-    let mut events = service.database.signals().subscribe();
-    let request = SaveProjectBotCopyMethod {
-        project: project.clone(),
-        expected_method: None,
-        method: Some(CopyMethod::PlainCopy),
-    };
-    assert!(service
-        .bot_copy_method(&other, project.clone())
-        .await
-        .is_err());
-    assert!(service
-        .set_bot_copy_method(&other, request.clone())
-        .await
-        .is_err());
-    assert!(events.try_recv().is_err());
-    let saved = service
-        .set_bot_copy_method(&owner, request.clone())
-        .await
-        .unwrap();
-    assert_eq!(saved.method, Some(CopyMethod::PlainCopy));
-    let event = events.try_recv().unwrap();
-    assert_eq!(event.principal, owner.user_id());
-    assert_eq!(
-        event.event,
-        AppEvent::DataChanged {
-            domain: ChangeDomain::Sidebar
-        }
-    );
-    let stale = SaveProjectBotCopyMethod {
-        method: None,
-        ..request
-    };
-    assert!(service.set_bot_copy_method(&owner, stale).await.is_err());
-    assert_eq!(
-        service.bot_copy_method(&owner, project).await.unwrap(),
-        saved
-    );
-    assert_eq!(
-        load_configuration(&service.database)
+            .unwrap();
+    identity.revoke_session(&session.token).await.unwrap();
+
+    let path = folder.join("another");
+    std::fs::create_dir(&path).unwrap();
+    let path = path.to_str().unwrap();
+    assert!(Projects::register_for_caller(&revoked, path).await.is_err());
+    assert!(
+        selection::select_for_caller(&revoked, ProjectTarget::Directory(path.into()), None)
             .await
-            .unwrap()
-            .preferences
-            .bots,
-        before
+            .is_err()
     );
-    assert!(events.try_recv().is_err());
+    assert!(service.selected(owner.principal()).await.unwrap().is_none());
+    assert_eq!(service.list(owner.principal()).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -147,18 +374,25 @@ async fn project_copy_method_round_trips_without_changing_the_default_or_allowin
 async fn forgotten_project_keeps_its_directory_and_can_be_registered_again() {
     use kanto_contracts::projects::ProjectTarget;
     let root = crate::storage::db::test_support::TestDirectory::new();
-    let store = crate::storage::installed::DurableStore::connect("sqlite::memory:")
+    let install = root.join("install");
+    let store = crate::storage::installed::DurableStore::connect_at("sqlite::memory:", &install)
         .await
         .unwrap();
     crate::storage::db::test_support::seed_user(&store.database, "owner").await;
     crate::storage::db::test_support::seed_user(&store.database, "other").await;
-    let service = Projects::new(store.database);
-    let owner = Principal::verified("owner".into(), "admin".into());
-    let other = Principal::verified("other".into(), "admin".into());
+    let service = Projects::new(store.database.clone());
+    let resources = crate::resources::RuntimeResources::from_store(store, &install).unwrap();
+    let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+        .await
+        .unwrap();
+    let other = crate::identity::caller::test_support::caller(&resources, "other")
+        .await
+        .unwrap();
+    let owner = caller.principal();
     let path = root.to_str().unwrap();
     let work = selection::select(
         &service.database,
-        &owner,
+        owner,
         ProjectTarget::Directory(path.into()),
         None,
     )
@@ -172,41 +406,37 @@ async fn forgotten_project_keeps_its_directory_and_can_be_registered_again() {
         project: project.clone(),
         expected_visible: true,
     };
-    let authority: effect::LiveAuthority = std::sync::Arc::new(|| Box::pin(async { Ok(()) }));
-    assert!(service
-        .forget(&other, authority.clone(), request.clone())
+    assert!(Projects::forget_for_caller(&other, request.clone())
         .await
         .is_err());
     assert!(
-        !service
-            .forget(&owner, authority.clone(), request.clone())
+        !Projects::forget_for_caller(&caller, request.clone())
             .await
             .unwrap()
             .visible
     );
     assert!(
-        !service
-            .forget(&owner, authority, request)
+        !Projects::forget_for_caller(&caller, request)
             .await
             .unwrap()
             .visible
     );
-    assert!(service.list(&owner).await.unwrap().is_empty());
-    assert!(selection::list(&service.database, &owner)
+    assert!(service.list(owner).await.unwrap().is_empty());
+    assert!(selection::list(&service.database, owner)
         .await
         .unwrap()
         .is_empty());
-    assert_eq!(service.selected(&owner).await.unwrap(), None);
+    assert_eq!(service.selected(owner).await.unwrap(), None);
     assert!(service
         .open_frozen(owner.user_id(), &project.directory_id)
         .await
         .is_ok());
     assert_eq!(
-        service.register(&owner, path).await.unwrap().id,
+        service.register(owner, path).await.unwrap().id,
         project.directory_id
     );
     assert_eq!(
-        selection::list(&service.database, &owner).await.unwrap()[0].id,
+        selection::list(&service.database, owner).await.unwrap()[0].id,
         project.project_id
     );
 }
@@ -290,13 +520,14 @@ async fn frozen_project_is_authorized_and_cannot_follow_selection_or_symlinks() 
     symlink(root.join("b"), root.join("a/escape")).unwrap();
     assert!(frozen.write("escape/blocked.txt", "blocked").is_err());
     assert!(frozen.read("../b/blocked.txt").is_err());
-    let page = |path: &str| kanto_contracts::tools::project::ReadFile {
-        path: path.into(),
+    let range = read::PageRange::try_from(&kanto_contracts::tools::project::ReadFile {
+        path: String::new(),
         offset: 1,
         limit: 1,
-    };
+    })
+    .unwrap();
     assert_eq!(
-        frozen.read_page(&page("nested/proof.txt")).unwrap().content,
+        frozen.read_page("nested/proof.txt", range).unwrap().content,
         "frozen in A"
     );
     for path in [
@@ -305,7 +536,7 @@ async fn frozen_project_is_authorized_and_cannot_follow_selection_or_symlinks() 
         "/etc/passwd",
         "nested",
     ] {
-        assert!(frozen.read_page(&page(path)).is_err());
+        assert!(frozen.read_page(path, range).is_err());
     }
     frozen
         .write("src/lib.rs", "alpha\nNeedle42 here\n")
@@ -313,7 +544,7 @@ async fn frozen_project_is_authorized_and_cannot_follow_selection_or_symlinks() 
     frozen.write("src/lib.py", "needle42 in python\n").unwrap();
     assert_eq!(
         frozen
-            .read_page(&page("src/lib.r"))
+            .read_page("src/lib.r", range)
             .unwrap_err()
             .to_string(),
         "File not found: src/lib.r."
@@ -322,7 +553,7 @@ async fn frozen_project_is_authorized_and_cannot_follow_selection_or_symlinks() 
         .write("src/public.txt.private-backup", "private")
         .unwrap();
     let missing = frozen
-        .read_page(&page("src/public.txt"))
+        .read_page("src/public.txt", range)
         .unwrap_err()
         .to_string();
     assert_eq!(missing, "File not found: src/public.txt.");
@@ -435,7 +666,7 @@ async fn agent_creation_keeps_selection_and_refuses_conflicts_and_revocation() {
     )
     .await
     .unwrap();
-    selection::create(
+    create_project(
         &fixture.database,
         &owner,
         "Second",
@@ -447,7 +678,7 @@ async fn agent_creation_keeps_selection_and_refuses_conflicts_and_revocation() {
         service.selected(&owner).await.unwrap(),
         selected.directory.map(|d| d.id)
     );
-    assert!(selection::create(
+    assert!(create_project(
         &fixture.database,
         &owner,
         "Different",
@@ -468,7 +699,7 @@ async fn agent_creation_keeps_selection_and_refuses_conflicts_and_revocation() {
     )
     .await
     .unwrap();
-    assert!(selection::create(
+    assert!(create_project(
         &fixture.database,
         &owner,
         "Revoked",
@@ -477,48 +708,6 @@ async fn agent_creation_keeps_selection_and_refuses_conflicts_and_revocation() {
     .await
     .unwrap_err()
     .to_string()
-    .contains("not authorized"));
+    .contains("no longer authorized"));
     std::fs::remove_dir_all(&fixture.root).unwrap();
-}
-
-#[tokio::test]
-async fn only_the_owner_can_replace_a_project_secret_list() {
-    let database = Database::connect("sqlite::memory:").await.unwrap();
-    crate::storage::db::migrations::canonical::migrate(&database)
-        .await
-        .unwrap();
-    crate::storage::db::test_support::seed_user(&database, "owner").await;
-    crate::storage::db::test_support::seed_user(&database, "other").await;
-    crate::storage::db::test_support::execute(
-        &database,
-        "insert into projects(id,title) values(41,'Owned')",
-    )
-    .await
-    .unwrap();
-    crate::storage::db::test_support::execute(
-        &database,
-        "insert into project_owners(project_id,principal_id) values(41,'owner')",
-    )
-    .await
-    .unwrap();
-    let projects = Projects::new(database.clone());
-    let owner = Principal::verified("owner".into(), "admin".into());
-    let other = Principal::verified("other".into(), "admin".into());
-    projects
-        .set_secret_names(&owner, 41, &["GITHUB_TOKEN".to_owned()])
-        .await
-        .unwrap();
-    assert_eq!(
-        crate::storage::db::queries::projects::secret_names(&database, 41)
-            .await
-            .unwrap(),
-        ["GITHUB_TOKEN"]
-    );
-    assert!(projects.set_secret_names(&other, 41, &[]).await.is_err());
-    assert_eq!(
-        crate::storage::db::queries::projects::secret_names(&database, 41)
-            .await
-            .unwrap(),
-        ["GITHUB_TOKEN"]
-    );
 }

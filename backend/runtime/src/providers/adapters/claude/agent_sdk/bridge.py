@@ -16,13 +16,49 @@ import subprocess
 from urllib.parse import urlsplit
 
 PROTOCOL = 1
-SDK_VERSION = "0.2.168"
-CLI_VERSION = "2.1.301"
+SDK_VERSION, CLI_VERSION = Path(__file__).with_name("release.txt").read_text(encoding="ascii").split()
 FRAME_LIMIT = 16 * 1024 * 1024
 MCP_TOKEN_ENV = "KANTO_SDK_MCP_TOKEN"
 # The MCP server Kanto registers, and the prefix the SDK gives its tools.
 SERVER = "harness"
 TOOL_PREFIX = "mcp__" + SERVER + "__"
+# Claude Code's built-in plugins and subagents (2.1.332). The launch switches
+# them all off; cc-plugin-agents-md would add AGENTS.md text to Kanto's prompt.
+BUILTIN_PLUGINS = ("cc-plugin-agents-md", "cc-plugin-telemetry", "cc-plugin-privacy",
+                   "cc-plugin-plugin-authoring")
+BUILTIN_AGENTS = frozenset(("claude", "Explore", "general-purpose", "Plan", "statusline-setup"))
+# Claude Code's own tools that start a subagent.
+DELEGATION_TOOLS = frozenset(("Agent", "Task"))
+LAUNCH_SETTINGS = json.dumps({"enabledPlugins": {name + "@builtin": False for name in BUILTIN_PLUGINS}})
+LAUNCH_ENV = {"CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS": "1"}
+
+
+def inherited(init):
+    """What an init frame says Claude Code loaded beyond Kanto's tools.
+
+    Built-in subagents are accepted by name only while no delegation tool is
+    offered: without one they can't run. Every skill, every plugin (the launch
+    switches the built-in ones off) and any other agent counts.
+    """
+    tools = init.get("tools")
+    delegation = isinstance(tools, list) and any(
+        isinstance(tool, str) and tool in DELEGATION_TOOLS for tool in tools)
+    found = []
+    for field in ("skills", "plugins", "agents"):
+        items = init.get(field)
+        if items is None:
+            continue
+        if not isinstance(items, list):
+            found.append(field)
+            continue
+        for item in items:
+            if field == "agents" and not delegation and isinstance(item, str) and item in BUILTIN_AGENTS:
+                continue
+            name = item
+            if isinstance(item, dict):
+                name = item.get("source") or item.get("name")
+            found.append(name if isinstance(name, str) else field)
+    return found
 
 
 def version_at_least(found, minimum):
@@ -67,7 +103,7 @@ def bundled_cli():
     return cli
 
 
-def launch_options(request, option_type):
+def launch_options(request, option_type, cli):
     endpoint = request["mcp"]
     parsed = urlsplit(endpoint["url"])
     if (parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1")
@@ -93,13 +129,14 @@ def launch_options(request, option_type):
         os.fchmod(stream.fileno(), 0o600)
         stream.write(request["system_prompt"])
     return option_type(
-        cli_path=bundled_cli(),
+        cli_path=cli,
         session_id=None if request.get("resume") else request["session_id"],
         tools=[],
         skills=[],
         agents={},
         plugins=[],
         setting_sources=[],
+        settings=LAUNCH_SETTINGS,
         strict_mcp_config=True,
         system_prompt={"type": "file", "path": str(system_file)},
         model=model,
@@ -115,7 +152,7 @@ def launch_options(request, option_type):
                               "headers": {"Authorization": "Bearer ${" + MCP_TOKEN_ENV + "}"}}},
         env={"CLAUDE_AGENT_SDK_CLIENT_APP": "kanto", 
              MCP_TOKEN_ENV: endpoint["token"], "ENABLE_TOOL_SEARCH": "false",
-             "ENABLE_CLAUDEAI_MCP_SERVERS": "false"},
+             "ENABLE_CLAUDEAI_MCP_SERVERS": "false", **LAUNCH_ENV},
     )
 
 
@@ -146,9 +183,9 @@ async def receive(client, initialized):
             if (set(init.get("tools", [])) != expected
                     or init.get("model") != initialized["model"]
                     or init.get("session_id") != initialized["session_id"]
-                    or (os.environ.get("ANTHROPIC_API_KEY") and init.get("apiKeySource") != "ANTHROPIC_API_KEY")
+                    or init.get("apiKeySource") != "none"
                     or not version_at_least(init.get("claude_code_version"), CLI_VERSION)
-                    or any(init.get(key) for key in ("skills", "plugins", "agents"))
+                    or inherited(init)
                     or len(servers) != 1 or servers[0].get("name") != SERVER
                     or servers[0].get("status") != "connected"):
                 raise ValueError("Official SDK initialized an incompatible surface")
@@ -171,7 +208,9 @@ async def run():
                 "permissionDecisionReason": "Only tools admitted by Kanto are available"}}
         return {}
 
-    bundled_cli()
+    cli = bundled_cli()
+    if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        raise ValueError("Kanto's Claude sign-in is required")
     emit("ready", protocol=PROTOCOL, sdk_version=version, cli_version=CLI_VERSION)
     commands = asyncio.StreamReader(limit=FRAME_LIMIT)
     pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
@@ -185,7 +224,7 @@ async def run():
     initialized.update(model=request["model"], session_id=request["session_id"], tools=tools)
     if request.get("resume") and get_session_info(request["resume"], directory=request["cwd"]) is None:
         raise ValueError("Retained SDK session is missing; refusing a silent fresh session")
-    options = launch_options(request, ClaudeAgentOptions)
+    options = launch_options(request, ClaudeAgentOptions, cli)
     options.hooks = {"PreToolUse": [HookMatcher(hooks=[require_kanto_tool])]}
     async with ClaudeSDKClient(options=options) as client:
         # MCP initialization is local and must succeed before a prompt can
@@ -210,14 +249,14 @@ async def run():
                 kind = request.get("type")
                 if kind == "send":
                     content = request["content"]
-                    if not isinstance(content, (str, list)):
-                        raise ValueError("SDK input must be text or admitted content blocks")
-                    if isinstance(content, str):
-                        await client.query(content)
-                    else:
-                        async def prompt():
-                            yield {"type": "user", "message": {"role": "user", "content": content}}
-                        await client.query(prompt())
+                    if not isinstance(content, list) or not content or not all(
+                            isinstance(block, dict) for block in content):
+                        raise ValueError("SDK input must be admitted content blocks")
+
+                    async def prompt(blocks):
+                        yield {"type": "user", "message": {"role": "user", "content": blocks}}
+
+                    await client.query(prompt(content))
                 elif kind == "interrupt":
                     await client.interrupt()
                     emit("interrupted", request_id=request.get("request_id"))
@@ -232,12 +271,33 @@ async def run():
     emit("closed")
 
 
+async def catalog(cli):
+    from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+
+    if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        raise ValueError("Kanto's Claude sign-in is required")
+    options = ClaudeAgentOptions(
+        cli_path=cli, cwd=os.getcwd(), tools=[], skills=[], agents={}, plugins=[],
+        setting_sources=[], settings=LAUNCH_SETTINGS, strict_mcp_config=True,
+        env={"ENABLE_CLAUDEAI_MCP_SERVERS": "false", "ENABLE_TOOL_SEARCH": "false", **LAUNCH_ENV},
+    )
+    async with ClaudeSDKClient(options=options) as client:
+        info = await client.get_server_info()
+    models = info.get("models") if isinstance(info, dict) else None
+    if not isinstance(models, list):
+        raise ValueError("The pinned Claude SDK did not provide its model list")
+    emit("catalog", models=models)
+
+
 def main():
     try:
         if sys.argv[1:] == ["--probe"]:
             version = sdk_version()
             bundled_cli()
             emit("ready", protocol=PROTOCOL, sdk_version=version, cli_version=CLI_VERSION)
+        elif sys.argv[1:] == ["--catalog"]:
+            sdk_version()
+            asyncio.run(catalog(bundled_cli()))
         elif sys.argv[1:]:
             raise ValueError("Unsupported SDK bridge argument")
         else:

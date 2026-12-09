@@ -3,5 +3,5 @@
 
 use crate::providers::api_key::ApiKeyProtocolAdapter;
 
-pub static ADAPTER: ApiKeyProtocolAdapter =
-    ApiKeyProtocolAdapter::new(&super::CONFIG).for_method("token_plan");
+pub static ADAPTER: ApiKeyProtocolAdapter = ApiKeyProtocolAdapter::new(&super::CONFIG)
+    .for_method("token_plan");

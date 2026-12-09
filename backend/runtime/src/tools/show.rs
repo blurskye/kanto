@@ -76,7 +76,8 @@ pub(crate) async fn run(
     let Some(questions) = piece.questions() else {
         return ok("Shown to the user.");
     };
-    match crate::runs::questions::ask(database, handles, run_id, chat_id, call_id, questions).await
+    match crate::runs::questions::ask(database, handles, run_id, chat_id, call_id, questions, None)
+        .await
     {
         Ok(output) => ok(output),
         Err(error) => failed(error.to_string()),

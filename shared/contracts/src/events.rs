@@ -42,7 +42,10 @@ pub enum AppEvent {
         step: Option<String>,
     },
     /// A run ended, whether it finished, failed or was stopped.
-    RunSettled { run_id: String },
+    RunSettled {
+        run_id: String,
+        schedule_outcome: Option<crate::schedules::ScheduleOutcome>,
+    },
     /// Keeps a quiet stream alive so a client can tell a dead connection from a calm one.
     Heartbeat,
 }

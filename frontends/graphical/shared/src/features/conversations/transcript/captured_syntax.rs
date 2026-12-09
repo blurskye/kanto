@@ -10,7 +10,7 @@ use kanto_contracts::{
     identity::SessionBinding,
     projects::language::{ByteRange, SyntaxSpan, SyntaxSupport},
 };
-use std::rc::Rc;
+use std::{collections::BTreeSet, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EvidenceContext {
@@ -149,6 +149,7 @@ impl Reader {
 pub(crate) struct SyntaxPaint {
     pub view: CapturedSyntaxView,
     lines: Vec<usize>,
+    line_spans: Vec<Rc<[usize]>>,
 }
 impl SyntaxPaint {
     fn new(view: CapturedSyntaxView, text: &str) -> Self {
@@ -159,7 +160,62 @@ impl SyntaxPaint {
                 .enumerate()
                 .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
         );
-        Self { view, lines }
+        let mut ordered: Vec<_> = (0..view.highlights.len()).collect();
+        ordered.sort_unstable_by_key(|&i| view.highlights[i].range.start);
+        let mut next = 0;
+        let mut active = BTreeSet::new();
+        let empty: Rc<[usize]> = Rc::from([]);
+        let mut captures = empty.clone();
+        let mut line_spans = Vec::with_capacity(lines.len());
+        for (line, &start) in lines.iter().enumerate() {
+            let limit = lines
+                .get(line + 1)
+                .copied()
+                .unwrap_or(view.request.range.end as usize);
+            let body = &text[start..limit];
+            let end = start
+                + body
+                    .strip_suffix('\n')
+                    .map_or(body, |line| line.strip_suffix('\r').unwrap_or(line))
+                    .len();
+            if start == end {
+                line_spans.push(empty.clone());
+                continue;
+            }
+            let mut changed = false;
+            while let Some(&i) = ordered.get(next) {
+                let span = view.highlights[i].range;
+                if span.start as usize >= end {
+                    break;
+                }
+                if span.end as usize > start {
+                    active.insert((span.end, i));
+                    changed = true;
+                }
+                next += 1;
+            }
+            while active
+                .first()
+                .is_some_and(|(end, _)| *end as usize <= start)
+            {
+                active.pop_first();
+                changed = true;
+            }
+            if changed {
+                // Share the index between consecutive lines with the same captures.
+                captures = if !active.is_empty() && active.len() <= MAX_LINE_SPANS {
+                    active.iter().map(|(_, i)| *i).collect::<Vec<_>>().into()
+                } else {
+                    empty.clone()
+                };
+            }
+            line_spans.push(captures.clone());
+        }
+        Self {
+            view,
+            lines,
+            line_spans,
+        }
     }
     fn offset(&self, line: usize) -> Option<usize> {
         self.lines.get(line.checked_sub(1)?).copied()
@@ -279,6 +335,8 @@ pub(crate) fn use_syntax(
     }
 }
 
+const MAX_LINE_SPANS: usize = 256;
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Part {
     pub text: String,
@@ -288,75 +346,21 @@ pub(crate) struct Part {
 /// Intersect whole-source captures with a displayed line, then independently
 /// intersect the existing word-change range. Narrowest overlapping capture wins,
 /// matching editor presentation; no tokenization or source reconstruction.
-pub(crate) fn parts(
+fn parts<'a>(
     text: &str,
     offset: usize,
-    spans: &[SyntaxSpan],
+    spans: impl IntoIterator<Item = &'a SyntaxSpan>,
     changed: Option<std::ops::Range<usize>>,
 ) -> Vec<Part> {
-    let end = offset + text.len();
-    let mut spans: Vec<_> = spans
-        .iter()
-        .filter(|s| {
-            s.range.start < s.range.end
-                && (s.range.start as usize) < end
-                && (s.range.end as usize) > offset
-                && text.is_char_boundary(
-                    (s.range.start as usize)
-                        .saturating_sub(offset)
-                        .min(text.len()),
-                )
-                && text.is_char_boundary(
-                    (s.range.end as usize)
-                        .saturating_sub(offset)
-                        .min(text.len()),
-                )
-        })
-        .collect();
-    // A pathological single line must not multiply thousands of overlapping
-    // captures into quadratic paint work. Exact text/change marks still render.
-    if spans.len() > 256 {
-        spans.clear();
-    }
-    let mut cuts = vec![0, text.len()];
-    for s in &spans {
-        cuts.push(
-            (s.range.start as usize)
-                .saturating_sub(offset)
-                .min(text.len()),
-        );
-        cuts.push(
-            (s.range.end as usize)
-                .saturating_sub(offset)
-                .min(text.len()),
-        );
-    }
-    if let Some(c) = &changed {
-        cuts.push(c.start.min(text.len()));
-        cuts.push(c.end.min(text.len()));
-    }
-    cuts.retain(|i| text.is_char_boundary(*i));
-    cuts.sort_unstable();
-    cuts.dedup();
-    cuts.windows(2)
-        .map(|pair| {
-            let (start, end) = (pair[0], pair[1]);
-            let capture = spans
-                .iter()
-                .filter(|s| {
-                    s.range.start as usize <= offset + start && s.range.end as usize >= offset + end
-                })
-                .min_by(|a, b| {
-                    (a.range.end - a.range.start, &a.capture)
-                        .cmp(&(b.range.end - b.range.start, &b.capture))
-                });
-            Part {
-                text: text[start..end].into(),
-                class: capture.map_or("", |s| theme_class(&s.capture)),
-                changed: changed
-                    .as_ref()
-                    .is_some_and(|c| c.start <= start && c.end >= end),
-            }
+    let cuts = changed.iter().flat_map(|range| [range.start, range.end]);
+    kanto_frontend_shared::presentation::syntax::captured_parts(text, offset, spans, cuts)
+        .into_iter()
+        .map(|(range, capture)| Part {
+            text: text[range.clone()].into(),
+            class: capture.map_or("", theme_class),
+            changed: changed
+                .as_ref()
+                .is_some_and(|c| c.start <= range.start && c.end >= range.end),
         })
         .collect()
 }
@@ -390,8 +394,12 @@ pub(crate) fn PaintedLine(
                     ) == Some(text.as_str())
             })
         })
-        .map(|p| p.view.highlights.as_slice())
-        .unwrap_or(&[]);
+        .into_iter()
+        .flat_map(|p| {
+            p.line_spans[line - 1]
+                .iter()
+                .map(move |&i| &p.view.highlights[i])
+        });
     let parts = parts(&text, offset.unwrap_or(0), spans, changed);
     rsx! {
         for part in parts {

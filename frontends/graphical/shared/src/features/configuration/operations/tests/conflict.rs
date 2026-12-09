@@ -11,7 +11,7 @@ async fn recorded_cas_refusal_exposes_real_review_and_only_explicit_new_intent_c
     pump(&mut dom);
     let refused = original(app);
     assert!(!app.peek().configuration_pending);
-    assert!(app.peek().settings.original.name_conflict());
+    assert!(app.peek().settings.original.name_conflict() == Some(NameChange::Machine));
     assert_eq!(*transport.writes.borrow(), 0);
     assert_eq!(app.peek().machine_name, "Retained name");
     let html = dioxus::ssr::render(&dom);
@@ -20,7 +20,8 @@ async fn recorded_cas_refusal_exposes_real_review_and_only_explicit_new_intent_c
     let mut latest = app.peek().configuration.clone().unwrap();
     latest.revision = 8;
     latest.machine_name = Some("Changed remotely".into());
-    latest.preferences.custom_instructions = EXACT.into();
+    latest.preferences.display_name = "Changed remotely too".into();
+    latest.set_primary_agent_prompt_text(EXACT.into());
     *transport.loaded.borrow_mut() = Some(latest.clone());
     dom.in_scope(ScopeId::APP, || super::super::super::reload(app));
     pump(&mut dom);
@@ -31,6 +32,10 @@ async fn recorded_cas_refusal_exposes_real_review_and_only_explicit_new_intent_c
     dom.in_scope(ScopeId::APP, || super::super::rebase(app, review));
     pump(&mut dom);
     assert_eq!(app.peek().configuration.as_ref().unwrap().revision, 8);
+    assert_eq!(
+        app.peek().preferences.display_name,
+        latest.preferences.display_name
+    );
     assert_eq!(app.peek().machine_name, "Retained name");
     *transport.rejection.borrow_mut() = None;
     start(&dom, &probe);

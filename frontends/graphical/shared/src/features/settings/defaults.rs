@@ -3,7 +3,7 @@
 use crate::{
     features::{
         provider_catalog::state::thinking_options_for_model,
-        settings_controls::{parse_settings_model_value, settings_model_value, SettingsSelectRow},
+        settings_controls::{model_picker_value, parse_model_picker_value, SettingsSelectRow},
     },
     models::AppState,
     primitives::controls::Section,
@@ -37,10 +37,9 @@ pub(crate) fn persist_settings_runtime(
     selection: DefaultRuntimeSelection,
     mut saving: Signal<bool>,
     mut saved: Signal<bool>,
-    mut error: Signal<Option<String>>,
 ) {
     if app.peek().chat.conversation_pending {
-        error.set(Some("A conversation change is still pending.".into()));
+        crate::features::notice::show(app, "A conversation change is still pending.");
         return;
     }
     let source = crate::features::run_view::capture(app);
@@ -51,28 +50,19 @@ pub(crate) fn persist_settings_runtime(
     });
     saving.set(true);
     saved.set(false);
-    error.set(None);
-    let receipt = crate::features::configuration::save_default(app, selection.clone());
+    let receipt = crate::features::configuration::save_default(app, selection);
     source.clone().spawn(async move {
         let result = receipt.await;
         if !source.authority_current() || app.peek().default_runtime_edit != edit {
             return;
         }
         app.write().chat.conversation_pending = false;
-        if result.is_ok() && source.runtime_current() {
-            // The existing configuration owner is authoritative for persistence;
-            // this acknowledgement never rewrites current composer selections.
-            app.write().empty_runtime = Some(selection);
-        }
-        if source.current() {
+        if source.root_current() {
             if let Ok(mut value) = saved.try_write() {
                 *value = result.is_ok();
             }
             if let Err(failure) = result {
-                let message = format!("Couldn't confirm the save: {failure}");
-                if let Ok(mut value) = error.try_write() {
-                    *value = Some(message);
-                }
+                crate::features::notice::show(app, format!("Couldn't confirm the save: {failure}"));
             }
         }
         if let Ok(mut value) = saving.try_write() {
@@ -121,13 +111,13 @@ fn choices(state: &AppState) -> Choices {
         .flat_map(|(provider, models)| {
             models.iter().map(move |model| {
                 (
-                    settings_model_value(provider, &model.id),
-                    format!("{} · {}", model.label, provider),
+                    model_picker_value(provider, &model.id),
+                    format!("{}, {}", model.label, provider),
                 )
             })
         })
         .collect();
-    let model_value = settings_model_value(&selection.provider_id, &selection.model_id);
+    let model_value = model_picker_value(&selection.provider_id, &selection.model_id);
     let available = models.iter().any(|(id, _)| id == &model_value);
     if !available {
         models.push((model_value.clone(), unavailable_label(&selection.model_id)));
@@ -153,29 +143,17 @@ fn choices(state: &AppState) -> Choices {
     }
 }
 
-fn pick_agent(
-    app: Signal<AppState>,
-    id: String,
-    saving: Signal<bool>,
-    saved: Signal<bool>,
-    error: Signal<Option<String>>,
-) {
+fn pick_agent(app: Signal<AppState>, id: String, saving: Signal<bool>, saved: Signal<bool>) {
     let mut next = empty_runtime_selection(&app.peek());
     if next.agent_id == id {
         return;
     }
     next.agent_id = id;
-    persist_settings_runtime(app, next, saving, saved, error);
+    persist_settings_runtime(app, next, saving, saved);
 }
 
-fn pick_model(
-    app: Signal<AppState>,
-    value: String,
-    saving: Signal<bool>,
-    saved: Signal<bool>,
-    error: Signal<Option<String>>,
-) {
-    let Some((provider_id, model_id)) = parse_settings_model_value(&value) else {
+fn pick_model(app: Signal<AppState>, value: String, saving: Signal<bool>, saved: Signal<bool>) {
+    let Some((provider_id, model_id)) = parse_model_picker_value(&value) else {
         return;
     };
     let current = empty_runtime_selection(&app.peek());
@@ -186,30 +164,23 @@ fn pick_model(
         return;
     }
     let next = with_model(current, provider_id, model_id);
-    persist_settings_runtime(app, next, saving, saved, error);
+    persist_settings_runtime(app, next, saving, saved);
 }
 
-fn pick_thinking(
-    app: Signal<AppState>,
-    value: String,
-    saving: Signal<bool>,
-    saved: Signal<bool>,
-    error: Signal<Option<String>>,
-) {
+fn pick_thinking(app: Signal<AppState>, value: String, saving: Signal<bool>, saved: Signal<bool>) {
     let mut next = empty_runtime_selection(&app.peek());
     let variant = ThinkingVariant::from_label(&value);
     if next.thinking_variant == variant {
         return;
     }
     next.thinking_variant = variant;
-    persist_settings_runtime(app, next, saving, saved, error);
+    persist_settings_runtime(app, next, saving, saved);
 }
 
 #[component]
 pub(crate) fn MachineDefaultsPanel(app: Signal<AppState>) -> Element {
     let saving = use_signal(|| false);
     let saved = use_signal(|| false);
-    let error = use_signal(|| None::<String>);
     let c = choices(&app.read());
     let thinking_available = !c.thinking.is_empty();
     rsx! {
@@ -217,14 +188,13 @@ pub(crate) fn MachineDefaultsPanel(app: Signal<AppState>) -> Element {
             h2 { "New chats start with" }
             div { class: "settings-card",
             SettingsSelectRow { label: "Agent", hint: "", icon: "agents", value: c.agent_id, options: c.agents, disabled: c.disabled, busy: saving(),
-                onchange: move |id: String| pick_agent(app, id, saving, saved, error) }
+                onchange: move |id: String| pick_agent(app, id, saving, saved) }
             SettingsSelectRow { label: "Model", hint: "", icon: "memory", value: c.model_value, options: c.models, disabled: c.disabled, busy: saving(),
-                onchange: move |value: String| pick_model(app, value, saving, saved, error) }
+                onchange: move |value: String| pick_model(app, value, saving, saved) }
             SettingsSelectRow { label: "Thinking", hint: "", icon: "diagnostics", value: c.effort.clone(), options: if thinking_available { c.thinking } else { vec![(c.effort.clone(), unavailable_label(&c.effort))] }, disabled: c.disabled || !thinking_available, busy: saving(),
-                onchange: move |value: String| pick_thinking(app, value, saving, saved, error) }
+                onchange: move |value: String| pick_thinking(app, value, saving, saved) }
             }
             if !c.available { p { role: "status", class: "settings-release-help", "The saved model isn't available. Choose another." } }
-            if let Some(error) = error() { p { role: "alert", class: "settings-release-error", "{error}" } }
         }
     }
 }
@@ -242,7 +212,6 @@ pub(crate) fn DesktopDefaults(
     use crate::features::settings::kit::{SkCard, SkRow, SkSection};
     let saving = use_signal(|| false);
     let saved = use_signal(|| false);
-    let error = use_signal(|| None::<String>);
     let c = choices(&app.read());
     let disabled = c.disabled || saving() || !active;
     let note = |value: &str, options: &[(String, String)]| -> String {
@@ -276,14 +245,14 @@ pub(crate) fn DesktopDefaults(
                     end: rsx! { div { class: "sk-control",
                         if disabled { span { class: "sk-note", "{agent_note}" } }
                         else { Dropdown { value: c.agent_id.clone(), options: agent_options, aria_label: "Agent", searchable: true,
-                            on_change: move |id: String| pick_agent(app, id, saving, saved, error) } }
+                            on_change: move |id: String| pick_agent(app, id, saving, saved) } }
                     } }
                 }
                 SkRow { title: "Model", icon: "brain",
                     end: rsx! { div { class: "sk-control",
                         if disabled { span { class: "sk-note", "{model_note}" } }
                         else { Dropdown { value: c.model_value.clone(), options: model_options, aria_label: "Model", searchable: true,
-                            on_change: move |value: String| pick_model(app, value, saving, saved, error) } }
+                            on_change: move |value: String| pick_model(app, value, saving, saved) } }
                     } }
                 }
                 SkRow { title: "Thinking",
@@ -302,12 +271,11 @@ pub(crate) fn DesktopDefaults(
                             }
                         }
                         else { Dropdown { value: c.effort.clone(), options: thinking_options, aria_label: "Thinking",
-                            on_change: move |value: String| pick_thinking(app, value, saving, saved, error) } }
+                            on_change: move |value: String| pick_thinking(app, value, saving, saved) } }
                     } }
                 }
             }
             if !c.available { p { class: "sk-note", role: "status", "The saved model isn't available. Choose another." } }
-            if let Some(error) = error() { p { class: "sk-alert", role: "alert", "{error}" } }
         }
     }
 }

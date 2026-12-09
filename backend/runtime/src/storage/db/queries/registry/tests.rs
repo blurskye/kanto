@@ -5,7 +5,6 @@ async fn database() -> Database {
     let pool = database.sqlite_pool().expect("sqlite fixture");
     for statement in [
         "create table if not exists tasks (id integer primary key autoincrement,title text not null,location text,created_at text not null default current_timestamp,updated_at text not null default current_timestamp)",
-        "create table if not exists workflows (id integer primary key autoincrement,title text not null,location text,created_at text not null default current_timestamp,updated_at text not null default current_timestamp)",
         "create table if not exists agents (id text primary key,name text not null,is_main_agent integer not null default 1,is_subagent integer not null default 0,description text not null,icon text not null,provider text not null,model text not null,default_thinking_variant text not null,prompt text not null default '',sort_order integer not null default 0,created_at text not null default current_timestamp,updated_at text not null default current_timestamp)",
     ] {
         sqlx::query(statement).execute(pool).await.unwrap();
@@ -95,15 +94,12 @@ async fn saving_an_existing_agent_updates_in_place_without_reshuffling() {
 }
 
 #[tokio::test]
-async fn sidebar_items_are_created_per_table_and_listed_newest_first() {
+async fn task_notes_are_listed_newest_first() {
     let database = database().await;
     let first = create_sidebar_item(&database, "tasks", "First", None)
         .await
         .unwrap();
     let second = create_sidebar_item(&database, "tasks", "Second", Some("/tmp/second"))
-        .await
-        .unwrap();
-    let workflow = create_sidebar_item(&database, "workflows", "Flow", None)
         .await
         .unwrap();
     let tasks = list_sidebar(&database, "tasks").await.unwrap();
@@ -112,46 +108,10 @@ async fn sidebar_items_are_created_per_table_and_listed_newest_first() {
         [second, first]
     );
     assert_eq!(tasks[0].location.as_deref(), Some("/tmp/second"));
-    let workflows = list_sidebar(&database, "workflows").await.unwrap();
-    assert_eq!(workflows.len(), 1);
-    assert_eq!(workflows[0].id, workflow);
     assert!(list_sidebar(&database, "projects").await.is_err());
     assert!(create_sidebar_item(&database, "projects", "No", None)
         .await
         .is_err());
-}
-
-#[tokio::test]
-async fn legacy_agent_column_statements_apply_in_order() {
-    let database = database().await;
-    save_agent(&database, &agent("coding", false, false))
-        .await
-        .unwrap();
-    save_agent(&database, &agent("review", false, true))
-        .await
-        .unwrap();
-    let pool = database.sqlite_pool().expect("sqlite fixture");
-    sqlx::query(
-        "update agents set name='Coding agent',prompt='you are a coding agent' where id='coding'",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    for statement in LEGACY_AGENT_COLUMN_STATEMENTS.iter().copied() {
-        sqlx::query(statement).execute(pool).await.unwrap();
-    }
-    let agents = list_agents(&database).await.unwrap();
-    assert_eq!(
-        agents.len(),
-        2,
-        "a user's agent is never deleted by the legacy rewrite"
-    );
-    assert_eq!(agents[0].id, "coding");
-    assert_eq!(agents[0].name, "Sisyphus");
-    assert_eq!(agents[0].description, "Fixture agent");
-    assert_eq!(agents[0].prompt, "");
-    assert!(!agents[0].is_main_agent);
-    assert!(!agents[0].is_subagent);
 }
 
 #[tokio::test]

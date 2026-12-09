@@ -4,15 +4,17 @@ use crate::storage::{
     db::{with_transaction, Database, Transaction},
     unix_timestamp,
 };
-use kanto_contracts::conversations::sessions::{ChatRuntimeSelection, DefaultRuntimeSelection};
+use kanto_contracts::{
+    conversations::sessions::{ChatRuntimeSelection, DefaultRuntimeSelection},
+    events::{AppEvent, ChangeDomain},
+};
 
-pub async fn save_chat_runtime(
-    database: &Database,
+pub(crate) async fn save_chat_runtime_in(
+    tx: &mut Transaction<'_>,
     selection: &ChatRuntimeSelection,
 ) -> anyhow::Result<()> {
-    let mut tx = database.write_transaction().await?;
     save_runtime_selection(
-        &mut tx,
+        tx,
         selection.chat_id,
         &selection.agent_id,
         &selection.provider_id,
@@ -21,7 +23,15 @@ pub async fn save_chat_runtime(
         selection.model_selection.as_ref(),
     )
     .await?;
-    tx.commit().await
+    for viewer in super::sidebar::chat_viewers(tx, &[selection.chat_id]).await? {
+        tx.publish(
+            &viewer,
+            AppEvent::DataChanged {
+                domain: ChangeDomain::Configuration,
+            },
+        );
+    }
+    Ok(())
 }
 
 /// Access preferences are written separately; model saves never overwrite them.
@@ -44,6 +54,14 @@ pub async fn save_runtime_selection(
         .bind(thinking_variant)
         .bind(unix_timestamp()?.to_string())
         .bind(selected)
+        .execute(&mut **tx.transaction_mut())
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn clear_worktree(tx: &mut Transaction<'_>, chat_id: i64) -> anyhow::Result<()> {
+    sqlx::query("update chat_runtime_selections set worktree_path=null where chat_id=$1")
+        .bind(chat_id)
         .execute(&mut **tx.transaction_mut())
         .await?;
     Ok(())
@@ -117,48 +135,44 @@ pub(crate) async fn initialize_runtime_for_access(
     tx: &mut Transaction<'_>,
     chat_id: i64,
 ) -> anyhow::Result<bool> {
-    with_transaction!(tx, |conn| {
-        let exists: bool = sqlx::query_scalar(
-            "select exists(select 1 from chat_runtime_selections where chat_id=$1)",
-        )
-        .bind(chat_id)
-        .fetch_one(&mut **conn)
-        .await?;
-        if exists {
-            return Ok(true);
-        }
-        let payload: Option<String> =
-            sqlx::query_scalar("select payload from machine_configuration where id=1")
-                .fetch_optional(&mut **conn)
-                .await?;
-        let configuration: Option<kanto_contracts::configuration::Configuration> = payload
-            .map(|payload| {
-                anyhow::ensure!(
-                    payload.len() <= 1024 * 1024,
-                    "Configuration exceeds bounds."
-                );
-                Ok::<_, anyhow::Error>(serde_json::from_str(&payload)?)
-            })
-            .transpose()?;
-        let Some(default) = configuration.and_then(|c| c.default_runtime) else {
-            return Ok(false);
-        };
-        if default.model_selection.is_none()
-            && (default.provider_id.trim().is_empty() || default.model_id.trim().is_empty())
+    let exists: bool =
+        sqlx::query_scalar("select exists(select 1 from chat_runtime_selections where chat_id=$1)")
+            .bind(chat_id)
+            .fetch_one(&mut **tx.transaction_mut())
+            .await?;
+    if exists {
+        return Ok(true);
+    }
+    let configuration = match super::super::configuration::load_configuration_in(tx).await {
+        Ok(configuration) => configuration,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<sqlx::Error>(),
+                Some(sqlx::Error::RowNotFound)
+            ) =>
         {
             return Ok(false);
         }
-        let selected = default
-            .model_selection
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        sqlx::query("insert into chat_runtime_selections(chat_id,agent_id,provider_id,model_id,thinking_variant,updated_at,model_selection_json) values($1,$2,$3,$4,$5,$6,$7) on conflict(chat_id) do nothing")
-            .bind(chat_id).bind(default.agent_id).bind(default.provider_id)
-            .bind(default.model_id).bind(default.thinking_variant.label())
-            .bind(unix_timestamp()?.to_string()).bind(selected).execute(&mut **conn).await?;
-        Ok(true)
-    })
+        Err(error) => return Err(error),
+    };
+    let Some(default) = configuration.default_runtime else {
+        return Ok(false);
+    };
+    if default.model_selection.is_none()
+        && (default.provider_id.trim().is_empty() || default.model_id.trim().is_empty())
+    {
+        return Ok(false);
+    }
+    let selected = default
+        .model_selection
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    sqlx::query("insert into chat_runtime_selections(chat_id,agent_id,provider_id,model_id,thinking_variant,updated_at,model_selection_json) values($1,$2,$3,$4,$5,$6,$7) on conflict(chat_id) do nothing")
+        .bind(chat_id).bind(default.agent_id).bind(default.provider_id)
+        .bind(default.model_id).bind(default.thinking_variant.label())
+        .bind(unix_timestamp()?.to_string()).bind(selected).execute(&mut **tx.transaction_mut()).await?;
+    Ok(true)
 }
 
 pub async fn legacy_load_default_runtime(
@@ -209,14 +223,18 @@ mod selection_tests {
             ),
             worktree: None,
         };
-        save_chat_runtime(&db, &selection).await.unwrap();
+        let mut tx = db.write_transaction().await.unwrap();
+        save_chat_runtime_in(&mut tx, &selection).await.unwrap();
+        tx.commit().await.unwrap();
         sqlx::query("update chat_runtime_selections set access_scope='read_only' where chat_id=1")
             .execute(db.pool())
             .await
             .unwrap();
         let mut next = selection.clone();
         next.access_scope = Some(kanto_contracts::runs::access::AccessScope::FullAccess);
-        save_chat_runtime(&db, &next).await.unwrap();
+        let mut tx = db.write_transaction().await.unwrap();
+        save_chat_runtime_in(&mut tx, &next).await.unwrap();
+        tx.commit().await.unwrap();
         let retained = load_chat_runtime(&db, 1).await.unwrap().unwrap();
         assert_eq!(retained.model_selection, selection.model_selection);
         assert_eq!(

@@ -89,12 +89,12 @@ async fn failed_postload_proof_does_not_publish_proxy_or_acquire_next_private_se
         .any(|p| p == "/api/settings/secrets/list"));
 }
 #[tokio::test]
-async fn retained_network_revision_and_ime_draft_keep_original_project_edit_fence() {
+async fn retained_network_revision_and_ime_draft_survive_view_changes() {
     let transport = transport();
     let (_dom, probe) = mount(transport.owner().await);
     let mut app = probe.borrow().app.unwrap();
     app.write().chat.input = EXACT.into();
-    let source = RequestOwner::view(probe.borrow().source.clone().unwrap());
+    let source = RequestOwner::machine(probe.borrow().source.clone().unwrap());
     assert_eq!(source.revalidate().await, Ok(()));
     let mut draft = Draft {
         revision: 3,
@@ -108,7 +108,14 @@ async fn retained_network_revision_and_ime_draft_keep_original_project_edit_fenc
     draft.activity.composition(true);
     app.write().ui.project_selection_view = Default::default();
     app.write().ui.project_selection_view = Default::default();
-    assert!(!draft.source.current());
+    app.with_mut(|state| {
+        state.chat.selected_chat = 2;
+        state.chat.attachment_epoch += 1;
+        state.auth.selection_epoch = Default::default();
+        state.runtime.selection_epoch = Default::default();
+    });
+    assert!(draft.source.current());
+    assert_eq!(draft.source.revalidate().await, Ok(()));
     assert!(draft.dirty() && draft.activity.composing);
     assert_eq!(draft.revision, 3);
     assert_eq!(app.peek().chat.input.as_bytes(), EXACT.as_bytes());

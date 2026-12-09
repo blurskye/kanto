@@ -86,6 +86,37 @@ impl Palette {
             Self::Rose => "Rose",
         }
     }
+    /// The hue and chroma a tinted palette shades surfaces with; Kanto is neutral.
+    pub(crate) fn tint(self) -> (u16, f64) {
+        match self {
+            Self::Kanto => (0, 0.0),
+            Self::Ocean => (235, 0.025),
+            Self::Grove => (160, 0.02),
+            Self::Ember => (45, 0.02),
+            Self::Iris => (295, 0.025),
+            Self::Rose => (355, 0.025),
+        }
+    }
+    /// The colours of this palette's mini window in one mode, for the scheme
+    /// and theme cards: its tinted surfaces and its accent.
+    pub(crate) fn look(self, dark: bool) -> String {
+        let (hue, tint) = self.tint();
+        let (content, side, line) = if dark {
+            (0.25, 0.185, 0.345)
+        } else {
+            (0.995, 0.95, 0.87)
+        };
+        let bar: f64 = if dark { line + 0.07 } else { line - 0.07 };
+        let tone = |lightness: f64| format!("oklch({lightness:.3} {tint} {hue})");
+        format!(
+            "--t-bg:{};--t-side:{};--t-line:{};--t-bar:{};--t-accent:{}",
+            tone(content),
+            tone(side),
+            tone(line),
+            tone(bar),
+            self.accent(dark)
+        )
+    }
     pub(crate) fn accent(self, dark: bool) -> &'static str {
         match (self, dark) {
             (Self::Kanto, _) => "#2f80ed",
@@ -102,14 +133,6 @@ impl Palette {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum DiffColors {
-    #[default]
-    Default,
-    Colorblind,
-    HighContrast,
-}
-
 /// Only faces that are bundled or supplied by the platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum CodeFont {
@@ -123,8 +146,6 @@ pub(crate) enum CodeFont {
 pub(crate) struct DeviceAppearance {
     pub(crate) theme_light: Palette,
     pub(crate) theme_dark: Palette,
-    pub(crate) accent: Option<u32>,
-    pub(crate) diff_colors: DiffColors,
     pub(crate) theme: Theme,
     pub(crate) scale: u16,
     pub(crate) code_size: u16,
@@ -144,8 +165,6 @@ impl Default for DeviceAppearance {
         Self {
             theme_light: Palette::Kanto,
             theme_dark: Palette::Kanto,
-            accent: None,
-            diff_colors: DiffColors::Default,
             theme: Theme::System,
             scale: DEFAULT_SCALE,
             code_size: DEFAULT_CODE_SIZE,
@@ -197,6 +216,9 @@ impl DeviceAppearance {
         }
         let value: serde_json::Value = serde_json::from_str(raw)
             .map_err(|_| "Saved appearance preferences are not valid JSON.".to_owned())?;
+        if !value.is_object() {
+            return Err("Saved appearance preferences must be a JSON object.".into());
+        }
         let mut result = Self::default();
         result.theme = match value["theme"].as_str() {
             Some("dark") => Theme::Dark,
@@ -206,12 +228,6 @@ impl DeviceAppearance {
         result.theme_light =
             serde_json::from_value(value["themeLight"].clone()).unwrap_or_default();
         result.theme_dark = serde_json::from_value(value["themeDark"].clone()).unwrap_or_default();
-        result.accent = value["accent"]
-            .as_u64()
-            .filter(|v| *v <= 0xffffff)
-            .map(|v| v as u32);
-        result.diff_colors =
-            serde_json::from_value(value["diffColors"].clone()).unwrap_or_default();
         result.motion = match value["motion"].as_str() {
             Some("on") => Motion::On,
             Some("off") => Motion::Off,
@@ -250,9 +266,6 @@ impl DeviceAppearance {
     }
 
     pub(crate) fn validate(self) -> Result<Self, String> {
-        if self.accent.is_some_and(|v| v > 0xffffff) {
-            return Err("Choose a valid accent color.".into());
-        }
         if !SCALES.contains(&self.scale) || !CODE_SIZES.contains(&self.code_size) {
             return Err("Choose a supported display scale and a code size from 10 to 18.".into());
         }
@@ -281,31 +294,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn theme_pairs_accent_and_diff_colors_round_trip_independently() {
+    fn theme_pairs_round_trip_independently() {
         let value = DeviceAppearance {
             theme_light: Palette::Ocean,
             theme_dark: Palette::Rose,
-            accent: Some(0x8b5cf6),
-            diff_colors: DiffColors::Colorblind,
             ..Default::default()
         };
         assert_eq!(
             DeviceAppearance::parse(&serde_json::to_string(&value).unwrap()).unwrap(),
             value
         );
-        let repaired = DeviceAppearance::parse(
-            r#"{"themeLight":"unknown","accent":16777216,"diffColors":"invalid"}"#,
-        )
-        .unwrap();
+        let repaired = DeviceAppearance::parse(r#"{"themeLight":"unknown"}"#).unwrap();
         assert_eq!(repaired.theme_light, Palette::Kanto);
-        assert_eq!(repaired.accent, None);
-        assert_eq!(repaired.diff_colors, DiffColors::Default);
-        assert!(DeviceAppearance {
-            accent: Some(0x1000000),
-            ..value
-        }
-        .validate()
-        .is_err());
+    }
+
+    /// Upgrade: a device saved before the accent and diff colours were removed
+    /// keeps every other choice, and the next save drops the old fields.
+    #[test]
+    fn saved_accent_and_diff_colors_are_dropped_on_upgrade() {
+        let old = r#"{"theme":"dark","themeLight":"Ocean","themeDark":"Rose","accent":9133302,"diffColors":"Colorblind","scale":110,"codeSize":14,"wordWrap":true}"#;
+        let upgraded = DeviceAppearance::parse(old).unwrap();
+        assert_eq!(
+            upgraded,
+            DeviceAppearance {
+                theme: Theme::Dark,
+                theme_light: Palette::Ocean,
+                theme_dark: Palette::Rose,
+                scale: 110,
+                code_size: 14,
+                word_wrap: true,
+                ..Default::default()
+            }
+        );
+        let saved = serde_json::to_string(&upgraded).unwrap();
+        assert!(
+            !saved.contains("accent") && !saved.contains("diffColors"),
+            "{saved}"
+        );
+        assert_eq!(DeviceAppearance::parse(&saved).unwrap(), upgraded);
+    }
+
+    #[test]
+    fn each_palette_look_carries_its_own_tint_and_accent() {
+        let kanto = Palette::Kanto.look(true);
+        assert!(kanto.contains("--t-bg:oklch(0.250 0 0)"), "{kanto}");
+        assert!(kanto.contains("--t-accent:#2f80ed"), "{kanto}");
+        let ocean = Palette::Ocean.look(false);
+        assert!(
+            ocean.contains("oklch(0.995 0.025 235)")
+                && ocean.contains("--t-bar:oklch(0.800 0.025 235)"),
+            "{ocean}"
+        );
+        assert!(ocean.contains(&format!("--t-accent:{}", Palette::Ocean.accent(false))));
     }
 
     #[test]
@@ -352,6 +392,9 @@ mod tests {
             12
         );
         assert!(DeviceAppearance::parse("{broken").is_err());
+        for non_object in ["null", "[]", "42", "true", r#""dark""#] {
+            assert!(DeviceAppearance::parse(non_object).is_err());
+        }
         assert!(DeviceAppearance::parse(&" ".repeat(4097)).is_err());
     }
 

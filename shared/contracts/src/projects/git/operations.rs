@@ -9,15 +9,6 @@ pub enum GitOperationsQuery {
     Get { request_id: String },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GitWaitReason {
-    Conflicts,
-    EmptyCommit,
-    Edit,
-    Credentials,
-    Signing,
-    Hook,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitOperationState {
     /// Admitted before effects. No settlement yet; NOT proof a process is alive.
     EffectInFlight,
@@ -25,14 +16,8 @@ pub enum GitOperationState {
     Succeeded,
     /// Observed failure, not a claim that partial effects were rolled back.
     Failed,
-    /// An observed sequencer/helper wait, never inferred from exit 1 alone.
-    Waiting(GitWaitReason),
-    /// Process cancellation was observed; this is not Git sequence abort.
+    /// Process cancellation was observed.
     Cancelled,
-    /// Git sequence abort was observed; not a generic promise to recover edits.
-    Aborted,
-    /// Git forgot sequence state; files/history may retain changes.
-    Quit,
     /// Effect/settlement could not be proved. Must not be replayed automatically.
     Unknown,
 }
@@ -42,7 +27,8 @@ pub struct GitOperationRecord {
     pub request_id: String,
     pub scope: GitScope,
     pub principal_id: String,
-    pub operation: GitOperation,
+    /// None when this record refers to a removed operation kind.
+    pub operation: Option<GitOperation>,
     pub preview_fingerprint: String,
     pub summary: String,
     pub state: GitOperationState,
@@ -51,6 +37,9 @@ pub struct GitOperationRecord {
     pub updated_at: i64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// One short-lived value per git operations query; boxing would change every constructor and pattern
+// across the crates that share this wire type for a few hundred bytes on the stack.
+#[allow(clippy::large_enum_variant)]
 pub enum GitOperationsResult {
     Page {
         scope: GitScope,
@@ -70,17 +59,16 @@ mod tests {
     #[test]
     fn missing_apply_identity_is_not_a_retry_default() {
         let request = serde_json::json!({"scope":{"runtime_id":"r","project_directory_id":"p","chat_id":null},
-            "operation":{"SwitchBranch":{"branch":"topic","object_id":"a"}},"expected_state":"state","confirmation":null});
+            "operation":{"SwitchBranch":{"branch":"topic","object_id":"a"}},"expected_state":"state"});
         assert!(serde_json::from_value::<super::super::GitApplyRequest>(request).is_err());
     }
     #[test]
-    fn waits_cancel_abort_quit_and_unknown_round_trip_distinctly() {
+    fn operation_states_round_trip_distinctly() {
         let states = [
             GitOperationState::EffectInFlight,
-            GitOperationState::Waiting(GitWaitReason::Conflicts),
+            GitOperationState::Succeeded,
+            GitOperationState::Failed,
             GitOperationState::Cancelled,
-            GitOperationState::Aborted,
-            GitOperationState::Quit,
             GitOperationState::Unknown,
         ];
         for (i, state) in states.iter().enumerate() {

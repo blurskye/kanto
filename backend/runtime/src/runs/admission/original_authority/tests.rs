@@ -4,7 +4,10 @@ use crate::{
     identity::caller::AuthenticatedCaller,
     resources::RuntimeResources,
     runs::{admission, coordinator, lifecycle, service},
-    storage::{db::queries, installed::DurableStore},
+    storage::{
+        db::{queries, test_support::TestDirectory},
+        installed::DurableStore,
+    },
 };
 use kanto_contracts::{
     configuration::OrdinaryChatBudget,
@@ -28,8 +31,23 @@ pub(crate) struct Fixture {
     pub(crate) calls: Arc<AtomicUsize>,
     /// Each inference request body the provider received, in order, titles excluded.
     pub(crate) bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-    root: std::path::PathBuf,
-    peer: tokio::task::JoinHandle<()>,
+    peer: Peer,
+    root: TestDirectory,
+}
+
+struct Peer(tokio::task::JoinHandle<()>);
+
+impl Peer {
+    async fn close(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 impl Fixture {
     pub(crate) fn context(&self) -> coordinator::RunContext<'_> {
@@ -95,9 +113,7 @@ impl Fixture {
             .shutdown_owned_work(Duration::from_secs(3))
             .await
             .clean());
-        self.peer.abort();
-        let _ = self.peer.await;
-        std::fs::remove_dir_all(self.root).unwrap();
+        self.peer.close().await;
     }
 }
 pub(crate) fn intent() -> AgentChatIntent {
@@ -150,8 +166,7 @@ pub(crate) async fn terminal(database: &crate::storage::db::Database, run: &str)
     .unwrap();
 }
 pub(crate) async fn fixture() -> Fixture {
-    let root = std::env::temp_dir().join(format!("kanto-original-run-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
+    let root = TestDirectory::new();
     let store = DurableStore::connect_at(
         &format!("sqlite://{}", root.join("fixture.sqlite3").display()),
         &root,
@@ -185,7 +200,8 @@ pub(crate) async fn fixture() -> Fixture {
         crate::configuration::service::load(&resources.store.database, caller.principal())
             .await
             .unwrap();
-    configuration.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
+    configuration.preferences.model_rules.all.codemode =
+        Some(kanto_contracts::configuration::Codemode::Off);
     crate::configuration::service::save_verified(&resources, &caller, configuration)
         .await
         .unwrap();
@@ -195,7 +211,7 @@ pub(crate) async fn fixture() -> Fixture {
     let recorded = bodies.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let peer = tokio::spawn(async move {
+    let peer = Peer(tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
@@ -239,7 +255,7 @@ pub(crate) async fn fixture() -> Fixture {
             let response = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
             socket.write_all(response.as_bytes()).await.unwrap();
         }
-    });
+    }));
     crate::providers::accounts::service::connect_account(
         &store.database,
         &resources.credentials,
@@ -475,9 +491,8 @@ async fn dropping_caller_view_does_not_cancel_independently_accepted_original_wo
         .shutdown_owned_work(Duration::from_secs(3))
         .await
         .clean());
-    peer.abort();
-    let _ = peer.await;
-    std::fs::remove_dir_all(root).unwrap();
+    peer.close().await;
+    drop(root);
 }
 
 #[tokio::test]
@@ -500,7 +515,7 @@ async fn ordinary_acceptance_rechecks_original_caller_after_writer_wait_before_a
     .unwrap();
     let before = f.resources.store.list_chats().await.unwrap();
     let url = format!("sqlite://{}", f.root.join("fixture.sqlite3").display());
-    let (database, waiting) = admission::tests::contention_tests::writer_waiter(
+    let (database, waiting) = crate::storage::db::test_support::writer_waiter(
         &url,
         sqlx::sqlite::SqliteJournalMode::Wal,
         Duration::from_secs(10),

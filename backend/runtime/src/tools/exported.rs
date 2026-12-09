@@ -1,6 +1,8 @@
 //! Provider-owned exported tools: the static catalog and its display/policy
 //! lookups, plus authenticated discovery and execution. Authenticated paths take
 //! the installed runtime's credential store and credential-operation guard.
+use crate::credentials::scrub::Scrubber;
+use crate::credentials::service::RotationPersistenceFailure;
 use crate::providers::adapter::ProviderAdapter;
 use crate::storage::db::Database;
 use kanto_contracts::providers::metadata::ProviderExportedTool;
@@ -48,14 +50,63 @@ pub(crate) fn bound_presentation(
     name: &str,
 ) -> Option<ProviderExportedTool> {
     let (provider, account, revision) = request.tool_accounts.get(name)?;
-    let key = serde_json::to_string(&(
-        catalog_namespace(),
+    cached_tool(
         request.execution_principal.as_deref()?,
         provider,
         account,
-        revision,
-    ))
-    .ok()?;
+        *revision,
+        name,
+    )
+}
+
+/// Resolve metadata for the exact pinned account. Only a selected search
+/// backend can discover on a cache miss, with the same guard as execution.
+pub(crate) async fn search_tool(
+    database: &Database,
+    credentials: &crate::credentials::CredentialCustody,
+    operation: &tokio::sync::Mutex<()>,
+    adapter: &'static dyn ProviderAdapter,
+    principal: &str,
+    run: &str,
+    chat: i64,
+    name: &str,
+    pin: &(String, String, i64),
+) -> anyhow::Result<Option<ProviderExportedTool>> {
+    let (provider, account, model_revision) = pin;
+    let (revision, observation) = crate::providers::accounts::observation::account_observation(
+        database, principal, provider, account,
+    )
+    .await?;
+    anyhow::ensure!(
+        observation.model_revision == *model_revision,
+        "Provider tool account revision changed."
+    );
+    if let Some(tool) = cached_tool(principal, provider, account, revision, name) {
+        return Ok(Some(tool));
+    }
+
+    let key =
+        serde_json::to_string(&(catalog_namespace(), principal, provider, account, revision))?;
+    let deadline = tokio::time::Instant::now() + EXPORTED_TOOL_DEADLINE;
+    let tools = tokio::time::timeout_at(deadline, async {
+        let (client, credential) = ExportedDispatch::new(database, run, chat, name, pin)
+            .prepare(credentials, operation, principal, adapter)
+            .await?;
+        dynamic_tools(adapter, key, &credential, &client, deadline).await
+    })
+    .await??;
+    Ok(tools.into_iter().find(|tool| tool.definition.name == name))
+}
+
+fn cached_tool(
+    principal: &str,
+    provider: &str,
+    account: &str,
+    revision: i64,
+    name: &str,
+) -> Option<ProviderExportedTool> {
+    let key = serde_json::to_string(&(catalog_namespace(), principal, provider, account, revision))
+        .ok()?;
     let cache = DYNAMIC_CATALOGS.get()?.lock().ok()?;
     cache
         .get(&key)?
@@ -143,14 +194,14 @@ mod tests {
                 vec![("a", a.clone()), ("b", b.clone())]
             };
             for (account, tool) in entries {
-                merge_account_tool(&mut catalog, adapter, tool, account, Some("b"));
+                merge_account_tool(&mut catalog, adapter, tool, account, 1, Some("b"));
             }
             assert_eq!(catalog.len(), 1);
             assert_eq!(catalog[0].1, b);
             assert_eq!(catalog[0].2.len(), 2);
             let mut unrelated = a.clone();
             unrelated.definition.name = "unrelated_tool".into();
-            merge_account_tool(&mut catalog, adapter, unrelated, "a", None);
+            merge_account_tool(&mut catalog, adapter, unrelated, "a", 1, None);
             assert_eq!(catalog.len(), 2);
         }
     }
@@ -170,9 +221,10 @@ mod tests {
             key.clone(),
             (Instant::now() - Duration::from_secs(600), tools.clone()),
         );
+        let deadline = tokio::time::Instant::now() + CATALOG_DEADLINE;
         // No captured transport: real discovery fails without sending a request.
         assert_eq!(
-            dynamic_tools(adapter, key.clone(), "fixture", &client)
+            dynamic_tools(adapter, key.clone(), "fixture", &client, deadline)
                 .await
                 .unwrap(),
             tools
@@ -180,13 +232,47 @@ mod tests {
         let attempted = cache.lock().unwrap()[&key].0;
         assert!(attempted.elapsed() < Duration::from_secs(1));
         assert_eq!(
-            dynamic_tools(adapter, key.clone(), "fixture", &client)
+            dynamic_tools(adapter, key.clone(), "fixture", &client, deadline)
                 .await
                 .unwrap(),
             tools
         );
         assert_eq!(cache.lock().unwrap().remove(&key).unwrap().0, attempted);
         std::fs::remove_dir_all(&fixture.root).unwrap();
+    }
+
+    #[test]
+    fn authenticated_response_masks_the_credential_in_text_and_sources() {
+        use crate::providers::adapter::ExportedToolResult;
+        use kanto_contracts::tools::{ToolSource, ToolSources};
+
+        let token = "rotated-fixture-credential";
+        let result = ExportedToolResult {
+            ok: true,
+            output: format!("result: {token}"),
+            sources: Some(ToolSources {
+                links: vec![ToolSource {
+                    title: token.into(),
+                    url: format!("https://example.invalid/?token={token}"),
+                    excerpt: Some(format!("excerpt: {token}")),
+                }],
+                more: false,
+            }),
+            updated_credential: Some(token.into()),
+        }
+        .redact_credential(token);
+        assert_eq!(result.output, "result: [REDACTED]");
+        let sources = result.sources.unwrap();
+        assert_eq!(sources.links[0].title, "[REDACTED]");
+        assert_eq!(
+            sources.links[0].url,
+            "https://example.invalid/?token=[REDACTED]"
+        );
+        assert_eq!(
+            sources.links[0].excerpt.as_deref(),
+            Some("excerpt: [REDACTED]")
+        );
+        assert_eq!(result.updated_credential.as_deref(), Some(token));
     }
 
     #[tokio::test]
@@ -236,7 +322,8 @@ pub async fn offered(
             .into_iter()
             .filter(|(_, tool, accounts)| {
                 pins.get(&tool.definition.name).is_some_and(|pin| {
-                    current.get(&tool.definition.name) == Some(pin) && accounts.contains(&pin.1)
+                    current.get(&tool.definition.name) == Some(pin)
+                        && accounts.iter().any(|(id, _)| id == &pin.1)
                 })
             })
             .map(|(adapter, tool, _)| (adapter, tool))
@@ -282,18 +369,20 @@ pub async fn owned_bindings(
 }
 
 /// Current discovery eligibility is account-specific, not provider-wide.
+/// Tool definition with the accounts that offer it and their discovery revisions
+/// (none for tools declared statically by an adapter).
+pub type CatalogTool = (
+    &'static dyn ProviderAdapter,
+    ProviderExportedTool,
+    Vec<(String, Option<i64>)>,
+);
+
 pub async fn catalog_accounts(
     database: &Database,
     credentials: &crate::credentials::CredentialCustody,
     operation: &tokio::sync::Mutex<()>,
     principal: &str,
-) -> anyhow::Result<
-    Vec<(
-        &'static dyn ProviderAdapter,
-        ProviderExportedTool,
-        Vec<String>,
-    )>,
-> {
+) -> anyhow::Result<Vec<CatalogTool>> {
     catalog_accounts_for(database, credentials, operation, principal, None).await
 }
 
@@ -303,19 +392,14 @@ async fn catalog_accounts_for(
     operation: &tokio::sync::Mutex<()>,
     principal: &str,
     pins: Option<&std::collections::BTreeMap<String, (String, String, i64)>>,
-) -> anyhow::Result<
-    Vec<(
-        &'static dyn ProviderAdapter,
-        ProviderExportedTool,
-        Vec<String>,
-    )>,
-> {
+) -> anyhow::Result<Vec<CatalogTool>> {
     anyhow::ensure!(
         std::ptr::eq(credentials.operations().as_ref(), operation),
         "This provider sign-in belongs to a different account."
     );
     crate::providers::accounts::observation::provider_principal(database, principal).await?;
     let mut catalog = Vec::new();
+    let deadline = tokio::time::Instant::now() + CATALOG_DEADLINE;
     let bindings = owned_bindings(database, principal).await?;
     for adapter in crate::providers::adapters::all_provider_adapters() {
         if pins.is_some_and(|pins| !pins.values().any(|pin| pin.0 == adapter.spec().id)) {
@@ -344,7 +428,7 @@ async fn catalog_accounts_for(
             (
                 adapter,
                 tool,
-                accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+                accounts.iter().map(|a| (a.id.clone(), None)).collect(),
             )
         }));
         if !adapter.has_dynamic_exported_tools() {
@@ -395,7 +479,11 @@ async fn catalog_accounts_for(
                     }
                 };
                 // Only this account's refresh is exclusive; other accounts' calls proceed.
-                let _refresh = credentials.lock_account(&account.id).await;
+                let Ok(refresh) =
+                    tokio::time::timeout_at(deadline, credentials.lock_account(&account.id)).await
+                else {
+                    continue;
+                };
                 let credential = if adapter.requires_credential() {
                     match crate::credentials::service::credential(
                         database,
@@ -418,8 +506,10 @@ async fn catalog_accounts_for(
                 } else {
                     String::new()
                 };
-                // A broken account must not hide the tools of every other account or stop a run.
-                match dynamic_tools(adapter, key, &credential, &client).await {
+                drop(refresh);
+                // Read-only discovery uses the captured credential, not the refresh lock.
+                // A broken account must not hide the tools of every other account.
+                match dynamic_tools(adapter, key, &credential, &client, deadline).await {
                     Ok(discovered) => discovered,
                     Err(_) => {
                         tracing::warn!(
@@ -447,7 +537,14 @@ async fn catalog_accounts_for(
                             && binding.tool_name == tool.definition.name
                     })
                     .map(|binding| binding.account_id.as_str());
-                merge_account_tool(&mut catalog, adapter, tool, &account.id, preferred);
+                merge_account_tool(
+                    &mut catalog,
+                    adapter,
+                    tool,
+                    &account.id,
+                    revision,
+                    preferred,
+                );
             }
         }
     }
@@ -467,14 +564,11 @@ async fn catalog_accounts_for(
 }
 
 fn merge_account_tool(
-    catalog: &mut Vec<(
-        &'static dyn ProviderAdapter,
-        ProviderExportedTool,
-        Vec<String>,
-    )>,
+    catalog: &mut Vec<CatalogTool>,
     adapter: &'static dyn ProviderAdapter,
     tool: ProviderExportedTool,
     account: &str,
+    revision: i64,
     preferred: Option<&str>,
 ) {
     if let Some((_, definition, eligible)) = catalog.iter_mut().find(|(owner, existing, _)| {
@@ -483,15 +577,16 @@ fn merge_account_tool(
         if preferred == Some(account) {
             *definition = tool;
         }
-        if !eligible.iter().any(|id| id == account) {
-            eligible.push(account.to_owned());
+        if !eligible.iter().any(|(id, _)| id == account) {
+            eligible.push((account.to_owned(), Some(revision)));
         }
     } else {
-        catalog.push((adapter, tool, vec![account.to_owned()]));
+        catalog.push((adapter, tool, vec![(account.to_owned(), Some(revision))]));
     }
 }
 
 const CATALOG_TTL: Duration = Duration::from_secs(5 * 60);
+const CATALOG_DEADLINE: Duration = Duration::from_secs(30);
 
 fn cached_dynamic_tools(key: &str) -> anyhow::Result<Option<Vec<ProviderExportedTool>>> {
     Ok(DYNAMIC_CATALOGS
@@ -508,38 +603,47 @@ pub async fn dynamic_tools(
     key: String,
     credential: &str,
     client: &crate::providers::data::AdapterClient,
+    deadline: tokio::time::Instant,
 ) -> anyhow::Result<Vec<ProviderExportedTool>> {
     let cache = DYNAMIC_CATALOGS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(tools) = cached_dynamic_tools(&key)? {
         return Ok(tools);
     }
-    let tools = match adapter.discover_exported_tools(client, credential).await {
-        Ok(tools) => tools,
-        Err(error) => {
-            if let Some((attempted_at, tools)) = cache
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Tool catalog cache unavailable."))?
-                .get_mut(&key)
-            {
-                // Keep the applicable cached catalog and back off another
-                // refresh, rather than retrying on every subsequent request.
-                *attempted_at = Instant::now();
-                return Ok(tools.clone());
-            }
-            let _ = error;
-            anyhow::bail!("Owned tool discovery failed; no new catalog was published.");
+    let database = client.credential_database();
+    let _pins = database.pinned_secrets.pin_provider(credential);
+    let scrub = Scrubber::load(database).await?;
+    let discovery = adapter
+        .discover_exported_tools(client, credential, deadline)
+        .await;
+    let mut cache = cache
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Tool catalog cache unavailable."))?;
+    if !discovery.as_ref().is_ok_and(|result| !result.timed_out) {
+        if let Some((attempted_at, tools)) = cache.get_mut(&key) {
+            // A failed or timed-out refresh must not evict the applicable catalog.
+            *attempted_at = Instant::now();
+            return Ok(tools.clone());
         }
-    };
+    }
+    let mut tools = discovery
+        .map_err(|_| anyhow::anyhow!("Owned tool discovery failed; no new catalog was published."))?
+        .tools;
+    tools.retain_mut(|tool| {
+        if scrub.contains(&tool.definition.name) || scrub.contains_json(&tool.definition.parameters)
+        {
+            return false;
+        }
+        tool.label = scrub.redact_output(&tool.label);
+        tool.definition.description = scrub.redact_output(&tool.definition.description);
+        serde_json::to_value(&*tool).is_ok_and(|value| !scrub.contains_json(&value))
+    });
     anyhow::ensure!(
-        serde_json::to_vec(&tools)?.len() <= 1024 * 1024 && tools.len() <= 256,
+        tools.len() <= 256 && serde_json::to_vec(&tools)?.len() <= 1024 * 1024,
         "Tool catalog exceeds limits."
     );
     for tool in &tools {
         crate::providers::validate_tool_name(&tool.definition.name)?;
     }
-    let mut cache = cache
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Tool catalog cache unavailable."))?;
     if cache.len() >= 64 {
         if let Some(oldest) = cache
             .iter()
@@ -587,7 +691,15 @@ pub async fn execute(
             chat_id,
             call,
         )
-        .await,
+        .await
+        .map_err(|error| {
+            if error.is::<RotationPersistenceFailure>() {
+                // The tool result must not expose a backend credential write error.
+                anyhow::anyhow!("Couldn't run the provider tool.")
+            } else {
+                error
+            }
+        }),
     )
 }
 
@@ -599,6 +711,74 @@ struct ExportedDispatch {
     pin: (String, String, i64),
     authority: Option<crate::projects::effect::LiveAuthority>,
 }
+impl ExportedDispatch {
+    fn new(
+        database: &Database,
+        run: &str,
+        chat: i64,
+        tool: &str,
+        pin: &(String, String, i64),
+    ) -> Self {
+        Self {
+            database: database.clone(),
+            run: run.into(),
+            chat,
+            tool: tool.into(),
+            pin: pin.clone(),
+            authority: crate::tools::dispatch::current_effect_authority(),
+        }
+    }
+
+    async fn prepare(
+        self,
+        credentials: &crate::credentials::CredentialCustody,
+        operation: &tokio::sync::Mutex<()>,
+        principal: &str,
+        adapter: &'static dyn ProviderAdapter,
+    ) -> anyhow::Result<(crate::providers::data::AdapterClient, String)> {
+        use crate::configuration::network::HttpDispatchGuard;
+
+        self.authorize().await?;
+        let database = self.database.clone();
+        let account = self.pin.1.clone();
+        let client = crate::providers::data::AdapterClient::capture_account(
+            &database,
+            credentials,
+            operation,
+            principal,
+            adapter,
+            &account,
+        )
+        .await?
+        .with_dispatch_guard(std::sync::Arc::new(self))
+        .with_token_received(crate::credentials::service::rotation_callback(
+            &database,
+            credentials,
+            Some(&account),
+        ));
+        // Only this account's credential refresh is exclusive.
+        let refresh = credentials.lock_account(&account);
+        tokio::pin!(refresh);
+        let refresh = loop {
+            client.authorize_dispatch().await?;
+            tokio::select! {
+                guard = &mut refresh => break guard,
+                _ = tokio::time::sleep(Duration::from_millis(75)) => {},
+            }
+        };
+        let client = client.with_refresh_lock(refresh);
+        client.authorize_dispatch().await?;
+        let credential = if adapter.requires_credential() {
+            crate::credentials::service::credential(&database, credentials, &account)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("The bound provider credential is unavailable."))?
+        } else {
+            String::new()
+        };
+        Ok((client, credential))
+    }
+}
+
 impl crate::configuration::network::HttpDispatchGuard for ExportedDispatch {
     fn authorize(
         &self,
@@ -612,8 +792,8 @@ impl crate::configuration::network::HttpDispatchGuard for ExportedDispatch {
                     })?;
             crate::policy::access::require_bound(&self.database, &request, &self.run, self.chat)
                 .await?;
-            crate::policy::access::require_effect(
-                crate::policy::access::captured(&request)?,
+            crate::policy::access::require_run_effect(
+                &request,
                 crate::policy::access::tool_effect(&self.tool),
             )?;
             anyhow::ensure!(
@@ -674,7 +854,7 @@ impl crate::configuration::network::HttpDispatchGuard for ExportedDispatch {
 /// Upper bound for one exported provider call, including its response body.
 const EXPORTED_TOOL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
-pub async fn execute_inner(
+pub(crate) async fn execute_inner(
     database: &Database,
     credentials: &crate::credentials::CredentialCustody,
     operation: &tokio::sync::Mutex<()>,
@@ -688,8 +868,8 @@ pub async fn execute_inner(
         .ok_or_else(|| anyhow::anyhow!("Run authority is unavailable."))?;
     // Known web tools need network access; all other exported tools still need
     // unrestricted access. Reject before account/credential/network work.
-    crate::policy::access::require_effect(
-        crate::policy::access::captured(&request)?,
+    crate::policy::access::require_run_effect(
+        &request,
         crate::policy::access::tool_effect(&call.name),
     )?;
     crate::policy::access::require_bound(database, &request, run_id, chat_id).await?;
@@ -735,55 +915,27 @@ pub async fn execute_inner(
             account.enabled && (account.credential_present || !adapter.requires_credential())
         })
         .ok_or_else(|| anyhow::anyhow!("The bound provider account is not enabled."))?;
-    let client = crate::providers::data::AdapterClient::capture_account(
-        database,
-        credentials,
-        operation,
-        principal,
-        adapter,
-        &account.id,
+    let deadline = tokio::time::Instant::now() + EXPORTED_TOOL_DEADLINE;
+    let (client, credential) = tokio::time::timeout_at(
+        deadline,
+        ExportedDispatch::new(database, run_id, chat_id, &call.name, pin).prepare(
+            credentials,
+            operation,
+            principal,
+            adapter,
+        ),
     )
-    .await?
-    .with_dispatch_guard(std::sync::Arc::new(ExportedDispatch {
-        database: database.clone(),
-        run: run_id.into(),
-        chat: chat_id,
-        tool: call.name.clone(),
-        pin: pin.clone(),
-        authority: crate::tools::dispatch::current_effect_authority(),
-    }))
-    .with_token_received(crate::credentials::service::rotation_callback(
-        database,
-        credentials,
-        Some(&account.id),
-    ));
-    // The tool may refresh this account's credential, so only this account's
-    // refresh is exclusive: tool calls for other accounts run concurrently.
-    let refresh = credentials.lock_account(&account.id);
-    tokio::pin!(refresh);
-    let wait_deadline = tokio::time::Instant::now() + EXPORTED_TOOL_DEADLINE;
-    let refresh = loop {
-        client.authorize_dispatch().await?;
-        tokio::select! {
-            guard = &mut refresh => break guard,
-            _ = tokio::time::sleep_until(wait_deadline) => anyhow::bail!("Provider credential preparation timed out."),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(75)) => {},
-        }
-    };
-    let client = client.with_refresh_lock(refresh);
-    let credential = if adapter.requires_credential() {
-        crate::credentials::service::credential(database, credentials, &account.id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("The bound provider credential is unavailable."))?
-    } else {
-        String::new()
-    };
+    .await
+    .map_err(|_| anyhow::anyhow!("Provider credential preparation timed out."))?
+    .map_err(|_| anyhow::anyhow!("Couldn't run the provider tool."))?;
+    let _pins = database.pinned_secrets.pin_provider(&credential);
+    let initial = Scrubber::load(database).await?;
     // All auxiliary requests share this exact captured transport and current
     // run/tool/account gate. A metadata cache cannot authorize an external call.
     crate::policy::access::require_bound(database, &request, run_id, chat_id).await?;
     // A stalled upstream must not hold this account's refresh lock or the run forever.
-    let result = tokio::time::timeout(
-        EXPORTED_TOOL_DEADLINE,
+    let result = tokio::time::timeout_at(
+        deadline,
         adapter.execute_exported_tool(
             &client,
             &call.name,
@@ -799,18 +951,46 @@ pub async fn execute_inner(
     )
     .await;
     let result = match result {
-        Ok(result) => result?,
-        Err(_) => {
+        Ok(Ok(result)) => result,
+        Ok(Err(error))
+            if !error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout)
+                    || cause.is::<tokio::time::error::Elapsed>()
+                    || cause.is::<crate::configuration::network::http::RequestTimedOut>()
+            }) =>
+        {
+            anyhow::bail!("Couldn't run the provider tool.");
+        }
+        _ if !client.tool_request_started() => {
+            anyhow::bail!("Provider tool setup timed out; no tool request was sent.");
+        }
+        Ok(Err(_)) | Err(_) => {
             return Ok(crate::tools::presentation::unknown(
                 "The provider tool did not answer in time; its outcome is unknown.",
-            ))
+            ));
         }
     };
-    if let Some(rotated) = result.updated_credential.as_deref() {
+    let mut result = result;
+    if !result.ok {
+        result.output = "Couldn't run the provider tool.".into();
+        result.sources = None;
+    }
+    if let Some(rotated) = result.updated_credential.take() {
         // Only the credential reference changes; `account` is the snapshot taken
         // before the tool ran and is not written back.
-        crate::credentials::service::rotate_credential(database, credentials, &account.id, rotated)
-            .await?;
+        crate::credentials::service::rotate_credential(
+            database,
+            credentials,
+            &account.id,
+            &rotated,
+        )
+        .await?;
+        let scrub = initial.combined(&Scrubber::load(database).await?);
+        result = result.scrub_output(&scrub);
+    } else {
+        result = result.scrub_output(&initial);
     }
     Ok(kanto_contracts::tools::ProjectToolResult {
         ok: result.ok,

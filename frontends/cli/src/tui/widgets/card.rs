@@ -1,9 +1,14 @@
 //! Scrollable rounded card rows, shared by transcript tools and code.
-use crate::tui::{theme, views::shell::fit_text};
+use crate::tui::{theme, widgets::fit_text};
 use ratatui::{
     style::Style,
     text::{Line, Span},
 };
+use std::ops::Range;
+
+fn trailing_fits(right: usize, width: usize, gap: usize) -> bool {
+    right > 0 && right + gap < width
+}
 
 pub(in crate::tui) fn trailing_line(
     mut left: Line<'static>,
@@ -18,7 +23,7 @@ pub(in crate::tui) fn trailing_line(
     }
     let right_style = right.style;
     let right_width = right.width();
-    let show_right = right_width > 0 && right_width + gap < width;
+    let show_right = trailing_fits(right_width, width, gap);
     let room = width - if show_right { right_width + gap } else { 0 };
     let mut available = room;
     left.spans.retain_mut(|span| {
@@ -58,25 +63,38 @@ impl Card {
         self.width.saturating_sub(4).max(1) as u16
     }
 
-    pub fn rule(self, mut left: Line<'static>, right: &Line<'static>, top: bool) -> Line<'static> {
+    pub fn rule(
+        self,
+        mut left: Line<'static>,
+        right: &Line<'static>,
+        top: bool,
+    ) -> (Line<'static>, Option<Range<u16>>) {
+        let label_width = right.width();
         if self.width < 5 {
-            return trailing_line(left, right, self.width, 1, " ");
+            let columns = trailing_fits(label_width, self.width, 1)
+                .then(|| (self.width - label_width) as u16..self.width as u16);
+            return (trailing_line(left, right, self.width, 1, " "), columns);
         }
         let mut right = right.clone();
         if left.width() > 0 {
             left.spans.insert(0, Span::raw(" "));
             left.spans.push(Span::raw(" "));
         }
-        if right.width() > 0 {
+        if label_width > 0 {
             right.spans.insert(0, Span::raw(" "));
             right.spans.push(Span::raw(" "));
         }
+        let inner_width = usize::from(self.inner_width());
+        let columns = trailing_fits(right.width(), inner_width, 1).then(|| {
+            let end = self.width - 3; // right frame and the label's trailing space
+            (end - label_width) as u16..end as u16
+        });
         let (first, last) = if top { ("╭", "╮") } else { ("╰", "╯") };
-        let inner = trailing_line(left, &right, self.inner_width().into(), 1, "─");
+        let inner = trailing_line(left, &right, inner_width, 1, "─");
         let mut spans = vec![Span::styled(format!("{first}─"), self.edge)];
         spans.extend(inner.spans);
         spans.push(Span::styled(format!("─{last}"), self.edge));
-        Line::from(spans).style(self.edge)
+        (Line::from(spans).style(self.edge), columns)
     }
 
     pub fn body(self, line: Line<'static>) -> Line<'static> {

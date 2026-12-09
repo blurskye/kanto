@@ -7,6 +7,7 @@
 
 use anyhow::Context as _;
 use dioxus::server::axum;
+use futures_util::FutureExt;
 use kanto_api::host::Frontend;
 use kanto_platform::installation::Directory;
 use kanto_runtime::resources::{InstallationLease, RuntimeResources, ShutdownReport};
@@ -33,6 +34,21 @@ pub(crate) fn with_cleanup_failures(
         .fold(error, |error, failure| match failure {
             Ok(()) => error,
             Err(failure) => error.context(format!("Startup cleanup also failed: {failure:#}")),
+        })
+}
+
+pub(crate) fn finish_cleanup<T>(
+    result: anyhow::Result<T>,
+    cleanup: impl IntoIterator<Item = anyhow::Result<()>>,
+) -> anyhow::Result<T> {
+    cleanup
+        .into_iter()
+        .fold(result, |result, cleanup| match (result, cleanup) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(cleanup)) => {
+                Err(error.context(format!("Cleanup also failed: {cleanup:#}")))
+            }
         })
 }
 
@@ -103,8 +119,9 @@ async fn serve_installed_until(
     tokio::pin!(serve);
     tokio::pin!(shutdown);
     let finished = tokio::select! {
-        result = &mut serve => Some(result),
+        biased;
         _ = &mut shutdown => None,
+        result = &mut serve => Some(result),
     };
     // Signal boundary: close admission and start graceful ingress drain before
     // awaiting any connection, so active subscribers can observe the terminal
@@ -118,9 +135,7 @@ async fn serve_installed_until(
                 stop_owned_work(resources, dispatcher, owned_bound),
                 languages.shutdown(owned_bound)
             );
-            // Both cleanup paths run even when either one fails.
-            language?;
-            return owned;
+            return finish_cleanup(owned, [language]);
         }
         stop_owned_work(resources, dispatcher, owned_bound).await
     };
@@ -183,27 +198,37 @@ pub async fn stop_owned_work(
     let report = resources
         .shutdown_owned_work(deadline.saturating_duration_since(tokio::time::Instant::now()))
         .await;
-    anyhow::ensure!(
-        dispatcher_stopped
-            && schedules_stopped
-            && embeddings_stopped
-            && attention_stopped
-            && connectors_stopped,
-        "Task, schedule, memory or connector background work did not stop cleanly within the shutdown bound."
-    );
-    anyhow::ensure!(
-        report.admission_quiesced,
-        "Runtime admission did not quiesce within the shutdown bound."
-    );
-    if !report.clean() {
-        return Err(UncleanOwnedShutdown { report }.into());
-    }
+    let owned = if report.clean() {
+        Ok(report)
+    } else {
+        Err(UncleanOwnedShutdown { report }.into())
+    };
+    let background = if dispatcher_stopped
+        && schedules_stopped
+        && embeddings_stopped
+        && attention_stopped
+        && connectors_stopped
+    {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("Task, schedule, memory or connector background work did not stop cleanly within the shutdown bound."))
+    };
     #[cfg(target_os = "linux")]
-    anyhow::ensure!(
-        resources.handles.terminals.unsettled_count() == 0,
-        "Terminal process cleanup was not confirmed."
-    );
-    Ok(report)
+    let terminals = if resources.handles.terminals.unsettled_count() == 0 {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "Terminal process cleanup was not confirmed."
+        ))
+    };
+    finish_cleanup(
+        owned,
+        [
+            background,
+            #[cfg(target_os = "linux")]
+            terminals,
+        ],
+    )
 }
 
 /// A refused daemon-owned stop: the bounded shutdown completed, but its report
@@ -228,13 +253,16 @@ impl std::error::Error for UncleanOwnedShutdown {}
 
 /// Standalone hosting of the shared graphical app; the caller supplies the
 /// component and no browser/platform graph pulls in backend startup.
-pub fn launch_ssr(app: fn() -> dioxus::prelude::Element) -> anyhow::Result<()> {
-    launch(kanto_api::host::ssr_frontend(app))
+pub fn launch_ssr(
+    app: fn() -> dioxus::prelude::Element,
+    setup_output: Option<std::io::Stdout>,
+) -> anyhow::Result<()> {
+    launch(kanto_api::host::ssr_frontend(app), setup_output)
 }
 
 /// Synchronous launcher boundary; the owned executor and canonical resources
 /// are created here and nowhere else.
-pub fn launch(frontend: Frontend) -> anyhow::Result<()> {
+pub fn launch(frontend: Frontend, setup_output: Option<std::io::Stdout>) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let data_dir = kanto_platform::paths::default_data_dir()?;
@@ -242,6 +270,7 @@ pub fn launch(frontend: Frontend) -> anyhow::Result<()> {
             dioxus::cli_config::fullstack_address_or_localhost(),
             &data_dir,
             frontend,
+            setup_output,
         )
         .await
     })
@@ -298,9 +327,13 @@ pub async fn open_resources(authority: &InstallationAuthority) -> anyhow::Result
     )
     .await?;
     kanto_runtime::conversations::calls::recover(&resources.store.database).await?;
-    #[cfg(target_os = "linux")]
-    kanto_runtime::execution::command::jobs::recover(&resources.store.database).await?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    kanto_runtime::execution::command::jobs::recover(
+        &resources.store.database,
+        &resources.data_dir,
+    )
+    .await?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     kanto_runtime::execution::command::jobs::remove_orphan_logs(
         &resources.store.database,
         &authority.directory.path,
@@ -314,8 +347,11 @@ pub async fn open_resources(authority: &InstallationAuthority) -> anyhow::Result
     kanto_runtime::hooks::recover(&resources.store.database).await?;
     // Interrupted banked-reset claims are settled from local state only; no provider request is sent.
     kanto_runtime::providers::resets::manual::recover(&resources.store.database).await?;
-    kanto_runtime::providers::accounts::scoped::bind_signed_in_tools(&resources.store.database)
-        .await?;
+    kanto_runtime::providers::accounts::service::recover_deleted_account_files(
+        &resources.store.database,
+        &resources.data_dir,
+    )
+    .await?;
     kanto_runtime::integrations::mcp::settings::McpSettings::new(
         resources.store.database.clone(),
         resources.credentials.clone(),
@@ -388,7 +424,13 @@ pub(crate) async fn start_dispatchers(
     }
 }
 
-pub async fn run(bind: SocketAddr, data_dir: &Path, frontend: Frontend) -> anyhow::Result<()> {
+pub async fn run(
+    bind: SocketAddr,
+    data_dir: &Path,
+    frontend: Frontend,
+    setup_output: Option<std::io::Stdout>,
+) -> anyhow::Result<()> {
+    check_setup_output(setup_output.as_ref())?;
     // Effect-free configuration preflight before the installation root or
     // daemon.lock can be created: an unsupported recorded or environment
     // configuration must not leave lifecycle files behind on refusal.
@@ -399,9 +441,21 @@ pub async fn run(bind: SocketAddr, data_dir: &Path, frontend: Frontend) -> anyho
     // transition, so a second host on the same root refuses before any copy.
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let authority = InstallationAuthority::acquire(data_dir)?;
+    // From here on, the folder as opened: system links on the way are resolved,
+    // and the language runtime checks that resources and security agree on it.
+    let opened = authority.directory.path.clone();
+    let data_dir = opened.as_path();
+    // Recovery can be inside a storage write or filesystem operation that
+    // cannot be cancelled safely. Preserve normal process signals until it
+    // finishes; install graceful shutdown before any background owners start.
     let resources = open_resources(&authority).await?;
+    let signal = shutdown_signal()?;
+    tokio::pin!(signal);
     #[cfg(target_os = "linux")]
     let (resources, connectors) = crate::installation::connectors::install(resources).await?;
+    if signal.as_mut().now_or_never().is_some() {
+        return Ok(());
+    }
     let store = &resources.store;
     let address = listener.local_addr()?;
     let development_proxy = if cfg!(debug_assertions) && dioxus::cli_config::is_cli_enabled() {
@@ -409,17 +463,21 @@ pub async fn run(bind: SocketAddr, data_dir: &Path, frontend: Frontend) -> anyho
     } else {
         None
     };
-    let (mut security, origin) = kanto_api::host::http_security(
+    let (security, origin) = kanto_api::host::http_security(
         store,
         data_dir,
         address,
         std::env::var("KANTO_PUBLIC_ORIGIN").ok(),
         development_proxy,
     )?;
-    if address.ip().is_loopback() || address.ip().is_unspecified() {
-        let endpoint = security.policy.engine_endpoint(address)?;
-        let _ = resources.handles.engine_endpoint.set(endpoint);
-    }
+    #[cfg(target_os = "linux")]
+    let security = {
+        let mut security = security;
+        if let Some(endpoint) = security.policy.engine_endpoint(address) {
+            let _ = resources.handles.engine_endpoint.set(endpoint);
+        }
+        security
+    };
     anyhow::ensure!(bind.ip().is_loopback() || origin.starts_with("https://"), "Non-loopback bindings require an HTTPS KANTO_PUBLIC_ORIGIN and protected TLS proxy ingress.");
     if !store.identity().owner_configured().await? {
         store.identity().ensure_initialization_token(data_dir)?;
@@ -437,7 +495,6 @@ pub async fn run(bind: SocketAddr, data_dir: &Path, frontend: Frontend) -> anyho
     let app = crate::installation::connectors::with_hook_capabilities(app, &resources);
     #[cfg(unix)]
     let app = languages.attach(app);
-    let ready_identity = store.identity().clone();
     #[cfg(feature = "iroh")]
     let iroh =
         kanto_api::iroh_runtime::native::start_server(resources.clone(), app.clone(), &origin)
@@ -450,17 +507,24 @@ pub async fn run(bind: SocketAddr, data_dir: &Path, frontend: Frontend) -> anyho
     #[cfg(feature = "iroh")]
     eprintln!("Kanto Bot Iroh endpoint: {}", iroh.endpoint_id());
     #[cfg(feature = "iroh")]
-    if !ready_identity.owner_configured().await.unwrap_or(true) {
-        match iroh
-            .create_bootstrap_ticket(kanto_platform::clock::unix_timestamp())
-            .await
-        {
-            Ok(ticket) => {
-                eprintln!("Pair the first device (owner) with this one-time ticket:\n{ticket}");
-                kanto_api::iroh_runtime::print_ticket_qr(&ticket);
-            }
-            Err(error) => eprintln!("Pairing ticket unavailable: {error}"),
+    if let Some(output) = setup_output {
+        let result = tokio::select! {
+            biased;
+            _ = &mut signal => return bounded_machine_shutdown(iroh.shutdown()).await,
+            result = show_setup_ticket(&iroh, output) => result,
+        };
+        if let Err(error) = result {
+            return Err(with_cleanup_failures(
+                error,
+                [bounded_machine_shutdown(iroh.shutdown()).await],
+            ));
         }
+    }
+    if signal.as_mut().now_or_never().is_some() {
+        #[cfg(feature = "iroh")]
+        return bounded_machine_shutdown(iroh.shutdown()).await;
+        #[cfg(not(feature = "iroh"))]
+        return Ok(());
     }
     // The dispatcher starts only after every fallible ingress/identity step, so
     // a startup failure cannot leak its background discovery loop. Its stop is
@@ -496,48 +560,105 @@ pub async fn run(bind: SocketAddr, data_dir: &Path, frontend: Frontend) -> anyho
         let error = with_cleanup_failures(error, [bounded_machine_shutdown(iroh.shutdown()).await]);
         return Err(error);
     }
+    kanto_runtime::providers::accounts::service::start_deleted_account_cleanup(&resources);
     eprintln!("Kanto Bot runtime listening at {origin}");
-    let report = serve_installed_until(
+    let serve = serve_installed_until(
         listener,
         app,
         &resources,
         tasks,
-        shutdown_signal(),
+        signal,
         INGRESS_DRAIN_BOUND,
         OWNED_SHUTDOWN_BOUND,
         #[cfg(unix)]
         Some(&languages),
-    )
-    .await;
+    );
+    let (report, ()) = tokio::join!(serve, crate::model_serving::run(&resources));
     // Machine ingress stops after the owned gate/HTTP boundary and before the
     // canonical store is dropped, bounded like the installed daemon path.
     #[cfg(feature = "iroh")]
-    let iroh_shutdown = tokio::time::timeout(IROH_SHUTDOWN_BOUND, iroh.shutdown())
-        .await
-        .map_err(|_| anyhow::anyhow!("Machine ingress shutdown timed out."));
-    report?;
-    #[cfg(feature = "iroh")]
-    iroh_shutdown??;
+    let report = finish_cleanup(report, [bounded_machine_shutdown(iroh.shutdown()).await]);
+    report.map(drop)
+}
+
+pub(crate) fn check_setup_output(output: Option<&std::io::Stdout>) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+
+    if let Some(output) = output {
+        anyhow::ensure!(cfg!(feature = "iroh"), "Machine pairing is unavailable.");
+        anyhow::ensure!(output.is_terminal(), "Run --setup-ticket in a terminal.");
+    }
     Ok(())
 }
 
-pub async fn shutdown_signal() {
+#[cfg(feature = "iroh")]
+async fn show_setup_ticket(
+    server: &kanto_api::iroh_runtime::native::RunningIrohServer,
+    output: std::io::Stdout,
+) -> anyhow::Result<()> {
+    let ticket = server
+        .create_setup_ticket()
+        .await
+        .context("Could not create a first-owner pairing ticket.")?;
+    // A blocked terminal must not hold up shutdown. Tokio would wait for a
+    // spawn_blocking worker when dropping the launcher's runtime.
+    let (sent, written) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            if !sent.is_closed() {
+                let _ = sent.send(write_setup_ticket(output, &ticket));
+            }
+        })
+        .context("Could not start setup ticket output.")?;
+    written
+        .await
+        .context("Setup ticket output did not finish.")?
+}
+
+#[cfg(feature = "iroh")]
+pub(crate) fn write_setup_ticket(output: std::io::Stdout, ticket: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let mut output = output.lock();
+    writeln!(
+        output,
+        "Pair the first device with this one-time ticket:\n{ticket}"
+    )?;
+    if let Some(qr) = kanto_api::iroh_runtime::native::render_ticket_qr(ticket) {
+        writeln!(output, "{qr}")?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+/// Register listeners before starting background owners. Once received, the
+/// signal is observed at the next startup boundary or by the serving loop.
+pub(crate) fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = ()>> {
     #[cfg(unix)]
     {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! {
+                _ = terminate.recv() => {},
+                _ = interrupt.recv() => {},
             }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
+        })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        let mut interrupt = tokio::signal::windows::ctrl_c()?;
+        let mut close = tokio::signal::windows::ctrl_close()?;
+        Ok(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {},
+                _ = close.recv() => {},
+            }
+        })
     }
 }
 
-#[cfg(test)]
+// The fixtures make owner-only folders the Unix way.
+#[cfg(all(test, unix))]
 mod tests;

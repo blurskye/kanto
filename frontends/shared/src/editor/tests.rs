@@ -14,10 +14,9 @@ fn snapshot(content: &str) -> FileSnapshot {
 }
 
 #[test]
-fn borrowed_projections_and_owner_adoption_keep_same_buffer_undo_and_save_checkpoint() {
+fn borrowed_projections_keep_undo_and_save_checkpoint() {
     let source = "alpha\r\n日本🙂\n";
-    let mut first_owner = Some(Box::new(Buffer::open(snapshot(source)).unwrap()));
-    let buffer = first_owner.as_deref_mut().unwrap();
+    let mut buffer = Buffer::open(snapshot(source)).unwrap();
     let original_selection = Selection { anchor: 5, head: 0 };
     buffer.select(vec![original_selection]).unwrap();
     buffer.insert(buffer.revision(), "e\u{301}").unwrap();
@@ -29,12 +28,10 @@ fn borrowed_projections_and_owner_adoption_keep_same_buffer_undo_and_save_checkp
         visible_lines: 8,
     };
     buffer.view = retained_view.clone();
-    let original_object = buffer as *const Buffer;
     let revision = buffer.revision();
     let ticket: SaveTicket = buffer.save_ticket().unwrap();
 
-    // Different surfaces may project the source, but must not reopen a model
-    // from that projection. Read APIs do not consume Undo or change selection.
+    // Read APIs do not consume Undo or change selection.
     assert_eq!(buffer.slice(buffer.line_range(0)), "e\u{301}");
     assert_eq!(buffer.slice(buffer.line_range(1)), "日本🙂");
     assert_eq!(buffer.position(buffer.byte_at(1, 2)), (1, 2));
@@ -42,52 +39,46 @@ fn borrowed_projections_and_owner_adoption_keep_same_buffer_undo_and_save_checkp
     assert_eq!(buffer.selections(), &[Selection::caret(3)]);
     assert_eq!(buffer.revision(), revision);
 
-    // Move the owned allocation, not a source snapshot or an independent clone.
-    let mut second_owner = vec![first_owner.take().unwrap()];
-    assert!(first_owner.is_none());
-    let adopted = second_owner[0].as_mut();
-    assert!(std::ptr::eq(original_object, adopted as *const Buffer));
-    assert_eq!(adopted.view, retained_view);
-    assert_eq!(adopted.selections(), &[Selection::caret(3)]);
-    assert_eq!(adopted.revision(), revision);
-    assert!(adopted.can_undo());
-    assert!(adopted.dirty());
+    assert_eq!(buffer.view, retained_view);
+    assert_eq!(buffer.selections(), &[Selection::caret(3)]);
+    assert_eq!(buffer.revision(), revision);
+    assert!(buffer.can_undo());
+    assert!(buffer.dirty());
 
-    // A previously captured save can finish after adoption and a newer edit.
-    adopted.insert(adopted.revision(), "x").unwrap();
+    // A previously captured save can finish after a newer edit.
+    buffer.insert(buffer.revision(), "x").unwrap();
     let newer = "e\u{301}x\r\n日本🙂\n";
     let acknowledgement = FileSnapshot {
-        target: adopted.target.clone(),
+        target: buffer.target.clone(),
         revision: FileRevision("cd".repeat(32)),
         content: ticket.request.content.clone(),
     };
-    assert!(adopted.acknowledge(&ticket, &acknowledgement));
-    assert_eq!(adopted.source(), newer);
-    assert_eq!(adopted.selections(), &[Selection::caret(4)]);
-    assert!(adopted.dirty());
-    assert!(adopted.undo(adopted.revision()).unwrap());
-    assert_eq!(adopted.source(), edited);
+    assert!(buffer.acknowledge(&ticket, &acknowledgement));
+    assert_eq!(buffer.source(), newer);
+    assert_eq!(buffer.selections(), &[Selection::caret(4)]);
+    assert!(buffer.dirty());
+    assert!(buffer.undo(buffer.revision()).unwrap());
+    assert_eq!(buffer.source(), edited);
     assert!(
-        !adopted.dirty(),
+        !buffer.dirty(),
         "Undo reaches the acknowledged saved checkpoint"
     );
-    assert!(adopted.undo(adopted.revision()).unwrap());
-    assert_eq!(adopted.source(), source);
-    assert_eq!(adopted.selections(), &[original_selection]);
+    assert!(buffer.undo(buffer.revision()).unwrap());
+    assert_eq!(buffer.source(), source);
+    assert_eq!(buffer.selections(), &[original_selection]);
     assert!(
-        adopted.dirty(),
+        buffer.dirty(),
         "original source is older than the saved checkpoint"
     );
-    assert!(adopted.redo(adopted.revision()).unwrap());
-    assert!(adopted.redo(adopted.revision()).unwrap());
-    assert_eq!(adopted.source(), newer);
-    assert_eq!(adopted.source_revision, acknowledgement.revision);
+    assert!(buffer.redo(buffer.revision()).unwrap());
+    assert!(buffer.redo(buffer.revision()).unwrap());
+    assert_eq!(buffer.source(), newer);
+    assert_eq!(buffer.source_revision, acknowledgement.revision);
 }
 
 #[test]
-fn adopting_owned_buffer_preserves_uncommitted_composition_and_one_undo_transaction() {
-    let mut first_owner = Some(Buffer::open(snapshot("one/two")).unwrap());
-    let buffer = first_owner.as_mut().unwrap();
+fn composition_preserves_selections_and_commits_one_undo_transaction() {
+    let mut buffer = Buffer::open(snapshot("one/two")).unwrap();
     let selections = vec![
         Selection { anchor: 3, head: 0 },
         Selection { anchor: 7, head: 4 },
@@ -98,22 +89,20 @@ fn adopting_owned_buffer_preserves_uncommitted_composition_and_one_undo_transact
     assert_eq!(buffer.source(), "one/two");
     assert_eq!(buffer.revision(), 0);
 
-    let mut adopted = first_owner.take().unwrap();
-    assert!(first_owner.is_none());
-    assert!(adopted.composing());
-    assert_eq!(adopted.preedit(), "👩🏽‍");
-    assert_eq!(adopted.selections(), selections);
-    assert!(matches!(adopted.save_ticket(), Err(BufferError::Composing)));
-    assert_eq!(adopted.undo(0), Err(BufferError::Composing));
-    adopted.commit_composition("👩🏽‍🚀").unwrap();
-    assert_eq!(adopted.source(), "👩🏽‍🚀/👩🏽‍🚀");
-    assert_eq!(adopted.revision(), 1);
-    assert!(!adopted.composing());
-    assert!(adopted.undo(1).unwrap());
-    assert_eq!(adopted.source(), "one/two");
-    assert_eq!(adopted.selections(), selections);
-    assert!(!adopted.dirty());
-    assert!(adopted.redo(2).unwrap());
-    assert_eq!(adopted.source(), "👩🏽‍🚀/👩🏽‍🚀");
-    assert_eq!(adopted.source_revision, FileRevision("ab".repeat(32)));
+    assert!(buffer.composing());
+    assert_eq!(buffer.preedit(), "👩🏽‍");
+    assert_eq!(buffer.selections(), selections);
+    assert!(matches!(buffer.save_ticket(), Err(BufferError::Composing)));
+    assert_eq!(buffer.undo(0), Err(BufferError::Composing));
+    buffer.commit_composition("👩🏽‍🚀").unwrap();
+    assert_eq!(buffer.source(), "👩🏽‍🚀/👩🏽‍🚀");
+    assert_eq!(buffer.revision(), 1);
+    assert!(!buffer.composing());
+    assert!(buffer.undo(1).unwrap());
+    assert_eq!(buffer.source(), "one/two");
+    assert_eq!(buffer.selections(), selections);
+    assert!(!buffer.dirty());
+    assert!(buffer.redo(2).unwrap());
+    assert_eq!(buffer.source(), "👩🏽‍🚀/👩🏽‍🚀");
+    assert_eq!(buffer.source_revision, FileRevision("ab".repeat(32)));
 }

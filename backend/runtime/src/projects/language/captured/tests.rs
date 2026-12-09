@@ -1,14 +1,12 @@
 use super::*;
+use crate::conversations::StoredMessage;
 use crate::storage::db::queries::conversations as queries;
-use kanto_contracts::{
-    conversations::sessions::StoredMessage,
-    tools::{ToolPresentation, ToolPresentationKind},
-};
+use kanto_contracts::tools::{ToolPresentation, ToolPresentationKind};
 use sha2::{Digest, Sha256};
 
 struct Fixture {
     owner: LanguageService,
-    principal: Principal,
+    caller: LiveLanguageCaller,
     chat: i64,
 }
 impl Fixture {
@@ -27,11 +25,10 @@ impl Fixture {
             .issue_session("owner", auth_now().unwrap())
             .await
             .unwrap();
-        let principal = identity
-            .authenticate(&session.token, auth_now().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+        let caller =
+            LiveLanguageCaller::from_session("captured-runtime".into(), identity, session.token)
+                .await
+                .unwrap();
         let chat = queries::create_chat(&db, "Snapshots").await.unwrap();
         // A deliberately absent data directory: detached syntax must not need
         // a project root, active editor document or LSP registration.
@@ -45,7 +42,7 @@ impl Fixture {
         );
         Self {
             owner,
-            principal,
+            caller,
             chat,
         }
     }
@@ -144,7 +141,7 @@ async fn actual_rust_and_typescript_captures_parse_stored_snapshots_not_todays_f
                 .await;
             let result = f
                 .owner
-                .captured_syntax(&f.principal, request.clone())
+                .captured_syntax(&f.caller, request.clone())
                 .await
                 .unwrap();
             let text = if side == EvidenceSide::Before {
@@ -166,11 +163,7 @@ async fn actual_rust_and_typescript_captures_parse_stored_snapshots_not_todays_f
                 "CURRENT DISK IS NOT CAPTURED SOURCE\n"
             );
             std::fs::remove_file(&path).unwrap();
-            let again = f
-                .owner
-                .captured_syntax(&f.principal, request)
-                .await
-                .unwrap();
+            let again = f.owner.captured_syntax(&f.caller, request).await.unwrap();
             assert_eq!(
                 result, again,
                 "no current-file substitution, even after deletion"
@@ -220,7 +213,7 @@ async fn captured_sources_use_every_supported_editor_language_extension() {
                 .await;
             let result = f
                 .owner
-                .captured_syntax(&f.principal, request.clone())
+                .captured_syntax(&f.caller, request.clone())
                 .await
                 .unwrap();
             assert_eq!(result.language, language, "{extension}");
@@ -236,8 +229,34 @@ async fn captured_sources_use_every_supported_editor_language_extension() {
 #[tokio::test]
 async fn bounded_cache_unknown_language_and_authority_rechecked_on_hits() {
     let f = Fixture::new().await;
-    let denied = Principal::verified("viewer".into(), "viewer".into());
-    let stale_admin = Principal::verified("not-a-current-user".into(), "admin".into());
+    crate::storage::db::queries::identity::fixture_tool_visibility_subjects(&f.owner.database)
+        .await
+        .unwrap();
+    let identity = IdentityService::new(f.owner.database.clone());
+    let session = identity
+        .issue_session("reader", auth_now().unwrap())
+        .await
+        .unwrap();
+    let reader = LiveLanguageCaller::from_session(
+        f.owner.runtime_id.clone(),
+        identity.clone(),
+        session.token,
+    )
+    .await
+    .unwrap();
+    assert!(!reader.verify().await.unwrap().is_admin());
+    let session = identity
+        .issue_session("owner", auth_now().unwrap())
+        .await
+        .unwrap();
+    let stale_admin = LiveLanguageCaller::from_session(
+        f.owner.runtime_id.clone(),
+        identity.clone(),
+        session.token.clone(),
+    )
+    .await
+    .unwrap();
+    identity.revoke_session(&session.token).await.unwrap();
     for n in 0..12 {
         let request = f
             .request(
@@ -249,7 +268,7 @@ async fn bounded_cache_unknown_language_and_authority_rechecked_on_hits() {
             .await;
         assert!(f
             .owner
-            .captured_syntax(&denied, request.clone())
+            .captured_syntax(&reader, request.clone())
             .await
             .is_err());
         assert!(f
@@ -258,19 +277,19 @@ async fn bounded_cache_unknown_language_and_authority_rechecked_on_hits() {
             .await
             .is_err());
         f.owner
-            .captured_syntax(&f.principal, request.clone())
+            .captured_syntax(&f.caller, request.clone())
             .await
             .unwrap();
         assert!(f
             .owner
-            .captured_syntax(&denied, request.clone())
+            .captured_syntax(&reader, request.clone())
             .await
             .is_err());
         let mut wrong_runtime = request;
         wrong_runtime.runtime_id = "another-runtime".into();
         assert!(f
             .owner
-            .captured_syntax(&f.principal, wrong_runtime)
+            .captured_syntax(&f.caller, wrong_runtime)
             .await
             .is_err());
     }
@@ -288,7 +307,7 @@ async fn bounded_cache_unknown_language_and_authority_rechecked_on_hits() {
         .await;
     let result = f
         .owner
-        .captured_syntax(&f.principal, request.clone())
+        .captured_syntax(&f.caller, request.clone())
         .await
         .unwrap();
     assert!(result.valid_for(&request));
@@ -316,7 +335,7 @@ async fn cached_evidence_requires_current_owner_and_the_same_immutable_message_b
         .await;
     let first = f
         .owner
-        .captured_syntax(&f.principal, request.clone())
+        .captured_syntax(&f.caller, request.clone())
         .await
         .unwrap();
     assert_eq!(first.queried_text, "fn captured() {}\n");
@@ -327,7 +346,7 @@ async fn cached_evidence_requires_current_owner_and_the_same_immutable_message_b
         .unwrap();
     assert!(
         f.owner
-            .captured_syntax(&f.principal, request.clone())
+            .captured_syntax(&f.caller, request.clone())
             .await
             .is_err(),
         "cache hit cannot preserve a disabled owner's authority"
@@ -338,7 +357,7 @@ async fn cached_evidence_requires_current_owner_and_the_same_immutable_message_b
         .unwrap();
     assert_eq!(
         f.owner
-            .captured_syntax(&f.principal, request.clone())
+            .captured_syntax(&f.caller, request.clone())
             .await
             .unwrap(),
         first
@@ -359,7 +378,7 @@ async fn cached_evidence_requires_current_owner_and_the_same_immutable_message_b
         .unwrap();
     assert!(
         f.owner
-            .captured_syntax(&f.principal, request.clone())
+            .captured_syntax(&f.caller, request.clone())
             .await
             .is_err(),
         "cached tree cannot substitute for original stored presentation revision"
@@ -371,10 +390,7 @@ async fn cached_evidence_requires_current_owner_and_the_same_immutable_message_b
         .await
         .unwrap();
     assert!(
-        f.owner
-            .captured_syntax(&f.principal, request)
-            .await
-            .is_err(),
+        f.owner.captured_syntax(&f.caller, request).await.is_err(),
         "missing original evidence never falls back to a tree or today's file"
     );
     f.owner.shutdown().await.unwrap();
@@ -394,7 +410,7 @@ async fn subrange_spans_are_absolute_clipped_and_scalar_aligned() {
     };
     let result = f
         .owner
-        .captured_syntax(&f.principal, request.clone())
+        .captured_syntax(&f.caller, request.clone())
         .await
         .unwrap();
     assert_eq!(result.queried_text, "🙂中");
@@ -404,10 +420,6 @@ async fn subrange_spans_are_absolute_clipped_and_scalar_aligned() {
         .iter()
         .any(|s| s.capture.starts_with("string")));
     request.range.start += 1;
-    assert!(f
-        .owner
-        .captured_syntax(&f.principal, request)
-        .await
-        .is_err());
+    assert!(f.owner.captured_syntax(&f.caller, request).await.is_err());
     f.owner.shutdown().await.unwrap();
 }

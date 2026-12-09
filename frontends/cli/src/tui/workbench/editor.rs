@@ -5,7 +5,7 @@ mod language;
 mod modal;
 use crate::tui::theme;
 use crossterm::event::{Event, KeyCode, KeyModifiers};
-pub(super) use external::{handoff, HandoffUnknown};
+pub(super) use external::{handoff, HandoffError};
 use kanto_client::{connection::ClientError, projects::language::LanguageConnection};
 use kanto_contracts::projects::language::*;
 pub(super) use kanto_frontend_shared::editor::{incremental_edit, language_id};
@@ -114,9 +114,15 @@ pub(super) struct SearchForm {
     needle: String,
     replacement: String,
     replace_focus: bool,
+    no_match: bool,
 }
 impl SearchForm {
+    pub fn no_match(&self) -> bool {
+        self.no_match
+    }
+
     pub fn handle(&mut self, event: &Event, buffer: &mut Buffer) -> Result<(), BufferError> {
+        self.no_match = false;
         match event {
             Event::Key(key) if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) => {
                 self.replace_focus = !self.replace_focus
@@ -127,7 +133,7 @@ impl SearchForm {
                 buffer.replace_all(buffer.revision(), &self.needle, &self.replacement)?;
             }
             Event::Key(key) if key.code == KeyCode::Enter => {
-                buffer.find_next(&self.needle)?;
+                self.no_match = !buffer.find_next(&self.needle)?;
             }
             Event::Key(key)
                 if key.code == KeyCode::Char('a')
@@ -158,10 +164,77 @@ impl SearchForm {
         Ok(())
     }
 }
-pub(super) fn draw_search(frame: &mut Frame<'_>, area: Rect, form: &SearchForm) {
-    frame.render_widget(Paragraph::new(vec![Line::raw("Find/replace · Tab field · Enter next · Ctrl+Enter replace all · Ctrl+A multicursor · Esc Back"),
-        Line::raw(format!("{}Find: {}", if !form.replace_focus { "▸" } else { " " }, super::safe_text(&form.needle))),
-        Line::raw(format!("{}Replace: {}", if form.replace_focus { "▸" } else { " " }, super::safe_text(&form.replacement)))]), area);
+pub(super) fn search_height(height: u16) -> u16 {
+    height.saturating_sub(1).min(3).max(u16::from(height > 0))
+}
+
+pub(super) fn draw_search(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    form: &SearchForm,
+    no_color: bool,
+    focused: bool,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let paint = theme::style(no_color, theme::TEXT, theme::INPUT);
+    let mut y = area.y;
+    for (replace, label, input) in [
+        (false, "Find: ", form.needle.as_str()),
+        (true, "Replace: ", form.replacement.as_str()),
+    ] {
+        let active = replace == form.replace_focus;
+        if !active && area.height == 1 {
+            continue;
+        }
+        let prefix = if usize::from(area.width) > label.width() {
+            label
+        } else {
+            ""
+        };
+        let width = usize::from(area.width) - prefix.width();
+        let (field, caret) = crate::tui::widgets::field_view(input, input.len(), width);
+        frame.render_widget(
+            Paragraph::new(format!("{prefix}{field}")).style(paint),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        if active && focused {
+            frame.set_cursor_position((area.x + (prefix.width() + caret) as u16, y));
+        }
+        y += 1;
+    }
+    if y < area.bottom() {
+        let hints = if form.no_match {
+            Line::raw("No matches")
+        } else {
+            crate::tui::widgets::hint_footer(
+                &[
+                    ("Enter next", 0),
+                    ("Tab field", 1),
+                    ("Ctrl+Enter replace all", 2),
+                    ("Ctrl+A multicursor", 3),
+                    ("Esc Back", 1),
+                ],
+                area.width,
+                no_color,
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(hints).style(paint),
+            Rect::new(area.x, y, area.width, 1),
+        );
+    } else if form.no_match && area.height == 2 {
+        frame.render_widget(
+            Paragraph::new("No matches").style(paint),
+            Rect::new(
+                area.x,
+                area.y + u16::from(!form.replace_focus),
+                area.width,
+                1,
+            ),
+        );
+    }
 }
 
 fn visible_range(buffer: &Buffer, head: usize) -> ByteRange {
@@ -193,13 +266,26 @@ pub(super) struct Glyph {
     pub width: usize,
     pub text: String,
 }
+fn line_width(text: &str, start: usize) -> usize {
+    text.graphemes(true).fold(start, |column, grapheme| {
+        column
+            + if grapheme == "\t" {
+                4 - column % 4
+            } else if grapheme.chars().any(char::is_control) {
+                // The display replaces control characters with single-cell glyphs.
+                grapheme.chars().count()
+            } else {
+                grapheme.width().max(1)
+            }
+    })
+}
 fn glyphs(text: &str, start: usize) -> impl Iterator<Item = Glyph> + '_ {
     let mut column = 0;
     text.grapheme_indices(true).map(move |(byte, grapheme)| {
         let value = if grapheme == "\t" {
             " ".repeat(4 - column % 4)
         } else {
-            super::safe_text(grapheme)
+            crate::render::display_text(grapheme)
         };
         let width = UnicodeWidthStr::width(value.as_str()).max(1);
         let text = if UnicodeWidthStr::width(value.as_str()) == 0 {
@@ -267,6 +353,7 @@ pub(super) fn visible_row(
     let range = buffer.line_range(line);
     let text = buffer.slice(range.clone());
     let mut spans = vec![];
+    let mut syntax = syntax.iter().peekable();
     for glyph in glyphs(&text, range.start) {
         if glyph.column >= left + width {
             break;
@@ -281,12 +368,15 @@ pub(super) fn visible_row(
         let mut style = if no_color {
             Style::default()
         } else {
+            while syntax
+                .peek()
+                .is_some_and(|s| s.range.end as usize <= glyph.bytes.start)
+            {
+                syntax.next();
+            }
             syntax
-                .iter()
-                .find(|s| {
-                    (s.range.start as usize) < glyph.bytes.end
-                        && (s.range.end as usize) > glyph.bytes.start
-                })
+                .peek()
+                .filter(|s| (s.range.start as usize) < glyph.bytes.end)
                 .map(|s| syntax_style(&s.capture))
                 .unwrap_or_default()
         };
@@ -344,7 +434,6 @@ pub(super) fn draw(
     // Horizontal viewport uses display cells; Buffer's scalar left_column is
     // deliberately not reused as a terminal cell coordinate.
     let left = caret_cell.saturating_sub(width.saturating_sub(1));
-    let syntax = language.highlights(buffer);
     for row in 0..usize::from(area.height) {
         let line = buffer.view.top_line + row;
         if line >= buffer.line_count() {
@@ -373,6 +462,11 @@ pub(super) fn draw(
             ]),
             Rect::new(area.x, y, gutter, 1),
         );
+        let syntax = if no_color {
+            &[]
+        } else {
+            language.highlights(buffer, buffer.line_range(line).start)
+        };
         frame.render_widget(
             Paragraph::new(visible_row(buffer, line, left, width, syntax, no_color)).style(
                 theme::style(

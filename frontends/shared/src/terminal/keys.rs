@@ -110,7 +110,9 @@ pub fn encode_key(key: Key, modes: TerminalModes) -> Option<String> {
                     '-' => 'm',
                     '*' => 'j',
                     '/' => 'o',
-                    _ => c,
+                    ',' => 'l',
+                    '=' => 'X',
+                    _ => return None,
                 };
                 return Some(format!("\x1bO{suffix}"));
             }

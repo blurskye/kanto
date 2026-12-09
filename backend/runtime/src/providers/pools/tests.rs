@@ -1,7 +1,7 @@
 use super::*;
 mod quota;
 use crate::storage::db::queries::providers::pools::tests::{
-    cancel, fixture, lose_account, model, replace_model, seed_account,
+    cancel, fixture, lose_account, model, replace_model, seed_account, Fixture,
 };
 use kanto_contracts::providers::{catalog::CapabilityStatus, ThinkingVariant};
 
@@ -75,10 +75,9 @@ fn required() -> CapabilityRequirements {
         ..Default::default()
     }
 }
-async fn create(db: &Database, slug: &str) -> PoolView {
+async fn create(db: &Fixture, slug: &str) -> PoolView {
     save(
-        db,
-        "owner",
+        &db.owner,
         SavePool {
             pool_id: None,
             expected_revision: 0,
@@ -138,8 +137,7 @@ async fn pool_concurrency_is_transient_but_lifetime_limits_take_precedence() {
         configuration.limits.physical_attempts = (limit == 1).then_some(1);
         configuration.limits.reserved_tokens = (limit == 2).then_some(200);
         let pool = save(
-            &db,
-            "owner",
+            &db.owner,
             SavePool {
                 pool_id: None,
                 expected_revision: 0,
@@ -335,8 +333,7 @@ async fn ownership_cas_retirement_and_stable_alias_ids() {
     foreign.members[0].account_id = "foreign".into();
     foreign.aliases[0].targets[0].account_id = "foreign".into();
     assert!(save(
-        &db,
-        "owner",
+        &db.owner,
         SavePool {
             pool_id: None,
             expected_revision: 0,
@@ -356,15 +353,14 @@ async fn ownership_cas_retirement_and_stable_alias_ids() {
         expected_revision: p.revision,
         draft: renamed,
     };
-    let new = save(&db, "owner", update.clone()).await.unwrap();
+    let new = save(&db.owner, update.clone()).await.unwrap();
     assert_eq!(
         new.configuration.aliases[0].id,
         p.configuration.aliases[0].id
     );
-    assert!(save(&db, "owner", update).await.is_err());
+    assert!(save(&db.owner, update).await.is_err());
     let copy = duplicate(
-        &db,
-        "owner",
+        &db.owner,
         DuplicatePool {
             source: PoolRevision {
                 pool_id: new.id.clone(),
@@ -382,8 +378,7 @@ async fn ownership_cas_retirement_and_stable_alias_ids() {
         new.configuration.aliases[0].id
     );
     let retired = retire(
-        &db,
-        "owner",
+        &db.owner,
         PoolRevision {
             pool_id: new.id.clone(),
             expected_revision: new.revision,
@@ -502,17 +497,41 @@ async fn concurrent_memberships_share_capacity_not_per_pool_counters() {
         1
     );
 }
+pub(crate) async fn seed_capacity(
+    database: &Database,
+    account: &str,
+    mut facts: CapacityFacts,
+    subject: Option<&VerifiedQuotaSubject>,
+    expected_revision: i64,
+) -> anyhow::Result<()> {
+    let mut tx = database.write_transaction().await?;
+    facts.key = if let Some(subject) = subject {
+        let key = subject.key()?;
+        assert!(queries::bind_subject(&mut tx, account, &key).await?);
+        key
+    } else {
+        format!("account:{account}")
+    };
+    facts.revision = expected_revision + 1;
+    assert!(queries::publish_capacity(&mut tx, &facts, expected_revision).await?);
+    tx.commit().await
+}
+
 fn facts() -> CapacityFacts {
     CapacityFacts {
         key: String::new(),
         revision: 0,
         max_concurrent: 1,
         quota_blocked: Some(false),
+        quota_observed_at: None,
         comparison_group: Some("verified-native-window".into()),
         remaining_ppm: Some(500_000),
         next_reset_at: Some(120),
+        recovery_at: None,
+        quota_account: None,
+        quota_revision: None,
         cooldown_until: None,
-        observed_at: 100,
+        observed_at: 100.0,
         valid_until: 110,
     }
 }
@@ -531,13 +550,13 @@ async fn verified_subject_capacity_is_shared_across_distinct_imported_accounts()
         issuer: "verified-upstream".into(),
         identity: "verified-allowance".into(),
     };
-    publish_capacity(&db, "owner", "openai", "a", facts(), Some(&subject), 0)
+    seed_capacity(&db, "a", facts(), Some(&subject), 0)
         .await
         .unwrap();
-    publish_capacity(&db, "owner", "openai", "a2", facts(), Some(&subject), 1)
+    seed_capacity(&db, "a2", facts(), Some(&subject), 1)
         .await
         .unwrap();
-    publish_capacity(&db, "owner", "claude", "b", facts(), Some(&subject), 2)
+    seed_capacity(&db, "b", facts(), Some(&subject), 2)
         .await
         .unwrap();
     let a = admit_selection(
@@ -752,9 +771,7 @@ async fn cancellation_before_dispatch_and_stale_exhaustion_fail_closed() {
     let mut exhausted = facts();
     exhausted.quota_blocked = Some(true);
     exhausted.remaining_ppm = Some(0);
-    publish_capacity(&db, "owner", "openai", "a", exhausted, None, 0)
-        .await
-        .unwrap();
+    seed_capacity(&db, "a", exhausted, None, 0).await.unwrap();
     let view = preflight(
         &db,
         "owner",
@@ -785,11 +802,12 @@ async fn all_routes_exhausted_returns_the_soonest_known_reset() {
     )
     .await
     .unwrap();
-    for (provider, account, reset) in [("openai", "a", 130), ("claude", "b", 120)] {
+    for (account, reset) in [("a", 130), ("b", 120)] {
         let mut exhausted = facts();
         exhausted.quota_blocked = Some(true);
         exhausted.next_reset_at = Some(reset);
-        publish_capacity(&db, "owner", provider, account, exhausted, None, 0)
+        exhausted.recovery_at = Some(reset);
+        seed_capacity(&db, account, exhausted, None, 0)
             .await
             .unwrap();
     }
@@ -823,8 +841,7 @@ async fn missing_quota_ranking_preserves_normal_pool_order() {
     let mut draft = draft("rank");
     draft.members[1].priority = 0;
     let p = save(
-        &db,
-        "owner",
+        &db.owner,
         SavePool {
             pool_id: None,
             expected_revision: 0,
@@ -864,8 +881,7 @@ async fn weighted_and_round_robin_use_one_deterministic_decision() {
     let mut draft = draft("strategies");
     draft.members[1].priority = 0;
     let p = save(
-        &db,
-        "owner",
+        &db.owner,
         SavePool {
             pool_id: None,
             expected_revision: 0,
@@ -931,8 +947,7 @@ async fn gateway_failure_scope_does_not_drain_its_other_credentials() {
         weight: None,
     });
     let p = save(
-        &db,
-        "owner",
+        &db.owner,
         SavePool {
             pool_id: None,
             expected_revision: 0,
@@ -974,9 +989,7 @@ async fn gateway_failure_scope_does_not_drain_its_other_credentials() {
 async fn quota_revision_aba_rejects_dispatch_and_admitted_snapshot_is_backend_only() {
     let db = fixture().await;
     let p = create(&db, "cross").await;
-    publish_capacity(&db, "owner", "openai", "a", facts(), None, 0)
-        .await
-        .unwrap();
+    seed_capacity(&db, "a", facts(), None, 0).await.unwrap();
     let a = admit_selection(
         &db,
         "owner",
@@ -998,9 +1011,7 @@ async fn quota_revision_aba_rejects_dispatch_and_admitted_snapshot_is_backend_on
     )
     .await
     .unwrap();
-    publish_capacity(&db, "owner", "openai", "a", facts(), None, 1)
-        .await
-        .unwrap();
+    seed_capacity(&db, "a", facts(), None, 1).await.unwrap();
     assert!(begin_dispatch(&db, &restored, &r, "run").await.is_err());
 }
 #[tokio::test]
@@ -1252,8 +1263,7 @@ async fn reset_candidates_skip_a_disabled_first_target() {
     let mut configuration = draft("reset-candidates");
     configuration.members[0].enabled = false;
     let pool = save(
-        &db,
-        "owner",
+        &db.owner,
         SavePool {
             pool_id: None,
             expected_revision: 0,
@@ -1271,17 +1281,17 @@ async fn reset_candidates_skip_a_disabled_first_target() {
     .await
     .unwrap();
     let now = crate::providers::usage_reporting::now();
-    for (provider, account) in [("openai", "a"), ("claude", "b")] {
+    for account in ["a", "b"] {
         let mut exhausted = facts();
         exhausted.quota_blocked = Some(true);
-        exhausted.observed_at = now;
+        exhausted.observed_at = now as f64;
         exhausted.valid_until = now + 60;
-        publish_capacity(&db, "owner", provider, account, exhausted, None, 0)
+        seed_capacity(&db, account, exhausted, None, 0)
             .await
             .unwrap();
     }
     let authority = reset_demand::PoolResetAuthority {
-        database: db,
+        database: (*db).clone(),
         selected,
         run_id: "run".into(),
         work_id: "work".into(),
@@ -1348,6 +1358,7 @@ async fn published_codex_quota_ranks_routes_without_injected_candidate_facts() {
                     verified_subject: Some(format!("subject-{account}")),
                     revision: 1,
                     observed_at: now,
+                    observed_at_millis: None,
                     fresh_until: now + 60,
                     source: "Codex WHAM".into(),
                     ordinary_usage_allowed: Some(true),
@@ -1364,8 +1375,7 @@ async fn published_codex_quota_ranks_routes_without_injected_candidate_facts() {
                     .unwrap();
             }
             let pool = save(
-                &db,
-                "owner",
+                &db.owner,
                 SavePool {
                     pool_id: None,
                     expected_revision: 0,
@@ -1459,6 +1469,7 @@ async fn selected_route_checks_ignore_unrelated_large_catalogs() {
 
 #[tokio::test]
 async fn shared_quota_uses_source_time_in_either_account_order() {
+    use crate::storage::db::queries::providers::usage_reporting as usage_queries;
     for order in [[0, 1, 2], [1, 0, 2]] {
         let db = fixture().await;
         for account in ["a2", "a3"] {
@@ -1471,14 +1482,19 @@ async fn shared_quota_uses_source_time_in_either_account_order() {
             )
             .await;
         }
-        let samples = [("a", 20, false), ("a2", 10, true), ("a3", 30, false)];
-        for (account, observed_at, exhausted) in samples {
+        let samples = [
+            ("a", 20, 750, false),
+            ("a2", 20, 250, true),
+            ("a3", 30, 0, false),
+        ];
+        for (account, observed_at, offset, exhausted) in samples {
             let snapshot = kanto_contracts::providers::quota::SubjectSnapshot {
                 provider_id: "openai".into(),
                 account_id: account.into(),
                 verified_subject: Some("shared-subject".into()),
                 revision: 1,
                 observed_at,
+                observed_at_millis: Some(observed_at * 1000 + offset),
                 fresh_until: 100,
                 source: "fixture".into(),
                 ordinary_usage_allowed: Some(!exhausted),
@@ -1486,23 +1502,34 @@ async fn shared_quota_uses_source_time_in_either_account_order() {
                 benefits: None,
                 available_reset_count: None,
             };
-            assert!(
-                crate::storage::db::queries::providers::usage_reporting::publish_quota(
-                    &db,
-                    "owner",
-                    "subject:shared-subject",
-                    &snapshot,
-                )
-                .await
-                .unwrap()
-            );
+            assert!(usage_queries::publish_quota(
+                &db,
+                "owner",
+                "subject:shared-subject",
+                &snapshot
+            )
+            .await
+            .unwrap());
         }
         for index in order {
             synchronize_usage_quota(&db, "owner", "openai", samples[index].0, 40)
                 .await
                 .unwrap();
         }
-        // Newer unchanged availability must also advance the source timestamp.
+        // A later passive reading from a2 must not republish its older exhaustion.
+        let (older, _) = usage_queries::quota_for_routing(&db, "owner", "a2")
+            .await
+            .unwrap();
+        let passive = kanto_contracts::providers::quota::SubjectSnapshot {
+            verified_subject: None,
+            ordinary_usage_allowed: None,
+            observed_at: 40,
+            observed_at_millis: None,
+            ..older.unwrap()
+        };
+        assert!(usage_queries::publish_passive_quota(&db, "owner", &passive)
+            .await
+            .unwrap());
         synchronize_usage_quota(&db, "owner", "openai", "a2", 41)
             .await
             .unwrap();
@@ -1516,8 +1543,36 @@ async fn shared_quota_uses_source_time_in_either_account_order() {
             .unwrap()
             .unwrap();
         assert_eq!(facts.quota_blocked, Some(false));
-        assert_eq!(facts.observed_at, 30);
+        assert_eq!(facts.quota_observed_at, Some(30.0));
+        assert_eq!(facts.observed_at, 40.0);
         assert_eq!(facts.valid_until, 100);
+        tx.rollback().await.unwrap();
+
+        // The next confirmed change is newer than permission, but older than windows.
+        let (older, _) = usage_queries::quota_for_routing(&db, "owner", "a2")
+            .await
+            .unwrap();
+        let confirmed = kanto_contracts::providers::quota::SubjectSnapshot {
+            observed_at: 35,
+            observed_at_millis: None,
+            ..older.unwrap()
+        };
+        assert!(
+            usage_queries::publish_quota(&db, "owner", "subject:shared-subject", &confirmed)
+                .await
+                .unwrap()
+        );
+        synchronize_usage_quota(&db, "owner", "openai", "a2", 42)
+            .await
+            .unwrap();
+        let mut tx = db.transaction().await.unwrap();
+        let facts = queries::capacity_facts(&mut tx, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(facts.quota_blocked, Some(true));
+        assert_eq!(facts.quota_observed_at, Some(35.0));
+        assert_eq!(facts.observed_at, 40.0);
     }
 }
 
@@ -1527,8 +1582,7 @@ async fn first_quota_subject_during_live_work_does_not_block_an_idle_pool_member
     let mut configuration = draft("subject-discovery");
     configuration.limits.concurrent_operations = 2;
     let pool = save(
-        &db,
-        "owner",
+        &db.owner,
         SavePool {
             pool_id: None,
             expected_revision: 0,
@@ -1555,6 +1609,7 @@ async fn first_quota_subject_during_live_work_does_not_block_an_idle_pool_member
         verified_subject: Some("new-subject".into()),
         revision: 1,
         observed_at: 10,
+        observed_at_millis: None,
         fresh_until: 1000,
         source: "fixture".into(),
         ordinary_usage_allowed: Some(true),

@@ -322,7 +322,7 @@ async fn saved_budget_is_validated_applied_and_checked_against_the_current_revis
     assert!(captured
         .memory_settings
         .as_ref()
-        .is_none_or(|v| !v.settings.mode.enabled()));
+        .is_none_or(|v| !v.settings.layers.agent));
     assert!(lifecycle::mark_running(db, &accepted.run_id).await.unwrap());
     for _ in 0..2 {
         crate::tasks::limits::reserve_model(db, &accepted.run_id)

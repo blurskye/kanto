@@ -1,6 +1,6 @@
 use crate::{
     render::display_text,
-    tui::{projection::OverlayProjection, theme, views::shell::fit_text},
+    tui::{projection::OverlayProjection, theme, widgets::fit_text},
 };
 use ratatui::{
     layout::{Alignment, Rect},
@@ -122,8 +122,12 @@ pub(in crate::tui) fn picker(
         y += 2;
     }
 
-    let footer = p.footer.filter(|_| inner.bottom().saturating_sub(y) >= 3);
+    let left = inner.bottom().saturating_sub(y);
+    let footer = p
+        .footer
+        .filter(|(_, selected)| left >= 3 || (*selected && left > 0));
     let footer_selected = footer.is_some_and(|(_, selected)| selected);
+    let footer_rows = u16::from(footer.is_some()) + u16::from(footer.is_some() && left >= 3);
     let detail_rule = p.searchable && p.action_error.is_none();
     let extra_error_row = u16::from(
         p.action_error
@@ -140,11 +144,9 @@ pub(in crate::tui) fn picker(
         .filter(|detail| {
             !detail.is_empty()
                 && inner.bottom().saturating_sub(y)
-                    >= u16::from(!p.rows.is_empty()) + detail_rows + 2 * u16::from(footer.is_some())
+                    >= u16::from(!p.rows.is_empty()) + detail_rows + footer_rows
         });
-    let end = inner.bottom()
-        - 2 * u16::from(footer.is_some())
-        - detail_rows * u16::from(detail.is_some());
+    let end = inner.bottom() - footer_rows - detail_rows * u16::from(detail.is_some());
     let budget = usize::from(end.saturating_sub(y));
     let cost = |i: usize, first: usize| {
         1 + usize::from(
@@ -247,7 +249,9 @@ pub(in crate::tui) fn picker(
         }
     }
     if let Some((label, selected)) = footer {
-        rule(frame, inner.bottom() - 2);
+        if footer_rows == 2 {
+            rule(frame, inner.bottom() - 2);
+        }
         list_row(
             frame,
             row(inner.bottom() - 1),
@@ -300,12 +304,24 @@ pub(in crate::tui) fn confirmation(
         primary,
     ])
     .alignment(Alignment::Right);
-    if buttons.width() <= width as usize {
-        frame.render_widget(
-            Paragraph::new(buttons),
-            Rect::new(inner.x + 1, inner.bottom() - 1, width, 1),
-        );
-    }
+    let footer = if buttons.width() <= usize::from(width) {
+        (buttons, inner.x + 1, width)
+    } else {
+        let keys = format!("{} {}", cancel.trim(), action.1.trim());
+        (
+            Line::styled(
+                fit_text(&keys, usize::from(inner.width)),
+                theme::style(no_color, theme::TEXT, theme::BG),
+            )
+            .centered(),
+            inner.x,
+            inner.width,
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(footer.0),
+        Rect::new(footer.1, inner.bottom() - 1, footer.2, 1),
+    );
 }
 
 pub(in crate::tui) fn toast_stack<'a>(
@@ -313,10 +329,11 @@ pub(in crate::tui) fn toast_stack<'a>(
     area: Rect,
     toasts: impl IntoIterator<Item = (&'a str, ratatui::style::Color)>,
     no_color: bool,
-) {
-    if area.width < 8 {
-        return;
+) -> usize {
+    if area.width < 8 || area.height < 4 {
+        return 0;
     }
+    let mut painted = 0;
     let mut y = area.y + 1;
     for (message, tone) in toasts {
         let width = (message.width() + 4)
@@ -335,12 +352,14 @@ pub(in crate::tui) fn toast_stack<'a>(
         }
         let height = (lines + 2).min(7);
         let toast = super::toast(message, tone, no_color);
-        if y + height > area.bottom() {
+        if height > area.bottom().saturating_sub(y) {
             break;
         }
         let rect = Rect::new(area.right() - width - 1, y, width, height);
         frame.render_widget(Clear, rect);
         frame.render_widget(toast, rect);
         y += height;
+        painted += 1;
     }
+    painted
 }

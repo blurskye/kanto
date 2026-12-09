@@ -11,7 +11,9 @@ use crate::{
 use dioxus::prelude::*;
 use kanto_client::permissions_settings::PermissionsSettingsConnection;
 use kanto_contracts::tools::policy::*;
-use kanto_frontend_shared::presentation::tool_policy::{set_restriction, Restriction};
+use kanto_frontend_shared::presentation::tool_policy::{
+    restriction_list, set_restriction, tool_display, tool_order,
+};
 mod desktop;
 pub(crate) use desktop::CSS as TOOLS_CSS;
 /// Parent supplies actual provider/extension/MCP tool names, NEVER grants or arbitrary publisher choices.
@@ -55,14 +57,7 @@ pub(crate) fn PermissionsSettingsPanel(
     let mut confirm = use_signal(|| None::<Draft>);
     let identity = use_memo(move || {
         let s = app.read();
-        (
-            s.auth.owner_identity(),
-            s.auth.selection_epoch.clone(),
-            s.runtime.selection_epoch.clone(),
-            s.projects.selected_id.clone(),
-            s.ui.project_selection_view.clone(),
-            s.chat_sessions.authority.clone(),
-        )
+        (s.auth.owner_identity(), s.chat_sessions.authority.clone())
     });
     use_effect(use_reactive!(|active| {
         let _ = refresh();
@@ -73,7 +68,7 @@ pub(crate) fn PermissionsSettingsPanel(
         let source = run_view::capture(app);
         let generation = Edit::default();
         loads.set(generation.clone());
-        let source = super::settings_services::RequestOwner::view(source);
+        let source = super::settings_services::RequestOwner::machine(source);
         spawn(async move {
             let r = async {
                 source.revalidate().await?;
@@ -91,9 +86,12 @@ pub(crate) fn PermissionsSettingsPanel(
             }
             match r {
                 Ok(v) => {
-                    if draft.peek().as_ref().is_none_or(|d| {
-                        !d.dirty() && !d.activity.composing && !pending() && d.source.current()
-                    }) {
+                    if !*pending.peek()
+                        && draft
+                            .peek()
+                            .as_ref()
+                            .is_none_or(|d| !d.dirty() && !d.activity.composing)
+                    {
                         draft.set(Some(Draft {
                             source,
                             activity: Default::default(),
@@ -102,7 +100,7 @@ pub(crate) fn PermissionsSettingsPanel(
                         }))
                     }
                     saved.set(Some(v));
-                    if !pending() {
+                    if !*pending.peek() {
                         error.set(None)
                     }
                 }
@@ -141,6 +139,7 @@ pub(crate) fn PermissionsSettingsPanel(
     let busy = pending();
     let blocked = busy || stale;
     let store = Store {
+        app,
         draft,
         saved,
         error,
@@ -158,7 +157,6 @@ pub(crate) fn PermissionsSettingsPanel(
             stale,
             blocked,
             editing,
-            selected,
             on_connect,
         });
     }
@@ -175,7 +173,7 @@ pub(crate) fn PermissionsSettingsPanel(
             if let Some(d)=current {
                 if saved().is_some_and(|v|v.revision!=d.view.revision){p {role:"alert","Permissions changed elsewhere. Review the differences or discard your edits."}}
                 Div {class:"overflow-hidden rounded-xl border border-kanto-border bg-kanto-panel",
-                    for (id, _) in agent_tools.iter().filter(|(id,_)| !external_tool(id) && !id.contains("workflow") && (compact || tool_order(id) < 6)) {
+                    for (id, _) in agent_tools.iter().filter(|(id,_)| !external_tool(id)) {
                         PolicyToolRow {key:"{id}",tool:id.clone(),rule:d.policy.rules.iter().find(|r|r.tool==*id).cloned(),disabled:blocked,
                             on_edit:move |id:String|editing.set(Some(id)),
                             on_toggle:move |(id,enabled):(String,bool)|mutate(draft,|d|toggle_rule(&mut d.policy,id,enabled))}
@@ -189,7 +187,7 @@ pub(crate) fn PermissionsSettingsPanel(
                             for (id,label) in tools.iter().filter(|(id,_)|external_tool(id) && !d.policy.rules.iter().any(|r|r.tool==*id)){option {value:id.clone(),"{label}"}}
                         }
                         Button {class:"kanto-button",disabled:blocked || selected().is_empty() || !tools.iter().any(|(id,_)|id==&selected()) || d.policy.rules.iter().any(|r|r.tool==selected()),onclick:move |_|{
-                            let id=selected();if id.is_empty(){return}mutate(draft,|d|d.policy.rules.push(default_rule(id.clone())));editing.set(Some(id));selected.set(String::new())
+                            let id=selected();if id.is_empty(){return}mutate(draft,|d|d.policy.rules.push(ToolRule::unrestricted(id.clone())));editing.set(Some(id));selected.set(String::new())
                         },if !compact {crate::components::shared::icons::IconPlus {}} else {"+ "} "Add rule"}
                     }
                 }
@@ -202,7 +200,7 @@ pub(crate) fn PermissionsSettingsPanel(
                     if !d.policy.rules.iter().any(|r|external_tool(&r.tool)) {p {class:"p-8 text-center text-xs text-kanto-muted",if tools.iter().any(|(id,_)|external_tool(id)) {"No rules. Tools keep their default permissions."} else {"No MCP servers or extensions with tools."}}}
                 }
                 if let Some(id)=editing() {
-                    RuleEditor {rule:d.policy.rules.iter().find(|r|r.tool==id).cloned().unwrap_or_else(||default_rule(id.clone())),disabled:blocked,compact,
+                    RuleEditor {key: "{id}/{d.view.revision}",rule:d.policy.rules.iter().find(|r|r.tool==id).cloned().unwrap_or_else(||ToolRule::unrestricted(id.clone())),disabled:blocked,compact,
                         on_close:move |_|editing.set(None),
                         on_change:move |next:ToolRule|mutate(draft,|d|{if let Some(r)=d.policy.rules.iter_mut().find(|r|r.tool==next.tool){*r=next}else{d.policy.rules.push(next)}}),
                         on_remove:move |id:String|{mutate(draft,|d|d.policy.rules.retain(|r|r.tool!=id));editing.set(None);}}
@@ -218,16 +216,6 @@ pub(crate) fn PermissionsSettingsPanel(
                     p {class:"settings-release-help","Enabled does not mean allowed. Rules can only narrow what a tool can do."}
                     p {class:"settings-release-help","File access is limited to the project. Shell commands and MCP servers aren't confined to it."}
                     p {class:"settings-release-help","Inherit keeps the default. Deny blocks."}
-                    if !compact {
-                        h3 {class:"settings-rule-limit-heading","Other agent tools"}
-                        Div {class:"settings-card",
-                            for (id, _) in agent_tools.iter().filter(|(id,_)| !external_tool(id) && !id.contains("workflow") && tool_order(id) == 6) {
-                                PolicyToolRow {key:"{id}",tool:id.clone(),rule:d.policy.rules.iter().find(|r|r.tool==*id).cloned(),disabled:blocked,
-                                    on_edit:move |id:String|{permissions_open.set(false);editing.set(Some(id));},
-                                    on_toggle:move |(id,enabled):(String,bool)|mutate(draft,|d|toggle_rule(&mut d.policy,id,enabled))}
-                            }
-                        }
-                    }
                     Button {class:"kanto-button",disabled:stale,onclick:move |_|refresh+=1,"Compare saved policy"}
                 }}
             }else if error().is_some(){Button {class:"kanto-button",onclick:move |_|refresh+=1,"Retry"}}
@@ -242,8 +230,9 @@ pub(crate) fn PermissionsSettingsPanel(
     }}
 }
 /// The signals one save reads and settles.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Store {
+    app: Signal<AppState>,
     draft: Signal<Option<Draft>>,
     saved: Signal<Option<ToolPolicyView>>,
     error: Signal<Option<String>>,
@@ -253,6 +242,7 @@ struct Store {
 /// Sends `d` once, unless the draft moved on, the source changed or a save is running.
 fn save(store: Store, d: Draft) {
     let Store {
+        app,
         mut draft,
         mut saved,
         mut error,
@@ -304,7 +294,12 @@ fn save(store: Store, d: Draft) {
         if source.revalidate().await.is_err() || !source.current() || !unchanged() {
             return;
         }
-        if super::settings_services::write_settled(&r) {
+        if super::settings_services::write_settled(&r)
+            || matches!(
+                &r,
+                Err(kanto_client::connection::ClientError::Refused { status: 400, .. })
+            )
+        {
             pending.set(false)
         };
         match r {
@@ -318,9 +313,10 @@ fn save(store: Store, d: Draft) {
                 saved.set(Some(v));
                 error.set(None)
             }
-            Err(e) => error.set(Some(format!(
-                "{e} Edits remain. No automatic retry or grant expansion occurred."
-            ))),
+            Err(e) => crate::features::notice::show(
+                app,
+                format!("{e} Edits remain. No automatic retry or grant expansion occurred."),
+            ),
         }
     });
 }
@@ -337,59 +333,25 @@ fn mutate(mut draft: Signal<Option<Draft>>, f: impl FnOnce(&mut Draft)) {
 fn external_tool(id: &str) -> bool {
     id.starts_with("mcp:") || id.starts_with("extension:")
 }
-fn tool_order(id: &str) -> u8 {
-    match id {
-        "exec_command" | "command_run" => 0,
-        "apply_patch" | "file_patch" => 1,
-        "web_search" | "web_fetch" => 2,
-        "browser" => 3,
-        "subagent" | "subagent_start" => 4,
-        "todo" | "todo_write" => 5,
-        _ => 6,
-    }
-}
 fn tool_presentation(id: &str) -> (&str, &'static str, &'static str) {
-    match id {
-        "exec_command" | "command_run" => {
-            ("Run commands", "Shell commands on this machine", "prompt")
-        }
-        "apply_patch" | "file_patch" => ("Edit files", "Create, change and delete files", "edit"),
-        "file_write" => ("Write files", "Create or replace files", "edit"),
-        "web_search" => ("Web search", "Search the web", "search"),
-        "web_fetch" => ("Read web pages", "Fetch and read web pages", "globe"),
-        "browser" => (
-            "Browser",
-            "Loads the browser skill to open and use pages",
-            "globe",
-        ),
-        "subagent" | "subagent_start" => {
-            ("Subagents", "Hand separate work to another agent", "users")
-        }
-        "todo" | "todo_write" => ("Todo list", "Track steps for longer work", "checks"),
-        _ => (id, "", "extensions"),
-    }
+    let (label, hint) = match tool_display(id) {
+        Some(display) => display,
+        None => (id, ""),
+    };
+    let icon = match id {
+        "command_run" => "prompt",
+        "file_patch" | "file_write" => "edit",
+        "web_search" => "search",
+        "web_fetch" | "browser" => "globe",
+        "subagent_start" => "users",
+        "todo_write" => "checks",
+        _ => "extensions",
+    };
+    (label, hint, icon)
 }
-fn default_rule(tool: String) -> ToolRule {
-    ToolRule {
-        tool,
-        enabled: true,
-        granted: true,
-        rule: RuleChoice::Allow,
-        projects: None,
-        paths: None,
-        programs: None,
-        hosts: None,
-    }
-}
+
 fn toggle_rule(policy: &mut ToolPolicy, tool: String, enabled: bool) {
-    if let Some(rule) = policy.rules.iter_mut().find(|r| r.tool == tool) {
-        // Turning a tool back on must not replace its grant, approval or restrictions.
-        rule.enabled = enabled;
-    } else if !enabled {
-        let mut rule = default_rule(tool);
-        rule.enabled = false;
-        policy.rules.push(rule);
-    }
+    policy.set_tool_on(&tool, enabled);
 }
 #[component]
 fn PolicyToolRow(
@@ -401,7 +363,10 @@ fn PolicyToolRow(
 ) -> Element {
     let (label, hint, icon) = tool_presentation(&tool);
     let label = label.to_owned();
-    let enabled = rule.as_ref().is_none_or(|r| r.enabled);
+    let enabled = rule.as_ref().map_or_else(
+        || ToolApproval::for_tool(&tool).is_on(),
+        |r| r.approval.is_on(),
+    );
     let edit = tool.clone();
     let toggle = tool.clone();
     rsx! {
@@ -428,34 +393,33 @@ fn RuleEditor(
     #[props(default = true)] compact: bool,
 ) -> Element {
     let enabled = rule.clone();
-    let granted = rule.clone();
     let rule_edit = rule.clone();
     let removal = rule.tool.clone();
-    let value = match rule.rule {
-        RuleChoice::Allow => "allow",
-        RuleChoice::Block => "block",
+    let value = match rule.approval {
+        ToolApproval::Default => "default",
+        ToolApproval::Off => "off",
+        ToolApproval::AlwaysAllow => "always_allow",
     };
     rsx! {crate::features::dialogs::SettingsDialog {title:tool_presentation(&rule.tool).0.to_owned(),subtitle:if compact {String::new()} else {rule.tool.clone()},desktop:!compact,blocked:disabled,on_close,
         Section {class:if compact {"grid gap-2 border-b border-kanto-border py-3"} else {"settings-rule-form grid gap-2"},
-        Div {class:"flex flex-wrap gap-3",label {Input {class:"settings-tool-switch",r#type:"checkbox",role:"switch",checked:rule.enabled,disabled,onchange:move |e:FormEvent|{let mut r=enabled.clone();r.enabled=e.checked();on_change.call(r)}},"Enabled"}
-            label {Input {class:"settings-tool-switch",r#type:"checkbox",role:"switch",checked:rule.granted,disabled,onchange:move |e:FormEvent|{let mut r=granted.clone();r.granted=e.checked();on_change.call(r)}},"Allowed within existing permissions"}}
-        label { "Rule",
+        Div {class:"flex flex-wrap gap-3",label {Input {class:"settings-tool-switch",r#type:"checkbox",role:"switch",checked:rule.approval.is_on(),disabled,onchange:move |e:FormEvent|{let mut r=enabled.clone();r.set_on(e.checked());on_change.call(r)}},"Enabled"}}
+        label { "When it asks",
             Select { class: "kanto-input", value, disabled,
                 onchange: move |e: FormEvent| {
                     let mut r = rule_edit.clone();
-                    r.rule = if e.value() == "block" { RuleChoice::Block } else { RuleChoice::Allow };
+                    r.set_approval(match e.value().as_str() { "off" => ToolApproval::Off, "always_allow" => ToolApproval::AlwaysAllow, _ => ToolApproval::Default });
                     on_change.call(r);
                 },
-                option { value: "allow", "{kanto_frontend_shared::presentation::tool_policy::rule_label(RuleChoice::Allow)}" }
-                option { value: "block", "{kanto_frontend_shared::presentation::tool_policy::rule_label(RuleChoice::Block)}" }
+                option { value: "default", "{kanto_frontend_shared::presentation::tool_policy::rule_label(ToolApproval::Default)}" }
+                option { value: "always_allow", "{kanto_frontend_shared::presentation::tool_policy::rule_label(ToolApproval::AlwaysAllow)}" }
+                option { value: "off", "{kanto_frontend_shared::presentation::tool_policy::rule_label(ToolApproval::Off)}" }
             }
         }
         if !compact { h3 {class:"settings-rule-limit-heading","Limit to"} }
         Div {class:if compact {"contents"} else {"settings-card"},
-        RuleTargets {rule:rule.clone(),kind:0,disabled,on_change,compact}
-        RuleTargets {rule:rule.clone(),kind:1,disabled,on_change,compact}
-        RuleTargets {rule:rule.clone(),kind:2,disabled,on_change,compact}
-        RuleTargets {rule:rule.clone(),kind:3,disabled,on_change,compact}
+        for restriction in Restriction::ALL.into_iter().filter(|restriction| *restriction != Restriction::Projects) {
+            RuleTargets { key: "{rule.tool}/{restriction:?}", rule: rule.clone(), restriction, name: kanto_frontend_shared::presentation::tool_policy::restriction_label(restriction), disabled, on_change, compact }
+        }
         }
         if !compact { p {class:"settings-release-help","One per line. Empty blocks everything."} }
         Div {class:if compact {"flex justify-between gap-2"} else {"settings-modal-actions"},
@@ -468,51 +432,71 @@ fn RuleEditor(
 #[component]
 fn RuleTargets(
     rule: ToolRule,
-    kind: u8,
+    restriction: Restriction,
+    name: &'static str,
     disabled: bool,
     compact: bool,
     on_change: EventHandler<ToolRule>,
 ) -> Element {
-    let list = match kind {
-        0 => &rule.projects,
-        1 => &rule.paths,
-        2 => &rule.programs,
-        _ => &rule.hosts,
-    };
+    let list = restriction_list(&rule, restriction);
     let restricted = list.is_some();
-    let value = list.as_ref().map(|v| v.join("\n")).unwrap_or_default();
-    let label = Restriction::ALL[usize::from(kind)].label();
+    let mut text = use_signal(|| list.map(|v| v.join("\n")).unwrap_or_default());
     let toggled = rule.clone();
     let edited = rule;
-    if compact {
-        return rsx! {Div {class:"grid gap-1",label {Input {class:"settings-tool-switch",r#type:"checkbox",role:"switch",checked:restricted,disabled,onchange:move |e:FormEvent|{let mut r=toggled.clone();set_targets(&mut r,kind,if e.checked(){Some(vec![])}else{None});on_change.call(r)}},"Restrict {label}"}
-            if restricted {Textarea {class:"kanto-input min-h-16",aria_label:label,value,disabled,oninput:move |e:FormEvent|{let mut r=edited.clone();let text=e.value();set_targets(&mut r,kind,Some(if text.is_empty(){vec![]}else{text.split('\n').map(str::to_owned).collect()}));on_change.call(r)}}p {class:"text-xs text-kanto-muted","One per line. Empty blocks everything."}}
-        }};
-    }
-    rsx! {Div {class:"settings-rule-target",
-        label {class:"settings-release-switch-row",
-            span {"{label}" small {if restricted {"Only these"} else {"Any"}}}
-            Input {class:"settings-tool-switch",r#type:"checkbox",role:"switch",aria_label:format!("Limit {label}"),checked:restricted,disabled,onchange:move |e:FormEvent|{let mut r=toggled.clone();set_targets(&mut r,kind,if e.checked(){Some(vec![])}else{None});on_change.call(r)}}
+    let toggle = move |event: FormEvent| {
+        let mut rule = toggled.clone();
+        text.set(String::new());
+        set_restriction(&mut rule, restriction, event.checked().then(Vec::new));
+        on_change.call(rule);
+    };
+    let input = move |event: FormEvent| {
+        let mut rule = edited.clone();
+        let value = event.value();
+        set_restriction(
+            &mut rule,
+            restriction,
+            Some(restriction_lines(&value, restriction)),
+        );
+        text.set(value);
+        on_change.call(rule);
+    };
+    rsx! {
+        Div { class: if compact { "grid gap-1" } else { "sk-field" },
+            label {
+                Input { class: "settings-tool-switch", r#type: "checkbox", role: "switch",
+                    checked: restricted, disabled, onchange: toggle }
+                "Restrict {name}"
+            }
+            if restricted {
+                Textarea { class: if compact { "kanto-input min-h-16" } else { "sk-input mono" },
+                    rows: "3", aria_label: name, value: text(), disabled, oninput: input }
+                p { class: "text-xs text-kanto-muted", "One per line. Empty blocks everything." }
+            }
         }
-        if restricted {Textarea {class:"kanto-input min-h-16",aria_label:label,value,disabled,oninput:move |e:FormEvent|{let mut r=edited.clone();let text=e.value();set_targets(&mut r,kind,Some(if text.is_empty(){vec![]}else{text.split('\n').map(str::to_owned).collect()}));on_change.call(r)}}}
-    }}
+    }
 }
-fn set_targets(r: &mut ToolRule, kind: u8, v: Option<Vec<String>>) {
-    set_restriction(r, Restriction::ALL[usize::from(kind)], v);
+
+fn restriction_lines(text: &str, restriction: Restriction) -> Vec<String> {
+    text.lines()
+        .filter(|line| {
+            if matches!(restriction, Restriction::Paths | Restriction::Programs) {
+                !line.is_empty()
+            } else {
+                !line.trim().is_empty()
+            }
+        })
+        .map(|line| {
+            // Surrounding whitespace is never part of a hostname. Paths and
+            // executable names, on the other hand, are matched byte for byte.
+            if restriction == Restriction::Hosts {
+                line.trim().to_owned()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect()
 }
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(
-        feature = "server",
-        not(any(
-            feature = "desktop-client",
-            feature = "webview",
-            feature = "device-store"
-        ))
-    )
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 #[cfg(test)]
 mod tests {
@@ -537,45 +521,63 @@ mod tests {
     }
     #[test]
     fn switching_a_tool_preserves_grants_approval_and_limits() {
-        let mut rule = default_rule("exec_command".into());
-        rule.granted = false;
-        rule.rule = RuleChoice::Block;
+        let mut rule = ToolRule::unrestricted("command_run".into());
+        rule.set_approval(ToolApproval::AlwaysAllow);
         rule.paths = Some(vec![]);
         let mut policy = ToolPolicy {
             internet: true,
             rules: vec![rule.clone()],
         };
         toggle_rule(&mut policy, rule.tool.clone(), false);
-        assert!(!policy.rules[0].enabled);
+        assert!(!policy.rules[0].approval.is_on());
         toggle_rule(&mut policy, rule.tool.clone(), true);
         assert_eq!(policy.rules, vec![rule]);
     }
     #[test]
     fn enabling_default_does_not_add_a_grant_and_disabling_only_narrows_it() {
         let mut policy = ToolPolicy::default();
-        toggle_rule(&mut policy, "exec_command".into(), true);
+        toggle_rule(&mut policy, "command_run".into(), true);
         assert!(policy.rules.is_empty());
-        toggle_rule(&mut policy, "exec_command".into(), false);
+        toggle_rule(&mut policy, "command_run".into(), false);
         assert_eq!(policy.rules.len(), 1);
-        assert!(!policy.rules[0].enabled);
-        assert_eq!(policy.rules[0].rule, RuleChoice::Allow);
+        assert!(!policy.rules[0].approval.is_on());
+        assert_eq!(policy.rules[0].approval, ToolApproval::Off);
     }
     #[test]
     fn empty_constraint_is_deny_not_unrestricted() {
         let mut r = ToolRule {
             tool: "file_read".into(),
-            enabled: true,
-            granted: false,
-            rule: RuleChoice::Allow,
+            approval: ToolApproval::Off,
+            previous_approval: None,
             projects: None,
             paths: None,
             programs: None,
             hosts: None,
         };
-        set_targets(&mut r, 1, Some(vec![]));
+        set_restriction(
+            &mut r,
+            Restriction::Paths,
+            Some(restriction_lines("\n\n", Restriction::Paths)),
+        );
         assert_eq!(r.paths, Some(vec![]));
-        assert!(!r.granted);
-        set_targets(&mut r, 1, None);
+        assert_eq!(r.approval, ToolApproval::Off);
+        set_restriction(&mut r, Restriction::Paths, None);
         assert!(r.paths.is_none());
+        assert_eq!(
+            restriction_lines("src\n\nlib\n", Restriction::Paths),
+            ["src", "lib"]
+        );
+        assert_eq!(
+            restriction_lines(" src \n\n \nlib \n", Restriction::Paths),
+            [" src ", " ", "lib "]
+        );
+        assert_eq!(
+            restriction_lines(" /bin/my program \n\t\n", Restriction::Programs),
+            [" /bin/my program ", "\t"]
+        );
+        assert_eq!(
+            restriction_lines(" example.com \n \n", Restriction::Hosts),
+            ["example.com"]
+        );
     }
 }

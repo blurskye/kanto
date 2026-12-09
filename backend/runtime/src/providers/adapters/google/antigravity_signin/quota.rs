@@ -13,7 +13,7 @@ pub(crate) fn parse(raw: &Value) -> anyhow::Result<Snapshot> {
         .filter_map(|(id, model)| {
             let quota = model.get("quotaInfo")?;
             let remaining_fraction = quota.get("remainingFraction")?.as_f64()?;
-            if !remaining_fraction.is_finite() {
+            if !(0.0..=1.0).contains(&remaining_fraction) {
                 return None;
             }
             let label = model
@@ -29,7 +29,7 @@ pub(crate) fn parse(raw: &Value) -> anyhow::Result<Snapshot> {
                 used: None,
                 limit: None,
                 remaining: None,
-                used_percent: Some((1.0 - remaining_fraction).clamp(0.0, 1.0) * 100.0),
+                used_percent: Some((1.0 - remaining_fraction) * 100.0),
                 reset_at: quota
                     .get("resetTime")
                     .and_then(Value::as_str)

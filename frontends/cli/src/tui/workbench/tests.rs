@@ -1,7 +1,7 @@
 //! Scripted typed clients; no PTY/process/network, providers or canonical data.
 use super::*;
 mod dock;
-use crossterm::event::{KeyEvent, KeyEventState, KeyModifiers};
+use crossterm::event::{KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 use kanto_client::connection::ResourceContext;
 use kanto_client::terminal::TerminalCallError;
 use kanto_contracts::projects::{editor::*, file_tree::*, language::*, terminal::*};
@@ -31,6 +31,7 @@ struct ScriptState {
     language_opens: Vec<OpenDocument>,
     changes: Vec<ChangeDocument>,
     syntax: Vec<SyntaxRequest>,
+    syntax_spans: VecDeque<SyntaxSpan>,
 }
 impl ProjectFilesConnection for Script {
     async fn list_directory(
@@ -138,17 +139,21 @@ impl LanguageConnection for Script {
         Ok(result)
     }
     async fn project_syntax(&self, request: SyntaxRequest) -> Result<SyntaxView, ClientError> {
+        let mut state = self.state.lock().unwrap();
         let result = SyntaxView {
             document: request.document.clone(),
             queried_range: request.range,
             support: SyntaxSupport::TreeSitter,
-            highlights: vec![SyntaxSpan {
-                range: ByteRange { start: 0, end: 2 },
-                capture: "keyword".into(),
-            }],
+            highlights: vec![state
+                .syntax_spans
+                .pop_front()
+                .unwrap_or_else(|| SyntaxSpan {
+                    range: ByteRange { start: 0, end: 2 },
+                    capture: "keyword".into(),
+                })],
             folds: vec![],
         };
-        self.state.lock().unwrap().syntax.push(request);
+        state.syntax.push(request);
         Ok(result)
     }
     async fn project_language_operation(
@@ -472,7 +477,7 @@ fn entry(name: &str, kind: EntryKind) -> DirectoryEntry {
         kind,
     }
 }
-fn painted(workspace: &Workbench<Script>, width: u16) -> String {
+fn paint_buffer(workspace: &Workbench<Script>, width: u16) -> ratatui::buffer::Buffer {
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
     terminal
@@ -481,9 +486,11 @@ fn painted(workspace: &Workbench<Script>, width: u16) -> String {
             draw(frame, area, &workspace.projection());
         })
         .unwrap();
-    terminal
-        .backend()
-        .buffer()
+    terminal.backend().buffer().clone()
+}
+
+fn painted(workspace: &Workbench<Script>, width: u16) -> String {
+    paint_buffer(workspace, width)
         .content
         .iter()
         .map(|c| c.symbol())
@@ -1065,16 +1072,48 @@ fn typed_backend_language_incremental_revision_guards_and_stale_syntax_never_sty
     settle(&mut workspace, &session, jobs);
     let syntax_job = workspace.poll(Rect::new(0, 0, 80, 24)).pop().unwrap();
     press(&mut workspace, KeyCode::Char('i'));
-    press(&mut workspace, KeyCode::Char('界'));
+    workspace.handle_input(&Event::Paste("  ".into()));
     settle(&mut workspace, &session, vec![syntax_job]);
-    // Backend keyword span 0..2 belongs to old source; new UTF-8 source has no
-    // boundary at byte 2. It must be discarded, not painted or called unavailable.
-    assert!(workspace.files.tabs[0]
-        .language
-        .status
-        .contains("Tree-sitter"));
+    // Backend keyword span 0..2 belongs to old source. It must not style the
+    // new indentation while the incremental edit is pending.
+    let tab = &workspace.files.tabs[0];
+    assert!(tab.language.highlights(&tab.buffer, 0).is_empty());
     let jobs = workspace.poll(Rect::new(0, 0, 80, 24));
     settle(&mut workspace, &session, jobs);
+    script
+        .state
+        .lock()
+        .unwrap()
+        .syntax_spans
+        .push_back(SyntaxSpan {
+            range: ByteRange { start: 2, end: 4 },
+            capture: "keyword".into(),
+        });
+    let jobs = workspace.poll(Rect::new(0, 0, 80, 24));
+    settle(&mut workspace, &session, jobs);
+    let buffer = paint_buffer(&workspace, 80);
+    let width = usize::from(buffer.area.width);
+    let (row, column) = buffer
+        .content
+        .chunks_exact(width)
+        .enumerate()
+        .find_map(|(row, cells)| {
+            cells
+                .windows(12)
+                .position(|window| {
+                    window
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .eq(["1", " ", "│", " ", " ", "f", "n", " ", "m", "a", "i", "n"])
+                })
+                .map(|column| (row, column))
+        })
+        .expect("rendered editor row with its line-number gutter");
+    let indent = row * width + column + 3;
+    assert_ne!(buffer.content[indent].fg, theme::SYNTAX_KEYWORD);
+    assert_ne!(buffer.content[indent + 1].fg, theme::SYNTAX_KEYWORD);
+    assert_eq!(buffer.content[indent + 2].fg, theme::SYNTAX_KEYWORD);
+    assert_eq!(buffer.content[indent + 3].fg, theme::SYNTAX_KEYWORD);
     let state = script.state.lock().unwrap();
     assert_eq!(state.language_opens[0].scope.chat_id, Some(7));
     assert_eq!(
@@ -1087,7 +1126,7 @@ fn typed_backend_language_incremental_revision_guards_and_stale_syntax_never_sty
         state.changes[0].edits[0].range,
         ByteRange { start: 0, end: 0 }
     );
-    assert_eq!(state.changes[0].edits[0].text, "界");
+    assert_eq!(state.changes[0].edits[0].text, "  ");
     let edit = editor::incremental_edit("éx", "èx");
     assert_eq!(edit.range, ByteRange { start: 0, end: 2 });
     assert_eq!(edit.text, "è");
@@ -1102,6 +1141,7 @@ fn full_host_ack_start_uncertainty_and_cancelled_future_keep_same_operation_id()
     assert!(script.state.lock().unwrap().starts.is_empty());
     press(&mut workspace, KeyCode::F(2));
     let cancelled = press(&mut workspace, KeyCode::Enter);
+    assert!(press(&mut workspace, KeyCode::F(3)).jobs.is_empty());
     drop(cancelled.jobs);
     assert!(!workspace.can_retire());
     script
@@ -1245,6 +1285,17 @@ fn rapid_terminal_typing_is_retained_ordered_and_only_sequences_after_matching_a
         .terminals
         .push_back(Ok(snapshot(2, 2, TerminalPhase::Running, false)));
     settle(&mut workspace, &session, vec![first]);
+    // A status-only acknowledgement requires a screen read before draining
+    // input, but that read must not consume another command sequence.
+    script
+        .state
+        .lock()
+        .unwrap()
+        .terminals
+        .push_back(Ok(snapshot(2, 2, TerminalPhase::Running, false)));
+    let jobs = workspace.poll(Rect::new(0, 0, 80, 24));
+    settle(&mut workspace, &session, jobs);
+    assert_eq!(script.state.lock().unwrap().commands.len(), 1);
     script
         .state
         .lock()
@@ -1287,6 +1338,38 @@ fn cancelled_stop_retains_exact_close_action_and_requires_backend_cleanup() {
         script.state.lock().unwrap().commands[0].action,
         TerminalAction::Close
     );
+
+    let (mut workspace, script, session) = self::workspace();
+    start(&mut workspace, &script, &session);
+    for _ in 0..2 {
+        script
+            .state
+            .lock()
+            .unwrap()
+            .terminals
+            .push_back(Err(TerminalCallError::Runtime(TerminalError::NotFound)));
+    }
+    let stop = press(&mut workspace, KeyCode::F(4));
+    settle(&mut workspace, &session, stop.jobs);
+    assert!(!workspace.can_retire());
+    let check = press(&mut workspace, KeyCode::F(3));
+    assert_eq!(check.jobs.len(), 1);
+    settle(&mut workspace, &session, check.jobs);
+    assert_eq!(script.state.lock().unwrap().reads.len(), 1);
+    assert!(!workspace.can_retire(), "missing is not cleanup");
+    let repeat = Event::Key(KeyEvent::new_with_kind(
+        KeyCode::F(4),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert!(workspace.handle_input(&repeat).jobs.is_empty());
+    assert!(press(&mut workspace, KeyCode::Char('y')).jobs.is_empty());
+    assert!(!workspace.can_retire(), "a repeated Stop cannot arm forget");
+    assert!(press(&mut workspace, KeyCode::F(4)).jobs.is_empty());
+    assert!(workspace.handle_input(&repeat).jobs.is_empty());
+    assert!(!workspace.can_retire(), "forget requires confirmation");
+    assert!(press(&mut workspace, KeyCode::Char('y')).jobs.is_empty());
+    assert!(workspace.can_retire());
 }
 #[test]
 fn denial_is_not_start_and_mismatched_terminal_scope_never_becomes_success() {
@@ -1392,7 +1475,9 @@ fn terminal_modes_key_paste_resize_and_untrusted_output_are_bounded() {
             paste: true
         }
     );
-    assert!(!safe_text("\x1b]52;\x07title").chars().any(char::is_control));
+    assert!(!crate::render::display_text("\x1b]52;\x07title")
+        .chars()
+        .any(char::is_control));
     // Frame cells, not ANSI streams: hostile remote strings never execute in the
     // host terminal or spill across the typed cell's one/two-cell geometry.
     let mut cells = vec![

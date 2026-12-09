@@ -8,17 +8,25 @@ pub mod application;
 pub mod identity;
 pub mod inspection;
 
-use std::{fmt, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    net::IpAddr,
+    str::FromStr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use iroh::{
-    endpoint::{presets, Connection, SendStream},
+    endpoint::{presets, Connection, PathId, ReadToEndError, SendStream},
     protocol::{AcceptError, ProtocolHandler, Router},
-    Endpoint,
+    RelayUrl, TransportAddr,
 };
-pub use iroh::{EndpointAddr, EndpointId, SecretKey};
+pub use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use iroh_tickets::{ParseError, Ticket};
 use rand::Rng;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tokio::{sync::Semaphore, time::Instant};
 
 pub const BOOTSTRAP_ALPN: &[u8] = b"kanto/bootstrap/1";
 pub const CONTROL_ALPN: &[u8] = b"kanto/control/1";
@@ -26,8 +34,19 @@ pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_TICKET_CHARS: usize = 4096;
 pub const MAX_BOOTSTRAP_MESSAGE_BYTES: usize = 64 * 1024;
 const PROTOCOL_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
+const ENROLL_TIMEOUT: Duration = Duration::from_secs(45);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+const BOOTSTRAP_PROOF_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING_BOOTSTRAPS: usize = 8;
+const MAX_PENDING_BOOTSTRAPS_PER_SOURCE: usize = 2;
 const MAX_CONCURRENT_BOOTSTRAPS: usize = 16;
+// Limit unverified lookups well below the runtime's shared connection pool.
+const MAX_CONCURRENT_INVITATION_CHECKS: usize = 2;
+const MAX_CONCURRENT_ENDPOINT_CHECKS: usize = 2;
 const MAX_CONCURRENT_CONTROL_AUTHS: usize = 64;
+const UNREACHABLE: &str =
+    "Couldn't reach that machine; check that it's running and online, then try again.";
 
 /// Accept a copyable routing ticket or a manually entered public endpoint ID.
 /// Parsing an address grants no permissions; enrollment/device proof is separate.
@@ -233,7 +252,12 @@ impl fmt::Debug for KantoTicket {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum BootstrapRequest {
-    Describe,
+    PairWithSetupCode {
+        code: String,
+        device_id: String,
+        device_name: String,
+        device_secret: [u8; 32],
+    },
     PairDevice {
         invitation_id: [u8; 16],
         invitation_secret: [u8; 32],
@@ -257,6 +281,35 @@ pub enum BootstrapRequest {
 }
 
 impl BootstrapRequest {
+    fn exchange_timeout(&self) -> Duration {
+        match self {
+            Self::Inspect { .. } => INSPECT_TIMEOUT,
+            Self::ClaimOwner { .. } | Self::PairDevice { .. } | Self::PairWithSetupCode { .. } => {
+                ENROLL_TIMEOUT
+            }
+        }
+    }
+
+    fn invitation_proof(&self) -> Option<(&[u8; 16], &[u8; 32])> {
+        match self {
+            Self::PairWithSetupCode { .. } => None,
+            Self::Inspect {
+                invitation_id,
+                invitation_secret,
+            }
+            | Self::PairDevice {
+                invitation_id,
+                invitation_secret,
+                ..
+            }
+            | Self::ClaimOwner {
+                invitation_id,
+                invitation_secret,
+                ..
+            } => Some((invitation_id, invitation_secret)),
+        }
+    }
+
     pub fn inspect(ticket: &KantoTicket) -> Self {
         Self::Inspect {
             invitation_id: ticket.invitation_id(),
@@ -284,18 +337,41 @@ impl BootstrapRequest {
     }
 }
 
+/// What an invitation lets the receiving device do.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationPurpose {
+    BootstrapOwner,
+    PairDevice,
+}
+
+impl InvitationPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BootstrapOwner => "bootstrap_owner",
+            Self::PairDevice => "pair_device",
+        }
+    }
+}
+
+impl FromStr for InvitationPurpose {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "bootstrap_owner" => Ok(Self::BootstrapOwner),
+            "pair_device" => Ok(Self::PairDevice),
+            _ => Err("unknown invitation purpose"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum BootstrapResponse {
-    Server {
-        server_name: String,
-        endpoint_id: String,
-        protocol_version: u16,
-        owner_configured: bool,
-    },
     Invitation {
         server_name: String,
         endpoint_id: String,
-        purpose: String,
+        purpose: InvitationPurpose,
         expires_at: i64,
         owner_configured: bool,
     },
@@ -343,6 +419,14 @@ pub enum ControlResponse {
 }
 
 impl ControlResponse {
+    /// Refuses authentication for a device that is not authorized on this server.
+    pub fn unauthorized_device() -> Self {
+        Self::error(
+            "unauthorized_device",
+            "This device is not authorized for the selected server.",
+        )
+    }
+
     pub fn error(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Error {
             code: code.into(),
@@ -352,6 +436,13 @@ impl ControlResponse {
 }
 
 pub trait BootstrapService: Clone + Send + Sync + 'static {
+    /// Check the invitation before spending capacity on enrollment work.
+    fn check_invitation(
+        &self,
+        invitation_id: &[u8; 16],
+        invitation_secret: &[u8; 32],
+    ) -> impl std::future::Future<Output = bool> + Send;
+
     fn handle(
         &self,
         remote_endpoint_id: EndpointId,
@@ -360,6 +451,12 @@ pub trait BootstrapService: Clone + Send + Sync + 'static {
 }
 
 pub trait ControlService: Clone + Send + Sync + 'static {
+    /// An active endpoint can attempt authentication but still needs its device proof.
+    fn is_active_endpoint(
+        &self,
+        remote_endpoint_id: EndpointId,
+    ) -> impl std::future::Future<Output = bool> + Send;
+
     fn authenticate(
         &self,
         remote_endpoint_id: EndpointId,
@@ -370,14 +467,61 @@ pub trait ControlService: Clone + Send + Sync + 'static {
 #[derive(Clone)]
 struct BootstrapProtocol<S> {
     service: S,
-    permits: Arc<tokio::sync::Semaphore>,
+    pending_sources: Arc<Mutex<HashMap<BootstrapSource, usize>>>,
+    invitation_checks: Arc<Semaphore>,
+    permits: Arc<Semaphore>,
 }
 
 impl<S> BootstrapProtocol<S> {
     fn new(service: S) -> Self {
         Self {
             service,
-            permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BOOTSTRAPS)),
+            pending_sources: Arc::default(),
+            invitation_checks: Arc::new(Semaphore::new(MAX_CONCURRENT_INVITATION_CHECKS)),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_BOOTSTRAPS)),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum BootstrapSource {
+    Ip(IpAddr),
+    Relay(RelayUrl),
+    Other,
+}
+
+impl BootstrapSource {
+    fn from_connection(connection: &Connection) -> Self {
+        let paths = connection.paths();
+        let Some(path) = paths.get(PathId::ZERO).or_else(|| paths.iter().next()) else {
+            return Self::Other;
+        };
+        match path.remote_addr() {
+            TransportAddr::Ip(addr) => Self::Ip(addr.ip().to_canonical()),
+            // For a relayed peer, Iroh exposes the relay but not the peer's IP.
+            TransportAddr::Relay(url) => Self::Relay(url.clone()),
+            _ => Self::Other,
+        }
+    }
+}
+
+struct PendingBootstrap<'a> {
+    sources: &'a Mutex<HashMap<BootstrapSource, usize>>,
+    source: BootstrapSource,
+}
+
+impl Drop for PendingBootstrap<'_> {
+    fn drop(&mut self) {
+        let mut sources = self
+            .sources
+            .lock()
+            .expect("pending bootstrap sources lock poisoned");
+        let count = sources
+            .get_mut(&self.source)
+            .expect("pending bootstrap source missing");
+        *count -= 1;
+        if *count == 0 {
+            sources.remove(&self.source);
         }
     }
 }
@@ -390,27 +534,99 @@ impl<S> fmt::Debug for BootstrapProtocol<S> {
 
 impl<S: BootstrapService> ProtocolHandler for BootstrapProtocol<S> {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let _permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| protocol_error("too many concurrent bootstrap requests"))?;
+        let started = Instant::now();
+        let proof_deadline = started + BOOTSTRAP_PROOF_TIMEOUT;
         let remote_endpoint_id = connection.remote_id();
-        let (send, request) = read_request::<BootstrapRequest>(
-            &connection,
-            "bootstrap stream timed out",
-            "bootstrap request timed out",
+        let source = BootstrapSource::from_connection(&connection);
+        let pending = {
+            let mut sources = self
+                .pending_sources
+                .lock()
+                .expect("pending bootstrap sources lock poisoned");
+            if sources.values().sum::<usize>() >= MAX_PENDING_BOOTSTRAPS {
+                return Err(protocol_error("too many pending bootstrap requests"));
+            }
+            let count = sources.entry(source.clone()).or_default();
+            if *count >= MAX_PENDING_BOOTSTRAPS_PER_SOURCE {
+                return Err(protocol_error(
+                    "too many pending bootstrap requests from this source",
+                ));
+            }
+            *count += 1;
+            PendingBootstrap {
+                sources: &self.pending_sources,
+                source,
+            }
+        };
+        let (send, request) = tokio::time::timeout_at(
+            proof_deadline,
+            read_request::<BootstrapRequest>(&connection),
         )
-        .await?;
+        .await
+        .map_err(|_| protocol_error("bootstrap proof timed out"))??;
+        let valid = match &request {
+            Ok(request) => {
+                let Some((id, secret)) = request.invitation_proof() else {
+                    // A short-code attempt stays in the unverified lane, with
+                    // existing source permits and a bounded handler deadline.
+                    let deadline = started + request.exchange_timeout();
+                    let response = tokio::time::timeout_at(
+                        deadline,
+                        self.service.handle(remote_endpoint_id, request.clone()),
+                    )
+                    .await
+                    .map_err(|_| protocol_error("setup code enrollment timed out"))?;
+                    return write_response(
+                        send,
+                        &response,
+                        deadline,
+                        "bootstrap response exceeded its size limit",
+                        "bootstrap response timed out",
+                    )
+                    .await;
+                };
+                tokio::time::timeout_at(started + request.exchange_timeout(), async {
+                    let _check = self
+                        .invitation_checks
+                        .acquire()
+                        .await
+                        .map_err(|_| protocol_error("invitation checks closed"))?;
+                    Ok::<_, AcceptError>(self.service.check_invitation(id, secret).await)
+                })
+                .await
+                .map_err(|_| protocol_error("invitation check timed out"))??
+            }
+            Err(_) => false,
+        };
+        let (_pending, _permit) = if valid {
+            let permit = self
+                .permits
+                .try_acquire()
+                .map_err(|_| protocol_error("too many concurrent bootstrap requests"))?;
+            drop(pending);
+            (None, Some(permit))
+        } else {
+            (Some(pending), None)
+        };
         let response = match request {
-            Ok(request) => self.service.handle(remote_endpoint_id, request).await,
+            Ok(request) if valid => self.service.handle(remote_endpoint_id, request).await,
+            Ok(_) => BootstrapResponse::error(
+                "invitation_invalid",
+                "The invitation is invalid, expired, or already used.",
+            ),
             Err(_) => {
                 BootstrapResponse::error("invalid_request", "The bootstrap request is invalid.")
             }
         };
+        let deadline = if valid {
+            Instant::now() + PROTOCOL_IO_TIMEOUT
+        } else {
+            proof_deadline
+        };
         write_response(
             send,
             &response,
+            deadline,
             "bootstrap response exceeded its size limit",
             "bootstrap response timed out",
         )
@@ -421,14 +637,16 @@ impl<S: BootstrapService> ProtocolHandler for BootstrapProtocol<S> {
 #[derive(Clone)]
 struct ControlProtocol<S> {
     service: S,
-    permits: Arc<tokio::sync::Semaphore>,
+    endpoint_checks: Arc<Semaphore>,
+    permits: Arc<Semaphore>,
 }
 
 impl<S> ControlProtocol<S> {
     fn new(service: S) -> Self {
         Self {
             service,
-            permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONTROL_AUTHS)),
+            endpoint_checks: Arc::new(Semaphore::new(MAX_CONCURRENT_ENDPOINT_CHECKS)),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_AUTHS)),
         }
     }
 }
@@ -441,31 +659,54 @@ impl<S> fmt::Debug for ControlProtocol<S> {
 
 impl<S: ControlService> ProtocolHandler for ControlProtocol<S> {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let _permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| protocol_error("too many concurrent control authentications"))?;
+        let started = Instant::now();
         let remote_endpoint_id = connection.remote_id();
-        let (send, request) = read_request::<ControlRequest>(
-            &connection,
-            "control stream timed out",
-            "control authentication timed out",
+        let (send, request) = tokio::time::timeout_at(
+            started + PROTOCOL_IO_TIMEOUT,
+            read_request::<ControlRequest>(&connection),
         )
-        .await?;
-        let response = match request {
+        .await
+        .map_err(|_| protocol_error("control authentication timed out"))??;
+        let (_permit, response) = match request {
             Ok(request) if request.protocol_version == PROTOCOL_VERSION => {
-                self.service.authenticate(remote_endpoint_id, request).await
+                let active = {
+                    let _check = self
+                        .endpoint_checks
+                        .try_acquire()
+                        .map_err(|_| protocol_error("too many pending control endpoint checks"))?;
+                    tokio::time::timeout_at(
+                        started + CONTROL_TIMEOUT,
+                        self.service.is_active_endpoint(remote_endpoint_id),
+                    )
+                    .await
+                    .map_err(|_| protocol_error("control endpoint check timed out"))?
+                };
+                if active {
+                    let permit = self.permits.try_acquire().map_err(|_| {
+                        protocol_error("too many concurrent control authentications")
+                    })?;
+                    let response = self.service.authenticate(remote_endpoint_id, request).await;
+                    (Some(permit), response)
+                } else {
+                    (None, ControlResponse::unauthorized_device())
+                }
             }
-            Ok(_) => ControlResponse::error(
-                "unsupported_protocol",
-                "The control protocol version is unsupported.",
+            Ok(_) => (
+                None,
+                ControlResponse::error(
+                    "unsupported_protocol",
+                    "The control protocol version is unsupported.",
+                ),
             ),
-            Err(_) => ControlResponse::error("invalid_request", "The control request is invalid."),
+            Err(_) => (
+                None,
+                ControlResponse::error("invalid_request", "The control request is invalid."),
+            ),
         };
         write_response(
             send,
             &response,
+            Instant::now() + PROTOCOL_IO_TIMEOUT,
             "control response exceeded its size limit",
             "control response timed out",
         )
@@ -479,18 +720,6 @@ pub struct BootstrapServer {
 }
 
 impl BootstrapServer {
-    pub async fn bind<S: BootstrapService>(
-        secret_key: SecretKey,
-        network: NetworkMode,
-        service: S,
-    ) -> anyhow::Result<Self> {
-        let endpoint = bind_endpoint(secret_key, network, vec![BOOTSTRAP_ALPN.to_vec()]).await?;
-        let router = Router::builder(endpoint.clone())
-            .accept(BOOTSTRAP_ALPN, BootstrapProtocol::new(service))
-            .spawn();
-        Ok(Self { endpoint, router })
-    }
-
     pub async fn bind_with_application<
         S: BootstrapService,
         C: ControlService,
@@ -531,8 +760,8 @@ impl BootstrapServer {
         self.endpoint.id()
     }
 
-    pub async fn wait_online(&self) {
-        self.endpoint.online().await;
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
     }
 
     pub async fn shutdown(self) -> anyhow::Result<()> {
@@ -541,6 +770,28 @@ impl BootstrapServer {
         Ok(())
     }
 }
+
+/// A failed bootstrap or control exchange, before any server response is usable.
+#[derive(Debug)]
+pub enum ExchangeError {
+    Unreachable,
+    InvalidRequest(&'static str),
+    InvalidResponse,
+}
+
+impl fmt::Display for ExchangeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreachable => formatter.write_str(UNREACHABLE),
+            Self::InvalidRequest(message) => formatter.write_str(message),
+            Self::InvalidResponse => {
+                formatter.write_str("The other machine returned an invalid reply.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExchangeError {}
 
 #[derive(Clone)]
 pub struct BootstrapClient {
@@ -562,9 +813,11 @@ impl BootstrapClient {
         &self,
         ticket: &KantoTicket,
         request: BootstrapRequest,
-    ) -> anyhow::Result<BootstrapResponse> {
+    ) -> Result<BootstrapResponse, ExchangeError> {
         if !ticket.supports_current_protocol() {
-            anyhow::bail!("the server ticket uses an unsupported protocol version")
+            return Err(ExchangeError::InvalidRequest(
+                "This pairing ticket is from a different Kanto Bot version; update both machines.",
+            ));
         }
         self.request_endpoint(ticket.endpoint().clone(), request)
             .await
@@ -574,18 +827,19 @@ impl BootstrapClient {
         &self,
         address: EndpointAddr,
         request: BootstrapRequest,
-    ) -> anyhow::Result<BootstrapResponse> {
+    ) -> Result<BootstrapResponse, ExchangeError> {
         exchange_json(
             &self.endpoint,
             address,
             BOOTSTRAP_ALPN,
             &request,
             "Bootstrap request is too large.",
+            request.exchange_timeout(),
         )
         .await
     }
 
-    pub async fn inspect(&self, ticket: &KantoTicket) -> anyhow::Result<BootstrapResponse> {
+    pub async fn inspect(&self, ticket: &KantoTicket) -> Result<BootstrapResponse, ExchangeError> {
         self.request(ticket, BootstrapRequest::inspect(ticket))
             .await
     }
@@ -595,7 +849,7 @@ impl BootstrapClient {
         ticket: &KantoTicket,
         device_id: String,
         device_secret: [u8; 32],
-    ) -> anyhow::Result<ControlResponse> {
+    ) -> Result<ControlResponse, ExchangeError> {
         self.authenticate_endpoint(ticket.endpoint().clone(), device_id, device_secret)
             .await
     }
@@ -605,8 +859,12 @@ impl BootstrapClient {
         address: EndpointAddr,
         device_id: String,
         device_secret: [u8; 32],
-    ) -> anyhow::Result<ControlResponse> {
-        anyhow::ensure!(device_id.len() <= 80, "Device identity is too large.");
+    ) -> Result<ControlResponse, ExchangeError> {
+        if device_id.len() > 80 {
+            return Err(ExchangeError::InvalidRequest(
+                "Device identity is too large.",
+            ));
+        }
         let request = ControlRequest {
             protocol_version: PROTOCOL_VERSION,
             device_id,
@@ -618,6 +876,7 @@ impl BootstrapClient {
             CONTROL_ALPN,
             &request,
             "Control request is too large.",
+            CONTROL_TIMEOUT,
         )
         .await
     }
@@ -629,29 +888,25 @@ impl BootstrapClient {
 
 async fn read_request<T: DeserializeOwned>(
     connection: &Connection,
-    stream_timeout: &'static str,
-    request_timeout: &'static str,
 ) -> Result<(SendStream, serde_json::Result<T>), AcceptError> {
-    let (send, mut recv) = tokio::time::timeout(PROTOCOL_IO_TIMEOUT, connection.accept_bi())
+    let (send, mut recv) = connection.accept_bi().await.map_err(AcceptError::from)?;
+    let bytes = recv
+        .read_to_end(MAX_BOOTSTRAP_MESSAGE_BYTES)
         .await
-        .map_err(|_| protocol_error(stream_timeout))?
-        .map_err(AcceptError::from)?;
-    let bytes = tokio::time::timeout(
-        PROTOCOL_IO_TIMEOUT,
-        recv.read_to_end(MAX_BOOTSTRAP_MESSAGE_BYTES),
-    )
-    .await
-    .map_err(|_| protocol_error(request_timeout))?
-    .map_err(|error| AcceptError::from_err(std::io::Error::other(error)))?;
+        .map_err(|error| AcceptError::from_err(std::io::Error::other(error)))?;
     Ok((send, serde_json::from_slice(&bytes)))
 }
 
 async fn write_response(
     mut send: SendStream,
     response: &impl Serialize,
+    deadline: Instant,
     too_large: &'static str,
     timeout: &'static str,
 ) -> Result<(), AcceptError> {
+    if Instant::now() >= deadline {
+        return Err(protocol_error(timeout));
+    }
     let encoded = serde_json::to_vec(response)
         .map_err(|error| AcceptError::from_err(std::io::Error::other(error)))?;
     if encoded.len() > MAX_BOOTSTRAP_MESSAGE_BYTES {
@@ -659,7 +914,7 @@ async fn write_response(
     }
     // Writing and acknowledgement share a deadline so a stalled peer cannot
     // keep a handler's concurrency permit.
-    tokio::time::timeout(PROTOCOL_IO_TIMEOUT, async {
+    tokio::time::timeout_at(deadline, async {
         send.write_all(&encoded).await?;
         send.finish()?;
         send.stopped().await?;
@@ -676,27 +931,44 @@ async fn exchange_json<T: Serialize, R: DeserializeOwned>(
     alpn: &[u8],
     request: &T,
     too_large: &'static str,
-) -> anyhow::Result<R> {
-    let encoded = serde_json::to_vec(request)?;
-    anyhow::ensure!(encoded.len() <= MAX_BOOTSTRAP_MESSAGE_BYTES, too_large);
-    let deadline = tokio::time::Instant::now() + PROTOCOL_IO_TIMEOUT;
-    let connection =
-        tokio::time::timeout_at(deadline, endpoint.connect(address.clone(), alpn)).await??;
+    timeout: Duration,
+) -> Result<R, ExchangeError> {
+    let encoded = serde_json::to_vec(request)
+        .map_err(|_| ExchangeError::InvalidRequest("Could not encode the pairing request."))?;
+    if encoded.len() > MAX_BOOTSTRAP_MESSAGE_BYTES {
+        return Err(ExchangeError::InvalidRequest(too_large));
+    }
+    let deadline = Instant::now() + timeout;
+    let expected_peer = address.id;
+    let connection = tokio::time::timeout_at(deadline, endpoint.connect(address, alpn))
+        .await
+        .map_err(|_| ExchangeError::Unreachable)?
+        .map_err(|_| ExchangeError::Unreachable)?;
     let result = tokio::time::timeout_at(deadline, async {
-        anyhow::ensure!(
-            connection.remote_id() == address.id,
-            "Connected endpoint identity mismatch."
-        );
-        let (mut send, mut recv) = connection.open_bi().await?;
-        send.write_all(&encoded).await?;
-        send.finish()?;
-        let response = recv.read_to_end(MAX_BOOTSTRAP_MESSAGE_BYTES).await?;
-        anyhow::Ok(serde_json::from_slice(&response)?)
+        if connection.remote_id() != expected_peer {
+            return Err(ExchangeError::InvalidResponse);
+        }
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|_| ExchangeError::Unreachable)?;
+        send.write_all(&encoded)
+            .await
+            .map_err(|_| ExchangeError::Unreachable)?;
+        send.finish().map_err(|_| ExchangeError::Unreachable)?;
+        let response = recv
+            .read_to_end(MAX_BOOTSTRAP_MESSAGE_BYTES)
+            .await
+            .map_err(|error| match error {
+                ReadToEndError::TooLong => ExchangeError::InvalidResponse,
+                _ => ExchangeError::Unreachable,
+            })?;
+        serde_json::from_slice(&response).map_err(|_| ExchangeError::InvalidResponse)
     })
     .await;
     // Close on errors and timeouts as well as successful exchanges.
     connection.close(0_u32.into(), b"exchange complete");
-    result?
+    result.map_err(|_| ExchangeError::Unreachable)?
 }
 
 fn protocol_error(message: &'static str) -> AcceptError {
@@ -734,10 +1006,29 @@ async fn bind_endpoint(
 mod tests {
     use super::*;
 
+    pub(super) async fn bind_bootstrap(
+        service: impl BootstrapService,
+    ) -> anyhow::Result<BootstrapServer> {
+        let endpoint = bind_endpoint(
+            SecretKey::generate(),
+            NetworkMode::Local,
+            vec![BOOTSTRAP_ALPN.to_vec()],
+        )
+        .await?;
+        let router = Router::builder(endpoint.clone())
+            .accept(BOOTSTRAP_ALPN, BootstrapProtocol::new(service))
+            .spawn();
+        Ok(BootstrapServer { endpoint, router })
+    }
+
     #[derive(Clone)]
     struct TestService;
 
     impl BootstrapService for TestService {
+        async fn check_invitation(&self, _: &[u8; 16], _: &[u8; 32]) -> bool {
+            true
+        }
+
         async fn handle(
             &self,
             remote_endpoint_id: EndpointId,
@@ -746,7 +1037,7 @@ mod tests {
             BootstrapResponse::Invitation {
                 server_name: "Test Kanto Bot".into(),
                 endpoint_id: remote_endpoint_id.to_string(),
-                purpose: "bootstrap_owner".into(),
+                purpose: InvitationPurpose::BootstrapOwner,
                 expires_at: i64::MAX,
                 owner_configured: false,
             }
@@ -757,6 +1048,10 @@ mod tests {
     struct TestControl;
 
     impl ControlService for TestControl {
+        async fn is_active_endpoint(&self, _: EndpointId) -> bool {
+            true
+        }
+
         async fn authenticate(&self, peer: EndpointId, request: ControlRequest) -> ControlResponse {
             if request.device_id == "paired" && request.device_secret == [7; 32] {
                 ControlResponse::Authenticated {
@@ -787,11 +1082,9 @@ mod tests {
         let client = BootstrapClient::bind(SecretKey::generate(), NetworkMode::Local)
             .await
             .unwrap();
+        let ticket = KantoTicket::generate(endpoint.addr(), i64::MAX);
         assert!(matches!(
-            client
-                .request_endpoint(endpoint.addr(), BootstrapRequest::Describe)
-                .await
-                .unwrap(),
+            client.inspect(&ticket).await.unwrap(),
             BootstrapResponse::Invitation { .. }
         ));
         assert!(matches!(
@@ -814,6 +1107,7 @@ mod tests {
                 device_secret: [7; 32],
             },
             "too large",
+            CONTROL_TIMEOUT,
         )
         .await
         .unwrap();
@@ -826,6 +1120,7 @@ mod tests {
             BOOTSTRAP_ALPN,
             &42,
             "too large",
+            INSPECT_TIMEOUT,
         )
         .await
         .unwrap();
@@ -873,9 +1168,7 @@ mod tests {
 
     #[tokio::test]
     async fn connects_to_the_node_pinned_by_the_ticket() {
-        let server = BootstrapServer::bind(SecretKey::generate(), NetworkMode::Local, TestService)
-            .await
-            .unwrap();
+        let server = bind_bootstrap(TestService).await.unwrap();
         let ticket = KantoTicket::generate(server.endpoint_addr(), i64::MAX);
         let client = BootstrapClient::bind(SecretKey::generate(), NetworkMode::Local)
             .await

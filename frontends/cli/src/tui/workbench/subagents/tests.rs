@@ -11,8 +11,6 @@ use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 struct Fixture {
     tree: Rc<RefCell<WorkerTree>>,
     tree_error: Rc<RefCell<Option<ClientError>>>,
-    history: Rc<RefCell<Vec<RunRecord>>>,
-    history_requests: Rc<RefCell<Vec<RunListRequest>>>,
     inspections: Rc<RefCell<BTreeMap<String, AgentRunInspection>>>,
     events: Rc<RefCell<VecDeque<Result<Option<SequencedAgentEvent>, ClientError>>>>,
     stops: Rc<RefCell<Vec<String>>>,
@@ -34,24 +32,6 @@ impl GoalConnection for Fixture {
     }
     async fn save_goal(&self, _: i64, _: u64, _: Option<String>) -> Result<ChatGoal, ClientError> {
         Err(ClientError::Incompatible)
-    }
-}
-impl RunHistoryConnection for Fixture {
-    async fn list_runs(
-        &self,
-        request: RunListRequest,
-    ) -> Result<kanto_contracts::runs::history::RunPage, ClientError> {
-        self.history_requests.borrow_mut().push(request.clone());
-        Ok(kanto_contracts::runs::history::RunPage {
-            runs: self
-                .history
-                .borrow()
-                .iter()
-                .filter(|run| request.before.is_none_or(|before| run.created_at < before))
-                .cloned()
-                .collect(),
-            next_before: None,
-        })
     }
 }
 impl RuntimeConnection for Fixture {
@@ -107,6 +87,7 @@ fn inspection(id: &str, parent: Option<&str>, chat: i64) -> AgentRunInspection {
         depth: if parent.is_some() { 1 } else { 0 },
         attempt: 1,
         last_sequence: 0,
+        settled_through: None,
         elapsed_ms: None,
         latest_continuation_run_id: None,
         usage_limit: None,
@@ -116,10 +97,9 @@ fn inspection(id: &str, parent: Option<&str>, chat: i64) -> AgentRunInspection {
 fn fixture() -> Fixture {
     Fixture {
         tree_error: Rc::default(),
-        history: Rc::new(RefCell::new(Vec::new())),
-        history_requests: Rc::new(RefCell::new(Vec::new())),
         tree: Rc::new(RefCell::new(WorkerTree {
             root_run_id: Some("root".into()),
+            root_chat_id: Some(7),
             workers: vec![worker("root", None, 7), worker("child", Some("root"), 8)],
             more: false,
         })),
@@ -192,34 +172,37 @@ async fn task_and_done_lead_rows_at_terminal_sizes_without_color() {
             rows.join("\n")
         );
     }
-    assert_eq!(fixture.history_requests.borrow().len(), 1);
 }
 
 #[tokio::test]
-async fn history_joins_exact_ids_and_keeps_completed_elapsed_after_reload() {
+async fn roster_uses_start_and_end_times_and_keeps_completed_elapsed_after_reload() {
     let fixture = fixture();
-    let record: RunRecord = serde_json::from_value(serde_json::json!({
-        "run_id":"child", "chat_id":8, "parent_run_id":"root", "kind":"subagent", "title":"not the assignment",
-        "agent_id":null, "model":null, "project_id":null, "bot_id":null, "origin":{"type":"session"},
-        "created_at":100, "settled_at":null, "status":"running", "worker_count":0, "step":null, "report":null
-    })).unwrap();
-    let mut unrelated = record.clone();
-    unrelated.run_id = "other".into();
-    unrelated.created_at = 0;
-    *fixture.history.borrow_mut() = vec![unrelated, record];
+    {
+        let mut tree = fixture.tree.borrow_mut();
+        let child = &mut tree.workers[1];
+        child.created_at = Some(80);
+        child.started_at = Some(100);
+    }
     let (session, mut pane) = loaded(fixture.clone()).await;
     assert_eq!(
         view::elapsed(&pane.nodes["child"], 165).as_deref(),
         Some("1:05")
     );
     assert_eq!(view::elapsed(&pane.nodes["root"], 165), None);
+
     let completion = execute(pane.begin_updates("child").unwrap()).await;
     let mut feed = pane.accept(&session, completion).unwrap().unwrap();
-    fixture.history.borrow_mut()[1].settled_at = Some(3765);
-    fixture.history.borrow_mut()[1].status = RunLifecycleState::Completed;
-    fixture.tree.borrow_mut().workers[1].status = RunLifecycleState::Completed;
     push(&fixture, 1, AgentEvent::RunCompleted);
     pane.accept_update(&session, feed.next().await).unwrap();
+
+    {
+        let mut tree = fixture.tree.borrow_mut();
+        let child = &mut tree.workers[1];
+        child.ended_at = Some(3765);
+        child.status = RunLifecycleState::Completed;
+    }
+    let completion = execute(pane.begin_refresh()).await;
+    pane.accept(&session, completion).unwrap();
     assert_eq!(
         view::elapsed(&pane.nodes["child"], 4000).as_deref(),
         Some("1:01:05")
@@ -244,7 +227,7 @@ async fn history_joins_exact_ids_and_keeps_completed_elapsed_after_reload() {
             println!("Completed TestBackend {width}x{height} NO_COLOR=true\n{row}");
         }
     }
-    fixture.history.borrow_mut()[1].settled_at = None;
+    fixture.tree.borrow_mut().workers[1].ended_at = None;
     let (_, missing_end) = loaded(fixture.clone()).await;
     assert_eq!(view::elapsed(&missing_end.nodes["child"], 9000), None);
 }
@@ -256,9 +239,10 @@ async fn chat_scoped_pane_advances_roots_and_rejects_old_reads() {
     let mut pane = SubagentsPane::new(session.clone(), 7, None).unwrap();
     let reply = execute(pane.begin_refresh()).await;
     pane.accept(&session, reply).unwrap();
-    let old_read = execute(pane.begin_inspect("child").unwrap()).await;
+    let old_read = execute(pane.begin_inspect("child").unwrap().unwrap()).await;
     *fixture.tree.borrow_mut() = WorkerTree {
         root_run_id: Some("next".into()),
+        root_chat_id: Some(7),
         workers: vec![
             worker("next", None, 7),
             worker("next-child", Some("next"), 9),
@@ -287,10 +271,11 @@ async fn a_chat_pane_follows_its_next_root_and_keeps_old_stop_replies() {
     let mut pane = SubagentsPane::new(session.clone(), 7, None).unwrap();
     let reply = execute(pane.begin_refresh()).await;
     pane.accept(&session, reply).unwrap();
-    let old_inspection = execute(pane.begin_inspect("child").unwrap()).await;
+    let old_inspection = execute(pane.begin_inspect("child").unwrap().unwrap()).await;
     let old_stop = execute(pane.begin_stop("child").unwrap()).await;
     *fixture.tree.borrow_mut() = WorkerTree {
         root_run_id: Some("next".into()),
+        root_chat_id: Some(7),
         workers: vec![
             worker("next", None, 7),
             worker("next-child", Some("next"), 9),
@@ -316,6 +301,40 @@ async fn a_chat_pane_follows_its_next_root_and_keeps_old_stop_replies() {
     let stop = execute(pane.begin_stop("next-child").unwrap()).await;
     pane.accept(&session, stop).unwrap();
     assert_eq!(*fixture.stops.borrow(), vec!["child", "next-child"]);
+}
+
+#[tokio::test]
+async fn previous_turn_worker_can_be_opened_followed_and_stopped() {
+    let fixture = fixture();
+    {
+        let mut tree = fixture.tree.borrow_mut();
+        tree.root_run_id = Some("next".into());
+        tree.workers = vec![worker("next", None, 7), worker("child", Some("root"), 8)];
+    }
+    let session = session(fixture.clone());
+    let mut pane = SubagentsPane::new(session.clone(), 7, None).unwrap();
+    let completion = execute(pane.begin_refresh()).await;
+    pane.accept(&session, completion).unwrap();
+
+    let open = pane.begin_inspect("child").unwrap().unwrap();
+    assert_eq!(pane.detail_run.as_deref(), Some("child"));
+    let mut feed = pane.accept(&session, execute(open).await).unwrap().unwrap();
+    push(
+        &fixture,
+        1,
+        AgentEvent::AssistantDelta {
+            text: "Older answer".into(),
+        },
+    );
+    assert!(pane.accept_update(&session, feed.next().await).unwrap());
+    assert!(pane
+        .detail_source("child")
+        .unwrap()
+        .contains("Older answer"));
+
+    let stop = pane.begin_stop("child").unwrap();
+    pane.accept(&session, execute(stop).await).unwrap();
+    assert_eq!(*fixture.stops.borrow(), ["child"]);
 }
 
 #[tokio::test]
@@ -366,8 +385,8 @@ async fn done_and_child_report_are_not_child_or_root_success_and_unknown_childre
         AgentEvent::ChildRunStarted {
             run_id: "unknown".into(),
             agent_id: "worker".into(),
-            agent_name: Some("Vega".into()),
-            task: Some("Check the sources".into()),
+            agent_name: "Vega".into(),
+            task: "Check the sources".into(),
             depth: 1,
         },
     );
@@ -424,13 +443,13 @@ async fn selected_child_chat_and_unknown_child_inspection_keep_the_actual_root_a
     assert_eq!(pane.nodes["child"].worker.as_ref().unwrap().chat_id, 8);
     pane.nodes.insert(
         "unknown".into(),
-        node("unknown".into(), Some("root".into())),
+        node("unknown".into(), Some("root".into()), "root".into()),
     );
     fixture
         .inspections
         .borrow_mut()
         .insert("unknown".into(), inspection("unknown", Some("root"), 9));
-    let completion = execute(pane.begin_inspect("unknown").unwrap()).await;
+    let completion = execute(pane.begin_inspect("unknown").unwrap().unwrap()).await;
     pane.accept(&session, completion).unwrap();
     assert_eq!(
         pane.nodes["unknown"].inspection.as_ref().unwrap().chat_id,
@@ -471,7 +490,7 @@ async fn refused_or_unknown_stop_is_local_and_does_not_claim_an_ending() {
                 status: 422,
                 message: "PRIVATE STOP REJECTION".into(),
             }),
-            Some("Couldn't stop the worker. Try again."),
+            Some("Couldn't stop the worker."),
         ),
         (
             Err(ClientError::Offline),
@@ -499,10 +518,6 @@ async fn refused_or_unknown_stop_is_local_and_does_not_claim_an_ending() {
                     pane.nodes["child"].stop,
                     Some(StopState::Unknown(_))
                 ));
-                assert!(matches!(
-                    pane.begin_stop("child"),
-                    Err(ClientError::Conflict)
-                ));
             }
             Ok(()) => {
                 assert_eq!(pane.nodes["child"].stop, Some(StopState::Received));
@@ -525,7 +540,7 @@ async fn refused_or_unknown_stop_is_local_and_does_not_claim_an_ending() {
                 .draw(|frame| render(frame, frame.area(), &pane, true, true))
                 .unwrap();
             let shown = crate::tui::test_support::visible_cells(terminal.backend().buffer());
-            assert!(shown.contains("Couldn't stop the worker. Try…"));
+            assert!(shown.contains("Couldn't stop the worker."));
         }
         assert!(!screen.contains("PRIVATE STOP REJECTION"));
         assert!(!screen.contains("Can't reach Kanto"));
@@ -534,15 +549,33 @@ async fn refused_or_unknown_stop_is_local_and_does_not_claim_an_ending() {
             .unwrap()
             .contains("real assignment"));
         assert_eq!(*fixture.stops.borrow(), ["child"]);
+        let lost_reply = matches!(result, Err(ClientError::Offline));
+        if lost_reply {
+            assert!(pane
+                .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+                .is_none());
+            assert!(matches!(
+                pane.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+                Some(SubagentIntent::Stop(id)) if id == "child"
+            ));
+            let retry = execute(pane.begin_stop("child").unwrap()).await;
+            pane.accept(&session, retry).unwrap();
+            assert_eq!(*fixture.stops.borrow(), ["child", "child"]);
+        }
         let mut terminal = inspection("child", Some("root"), 8);
         terminal.status = RunLifecycleState::Completed;
         fixture
             .inspections
             .borrow_mut()
             .insert("child".into(), terminal);
-        let completion = execute(pane.begin_inspect("child").unwrap()).await;
+        let completion = if lost_reply {
+            execute(pane.begin_stop("child").unwrap()).await
+        } else {
+            execute(pane.begin_inspect("child").unwrap().unwrap()).await
+        };
         pane.accept(&session, completion).unwrap();
         assert!(pane.nodes["child"].stop.is_none());
+        assert_eq!(fixture.stops.borrow().len(), if lost_reply { 2 } else { 1 });
         if let Some(notice) = notice {
             assert!(!rendered(&pane).contains(notice));
         }
@@ -637,6 +670,7 @@ fn hierarchy_keeps_orphans_and_full_report_source_is_navigable() {
     let mut pane = SubagentsPane::new(session(fixture()), 7, Some("root".into())).unwrap();
     pane.install_tree(WorkerTree {
         root_run_id: Some("root".into()),
+        root_chat_id: Some(7),
         workers: vec![
             worker("root", None, 7),
             worker("orphan", Some("outside-page"), 9),

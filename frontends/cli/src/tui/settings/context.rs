@@ -16,8 +16,9 @@ pub(super) use render::draw;
 #[cfg(test)]
 pub(in crate::tui) use tests::dump_context_scene;
 
-const SAVE_AGAIN: &str = "Couldn't save. Try again.";
+const SAVE_AGAIN: &str = "Couldn't save.";
 const CHECK_SAVED: &str = "Couldn't confirm the save.";
+const LOAD_FAILED: &str = "Couldn't load Context. Press F5 to reload.";
 
 #[derive(Default)]
 pub(in crate::tui) struct Owner {
@@ -32,6 +33,7 @@ struct Form {
     editing: Option<Editor>,
     edit_action: usize,
     enabled: bool,
+    budget_conflict: Option<[bool; 3]>,
     codemode: Codemode,
     baseline: RawPolicy,
     selected: usize,
@@ -55,8 +57,8 @@ const NO_LIMIT: &str = "No limit";
 
 impl RawPolicy {
     fn saved(config: &Configuration) -> Self {
-        let instructions = config.preferences.custom_instructions.clone();
-        let codemode = config.preferences.codemode;
+        let instructions = config.primary_agent_prompt_text().to_owned();
+        let codemode = config.preferences.model_rules.all.codemode();
         match config.preferences.chat_budget {
             Some(value) => Self {
                 instructions,
@@ -159,7 +161,8 @@ impl Form {
         }
     }
     fn dirty(&self) -> bool {
-        self.raw() != self.baseline
+        self.budget_conflict.is_some()
+            || self.raw() != self.baseline
             || self
                 .editing
                 .as_ref()
@@ -169,14 +172,48 @@ impl Form {
         same_source(&self.origin, owner)
     }
     fn rebase(&mut self, raw: RawPolicy) {
-        if self.instructions == self.baseline.instructions {
+        if self.instructions == self.baseline.instructions && self.instructions != raw.instructions
+        {
+            if let Some(editor) = &mut self.editing {
+                if editor.text() == self.instructions {
+                    editor.set(&raw.instructions);
+                }
+            }
             self.instructions = raw.instructions.clone();
         }
+        if self.enabled && self.baseline.enabled && !raw.enabled {
+            let edited = std::array::from_fn(|i| self.fields[i].text() != self.baseline.values[i]);
+            if edited.contains(&true) {
+                self.budget_conflict = Some(edited);
+                self.enabled = false;
+            }
+        }
+        if self.budget_conflict.is_none() && self.enabled == self.baseline.enabled {
+            self.enabled = raw.enabled;
+        }
+        for (index, (field, value)) in self.fields.iter_mut().zip(&raw.values).enumerate() {
+            // A disabled budget has no numbers to merge. Keep the prior limits
+            // for an explicit re-enable, but pick up new limits if they return.
+            let untouched = match self.budget_conflict {
+                Some(edited) => raw.enabled && !edited[index],
+                None => field.text() == self.baseline.values[index],
+            };
+            if untouched && field.text() != value {
+                field.set(value);
+            }
+        }
+        if self.codemode == self.baseline.codemode {
+            self.codemode = raw.codemode;
+        }
         self.baseline = raw;
+        if !self.enabled {
+            self.selected = 0;
+        }
     }
     fn install(&mut self, raw: RawPolicy) {
         self.instructions = raw.instructions.clone();
         self.enabled = raw.enabled;
+        self.budget_conflict = None;
         self.codemode = raw.codemode;
         for (field, text) in self.fields.iter_mut().zip(&raw.values) {
             field.set(text);
@@ -223,12 +260,6 @@ impl Owner {
         }
     }
 
-    pub(super) fn shows_saved(&self) -> bool {
-        self.form.as_ref().is_some_and(|form| {
-            form.base.is_some() && form.pending.is_none() && form.status.is_empty()
-        })
-    }
-
     pub(super) fn chrome(&self) -> (usize, usize) {
         self.form.as_ref().map_or((6, 0), |form| {
             let raw = form.raw();
@@ -269,7 +300,7 @@ impl Owner {
             return;
         }
         let raw = RawPolicy::saved(&config);
-        if form.dirty() {
+        if form.dirty() || form.editing.is_some() {
             form.rebase(raw);
         } else {
             form.install(raw);
@@ -302,6 +333,7 @@ impl Owner {
             editing: None,
             edit_action: 0,
             enabled: false,
+            budget_conflict: None,
             codemode: Codemode::default(),
             baseline: RawPolicy::saved(&Configuration::default()),
             selected: 0,
@@ -343,6 +375,9 @@ impl Owner {
         {
             return Err(ClientError::StaleContext);
         }
+        if form.budget_conflict.is_some() {
+            return Err(ClientError::Conflict);
+        }
         if !form.dirty() || form.base.is_none() {
             return Err(ClientError::InvalidRequest);
         }
@@ -355,9 +390,11 @@ impl Owner {
         if request.revision < 1 {
             return Err(ClientError::InvalidResponse);
         }
-        request.preferences.custom_instructions = raw.instructions.clone();
+        request.set_primary_agent_prompt_text(raw.instructions.clone());
         request.preferences.chat_budget = policy;
-        request.preferences.codemode = raw.codemode;
+        if raw.codemode != request.preferences.model_rules.all.codemode() {
+            request.preferences.model_rules.all.codemode = Some(raw.codemode);
+        }
         let ticket = owner;
         form.pending = Some(Pending {
             ticket: ticket.clone(),
@@ -469,7 +506,12 @@ impl Owner {
                     form.base = Some(saved);
                     form.reload_conflict = false;
                 } else if form.pending.is_none() && !form.dirty() {
-                    form.install(RawPolicy::saved(&saved));
+                    let raw = RawPolicy::saved(&saved);
+                    if form.editing.is_some() {
+                        form.rebase(raw);
+                    } else {
+                        form.install(raw);
+                    }
                     if form.base.is_some() {
                         form.reviewed = Some(saved.clone());
                     }
@@ -483,8 +525,14 @@ impl Owner {
                     form.reviewed = Some(saved);
                 }
                 form.retry_read = false;
+                if form.status == LOAD_FAILED {
+                    form.status.clear();
+                }
             } else {
                 form.retry_read = true;
+                if form.base.is_none() && form.read_retried {
+                    form.status = LOAD_FAILED.into();
+                }
             }
             true
         }
@@ -644,9 +692,10 @@ impl Owner {
             return None;
         }
         if ctrl && key.code == KeyCode::Char('b') {
+            let resolving_conflict = form.budget_conflict.take().is_some();
             form.enabled = !form.enabled;
             form.selected = usize::from(form.enabled);
-            if form.enabled {
+            if form.enabled && !resolving_conflict {
                 for (field, value) in form.fields.iter_mut().zip(["2", "0", "60"]) {
                     if field.is_empty() {
                         field.set(value);

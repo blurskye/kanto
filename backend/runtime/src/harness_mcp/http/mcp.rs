@@ -9,13 +9,25 @@ use kanto_contracts::{
     runs::ToolOutcome,
 };
 use serde_json::{json, Value};
-use std::sync::{atomic::AtomicUsize, OnceLock};
+use std::{
+    collections::BTreeMap,
+    sync::{atomic::AtomicUsize, OnceLock},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+// Each slot reserves a maximum-size frame, from body intake through tool settlement.
+const IN_FLIGHT_REQUESTS: usize = 4;
+const INITIALIZE_LIMIT: usize = 64 * 1024;
+const CANONICAL_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 #[derive(Default)]
 enum Phase {
     #[default]
     Fresh,
-    Initialized,
+    Initialized {
+        id: Value,
+        params: Initialize,
+    },
     Ready,
 }
 #[derive(Default)]
@@ -37,9 +49,11 @@ impl Drop for RequestId {
 pub(super) struct Tools {
     token: String,
     session: String,
-    declared: Arc<Vec<ToolDefinition>>,
     catalog: Arc<Vec<ToolDefinition>>,
-    exposed: Vec<ToolDefinition>,
+    offered: Vec<String>,
+    pages: Vec<Value>,
+    intake: Arc<Semaphore>,
+    waiting: Semaphore,
     /// Names a call may use. A provider session also accepts a deferred tool by
     /// name, as the native loop does, except in Only mode, where only exec is callable.
     callable: std::collections::BTreeSet<String>,
@@ -59,11 +73,6 @@ pub(super) struct Tools {
     #[cfg(test)]
     probe: OnceLock<Arc<Probe>>,
 }
-impl Tools {
-    pub(super) fn selected_project(&self) -> Option<&str> {
-        self.project.get().map(|(id, _)| id.as_str())
-    }
-}
 /// Original supervisor owns this lease and joins pending physical/tool receipt
 /// owners before finishing publication or settling its canonical attempt.
 pub(crate) struct ToolLease {
@@ -75,10 +84,6 @@ impl Lease {
         self.enable_surface(false).await
     }
     pub(crate) async fn enable_session_tools(&mut self) -> Result<ToolLease> {
-        ensure!(
-            self.scope.engine == PluginEngine::ProviderSession,
-            "Provider MCP role differs from its retained lease."
-        );
         self.enable_surface(true).await
     }
     async fn enable_surface(&mut self, session_surface: bool) -> Result<ToolLease> {
@@ -103,15 +108,22 @@ impl Lease {
             request,
         )
         .await?;
-        // A provider session's list is fixed when it opens. It is the list a native
-        // turn sends first: the direct tools plus the deferred tools this chat has
-        // already loaded. The rest stay behind tool_search and are reached from exec.
+        let mode =
+            crate::tools::codemode::available_mode(&resources.store.database, request).await?;
+        use kanto_contracts::configuration::Codemode;
+        // The SDK list is fixed when it opens. On mode offers the direct tools and
+        // loaded deferred tools; the rest are available through exec. Off has no
+        // exec, so it offers the full eligible catalog up front.
         let mut listed: std::collections::BTreeSet<String> = tool_set
             .direct
             .iter()
             .map(|tool| tool.name.clone())
             .collect();
-        if session_surface && request.chat_id() > 0 && !tool_set.deferred.is_empty() {
+        if session_surface
+            && mode == Codemode::On
+            && request.chat_id() > 0
+            && !tool_set.deferred.is_empty()
+        {
             let loaded = crate::storage::db::queries::conversations::chat_tools::loaded_tools(
                 &resources.store.database,
                 request.chat_id(),
@@ -131,14 +143,24 @@ impl Lease {
         let jobs = crate::tools::registry::job_tools(request);
         listed.extend(jobs.iter().map(|tool| tool.name.clone()));
         declared.extend(jobs);
-        // The person answers a question in the chat, as for a native run.
-        if (session_surface || crate::policy::access::permits_agent_tool(request, "ask_user"))
-            && crate::storage::db::queries::runs::questions::eligible(
-                &resources.store.database,
-                &self.scope.run,
-            )
-            .await?
-        {
+        let (_, _, parent, _, depth) =
+            crate::runs::service::load_execution(&resources.store.database, &self.scope.run)
+                .await?
+                .context("Original MCP run unavailable.")?;
+        // As for a native run, the list never depends on the kind of root run:
+        // the schedule and question tools answer plainly when they don't apply,
+        // and the person answers a question in the chat.
+        if depth == 0 {
+            if request.mode != kanto_contracts::runs::AgentRunMode::Plan
+                && crate::policy::access::permits_agent_tool(
+                    request,
+                    crate::tools::schedule_outcome::NAME,
+                )
+            {
+                let tool = crate::tools::schedule_outcome::definition();
+                listed.insert(tool.name.clone());
+                declared.push(tool);
+            }
             if crate::policy::access::permits_agent_tool(request, "ask_user") {
                 declared.push(crate::tools::ask_user::definition());
                 listed.insert("ask_user".into());
@@ -148,11 +170,11 @@ impl Lease {
                 listed.insert("show".into());
             }
         }
-        let (_, _, parent, _, depth) =
-            crate::runs::service::load_execution(&resources.store.database, &self.scope.run)
-                .await?
-                .context("Original MCP run unavailable.")?;
+        declared.retain(|tool| crate::tools::registry::available_at_depth(tool, depth));
         if session_surface {
+            if let Some(search) = declared.iter_mut().find(|tool| tool.name == "tool_search") {
+                *search = crate::tools::search::captured_definition(mode);
+            }
             // Match the common loop's depth/persona eligibility. SDK delegation
             // itself is disabled; ordinary Kanto worker tools remain governed.
             if depth >= crate::runs::children::MAX_SUBAGENT_DEPTH {
@@ -161,9 +183,8 @@ impl Lease {
             if parent.is_some() || depth > 0 {
                 declared.retain(|t| !matches!(t.name.as_str(), "ask_user" | "show"));
             }
-            crate::providers::session::tools::validate_catalog(&declared)?;
         }
-        let offered: Vec<ToolDefinition> = if session_surface {
+        let offered: Vec<ToolDefinition> = if session_surface && mode != Codemode::Off {
             declared
                 .iter()
                 .filter(|tool| listed.contains(&tool.name))
@@ -174,22 +195,31 @@ impl Lease {
         };
         // Codemode shares the native dispatcher and its aggregate call counter. It
         // changes only the list the model sees, never the tools a script may call.
-        // Only mode lists exactly exec; the other modes add it to the list. exec is
-        // never a declared JavaScript function, because it is a reserved name.
-        let exposed = crate::tools::codemode::expose(request, offered);
+        // Only mode offers exactly exec; the schedule outcome is a script call
+        // like every other tool. exec is never a declared JavaScript function,
+        // because it is a reserved name.
+        let exposed = crate::tools::codemode::expose(request, mode, offered);
         // Scripts and tool_search read the whole captured catalog, never the list.
-        let catalog = Arc::new(declared.clone());
-        let only = crate::tools::codemode::scripting(request)
-            == kanto_contracts::configuration::Codemode::Only;
-        let mut callable: std::collections::BTreeSet<String> =
-            exposed.iter().map(|tool| tool.name.clone()).collect();
-        if session_surface && !only {
+        let offered: Vec<String> = exposed.iter().map(|tool| tool.name.clone()).collect();
+        let mut callable: std::collections::BTreeSet<String> = offered.iter().cloned().collect();
+        if session_surface && mode != Codemode::Only {
             callable.extend(declared.iter().map(|tool| tool.name.clone()));
         }
-        super::super::plugin::tools(&exposed)?;
+        let added = (mode != Codemode::Off)
+            .then(|| exposed.iter().find(|tool| tool.name == "exec"))
+            .flatten();
+        crate::providers::session::tools::validate_catalog(declared.iter().chain(added))?;
+        let pages = super::super::plugin::pages(&exposed)?;
         let project = crate::projects::lease::captured_slot()?;
+        let physical_project = project.get().map(|(id, _)| id.as_str());
         ensure!(
-            project.get().map(|(id, _)| id.as_str()) == request.project_directory_id(),
+            physical_project == request.project_directory_id()
+                || (request.project_directory_id().is_none()
+                    && matches!(
+                        request.engine(),
+                        Some(kanto_contracts::bots::EngineConfig::Container { .. })
+                    )
+                    && physical_project.is_some_and(crate::projects::lease::is_container_home)),
             "Native MCP differs from the original project scope."
         );
         self.scope.verify().await?;
@@ -199,9 +229,11 @@ impl Lease {
         let tools = Arc::new(Tools {
             token: data_encoding::HEXLOWER.encode(&random),
             session: uuid::Uuid::new_v4().simple().to_string(),
-            declared: Arc::new(declared),
-            catalog,
-            exposed,
+            catalog: Arc::new(declared),
+            offered,
+            pages,
+            intake: Arc::new(Semaphore::new(IN_FLIGHT_REQUESTS)),
+            waiting: Semaphore::new(COUNT_LIMIT - IN_FLIGHT_REQUESTS),
             callable,
             session_surface,
             todos_written: AtomicBool::new(false),
@@ -233,11 +265,7 @@ impl ToolLease {
     }
     /// The bare names this route lists to the provider, in list order.
     pub(crate) fn offered_names(&self) -> Vec<String> {
-        self.tools
-            .exposed
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect()
+        self.tools.offered.clone()
     }
     pub(crate) fn todos_written(&self) -> bool {
         self.tools.todos_written.load(Ordering::Acquire)
@@ -273,26 +301,15 @@ impl ToolLease {
     }
     pub(crate) async fn finish(self) -> Result<()> {
         self.close();
-        loop {
-            // Retire questions through their durable owner, including a call
-            // that was already registered but had not inserted its question.
-            crate::storage::db::queries::runs::questions::cancel_run(
-                &self.scope.resources.store.database,
-                &self.scope.run,
-            )
-            .await?;
-            let changed = self.tools.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.tools.pending.load(Ordering::Acquire) == 0 {
-                ensure!(!self.tools.unconfirmed.load(Ordering::Acquire),"Original MCP tool receipt/delivery is unconfirmed; native owner cannot assert clean settlement.");
-                return Ok(());
-            }
-            tokio::select! {
-                _ = changed => {},
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
-            }
-        }
+        // Closing wakes approval waiters without a database write. Join every
+        // owner before clearing durable waits, including inserts already in flight.
+        let drained = self.drained().await;
+        let database = &self.scope.resources.store.database;
+        let run = &self.scope.run;
+        let questions =
+            crate::storage::db::queries::runs::questions::cancel_run(database, run).await;
+        let approvals = crate::storage::db::queries::runs::bot_asks::stop_run(database, run).await;
+        drained.and(questions).and(approvals)
     }
 }
 impl Drop for ToolLease {
@@ -301,6 +318,24 @@ impl Drop for ToolLease {
     }
 }
 impl Registry {
+    fn mcp_for_run(&self, run: &str) -> Option<McpRequestProof> {
+        let scope = self.0.lock().ok()?.get(run)?.upgrade()?;
+        let tools = scope.tools.get()?.clone();
+        Some(McpRequestProof { scope, tools })
+    }
+
+    pub(crate) fn intake_closed(&self, run: &str) -> bool {
+        self.mcp_for_run(run).is_some_and(|proof| proof.is_closed())
+    }
+
+    pub(crate) async fn wait_for_intake_close(&self, run: &str) {
+        if let Some(proof) = self.mcp_for_run(run) {
+            proof.wait_for_close().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Observation/login tokens cannot substitute. ONE original scope registry,
     /// no second runtime store or additional capability issuance endpoint.
     pub async fn authorize_mcp(
@@ -347,22 +382,81 @@ pub struct McpRequestProof {
     scope: Arc<Scope>,
     tools: Arc<Tools>,
 }
+/// Reserves one maximum-size frame before reading the request body.
+pub struct McpRequest {
+    proof: McpRequestProof,
+    permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl McpRequest {
+    /// Parses the bounded frame without retaining the caller's body buffer.
+    pub fn receive<'a>(
+        &'a self,
+        bytes: &[u8],
+        session: Option<&'a str>,
+    ) -> impl std::future::Future<Output = Result<McpResponse>> + Send + use<'a> {
+        let length = bytes.len();
+        let rpc = if length < MCP_BODY_LIMIT {
+            serde_json::from_slice(bytes)
+                .map_err(|_| anyhow::anyhow!("Invalid MCP JSON-RPC frame."))
+        } else {
+            Err(anyhow::anyhow!("Native MCP frame exceeds its bound."))
+        };
+        async move {
+            self.proof.verify().await?;
+            self.proof
+                .receive_reserved(rpc?, length, session, &self.permit)
+                .await
+        }
+    }
+}
+
 /// API framing only. None means a successfully accepted notification (202),
 /// not tool completion, authority or engine settlement.
 pub struct McpResponse {
     pub payload: Option<Value>,
-    pub session_id: String,
+    /// A failed initialization does not establish a session.
+    pub session_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rpc {
     jsonrpc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_id")]
     id: Option<Value>,
     method: String,
     #[serde(default)]
     params: Value,
 }
+fn present_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Initialize {
+    protocol_version: String,
+    capabilities: BTreeMap<String, Value>,
+    client_info: ClientInfo,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct ClientInfo {
+    name: String,
+    version: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct ListTools {
+    cursor: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Call {
@@ -374,6 +468,16 @@ struct Call {
 }
 fn arguments() -> Value {
     json!({})
+}
+fn rpc_error(id: Value, code: i32, message: &str, session_id: Option<String>) -> McpResponse {
+    McpResponse {
+        payload: Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": code, "message": message},
+        })),
+        session_id,
+    }
 }
 impl McpRequestProof {
     async fn verify(&self) -> Result<()> {
@@ -388,76 +492,126 @@ impl McpRequestProof {
         );
         Ok(())
     }
+    fn is_closed(&self) -> bool {
+        self.tools.closed.load(Ordering::Acquire)
+            || self.scope.closed.load(Ordering::Acquire)
+            || self.scope.input_closed.load(Ordering::Acquire)
+            || self.scope.resources.handles.lifecycle.is_stopping()
+    }
+
     pub async fn wait_for_close(&self) {
         loop {
             let changed = self.scope.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.tools.closed.load(Ordering::Acquire)
-                || self.scope.closed.load(Ordering::Acquire)
-                || self.scope.input_closed.load(Ordering::Acquire)
-                || self.scope.resources.handles.lifecycle.is_stopping()
-            {
+            if self.is_closed() {
                 return;
             }
             tokio::select! {_=changed=>{},_=self.scope.resources.handles.lifecycle.wait_for_stop()=>return}
         }
     }
-    /// Framing preflight only: inspect the SAME original client phase/session
-    /// before HTTP body intake, without advancing phase or claiming an RPC ID.
-    /// receive() independently rechecks after the body/other waiters can change it.
-    pub fn require_session_header(&self, session: Option<&str>) -> Result<()> {
-        self.verify_claim_open()?;
-        let client = self
+    /// Wait for space before polling the HTTP body. This does not advance the
+    /// client phase or claim an RPC ID; receive rechecks the session afterward.
+    pub async fn reserve_request(&self, session: Option<&str>) -> Result<McpRequest> {
+        {
+            let client = self
+                .tools
+                .client
+                .lock()
+                .map_err(|_| anyhow::anyhow!("MCP client ownership poisoned."))?;
+            self.verify_claim_open()?;
+            ensure!(
+                match client.phase {
+                    Phase::Fresh => session.is_none(),
+                    Phase::Initialized { .. } => {
+                        session.is_none() || session == Some(self.tools.session.as_str())
+                    }
+                    Phase::Ready => session == Some(self.tools.session.as_str()),
+                },
+                "MCP session differs from its original owner."
+            );
+        }
+        let _waiting = self
             .tools
-            .client
-            .lock()
-            .map_err(|_| anyhow::anyhow!("MCP client ownership poisoned."))?;
-        ensure!(
-            if matches!(client.phase, Phase::Fresh) {
-                session.is_none()
-            } else {
-                session == Some(self.tools.session.as_str())
-            },
-            "MCP session differs from its original owner."
-        );
-        Ok(())
+            .waiting
+            .try_acquire()
+            .context("Too many queued MCP requests.")?;
+        let permit = tokio::select! {
+            biased;
+            _ = self.wait_for_close() => anyhow::bail!("Original MCP input closed."),
+            permit = self.tools.intake.clone().acquire_owned() => permit?,
+        };
+        Ok(McpRequest {
+            proof: self.clone(),
+            permit: Arc::new(permit),
+        })
     }
 
-    /// Called only after transport authentication, bounded body decode, version
-    /// and original MCP session header checks. No automatic resume/replay.
-    pub async fn receive(&self, bytes: &[u8], session: Option<&str>) -> Result<McpResponse> {
-        ensure!(
-            bytes.len() < MCP_BODY_LIMIT,
-            "Native MCP frame exceeds its bound."
-        );
-        self.verify().await?;
-        let rpc: Rpc = serde_json::from_slice(bytes)
-            .map_err(|_| anyhow::anyhow!("Invalid MCP JSON-RPC frame."))?;
+    async fn receive_reserved(
+        &self,
+        mut rpc: Rpc,
+        length: usize,
+        session: Option<&str>,
+        permit: &Arc<OwnedSemaphorePermit>,
+    ) -> Result<McpResponse> {
         ensure!(rpc.jsonrpc == "2.0", "Unsupported MCP RPC version.");
         id(&rpc.method)?;
         if let Some(id) = &rpc.id {
             super::super::rpc_id(id)?;
         }
+        let initialize = if rpc.method == "initialize" {
+            ensure!(
+                length <= INITIALIZE_LIMIT,
+                "MCP initialization exceeds its bound."
+            );
+            ensure!(
+                session.is_none(),
+                "MCP initialize must not carry a session header."
+            );
+            let request_id = rpc.id.as_ref().context("MCP initialize requires an ID.")?;
+            let params = std::mem::take(&mut rpc.params);
+            let parsed =
+                if params.is_object() && params.get("clientInfo").is_some_and(Value::is_object) {
+                    serde_json::from_value::<Initialize>(params).ok()
+                } else {
+                    None
+                };
+            let Some(params) = parsed else {
+                return Ok(rpc_error(
+                    request_id.clone(),
+                    -32602,
+                    "Invalid MCP initialization parameters.",
+                    None,
+                ));
+            };
+            Some(params)
+        } else {
+            None
+        };
         {
             let mut client = self
                 .tools
                 .client
                 .lock()
                 .map_err(|_| anyhow::anyhow!("MCP client ownership poisoned."))?;
-            if rpc.method == "initialize" {
-                ensure!(
-                    session.is_none()
-                        && rpc.id.is_some()
-                        && matches!(client.phase, Phase::Fresh)
-                        && rpc
-                            .params
-                            .get("protocolVersion")
-                            .and_then(Value::as_str)
-                            .is_some(),
-                    "Original MCP initialization cannot be replayed or rebound."
-                );
-                client.phase = Phase::Initialized;
+            self.verify_claim_open()?;
+            if let Some(params) = initialize {
+                let request_id = rpc.id.as_ref().context("MCP initialize requires an ID.")?;
+                match &client.phase {
+                    Phase::Fresh => {
+                        client.phase = Phase::Initialized {
+                            id: request_id.clone(),
+                            params,
+                        };
+                    }
+                    Phase::Initialized {
+                        id,
+                        params: original,
+                    } if id == request_id && original == &params => {}
+                    _ => {
+                        anyhow::bail!("Original MCP initialization cannot be replayed or rebound.")
+                    }
+                }
             } else {
                 ensure!(
                     session == Some(self.tools.session.as_str()),
@@ -465,7 +619,7 @@ impl McpRequestProof {
                 );
                 if rpc.method == "notifications/initialized" {
                     ensure!(
-                        rpc.id.is_none() && matches!(client.phase, Phase::Initialized),
+                        rpc.id.is_none() && matches!(client.phase, Phase::Initialized { .. }),
                         "MCP initialization notification differs or was already consumed."
                     );
                     client.phase = Phase::Ready;
@@ -498,7 +652,7 @@ impl McpRequestProof {
             );
             return Ok(McpResponse {
                 payload: None,
-                session_id: self.tools.session.clone(),
+                session_id: Some(self.tools.session.clone()),
             });
         };
         let result = match rpc.method.as_str() {
@@ -507,14 +661,79 @@ impl McpRequestProof {
                 "serverInfo":{"name":"kanto","version":env!("CARGO_PKG_VERSION")}})
             }
             "ping" => json!({}),
-            "tools/list" => super::super::plugin::tools(&self.tools.exposed)?,
+            "tools/list" => {
+                let page = if rpc.params.is_null() {
+                    self.tools.pages.first()
+                } else if rpc.params.is_object() {
+                    serde_json::from_value::<ListTools>(rpc.params)
+                        .ok()
+                        .and_then(|params| match params.cursor {
+                            None => self.tools.pages.first(),
+                            Some(cursor) => {
+                                let index = cursor.parse::<usize>().ok()?;
+                                if index == 0 || cursor != index.to_string() {
+                                    return None;
+                                }
+                                self.tools.pages.get(index)
+                            }
+                        })
+                } else {
+                    None
+                };
+                let Some(page) = page else {
+                    return Ok(rpc_error(
+                        rpc_id,
+                        -32602,
+                        "Invalid MCP list cursor.",
+                        Some(self.tools.session.clone()),
+                    ));
+                };
+                let mut page = page.clone();
+                let scrub =
+                    crate::credentials::scrub::Scrubber::load(&self.scope.resources.store.database)
+                        .await?;
+                if let Some(declarations) = page.get_mut("tools").and_then(Value::as_array_mut) {
+                    declarations.retain_mut(|tool| {
+                        if tool["name"]
+                            .as_str()
+                            .is_none_or(|name| scrub.contains(name))
+                            || scrub.contains_json(&tool["inputSchema"])
+                        {
+                            return false;
+                        }
+                        if let Some(description) = tool["description"].as_str() {
+                            tool["description"] = scrub.redact_output(description).into();
+                        }
+                        !scrub.contains_json(tool)
+                    });
+                }
+                page
+            }
             "tools/call" => {
-                let params: Call = serde_json::from_value(rpc.params)
-                    .map_err(|_| anyhow::anyhow!("Invalid native MCP tool arguments."))?;
-                ensure!(
-                    params.arguments.is_object() && self.tools.callable.contains(&params.name),
-                    "Tool not declared for this original MCP role."
-                );
+                if !rpc.params.is_object() {
+                    return Ok(rpc_error(
+                        rpc_id,
+                        -32602,
+                        "Invalid MCP tool parameters.",
+                        Some(self.tools.session.clone()),
+                    ));
+                }
+                let Ok(params) = serde_json::from_value::<Call>(rpc.params) else {
+                    return Ok(rpc_error(
+                        rpc_id,
+                        -32602,
+                        "Invalid MCP tool parameters.",
+                        Some(self.tools.session.clone()),
+                    ));
+                };
+                if !params.arguments.is_object() || !self.tools.callable.contains(&params.name) {
+                    return Ok(rpc_error(
+                        rpc_id,
+                        -32602,
+                        "Invalid MCP tool name or arguments.",
+                        Some(self.tools.session.clone()),
+                    ));
+                }
                 let call = ToolCall {
                     id: uuid::Uuid::new_v4().simple().to_string(),
                     name: params.name,
@@ -533,7 +752,7 @@ impl McpRequestProof {
                     );
                     // Register BEFORE presentation/writer/commit, under the SAME
                     // close gate. The HTTP waiter never owns claim or execution.
-                    let pending = Arc::new(Pending::new(self.tools.clone()));
+                    let pending = Arc::new(Pending::new(self.tools.clone(), Arc::clone(permit)));
                     let proof = self.clone();
                     let run = self.scope.run.clone();
                     let request = request.clone();
@@ -558,19 +777,20 @@ impl McpRequestProof {
                 })??
             }
             _ => {
-                return Ok(McpResponse {
-                    payload: Some(
-                        json!({"jsonrpc":"2.0","id":rpc_id,"error":{"code":-32601,"message":"Unsupported scoped MCP method."}}),
-                    ),
-                    session_id: self.tools.session.clone(),
-                })
+                return Ok(rpc_error(
+                    rpc_id,
+                    -32601,
+                    "Unsupported scoped MCP method.",
+                    Some(self.tools.session.clone()),
+                ));
             }
         };
         Ok(McpResponse {
             payload: Some(json!({"jsonrpc":"2.0","id":rpc_id,"result":result})),
-            session_id: self.tools.session.clone(),
+            session_id: Some(self.tools.session.clone()),
         })
     }
+
     async fn accept_and_execute(
         &self,
         request_id: String,
@@ -588,8 +808,14 @@ impl McpRequestProof {
         } else {
             _exclusive = self.tools.schedule.write().await;
         }
-        let presentation =
-            crate::tools::presentation::for_request(&call, &self.scope.request).await;
+        let resources = &self.scope.resources;
+        let (presentation, public_arguments) = invocation::start_presentation(
+            &resources.store.database,
+            &resources.credentials,
+            &self.scope.request,
+            &call,
+        )
+        .await?;
         let mut tx = self
             .scope
             .resources
@@ -597,7 +823,10 @@ impl McpRequestProof {
             .database
             .write_transaction()
             .await?;
-        self.scope.verify_received_in(&mut tx).await?;
+        self.scope
+            .verify_received_in(&mut tx)
+            .await
+            .context("MCP claim no longer authorized after acquiring the writer.")?;
         self.verify_claim_open()?;
         self.scope.actor.verify_in_transaction(&mut tx).await?;
         ensure!(
@@ -611,7 +840,15 @@ impl McpRequestProof {
                 == Some("running"),
             "Original MCP attempt is no longer Running."
         );
-        queries::accept_in(&mut tx, &self.scope.run, &request_id, &call, &presentation).await?;
+        queries::accept_in(
+            &mut tx,
+            &self.scope.run,
+            &request_id,
+            &call,
+            &presentation,
+            &public_arguments,
+        )
+        .await?;
         crate::runs::lifecycle::update_mcp_phase_in(&mut tx, &self.scope.run).await?;
         self.scope.actor.verify_in_transaction(&mut tx).await?;
         self.scope
@@ -629,12 +866,7 @@ impl McpRequestProof {
         self.execute(call, presentation, pending).await
     }
     fn verify_claim_open(&self) -> Result<()> {
-        ensure!(
-            !self.tools.closed.load(Ordering::Acquire)
-                && !self.scope.input_closed.load(Ordering::Acquire)
-                && !self.scope.resources.handles.lifecycle.is_stopping(),
-            "Original MCP input closed before claim."
-        );
+        ensure!(!self.is_closed(), "Original MCP input closed before claim.");
         Ok(())
     }
     async fn execute(
@@ -657,11 +889,9 @@ impl McpRequestProof {
                 })
             }
         });
-        crate::tools::dispatch::scope_effect(gate, async {
+        let operation = crate::tools::dispatch::scope_effect(gate, async {
             self.verify().await?;
-            // Dispatch retains the ORIGINAL admitted request and native hook capture,
-            // just like the native loop. Auto's retained slot narrows project checks;
-            // effective_request is only the canonical authority-hash comparison.
+            // Use the admitted request for authority and the retained slot for physical work.
             let resources = &self.scope.resources;
             let request = &self.scope.request;
             let run = &self.scope.run;
@@ -675,9 +905,10 @@ impl McpRequestProof {
             let permit = invocation::before_tool_permit(hooks.as_ref(), run, &call).await;
             let (permit, denied) = match permit {
                 Ok(permit) => (permit, None),
-                Err(error) if error.is::<crate::hooks::native::HookDenied>() => {
-                    (None, Some(crate::tools::presentation::failed(error.to_string())))
-                }
+                Err(error) if error.is::<crate::hooks::native::HookDenied>() => (
+                    None,
+                    Some(crate::tools::presentation::failed(error.to_string())),
+                ),
                 Err(error) => return Err(error),
             };
             // Workers this call starts register their own engine routes under
@@ -694,7 +925,7 @@ impl McpRequestProof {
                 run_id: run.as_str(),
                 depth,
                 script_calls: &self.tools.script_calls,
-                declared: &self.tools.declared,
+                declared: &self.tools.catalog,
                 web_fetch_addresses: crate::tools::web_fetch::public_only,
                 tool_run: invocation::ToolRun {
                     model_turn: None,
@@ -704,22 +935,28 @@ impl McpRequestProof {
             };
             let result = if let Some(denied) = denied {
                 crate::execution::ToolCompletion::Settled(denied)
-            } else { crate::projects::lease::scope_run_owner(
-                Some(self.scope.owner.clone()),
-                crate::projects::lease::scope_retained(
-                    self.tools.project.clone(),
-                    crate::hooks::native::scope(
-                        hooks.clone(),
-                        async {
+            } else {
+                crate::projects::lease::scope_run_owner(
+                    Some(self.scope.owner.clone()),
+                    crate::projects::lease::scope_retained(
+                        self.tools.project.clone(),
+                        crate::hooks::native::scope(hooks.clone(), async {
                             if self.tools.session_surface {
-                                crate::tools::search::scope_captured(self.tools.catalog.clone(), invocation::run_settled(&site, &call, permit)).await
-                            } else { invocation::run_settled(&site, &call, permit).await }
-                        },
+                                crate::tools::search::scope_captured(
+                                    self.tools.catalog.clone(),
+                                    TOOL_RESULT_TEXT_LIMIT,
+                                    invocation::run_settled(&site, &call, permit),
+                                )
+                                .await
+                            } else {
+                                invocation::run_settled(&site, &call, permit).await
+                            }
+                        }),
                     ),
-                ),
-            )
-            .await? };
-            let (result, outcome) = match result {
+                )
+                .await?
+            };
+            let (mut result, outcome) = match result {
                 crate::execution::ToolCompletion::Settled(result) => {
                     let outcome = invocation::outcome(request, &call, &result);
                     (result, outcome)
@@ -731,12 +968,22 @@ impl McpRequestProof {
                     ToolOutcome::Unknown,
                 ),
             };
-            ensure!(
-                result.output.len() <= BUFFER_LIMIT,
-                "Tool result exceeds protected canonical bound; outcome unconfirmed."
-            );
-            if call.name == "todo_write" && result.ok {
-                self.tools.todos_written.store(true, Ordering::Release);
+            let saved_todos =
+                crate::tools::codemode::saved_todos(&call.name, &result.output, outcome);
+            let storage_limited = result.output.len() > CANONICAL_OUTPUT_LIMIT;
+            let response = tool_response(&call, &result, storage_limited);
+            if storage_limited {
+                let compact_audit = if call.name == "exec" {
+                    crate::tools::codemode::trim_audit(&result.output, CANONICAL_OUTPUT_LIMIT)
+                } else {
+                    None
+                };
+                result.output = compact_audit.unwrap_or_else(|| {
+                    format!(
+                        "Tool output omitted: {} bytes exceeded the storage limit.",
+                        result.output.len()
+                    )
+                });
             }
             let duration = invocation::elapsed_ms(started);
             invocation::finish_presentation(
@@ -766,6 +1013,9 @@ impl McpRequestProof {
             crate::runs::lifecycle::update_mcp_phase_in(&mut tx, run).await?;
             self.scope.verify_owned_result_in(&mut tx).await?;
             tx.commit().await?;
+            if saved_todos {
+                self.tools.todos_written.store(true, Ordering::Release);
+            }
             #[cfg(test)]
             self.checkpoint(Stage::Settled).await;
             if !project_effect {
@@ -787,39 +1037,81 @@ impl McpRequestProof {
                     }
                 }
             }
-            let output = crate::tools::presentation::inference_output(&call, &result);
-            let mut response = json!({"content":[{"type":"text","text":output}],"isError":!result.ok});
-            if serde_json::to_vec(&response)?.len() >= super::RPC_FRAME_LIMIT - 1024 {
-                let head: String = output.chars().take(8000).collect();
-                let tail: String = output.chars().rev().take(8000).collect::<Vec<_>>().into_iter().rev().collect();
-                response = json!({"content":[{"type":"text","text":format!("{head}\n... Output shortened for transport. Full result is stored in chat history for tool call {}. ...\n{tail}", call.id)}],"isError":!result.ok});
-            }
-            let response = pending.confirm_response(response)?;
+            let response = pending.confirm_response(response?)?;
             self.scope.actor.verify().await?;
             crate::runs::service::require_current_authority(&resources.store.database, run).await?;
             Ok(response)
-        })
+        });
+        let proof = self.clone();
+        crate::tools::dispatch::scope_stop_check(
+            move || {
+                ensure!(
+                    !proof.scope.closed.load(Ordering::Acquire),
+                    "Original MCP input closed."
+                );
+                proof.verify_claim_open()
+            },
+            operation,
+        )
         .await
     }
 }
+fn tool_response(
+    call: &ToolCall,
+    result: &kanto_contracts::tools::ProjectToolResult,
+    storage_limited: bool,
+) -> Result<Value> {
+    let output = crate::tools::presentation::inference_output(call, result);
+    if output.len() < TOOL_RESULT_LIMIT {
+        let response = json!({"content":[{"type":"text","text":output}],"isError":!result.ok});
+        if serde_json::to_vec(&response)?.len() < TOOL_RESULT_LIMIT {
+            return Ok(response);
+        }
+    }
+    let head: String = output.chars().take(8000).collect();
+    let tail: String = output
+        .chars()
+        .rev()
+        .take(8000)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let history = if storage_limited {
+        "See chat history"
+    } else {
+        "Full result is stored in chat history"
+    };
+    let shortened = format!(
+        "{head}\n... Output shortened for transport. {history} for tool call {}. ...\n{tail}",
+        call.id
+    );
+    Ok(json!({"content":[{"type":"text","text":shortened}],"isError":!result.ok}))
+}
+
 // ONE call owner, shared only with its actual physical effect captures.
 // Before commit starts, refusal/rollback is known; after it starts, only a
 // committed canonical result confirms custody. Final physical drop retires it.
 struct Pending {
     tools: Arc<Tools>,
     confirmed: AtomicBool,
+    _permit: Arc<OwnedSemaphorePermit>,
 }
 impl Pending {
-    fn new(tools: Arc<Tools>) -> Self {
+    fn new(tools: Arc<Tools>, permit: Arc<OwnedSemaphorePermit>) -> Self {
         tools.pending.fetch_add(1, Ordering::AcqRel);
         Self {
             tools,
             confirmed: AtomicBool::new(true),
+            _permit: permit,
         }
     }
     // The canonical result is complete; the model-facing projection must fit.
     fn confirm_response(&self, response: Value) -> Result<Value> {
-        ensure!(serde_json::to_vec(&response)?.len()<super::RPC_FRAME_LIMIT-1024,"Native MCP result exceeds transport bound; canonical result is retained, do not replay.");
+        ensure!(
+            serde_json::to_vec(&response)?.len() < TOOL_RESULT_LIMIT,
+            "Native MCP result exceeds transport bound; canonical result is retained, do not replay."
+        );
         self.confirmed.store(true, Ordering::Release);
         Ok(response)
     }

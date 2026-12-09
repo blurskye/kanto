@@ -47,8 +47,21 @@ pub use transactions::Transaction;
 
 /// Whether a cause in an error chain is a storage driver fault. Code outside
 /// storage asks this instead of naming the driver's error type.
-pub(crate) fn is_driver_fault(cause: &(dyn std::error::Error + 'static)) -> bool {
+pub fn is_driver_fault(cause: &(dyn std::error::Error + 'static)) -> bool {
     cause.is::<sqlx::Error>()
+}
+
+/// Whether a write can be retried after SQLite lock contention.
+pub(crate) fn is_retryable_write(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::PoolTimedOut) => true,
+        Some(sqlx::Error::Database(error)) => error
+            .code()
+            .and_then(|code| code.parse::<u32>().ok())
+            // Extended SQLite codes carry the primary code in the low byte.
+            .is_some_and(|code| matches!(code & 0xff, 5 | 6)), // BUSY or LOCKED
+        _ => false,
+    }
 }
 
 #[cfg(test)]

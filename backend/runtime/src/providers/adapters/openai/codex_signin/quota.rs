@@ -13,6 +13,21 @@ pub(crate) struct Parsed {
     pub payg: Option<payg::Snapshot>,
 }
 
+pub(super) fn verified_allowance(
+    raw: &Value,
+    upstream: Option<&str>,
+) -> Option<crate::providers::adapter::VerifiedAllowance> {
+    let subject = raw.get("account_id")?.as_str()?;
+    if Some(subject) != upstream || crate::providers::usage_reporting::bounded(subject).is_err() {
+        return None;
+    }
+    let allowed = raw.pointer("/rate_limit/allowed")?.as_bool()?;
+    Some(crate::providers::adapter::VerifiedAllowance {
+        subject: subject.into(),
+        allowed,
+    })
+}
+
 pub(crate) fn windows(raw: &Value) -> Vec<Window> {
     let rate_limit = raw.get("rate_limit").or_else(|| raw.get("rate_limits"));
     let mut windows = Vec::new();
@@ -117,8 +132,8 @@ fn parse_credits(raw: Option<&Value>) -> Option<payg::Snapshot> {
     }
     // WHAM credits are a native quantity, not documented USD money. Never relabel a
     // subscription/purchased credit count as a monetary balance without a denomination.
-    let available = raw.get("balance")?.as_f64()?;
-    if !available.is_finite() || available < 0.0 {
+    let available = payg::finite_number(raw.get("balance")?)?;
+    if available < 0.0 {
         return None;
     }
     if raw.get("currency").and_then(Value::as_str) != Some("USD") {
@@ -190,10 +205,51 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_allowance_recovery_requires_the_same_verified_subject() {
+        let raw = json!({"account_id":"upstream-account","rate_limit":{"allowed":true}});
+        let usage = crate::providers::adapter::CodexUsage {
+            observed_at_millis: 80_123,
+            verified: verified_allowance(&raw, Some("upstream-account")),
+        };
+        let observation = crate::providers::accounts::observation::Observation {
+            model_revision: 0,
+            models: vec![],
+            usage: kanto_contracts::providers::usage::ProviderUsage {
+                subscription_quota: crate::providers::quota::Status::Unavailable,
+                payg: payg::Status::Unavailable,
+            },
+            cached_at: 100,
+            account_label: None,
+        };
+        let sample = crate::providers::accounts::observation::remote_quota_snapshot(
+            "openai",
+            "local-account",
+            1,
+            &observation,
+            Some(&usage),
+        );
+        assert_eq!(
+            crate::providers::usage_reporting::subject_key(&sample),
+            "subject:upstream-account"
+        );
+        assert_eq!(sample.ordinary_usage_allowed, Some(true));
+        assert_eq!(sample.observed_at, 80);
+        assert_eq!(sample.observed_at_millis, Some(80_123));
+        assert_eq!(sample.fresh_until, 140);
+        assert!(verified_allowance(&raw, Some("other-account")).is_none());
+        assert!(verified_allowance(&raw, None).is_none());
+        assert!(verified_allowance(
+            &json!({"account_id":"upstream-account","rate_limit":{"allowed":"true"}}),
+            Some("upstream-account"),
+        )
+        .is_none());
+    }
+
+    #[test]
     fn credit_balance_requires_explicit_monetary_denomination() {
         for raw in [
             json!({"balance": 4.0}),
-            json!({"balance": 4.0, "currency":"credits"}),
+            json!({"balance": "4.0", "currency":"credits"}),
         ] {
             let parsed = parse_credits(Some(&raw)).unwrap();
             assert_eq!(parsed.unpriced_credit_quantity, Some(4.0));
@@ -220,6 +276,7 @@ mod tests {
             payg: payg::Status::Available(parsed.payg.unwrap()),
             account_label: None,
             updated_credential: None,
+            codex_usage: None,
         };
         let observation = crate::providers::accounts::observation::Observation::from_remote(
             "openai", &remote, 100,
@@ -263,6 +320,7 @@ mod tests {
             payg: payg::Status::Available(parsed.payg.unwrap()),
             account_label: None,
             updated_credential: None,
+            codex_usage: None,
         };
         let observation = Observation::from_remote("openai", &remote, 100).unwrap();
         crate::storage::db::queries::settings_fixtures::set_account_provider(

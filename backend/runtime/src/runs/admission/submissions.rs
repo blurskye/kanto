@@ -6,7 +6,7 @@ use crate::{identity::Principal, runs::coordinator::RunContext, storage::db::Tra
 use kanto_contracts::runs::{
     submissions::{
         ComposerAdmission, ComposerStartup, ComposerSubmissionConflict, ComposerSubmissionReceipt,
-        ComposerSubmissionReference, ComposerSubmissionStatus, SubmitComposerRun,
+        ComposerSubmissionReference, ComposerSubmissionStatus, SubmitComposerRun, UnsentMessage,
     },
     StartedAgentRun,
 };
@@ -19,6 +19,8 @@ pub(super) struct SubmissionCapture {
     pub(super) reference: ComposerSubmissionReference,
     pub(super) fingerprint: [u8; 32],
     pub(super) original_chat_id: i64,
+    /// The kept signed-out message this send takes as its own user message.
+    pub(super) kept: Option<UnsentMessage>,
 }
 impl SubmissionCapture {
     pub(super) fn capture(
@@ -26,7 +28,6 @@ impl SubmissionCapture {
         submitted: &SubmitComposerRun,
     ) -> anyhow::Result<Self> {
         require_reference(verified_runtime, &submitted.reference)?;
-        super::validate_intent(&submitted.intent).map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
             submitted.intent.chat_id >= 0,
             "Original composer chat scope is invalid."
@@ -48,6 +49,7 @@ impl SubmissionCapture {
             reference: submitted.reference.clone(),
             fingerprint,
             original_chat_id: submitted.intent.chat_id,
+            kept: None,
         })
     }
 }
@@ -161,19 +163,24 @@ pub async fn admit_original_composer_submission(
     verified_runtime_id: &str,
     submitted: SubmitComposerRun,
 ) -> anyhow::Result<ComposerAdmission> {
-    let capture = SubmissionCapture::capture(verified_runtime_id, &submitted)?;
+    admit(context, principal, verified_runtime_id, submitted, None).await
+}
+
+/// One submission. `kept` is a signed-out message this send takes as its own.
+pub(super) async fn admit(
+    context: &RunContext<'_>,
+    principal: &Principal,
+    verified_runtime_id: &str,
+    submitted: SubmitComposerRun,
+    kept: Option<UnsentMessage>,
+) -> anyhow::Result<ComposerAdmission> {
+    let mut capture = SubmissionCapture::capture(verified_runtime_id, &submitted)?;
+    capture.kept = kept;
     if let Some(receipt) = reconcile(context, principal, &capture).await? {
         return Ok(observed(receipt));
     }
     let _original_admission = super::original_authority::begin(context, principal).await?;
-    if submitted.intent.chat_id > 0
-        && crate::tasks::authorize_chat(context.database, principal, submitted.intent.chat_id)
-            .await?
-    {
-        anyhow::bail!(
-            "Task conversations use task controls; original composer admission cannot replace their identity or limits."
-        );
-    }
+    let intent = submitted.intent.clone();
     let prepared = super::prepare_agent_chat(
         context.database,
         &context.data_dir,
@@ -193,7 +200,15 @@ pub async fn admit_original_composer_submission(
             if let Some(receipt) = reconcile(context, principal, &capture).await? {
                 return Ok(observed(receipt));
             }
-            return Err(error);
+            return Err(super::unsent::keep(
+                context,
+                principal,
+                &capture,
+                &intent,
+                submitted.composer_draft.as_ref(),
+                error,
+            )
+            .await);
         }
     };
     let persisted = persist_original(
@@ -207,7 +222,7 @@ pub async fn admit_original_composer_submission(
     finish_original(context, persisted).await
 }
 
-fn observed(receipt: ComposerSubmissionReceipt) -> ComposerAdmission {
+pub(super) fn observed(receipt: ComposerSubmissionReceipt) -> ComposerAdmission {
     ComposerAdmission {
         receipt,
         startup: ComposerStartup::NotAttemptedForObservedAcceptance,
@@ -221,7 +236,8 @@ pub(super) async fn persist_original(
     composer_draft: Option<kanto_contracts::conversations::drafts::ComposerDraft>,
     capture: &SubmissionCapture,
 ) -> anyhow::Result<PersistedChatAdmission> {
-    super::save_chat_run(
+    let scratch = prepared.unbound_scratch.clone();
+    let result = super::save_chat_run(
         context,
         principal,
         prepared,
@@ -230,7 +246,11 @@ pub(super) async fn persist_original(
         None,
         None,
     )
-    .await
+    .await;
+    if !matches!(&result, Ok(persisted) if persisted.first_acceptance) {
+        super::remove_unbound_scratch(context.database, principal, scratch.as_deref()).await;
+    }
+    result
 }
 
 pub(super) async fn finish_original(

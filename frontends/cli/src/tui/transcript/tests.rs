@@ -30,19 +30,27 @@ fn saved_todos_are_pinned_without_old_history_and_current_writes_replace_them() 
             presentation_json: None,
         },
     );
+    let expanded = "[secret TOKEN]".repeat(40);
+    let list = serde_json::json!([{"content":expanded,"status":"pending"}]);
     apply(
         &mut t,
         2,
         AgentEvent::ToolArgumentsDelta {
             call_id: "todos".into(),
-            delta: "{\"todos\":[]}".into(),
+            delta: serde_json::json!({"todos":list}).to_string(),
         },
     );
-    let mut saved = result("todos", "Todo list saved", true);
-    if let AgentEvent::ToolResult { name, .. } = &mut saved {
-        *name = "todo_write".into();
-    }
-    apply(&mut t, 3, saved);
+    let saved = |id: &str, output: &str| {
+        let mut event = result(id, output, true);
+        if let AgentEvent::ToolResult { name, .. } = &mut event {
+            *name = "todo_write".into();
+        }
+        event
+    };
+    apply(&mut t, 3, saved("todos", &list.to_string()));
+    assert_eq!(t.todos().len(), 1);
+    assert_eq!(t.todos()[0].content, expanded);
+    apply(&mut t, 4, saved("clear-todos", "[]"));
     assert!(t.todos().is_empty());
 }
 
@@ -52,7 +60,7 @@ use kanto_client::{
     connection::{ClientError, ResourceContext},
     http::HttpConnection,
 };
-use kanto_contracts::conversations::{captured_syntax::*, sessions::StoredMessage};
+use kanto_contracts::conversations::{captured_syntax::*, transcript::TranscriptMessage};
 use kanto_contracts::projects::language::{ByteRange, SyntaxSpan, SyntaxSupport};
 
 impl Transcript {
@@ -109,7 +117,11 @@ fn text(line: &SourceLine) -> String {
 }
 fn entry(id: i64, role: &str, content: &str) -> TranscriptEntry {
     TranscriptEntry {
-        message: StoredMessage {
+        signed_out: None,
+        message: TranscriptMessage {
+            created_at: None,
+            reminder_prompt_names: Vec::new(),
+            sender: None,
             steered: false,
             bot_id: None,
             id,
@@ -122,7 +134,6 @@ fn entry(id: i64, role: &str, content: &str) -> TranscriptEntry {
             tool_target: None,
             tool_success: None,
             tool_presentation_json: None,
-            provider_payload_json: None,
         },
         content_chars: content.chars().count() as u64,
         tool_call_id: None,
@@ -139,6 +150,7 @@ fn saved_failure_hint_follows_retry_eligibility() {
     failure.failed_run = Some(FailedRunNotice {
         run_id: "saved-run".into(),
         retry_allowed: true,
+        reason: "Couldn't finish.".into(),
     });
     transcript.upsert_entry(failure.clone()).unwrap();
     assert_eq!(
@@ -307,8 +319,8 @@ fn terminal_blocks_follow_shared_text_tool_delegation_and_ending_changes() {
         AgentEvent::ChildRunStarted {
             run_id: "child".into(),
             agent_id: "reviewer".into(),
-            agent_name: Some("Vega".into()),
-            task: Some("Check the sources".into()),
+            agent_name: "Vega".into(),
+            task: "Check the sources".into(),
             depth: 1,
         },
         AgentEvent::ChildRunProgress {
@@ -1066,8 +1078,12 @@ fn captured_syntax_walks_many_highlights_and_trailing_blank_lines() {
     presentation["captured_evidence"][0]["source_digest"] =
         kanto_client::captured_syntax::source_digest(&source).into();
     presentation["captured_evidence"][0]["source_bytes"] = source.len().into();
-    input.message.tool_presentation_json = Some(presentation.to_string());
+    input.message.tool_presentation_json = None;
+    input.presentation_deferred = true;
     t.upsert_entry(input).unwrap();
+    let target = t.tool_target(target.block).unwrap();
+    t.apply_presentation(&target, presentation.to_string())
+        .unwrap();
     let target = t.tool_target(target.block).unwrap();
     let ticket = t
         .syntax_ticket(
@@ -1189,7 +1205,20 @@ fn deferred_presentation_inspection_is_not_fake_empty_and_stale_ticket_cannot_ap
         .is_err());
     let raw = serde_json::json!({"version":1,"kind":"read","title":"Read","arguments":{"path":"captured.rs"}}).to_string();
     t.apply_presentation(&old, raw.clone()).unwrap();
+    input.message.bot_id = Some("worker".into());
     t.upsert_entry(input).unwrap();
+    assert_eq!(
+        t.block(id)
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .message
+            .bot_id
+            .as_deref(),
+        Some("worker")
+    );
+    assert!(t.block(id).unwrap().presentation_loaded);
     assert_eq!(
         t.block(id).unwrap().tool.as_ref().unwrap().output,
         format!("{prefix}{tail}")

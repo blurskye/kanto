@@ -45,6 +45,9 @@ pub struct ToolPresentation {
     /// The script's own name for this call, such as `shell.execute`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_method: Option<String>,
+    /// A short, safe result line for a completed call made by a script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_result: Option<String>,
     pub arguments: Value,
     pub before: Option<String>,
     pub after: Option<String>,
@@ -57,12 +60,23 @@ pub struct ToolPresentation {
     pub search_query: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_details: Option<project::ProjectToolDetails>,
+    /// Where the run applied its file edits, when the editor can address that checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_checkout: Option<project::EditCheckout>,
+    #[serde(
+        default,
+        deserialize_with = "checked_question",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub question: Option<crate::runs::questions::PendingQuestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bot_asks: Vec<crate::bots::BotAsk>,
     /// The `show` tool's piece of UI. An interactive piece also carries its `question`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "checked_piece",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub piece: Option<crate::runs::pieces::Piece>,
 }
 
@@ -78,6 +92,24 @@ pub struct ToolSource {
     pub title: String,
     pub url: String,
     pub excerpt: Option<String>,
+}
+
+fn checked_question<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::runs::questions::PendingQuestion>, D::Error> {
+    Ok(
+        Option::<crate::runs::questions::PendingQuestion>::deserialize(deserializer)?
+            .filter(|question| question.validate_definition().is_ok()),
+    )
+}
+
+fn checked_piece<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::runs::pieces::Piece>, D::Error> {
+    Ok(
+        Option::<crate::runs::pieces::Piece>::deserialize(deserializer)?
+            .filter(|piece| piece.validate().is_ok()),
+    )
 }
 
 fn supported_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
@@ -96,6 +128,7 @@ impl Default for ToolPresentation {
             target: None,
             parent_call_id: None,
             script_method: None,
+            script_result: None,
             arguments: Value::Null,
             before: None,
             after: None,
@@ -104,6 +137,7 @@ impl Default for ToolPresentation {
             sources: None,
             search_query: None,
             project_details: None,
+            edit_checkout: None,
             question: None,
             bot_asks: Vec::new(),
             piece: None,

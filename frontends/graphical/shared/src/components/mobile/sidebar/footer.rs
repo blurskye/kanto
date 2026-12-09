@@ -1,11 +1,12 @@
 //! The drawer's footer, one row like the desktop's: the machine on the left,
-//! then Dashboard (with how many things need you) and Settings.
+//! then Dashboard (with the bot list's glowing dot while anything needs you),
+//! Usage and Settings.
 use crate::components::desktop::sidebar::icons::Icon;
 use crate::primitives::controls::{Button, Nav};
 use dioxus::prelude::*;
 use kanto_contracts::attention::AttentionFeed;
 
-/// The count beside Dashboard; hidden at zero and while the list is unknown.
+/// How many things need you; hidden at zero and while the list is unknown.
 fn needs_count(feed: Option<&AttentionFeed>) -> Option<u32> {
     feed.map(|feed| feed.count).filter(|count| *count > 0)
 }
@@ -14,18 +15,21 @@ fn needs_count(feed: Option<&AttentionFeed>) -> Option<u32> {
 pub(super) fn Footer(
     attention: Memo<Option<AttentionFeed>>,
     on_dashboard: EventHandler<()>,
+    on_usage: EventHandler<()>,
     on_settings: EventHandler<()>,
 ) -> Element {
-    let count = needs_count(attention.read().as_ref());
+    let needs = needs_count(attention.read().as_ref()).is_some();
     rsx! {
         Nav { class: "phone-drawer-actions", aria_label: "App",
             crate::components::shared::sidebar::MachineRow { phone: true }
-            Button { class: "phone-tool", r#type: "button", aria_label: "Dashboard",
+            Button { class: "phone-tool", r#type: "button", aria_label: if needs { "Dashboard, needs you" } else { "Dashboard" },
                 onclick: move |_| on_dashboard.call(()),
                 Icon { name: "dashboard" }
-                if let Some(count) = count {
-                    span { class: "needs-count", aria_label: "{count} need you", "{count}" }
-                }
+                if needs { i { class: "phone-bot-needs", aria_hidden: "true" } }
+            }
+            Button { class: "phone-tool", r#type: "button", aria_label: "Usage",
+                onclick: move |_| on_usage.call(()),
+                Icon { name: "usage" }
             }
             Button { id: "account-settings", class: "phone-tool", r#type: "button", aria_label: "Settings",
                 onclick: move |_| on_settings.call(()),

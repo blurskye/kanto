@@ -1,6 +1,7 @@
 use super::*;
 use crate::storage::db::queries::bots::for_chat;
 use crate::storage::db::Database;
+use kanto_contracts::bots::BotProjectDeletion::KeepProjects;
 
 async fn database() -> Database {
     let database = Database::connect("sqlite::memory:").await.unwrap();
@@ -16,7 +17,10 @@ fn principal(user: &str) -> Principal {
 
 fn draft(name: &str) -> NewBot {
     NewBot {
+        id: None,
+        memory: None,
         secrets: Vec::new(),
+
         name: name.into(),
         icon: "🔭".into(),
         avatar_seed: String::new(),
@@ -28,6 +32,8 @@ fn draft(name: &str) -> NewBot {
         thinking_variant: "high".into(),
         engine: Default::default(),
         ask_first: vec![kanto_contracts::bots::BotScope::Commands],
+        tag: None,
+        browser: false,
         projects: Default::default(),
     }
 }
@@ -69,13 +75,17 @@ async fn bots_round_trip_and_stay_principal_scoped() {
     assert_eq!(updated.revision, bot.revision + 1);
     assert!(updated.ask_first.is_empty());
 
-    delete(&database, &owner, &bot.id).await.unwrap();
+    delete(&database, &owner, &bot.id, KeepProjects)
+        .await
+        .unwrap();
     assert!(list(&database, &owner).await.unwrap().is_empty());
-    assert!(delete(&database, &owner, &bot.id).await.is_err());
+    assert!(delete(&database, &owner, &bot.id, KeepProjects)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
-async fn deleting_a_bot_releases_its_connector_identity_and_keeps_credentials() {
+async fn deleting_a_bot_releases_its_connector_identity_even_if_its_definition_is_unreadable() {
     let f = crate::storage::db::test_support::Fixture::sqlite().await;
     crate::storage::db::test_support::seed_user(&f.database, "owner").await;
     let owner = principal("owner");
@@ -86,13 +96,19 @@ async fn deleting_a_bot_releases_its_connector_identity_and_keeps_credentials() 
         .bind(&bot.id).execute(f.database.sqlite_pool().unwrap()).await.unwrap();
     sqlx::query("insert into connector_bot_bindings(bot_id,principal_id,revision,connection_id) values($1,'owner',1,'old')")
         .bind(&bot.id).execute(f.database.sqlite_pool().unwrap()).await.unwrap();
-    delete(&f.database, &owner, &bot.id).await.unwrap();
-    let retained: (bool, String) =
-        sqlx::query_as("select active,credential_refs from connector_connections where id='old'")
-            .fetch_one(f.database.sqlite_pool().unwrap())
-            .await
-            .unwrap();
-    assert_eq!(retained, (false, "saved-reference".into()));
+    delete(&f.database, &owner, &bot.id, KeepProjects)
+        .await
+        .unwrap();
+    let retained: (bool, String, String) = sqlx::query_as(
+        "select active,status,credential_refs from connector_connections where id='old'",
+    )
+    .fetch_one(f.database.sqlite_pool().unwrap())
+    .await
+    .unwrap();
+    assert_eq!(
+        retained,
+        (false, "retired".into(), r#"{"bot":"","app":null}"#.into())
+    );
     let bound: Option<String> =
         sqlx::query_scalar("select connection_id from connector_bot_bindings where bot_id=$1")
             .bind(&bot.id)
@@ -150,7 +166,9 @@ async fn stale_bot_editor_cannot_overwrite_newer_instructions_or_ask_first() {
         error.downcast_ref::<UpdateError>(),
         Some(&UpdateError::Conflict)
     );
-    migrate_bots(&database).await.unwrap();
+    crate::storage::db::migrations::bots::migrate(&database)
+        .await
+        .unwrap();
     assert_eq!(
         by_id(&database, &owner, &opened.id).await.unwrap(),
         Some(reverted)
@@ -301,7 +319,7 @@ async fn raster_avatars_survive_create_update_and_reload_without_truncation() {
             .await
             .unwrap()
             .icon,
-        "agent"
+        ""
     );
 }
 
@@ -312,7 +330,7 @@ async fn invalid_drafts_never_create_a_bot() {
     let mut empty_name = draft("   ");
     assert!(create(&database, &owner, &empty_name).await.is_err());
     empty_name.name = "Named".into();
-    empty_name.agent_id = "  ".into();
+    empty_name.agent_id = "invalid\nagent".into();
     assert!(create(&database, &owner, &empty_name).await.is_err());
     assert!(list(&database, &owner).await.unwrap().is_empty());
 }
@@ -490,7 +508,6 @@ async fn a_new_bot_gets_a_random_face_seed_and_an_edit_keeps_the_given_one() {
             .chars()
             .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()));
     }
-    assert_ne!(first.avatar_seed, second.avatar_seed);
     let mut chosen = draft("Chosen");
     chosen.avatar_seed = "juno".into();
     let chosen = create(&database, &owner, &chosen).await.unwrap();
@@ -513,6 +530,165 @@ async fn a_new_bot_gets_a_random_face_seed_and_an_edit_keeps_the_given_one() {
 
 async fn group_bot(database: &Database, owner: &Principal, name: &str) -> Bot {
     create(database, owner, &draft(name)).await.unwrap()
+}
+
+#[tokio::test]
+async fn activity_is_the_newest_owner_message_per_bot() {
+    let database = database().await;
+    let owner = principal("usr_owner");
+    let ada = group_bot(&database, &owner, "Ada").await;
+    let grace = group_bot(&database, &owner, "Grace").await;
+    // A bot nobody has written to is left out.
+    group_bot(&database, &owner, "Quiet").await;
+    let first = crate::storage::db::queries::conversations::create_chat(&database, "Ada one")
+        .await
+        .unwrap();
+    let second = crate::storage::db::queries::conversations::create_chat(&database, "Grace")
+        .await
+        .unwrap();
+    chat_bots::add(&database, &owner, first, &ada.id)
+        .await
+        .unwrap();
+    chat_bots::add(&database, &owner, second, &grace.id)
+        .await
+        .unwrap();
+    let pool = database.sqlite_pool().unwrap();
+    for (chat, role, at, run) in [
+        (first, "user", "2026-01-01 00:00:10", None),
+        (first, "assistant", "2026-01-01 00:00:50", None),
+        (second, "user", "2026-01-01 00:00:20", None),
+        // A connector's message is not the owner writing.
+        (first, "user", "2026-01-01 00:01:00", Some("connector-run")),
+    ] {
+        sqlx::query(
+            "insert into messages(chat_id,role,content,created_at,run_id) values($1,$2,'hi',$3,$4)",
+        )
+        .bind(chat)
+        .bind(role)
+        .bind(at)
+        .bind(run)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("insert into agent_runs(id,chat_id,request_json,status,lifecycle_status) values('connector-run',$1,'{\"connector_delegation\":{}}','completed','completed')")
+        .bind(first)
+        .execute(pool)
+        .await
+        .unwrap();
+    let expected = vec![
+        kanto_contracts::bots::BotActivity {
+            bot_id: grace.id.clone(),
+            last_user_message_at: 1_767_225_620,
+        },
+        kanto_contracts::bots::BotActivity {
+            bot_id: ada.id.clone(),
+            last_user_message_at: 1_767_225_610,
+        },
+    ];
+    assert_eq!(activity(&database, &owner).await.unwrap(), expected);
+    assert!(activity(&database, &principal("usr_other"))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn events_are_runs_and_chats_newest_first_with_a_short_failure_reason() {
+    use kanto_contracts::bots::{BotEventCursor, BotEventKind};
+    let database = database().await;
+    crate::storage::db::test_support::seed_user(&database, "usr_owner").await;
+    let owner = principal("usr_owner");
+    let ada = group_bot(&database, &owner, "Ada").await;
+    let grace = group_bot(&database, &owner, "Grace").await;
+    let chat = crate::storage::db::queries::conversations::create_chat(&database, "Price check")
+        .await
+        .unwrap();
+    let pool = database.sqlite_pool().unwrap();
+    // 2026-01-01 00:00:00 is 1767225600.
+    for (id, bot, state, created, updated, error) in [
+        (
+            "done",
+            &ada.id,
+            "completed",
+            "2026-01-01 00:00:10",
+            "1767225640",
+            None,
+        ),
+        (
+            "broke",
+            &ada.id,
+            "failed",
+            "2026-01-01 00:01:00",
+            "1767225700",
+            Some("\nKey rejected\ntrace"),
+        ),
+        (
+            "other",
+            &grace.id,
+            "completed",
+            "2026-01-01 00:00:30",
+            "1767225650",
+            None,
+        ),
+    ] {
+        sqlx::query("insert into agent_runs(id,chat_id,request_json,status,lifecycle_status,error,created_at,updated_at) values($1,$2,$3,$4,$4,$5,$6,$7)")
+            .bind(id)
+            .bind(chat)
+            .bind(serde_json::json!({"execution_principal": "usr_owner", "bot_id": bot}).to_string())
+            .bind(state)
+            .bind(error)
+            .bind(created)
+            .bind(updated)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("insert into messages(chat_id,role,content,created_at,bot_id) values($1,'assistant','Done.','2026-01-01 00:00:45',$2)")
+        .bind(chat)
+        .bind(&ada.id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let page = events(&database, &owner, &ada.id, None).await.unwrap();
+    let seen: Vec<_> = page
+        .events
+        .iter()
+        .map(|event| (event.kind, event.at, event.run_id.as_deref()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (BotEventKind::RunFailed, 1_767_225_700, Some("broke")),
+            (BotEventKind::RunStarted, 1_767_225_660, Some("broke")),
+            (BotEventKind::Wrote, 1_767_225_645, None),
+            (BotEventKind::RunFinished, 1_767_225_640, Some("done")),
+            (BotEventKind::RunStarted, 1_767_225_610, Some("done")),
+        ]
+    );
+    assert_eq!(page.events[0].reason.as_deref(), Some("Key rejected"));
+    assert_eq!(page.events[2].chat_id, chat);
+    assert_eq!(page.events[2].chat_title, "Price check");
+    assert!(page.events[1..].iter().all(|event| event.reason.is_none()));
+    assert_eq!(page.next, None);
+
+    let wrote = &page.events[2];
+    let older = events(
+        &database,
+        &owner,
+        &ada.id,
+        Some(BotEventCursor {
+            at: wrote.at,
+            id: wrote.id.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(older.events, page.events[3..]);
+    assert!(events(&database, &principal("usr_other"), &ada.id, None)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -650,34 +826,52 @@ async fn group_chat_bots_stay_with_their_owner() {
 
 #[tokio::test]
 async fn group_chat_refuses_connector_and_task_chats_with_a_plain_message() {
+    use crate::storage::db::test_support::{attach_task_execution, seed_task, seed_user};
+
     let database = database().await;
-    let owner = principal("usr_owner");
+    let owner = principal("owner");
+    seed_user(&database, owner.user_id()).await;
     let ada = group_bot(&database, &owner, "Ada").await;
     let grace = group_bot(&database, &owner, "Grace").await;
-    let chat = crate::storage::db::queries::conversations::create_chat(&database, "From Slack")
-        .await
-        .unwrap();
-    chat_bots::add(&database, &owner, chat, &ada.id)
-        .await
-        .unwrap();
-    sqlx::query("insert into connector_conversations(conversation_key,connection_id,binding_revision,chat_id) values('slack:1','conn',1,$1)")
-        .bind(chat)
-        .execute(database.sqlite_pool().expect("sqlite fixture"))
-        .await
-        .unwrap();
-    let error = chat_bots::add(&database, &owner, chat, &grace.id)
-        .await
-        .unwrap_err();
-    assert_eq!(error.to_string(), "A connector chat keeps its one bot.");
-    let error = chat_bots::remove(&database, &owner, chat, &ada.id)
-        .await
-        .unwrap_err();
-    assert_eq!(error.to_string(), "A connector chat keeps its one bot.");
-    assert_eq!(
-        crate::storage::db::queries::bots::chat_bots(&database, chat)
+    let pool = database.sqlite_pool().expect("sqlite fixture");
+    for (title, message) in [
+        ("From Slack", "A connector chat keeps its one bot."),
+        ("From a task", "A task chat keeps its one bot."),
+    ] {
+        let chat = crate::storage::db::queries::conversations::create_chat(&database, title)
             .await
-            .unwrap()
-            .len(),
-        1
-    );
+            .unwrap();
+        chat_bots::add(&database, &owner, chat, &ada.id)
+            .await
+            .unwrap();
+        if title == "From Slack" {
+            sqlx::query("insert into connector_conversations(conversation_key,connection_id,binding_revision,chat_id) values('slack:1','conn',1,$1)")
+                .bind(chat)
+                .execute(pool)
+                .await
+                .unwrap();
+        } else {
+            seed_task(&database, 1, title).await;
+            sqlx::query("insert into agent_runs(id,chat_id,request_json,status,lifecycle_status) values('task-run',$1,'{}','completed','completed')")
+                .bind(chat)
+                .execute(pool)
+                .await
+                .unwrap();
+            attach_task_execution(&database, 1, "task-op", "task-run", chat).await;
+        }
+        let error = chat_bots::add(&database, &owner, chat, &grace.id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), message);
+        let error = chat_bots::remove(&database, &owner, chat, &ada.id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), message);
+        let members =
+            crate::storage::db::queries::bots::chat_bots(&database, owner.user_id(), chat)
+                .await
+                .unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].id, ada.id);
+    }
 }

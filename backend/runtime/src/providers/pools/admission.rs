@@ -9,16 +9,14 @@ pub async fn preflight(
     request: PreflightPool,
 ) -> anyhow::Result<PoolPreflight> {
     capabilities::validate_requirements(&request.requirements)?;
+    let mut tx = database.transaction().await?;
     let accepted = resolve_selection(
-        database,
+        &mut tx,
         principal,
         request.selection.clone(),
         EngineRouting::NativePerOperation,
-        false,
     )
     .await?;
-    let mut tx = database.transaction().await?;
-    authorize(&mut tx, principal).await?;
     let candidates = routing::candidates(
         &mut tx,
         &accepted,
@@ -44,7 +42,23 @@ pub(crate) async fn admit_selection(
     selection: ModelSelection,
     engine: EngineRouting,
 ) -> anyhow::Result<AcceptedSelection> {
-    resolve_selection(database, principal, selection, engine, true).await
+    let mut tx = database.transaction().await?;
+    let accepted = resolve_selection(&mut tx, principal, selection, engine).await?;
+    let routes = routing::candidates(
+        &mut tx,
+        &accepted,
+        &accepted.requirements(),
+        &Continuity::Portable { preferred: None },
+        crate::storage::unix_timestamp()? as i64,
+    )
+    .await?;
+    if !routes
+        .iter()
+        .any(|c| admission_eligible(&accepted, &c.view))
+    {
+        return Err(routing::no_routes(&accepted, routes));
+    }
+    Ok(accepted)
 }
 
 /// Accept a selection whose routes are checked when the operation reserves one,
@@ -56,17 +70,17 @@ pub(crate) async fn accept_selection(
     selection: ModelSelection,
     engine: EngineRouting,
 ) -> anyhow::Result<AcceptedSelection> {
-    resolve_selection(database, principal, selection, engine, false).await
+    let mut tx = database.transaction().await?;
+    resolve_selection(&mut tx, principal, selection, engine).await
 }
+
 async fn resolve_selection(
-    database: &Database,
+    tx: &mut Transaction<'_>,
     principal: &str,
     selection: ModelSelection,
     engine: EngineRouting,
-    admitting: bool,
 ) -> anyhow::Result<AcceptedSelection> {
-    let mut tx = database.transaction().await?;
-    authorize(&mut tx, principal).await?;
+    authorize(tx, principal).await?;
     let (pool, alias) = match &selection {
         ModelSelection::Direct {
             provider_id,
@@ -74,7 +88,12 @@ async fn resolve_selection(
             model_id,
             ..
         } => {
-            if !valid_id(provider_id) || !valid_id(account_id) || !valid_id(model_id) {
+            if !valid_id(provider_id)
+                || !valid_id(account_id)
+                || model_id.is_empty()
+                || model_id.len() > 512
+                || model_id.chars().any(char::is_control)
+            {
                 return Err(Failure::Denied.into());
             }
             (None, None)
@@ -87,7 +106,7 @@ async fn resolve_selection(
             if matches!(engine, EngineRouting::ExactOnly) {
                 return Err(Failure::Unavailable(RouteUnavailable::EngineUnsupported).into());
             }
-            let pool = queries::load(&mut tx, principal, pool_id)
+            let pool = queries::load(tx, principal, pool_id)
                 .await?
                 .ok_or(Failure::Denied)?;
             if pool.revision != *revision {
@@ -109,33 +128,12 @@ async fn resolve_selection(
             (Some(pool), Some(alias))
         }
     };
-    let accepted = AcceptedSelection {
+    Ok(AcceptedSelection {
         principal: principal.into(),
         selection,
         pool,
         alias,
-    };
-    let requirements = accepted
-        .alias
-        .as_ref()
-        .map(|a| a.requirements.clone())
-        .unwrap_or_default();
-    let routes = routing::candidates(
-        &mut tx,
-        &accepted,
-        &requirements,
-        &Continuity::Portable { preferred: None },
-        crate::storage::unix_timestamp()? as i64,
-    )
-    .await?;
-    if admitting
-        && !routes
-            .iter()
-            .any(|c| admission_eligible(&accepted, &c.view))
-    {
-        return Err(routing::no_routes(&accepted, routes));
-    }
-    Ok(accepted)
+    })
 }
 
 /// Freeze a representative for the existing context/tool preparation. No spend
@@ -172,16 +170,19 @@ pub(crate) async fn recheck_admission(
     tx: &mut Transaction<'_>,
     accepted: &AcceptedSelection,
     principal: &str,
+    minimum_input: u64,
 ) -> anyhow::Result<()> {
     if accepted.principal() != principal {
         return Err(Failure::Denied.into());
     }
     authorize(tx, principal).await?;
     routing::check_current_pool(tx, accepted).await?;
+    let mut required = accepted.requirements();
+    required.input_tokens = required.input_tokens.max(minimum_input);
     let routes = routing::candidates(
         tx,
         accepted,
-        &accepted.requirements(),
+        &required,
         &Continuity::Portable { preferred: None },
         crate::storage::unix_timestamp()? as i64,
     )

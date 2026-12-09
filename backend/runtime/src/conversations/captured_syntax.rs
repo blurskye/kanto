@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use kanto_contracts::{
-    conversations::captured_syntax::*,
+    conversations::{captured_syntax::*, transcript::MAX_PRESENTATION_CHARS},
     tools::{project::ProjectToolDetails, ToolPresentation, ToolPresentationKind},
 };
 use sha2::{Digest, Sha256};
@@ -91,28 +91,29 @@ fn descriptors(
     }
     result
 }
-/// Attach expectations to the final authorized read projection, but derive
-/// them ONLY from the original stored bytes, not legacy content restoration.
-/// Caller-supplied/stored metadata is never adopted.
-pub(super) fn annotate(stored: &str, projected: String, chat: i64, message: i64) -> Result<String> {
-    let Ok(presentation) = serde_json::from_str::<ToolPresentation>(stored) else {
-        return Ok(projected);
+/// Derive syntax metadata from stored source, never from stored claims. The
+/// optional metadata must not make an otherwise readable preview too large.
+pub(super) fn annotate(stored: String, chat: i64, message: i64) -> Result<String> {
+    let Ok(serde_json::Value::Object(mut object)) = serde_json::from_str(&stored) else {
+        return Ok(stored);
     };
-    let evidence = descriptors(stored, chat, message, &presentation);
-    let mut wire: serde_json::Value = serde_json::from_str(&projected)?;
-    let object = wire
-        .as_object_mut()
-        .context("Invalid tool read projection.")?;
-    if evidence.is_empty() {
-        // Keep legacy restoration byte-for-byte when there is no new metadata.
-        // A stored/client metadata claim is nevertheless always stripped.
-        if object.remove("captured_evidence").is_none() {
-            return Ok(projected);
-        }
-    } else {
+    let had_claim = object.remove("captured_evidence").is_some();
+    let evidence = serde_json::from_str::<ToolPresentation>(&stored)
+        .map(|presentation| descriptors(&stored, chat, message, &presentation))
+        .unwrap_or_default();
+    if !evidence.is_empty() {
         object.insert("captured_evidence".into(), serde_json::to_value(evidence)?);
+        let enriched = serde_json::to_string(&object)?;
+        if enriched.chars().count() <= MAX_PRESENTATION_CHARS {
+            return Ok(enriched);
+        }
+        object.remove("captured_evidence");
     }
-    Ok(serde_json::to_string(&wire)?)
+    if had_claim {
+        Ok(serde_json::to_string(&object)?)
+    } else {
+        Ok(stored)
+    }
 }
 
 pub(crate) struct CapturedSource {

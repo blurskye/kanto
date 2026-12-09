@@ -4,22 +4,19 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ContextPreferences {
-    pub compaction_trigger_percent: u8,
     /// Most model turns one run takes while a goal keeps sending the agent back to its todos.
     pub goal_turn_limit: u32,
 }
 impl Default for ContextPreferences {
     fn default() -> Self {
         Self {
-            compaction_trigger_percent: 80,
             goal_turn_limit: 200,
         }
     }
 }
 impl ContextPreferences {
     pub fn valid(&self) -> bool {
-        (50..=95).contains(&self.compaction_trigger_percent)
-            && (1..=10_000).contains(&self.goal_turn_limit)
+        (1..=10_000).contains(&self.goal_turn_limit)
     }
 }
 
@@ -56,6 +53,22 @@ impl EditorCommand {
                 .all(|arg| arg.len() <= 4096 && !arg.contains('\0'))
     }
 }
+/// The settings key shared by source languages and their editor aliases.
+pub fn application_language(language: &str) -> &str {
+    if language.eq_ignore_ascii_case("jsx") || language.eq_ignore_ascii_case("javascriptreact") {
+        "javascript"
+    } else if language.eq_ignore_ascii_case("typescriptreact") {
+        "tsx"
+    } else {
+        language
+    }
+}
+
+/// Whether two saved editor choices refer to the same language.
+pub fn same_application_language(a: &str, b: &str) -> bool {
+    application_language(a).eq_ignore_ascii_case(application_language(b))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LanguageServerChoice {
     pub language: String,
@@ -63,6 +76,17 @@ pub struct LanguageServerChoice {
     pub server_id: Option<String>,
     pub formatting: bool,
     pub diagnostics: bool,
+}
+impl LanguageServerChoice {
+    /// Checks the saved language name and optional server ID.
+    pub fn valid(&self) -> bool {
+        !self.language.is_empty()
+            && self.language.len() <= 80
+            && !self.language.chars().any(char::is_control)
+            && self.server_id.as_ref().is_none_or(|id| {
+                !id.is_empty() && id.len() <= 80 && !id.chars().any(char::is_control)
+            })
+    }
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -79,6 +103,29 @@ pub struct EditorPreferences {
     pub format_after_edits: bool,
 }
 impl EditorPreferences {
+    /// Looks up saved choices without using their keys as LSP document IDs.
+    pub fn language_choice(&self, language: &str) -> Option<&LanguageServerChoice> {
+        let find = |key: &str| {
+            self.language_servers
+                .iter()
+                .find(|choice| choice.language == key)
+        };
+        find(language).or_else(|| match language {
+            "javascriptreact" => find("javascript"),
+            "typescriptreact" => find("tsx"),
+            _ => None,
+        })
+    }
+
+    pub fn canonicalize_languages(&mut self) {
+        for choice in &mut self.language_servers {
+            let language = application_language(&choice.language);
+            if language != choice.language.as_str() {
+                choice.language = language.to_owned();
+            }
+        }
+    }
+
     pub fn valid(&self) -> bool {
         let mut languages = std::collections::BTreeSet::new();
         self.external_editor
@@ -86,14 +133,9 @@ impl EditorPreferences {
             .is_none_or(EditorCommand::valid)
             && self.shell.as_ref().is_none_or(EditorCommand::valid)
             && self.language_servers.len() <= 32
-            && self.language_servers.iter().all(|v| {
-                !v.language.is_empty()
-                    && v.language.len() <= 80
-                    && !v.language.chars().any(char::is_control)
-                    && languages.insert(&v.language)
-                    && v.server_id.as_ref().is_none_or(|id| {
-                        !id.is_empty() && id.len() <= 80 && !id.chars().any(char::is_control)
-                    })
+            && self.language_servers.iter().all(|row| {
+                row.valid()
+                    && languages.insert(application_language(&row.language).to_ascii_lowercase())
             })
     }
 }
@@ -159,10 +201,8 @@ mod tests {
     }
     #[test]
     fn context_defaults_and_bounds() {
-        let mut value = ContextPreferences::default();
+        let value = ContextPreferences::default();
         assert!(value.valid());
-        value.compaction_trigger_percent = 0;
-        assert!(!value.valid());
         let value = ContextPreferences {
             goal_turn_limit: 0,
             ..Default::default()

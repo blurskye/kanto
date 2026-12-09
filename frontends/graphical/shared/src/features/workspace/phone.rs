@@ -74,7 +74,7 @@ pub(super) fn use_web() -> Web {
 /// What a tab is called on the phone: a website without an address is a New tab.
 fn tab_name(tab: &state::Tab) -> String {
     match tab.tool {
-        Some(Tool::Browser) if tab.browser.url.is_empty() || tab.browser.url == "about:blank" => {
+        Tool::Browser if tab.browser.url.is_empty() || tab.browser.url == "about:blank" => {
             "New tab".into()
         }
         _ => tab.label(),
@@ -92,59 +92,80 @@ pub(crate) fn shown_url(url: &str) -> &str {
 #[component]
 pub(super) fn Top(
     entry: state::Entry,
+    /// A group's or a started chat's bot: its face at the bar's end.
+    #[props(default)]
+    face: Option<String>,
     #[props(default)] on_terminal_controls: EventHandler<()>,
 ) -> Element {
+    // A command's output is titled by its command.
+    if let Some(job) = entry.shown_command() {
+        let command = job.command.clone();
+        return rsx! {
+            header { class: "phone-tool-top phone-tool-title",
+                h2 { class: "phone-tool-command", "{command}" }
+            }
+        };
+    }
     let tab = entry.tab(entry.active).cloned();
     if tab
         .as_ref()
-        .is_some_and(|tab| tab.tool == Some(Tool::Browser))
+        .is_some_and(|tab| matches!(tab.tool, Tool::Browser | Tool::Editor))
     {
         return rsx! {};
     }
-    let title = match &tab {
-        Some(tab) if tab.tool.is_some() => tab_name(tab),
-        _ => "Open a tool".into(),
-    };
+    let title = tab.as_ref().map_or_else(|| "Open a tool".into(), tab_name);
     rsx! {
         header { class: "phone-tool-top phone-tool-title",
             h2 { "{title}" }
+            if let Some(id) = face {
+                {
+                    let name = try_consume_context::<Signal<AppState>>()
+                        .and_then(|app| app.read().bots.by_id(&id).map(|bot| bot.name.clone()))
+                        .unwrap_or_else(|| id.clone());
+                    rsx! {
+                        span { class: "workbench-who-phone", role: "img", aria_label: "{name}", title: "{name}",
+                            crate::components::shared::avatar::BotAvatar { id: id.clone(), size: 20, badge: false }
+                        }
+                    }
+                }
+            }
             if entry.tool() == Some(Tool::Terminal) {
-                Button { class: "phone-tool-badge", r#type: "button", aria_label: "Terminal access",
-                    title: "This terminal can do anything your computer account can: files, network and programs.",
+                // The mock has no access badge; this is only the way into the controls.
+                Button { class: "phone-tool-badge", r#type: "button", aria_label: "Terminal controls",
+                    title: "Terminal controls",
                     onclick: move |_| on_terminal_controls.call(()),
-                    PhoneIcon { name: "shield-alert" }
-                    span { "Full access" }
+                    PhoneIcon { name: "more" }
                 }
             }
         }
     }
 }
 
-/// The New tab page: what to open. Nothing starts until a choice is made.
+/// An empty panel lists what to open. Nothing starts until a choice is made.
 #[component]
 pub(super) fn Surfaces(
     app: Signal<AppState>,
     scope: Scope,
-    context: Contexts,
     active: bool,
     composing: bool,
 ) -> Element {
     rsx! {
         Div { class: "phone-surfaces", role: "group", aria_labelledby: "phone-surfaces-title",
-            h2 { id: "phone-surfaces-title", "Open a surface" }
-            for choice in sheets::CHOICES {
+            h2 { id: "phone-surfaces-title", "New tab" }
+            for (index, choice) in offered(&app.read()).into_iter().enumerate() {
                 {
                     let scope = scope.clone();
-                    let available = choice.available(&context);
+                    let note = launch_blocker(&app.read(), &scope, choice, true);
+                    let divider = choice.place() && index == Tool::ALL.len();
                     rsx! {
-                        Button { key: "{choice.label()}", r#type: "button", disabled: !active || composing || !available,
-                            title: if available { None } else { context.launch_note(choice.tool()) },
+                        if divider { div { key: "divider-{index}", class: "phone-tool-divider", role: "separator" } }
+                        Button { key: "{choice.label()}", r#type: "button", disabled: !active || composing || note.is_some(), title: note,
                             onclick: move |_| {
-                                if active && !composing && scope.current(&app.peek()) { choice.open(app, &scope); }
+                                if active && !composing && scope.current(&app.peek()) { sheets::open(app, &scope, choice, false); }
                             },
-                            PhoneIcon { name: choice.icon() }
+                            PhoneIcon { name: sheets::icon(choice) }
                             span { "{choice.label()}" }
-                                if let Some(hint) = context.launch_note(choice.tool()) { small { class: "workspace-launch-hint", "{hint}" } }
+                                if let Some(hint) = note { small { class: "workspace-launch-hint", "{hint}" } }
                         }
                     }
                 }
@@ -160,8 +181,6 @@ pub(super) fn Bar(
     app: Signal<AppState>,
     entry: state::Entry,
     active: bool,
-    context: Contexts,
-    busy: Vec<u64>,
     composing: bool,
     /// Drawn under the Editor, which is its own screen on a phone.
     #[props(default)]
@@ -178,10 +197,9 @@ pub(super) fn Bar(
             more.set(false);
         }
     }));
+    let busy = use_busy_tabs(&entry);
     let rows = sheets::rows(&app.read(), &entry, editor);
-    let count = rows
-        .len()
-        .saturating_sub(entry.tabs.iter().filter(|tab| tab.tool.is_none()).count());
+    let count = rows.len();
     let browser = (!editor && entry.tool() == Some(Tool::Browser)).then_some(entry.active);
     let ready =
         browser.is_some_and(|tab| web.is_some_and(|web| (web.ready)() == Some((entry.id, tab))));
@@ -238,7 +256,7 @@ pub(super) fn Bar(
             }
         }
         if tools() {
-            sheets::ToolsSheet { app, entry: entry.clone(), rows, context: context.clone(), busy: busy.clone(), active, editor,
+            sheets::ToolsSheet { app, entry: entry.clone(), rows, busy: busy(), active, editor,
                 on_close: move |_| {
                     tools.set(false);
                     crate::primitives::focus::request(&switch_id);
@@ -246,11 +264,24 @@ pub(super) fn Bar(
             }
         }
         if more() {
-            sheets::MoreSheet { app, entry: entry.clone(), context, busy, editor,
+            sheets::MoreSheet { app, entry: entry.clone(), busy: busy(), editor,
                 on_close: move |_| {
                     more.set(false);
                     crate::primitives::focus::request(&more_id);
                 },
+            }
+        }
+    }
+}
+
+#[component]
+pub(super) fn EditorBackBar(app: Signal<AppState>) -> Element {
+    rsx! {
+        style { dangerous_inner_html: include_str!("phone.css") }
+        Nav { class: "phone-tool-bar", aria_label: "Tools panel",
+            Button { r#type: "button", aria_label: "Back to chat",
+                onclick: move |_| crate::features::projects::editor::show_chat(app),
+                PhoneIcon { name: "chat" }
             }
         }
     }
@@ -274,20 +305,21 @@ mod tests {
     }
 
     #[test]
-    fn the_new_tab_page_offers_the_four_tools_in_design_order() {
+    fn the_new_tab_page_offers_the_five_tools_in_design_order() {
         fn fixture() -> Element {
             let app = use_signal(AppState::default);
-            rsx! { Surfaces { app, scope: scope(), context: Contexts::default(), active: true, composing: false } }
+            rsx! { Surfaces { app, scope: scope(), active: true, composing: false } }
         }
         let mut dom = VirtualDom::new(fixture);
         dom.rebuild_in_place();
         let html = dioxus::ssr::render(&dom);
-        let labels = ["Browser", "Terminal", "Editor", "Subagents"]
+        // The mock's new-tab choices (workbench/tabs.ts).
+        let labels = ["Browser", "Terminal", "Editor", "Desktop", "Subagents"]
             .map(|label| html.find(&format!("<span>{label}</span>")).unwrap());
         assert!(labels.windows(2).all(|pair| pair[0] < pair[1]));
-        assert_eq!(html.matches("<button").count(), 4);
-        // Terminal and Editor need a project.
-        assert_eq!(html.matches("disabled").count(), 2);
+        assert_eq!(html.matches("<button").count(), 5);
+        // Terminal and Editor need a project; Desktop needs the chat to exist.
+        assert_eq!(html.matches("disabled").count(), 3, "{html}");
         assert!(!html.contains("Workflows"));
         assert!(!html.contains("Media"));
     }
@@ -352,17 +384,14 @@ mod tests {
             let entry = {
                 let mut state = app.write();
                 let entry = state.workspace.ensure(scope());
-                match tool {
-                    Some(tool) => {
-                        entry.add(tool);
-                    }
-                    None => entry.launcher(),
+                if let Some(tool) = tool {
+                    entry.add(tool);
                 }
                 entry.clone()
             };
             rsx! {
                 Top { entry: entry.clone() }
-                Bar { app, entry, active: true, context: Contexts::default(), busy: vec![], composing: false }
+                Bar { app, entry, active: true, composing: false }
             }
         }
         let mut dom = VirtualDom::new_with_props(fixture, tool);
@@ -391,8 +420,15 @@ mod tests {
         assert!(web.contains("aria-label=\"Back\""));
         assert!(web.contains("aria-label=\"Forward\""));
 
-        let launcher = frame(None);
-        assert!(launcher.contains("<h2>Open a tool</h2>"));
+        let editor = frame(Some(Tool::Editor));
+        assert!(
+            !editor.contains("class=\"phone-tool-top phone-tool-title\""),
+            "the Editor draws its own top bar"
+        );
+
+        let empty = frame(None);
+        assert!(empty.contains("<h2>Open a tool</h2>"));
+        assert!(!empty.contains("aria-label=\"More\""), "no tools are open");
     }
 
     #[test]
@@ -402,7 +438,7 @@ mod tests {
             let entry = {
                 let mut state = app.write();
                 let entry = state.workspace.ensure(scope());
-                entry.push(Some(Tool::Terminal));
+                entry.push(Tool::Terminal);
                 let id = entry.tabs[0].id;
                 entry.select(id);
                 entry.clone()
@@ -413,7 +449,7 @@ mod tests {
         dom.rebuild_in_place();
         let html = dioxus::ssr::render(&dom);
         assert!(html.contains("<h2>Terminal</h2>"));
-        assert!(html.contains("Full access"));
-        assert!(html.contains("aria-label=\"Terminal access\""));
+        assert!(!html.contains("Full access"));
+        assert!(html.contains("aria-label=\"Terminal controls\""));
     }
 }

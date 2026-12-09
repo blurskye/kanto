@@ -154,7 +154,11 @@ mod tests {
                     directory: None,
                 },
                 page: TranscriptPage {
+                    started_by: None,
+                    bot_ids: Vec::new(),
+                    running_since: None,
                     project: None,
+                    seen_through: None,
                     entries: vec![],
                     next_before: None,
                 },

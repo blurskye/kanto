@@ -113,6 +113,13 @@ impl Editor {
         self.insert(text);
     }
 
+    /// Loads saved text exactly. Rendering, not the editor, sanitizes it for the terminal.
+    pub fn set_exact(&mut self, text: &str) {
+        self.clear();
+        self.text.push_str(text);
+        self.cursor = self.text.len();
+    }
+
     /// Identity of the current editable content, not its text. A submission
     /// captures this before awaiting admission; equal text after an edit is
     /// still a newer draft and must never be cleared or overwritten.

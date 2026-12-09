@@ -22,7 +22,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Build fullstack web, desktop, and mobile apps with a single codebase."
-homepage = "https://dioxuslabs.com"
 readme = "README.md"
 keywords = [
     "web",

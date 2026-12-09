@@ -87,9 +87,6 @@ async fn installed_resources_share_the_store_operation_guard() {
         &resources.handles.provider_operations,
         &resources.store.provider_operations
     ));
-    assert!(resources
-        .credential_store
-        .shares_lock_with(&resources.credential_store.clone()));
     // The same real file is witnessed by one handle: the custody owner is
     // the configuration handle, not a second open with its own lock.
     assert!(resources
@@ -106,7 +103,7 @@ async fn installed_resources_share_the_store_operation_guard() {
 // On one shared Tokio executor, shutdown of A closes A's admission gate,
 // joins A's cooperative execution, aborts A's uncooperative provider task
 // and leaves isolated B fully usable. Repeated shutdown is idempotent.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shutdown_quiesces_admission_joins_owned_work_and_spares_an_isolated_runtime() {
     let first_root =
         std::env::temp_dir().join(format!("kanto-shutdown-a-{:032x}", rand::random::<u128>()));
@@ -123,16 +120,17 @@ async fn shutdown_quiesces_admission_joins_owned_work_and_spares_an_isolated_run
         .expect("A admits before shutdown");
     assert!(second.lifecycle.try_admit().is_some());
 
-    // A cooperative execution observes the gate, then settles once the
-    // fixture releases it inside the shutdown grace window.
+    // A cooperative execution observes the gate before the fixture releases it.
+    let (stopped, observed_stop) = tokio::sync::oneshot::channel();
     let (settled, mut settlement) = tokio::sync::oneshot::channel();
     let release = Arc::new(tokio::sync::Notify::new());
     let execution = Arc::clone(&first.lifecycle);
     let release_in_task = Arc::clone(&release);
-    first
+    let completed = first
         .lifecycle
         .spawn(OwnedWork::Execution, Some("run-a".into()), async move {
             execution.wait_for_stop().await;
+            stopped.send(()).unwrap();
             release_in_task.notified().await;
             let _ = settled.send("interrupted");
         })
@@ -147,7 +145,7 @@ async fn shutdown_quiesces_admission_joins_owned_work_and_spares_an_isolated_run
         )
         .expect("A registers before shutdown");
     // B's own execution still completes normally after A stops.
-    let (b_done, mut b_received) = tokio::sync::oneshot::channel();
+    let (b_done, b_received) = tokio::sync::oneshot::channel();
     second
         .lifecycle
         .spawn(OwnedWork::Execution, Some("run-b".into()), async move {
@@ -157,7 +155,12 @@ async fn shutdown_quiesces_admission_joins_owned_work_and_spares_an_isolated_run
 
     // A closes: no further admission or registration may follow, while B
     // stays open.
-    first.lifecycle.request_stop();
+    drop(held);
+    let mut shutdown = Box::pin(first.lifecycle.shutdown(Duration::from_secs(5)));
+    assert!(
+        futures_util::poll!(shutdown.as_mut()).is_pending(),
+        "shutdown must wait for the still-registered execution"
+    );
     assert!(
         first.lifecycle.try_admit().is_none(),
         "A must not admit after stop"
@@ -170,18 +173,14 @@ async fn shutdown_quiesces_admission_joins_owned_work_and_spares_an_isolated_run
         "A must not register new work after stop"
     );
     assert!(second.lifecycle.try_admit().is_some(), "B is unaffected");
-    drop(held);
 
-    let releasing = tokio::spawn({
-        let release = Arc::clone(&release);
-        async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            release.notify_one();
-        }
-    });
-
-    let report = first.lifecycle.shutdown(Duration::from_millis(500)).await;
-    releasing.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), observed_stop)
+        .await
+        .expect("A's execution must observe stop")
+        .unwrap();
+    release.notify_one();
+    let report = shutdown.await;
+    completed.await.unwrap();
     assert!(report.admission_quiesced, "A's admission gate must quiesce");
     assert_eq!(report.completed, 1, "the cooperative execution joined");
     assert_eq!(report.executions_aborted, 0);
@@ -212,7 +211,7 @@ async fn shutdown_quiesces_admission_joins_owned_work_and_spares_an_isolated_run
     assert_eq!(repeated.unjoined, 0);
 
     // B completed its own work and still admits new execution.
-    assert_eq!(b_received.try_recv(), Ok("completed"));
+    assert_eq!(b_received.await, Ok("completed"));
     assert!(second.lifecycle.try_admit().is_some());
     assert_eq!(
         second
@@ -467,6 +466,33 @@ async fn first_stop_accounts_completions_that_retire_before_shutdown_starts() {
     assert!(repeated.clean());
 }
 
+#[tokio::test]
+async fn forced_shutdown_joins_git_merge_without_aborting_it() {
+    let lifecycle = RuntimeLifecycle::new_shared();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let merge = lifecycle
+        .spawn(
+            OwnedWork::GitMerge,
+            None,
+            async move { wait.await.unwrap() },
+        )
+        .unwrap();
+    let other = lifecycle
+        .spawn(OwnedWork::Effect, None, std::future::pending::<()>())
+        .unwrap();
+
+    let owner = lifecycle.clone();
+    let shutdown = tokio::spawn(async move { owner.shutdown(Duration::ZERO).await });
+    assert!(other.await.unwrap_err().is_cancelled());
+    assert!(!shutdown.is_finished());
+    release.send(()).unwrap();
+    merge.await.unwrap();
+    let report = shutdown.await.unwrap();
+    assert_eq!(report.effects_aborted, 1);
+    assert_eq!(report.completed, 1);
+    assert_eq!(report.unjoined, 0);
+}
+
 // A task that does not reach an await point during the abort window keeps
 // its registration and is reported as unjoined/uncertain, never as a
 // completed join. Once it yields, cleanup is observed and the entry clears.
@@ -647,8 +673,6 @@ async fn shutdown_aborts_a_held_loopback_stream_and_closes_the_connection() {
     );
 }
 
-use crate::storage::installed::ProviderAccount;
-
 struct TemporaryRoot(std::path::PathBuf);
 impl std::ops::Deref for TemporaryRoot {
     type Target = std::path::PathBuf;
@@ -694,33 +718,44 @@ fn temporary_roots_are_removed_on_success_and_unwind() {
 
 // Startup reads environment overrides before composing storage. Keep those
 // tests in children rather than changing the parallel test process's environment.
+const STARTUP_STORAGE_OVERRIDES: [&str; 3] = [
+    "KANTO_DATABASE_URL",
+    "KANTO_STORAGE_PATH",
+    "KANTO_STORAGE_KIND",
+];
+const NAMED_SECRET_STARTUP_CASE: &str =
+    "exclusive_startup_drains_named_secret_orphans_and_preserves_active_values";
+const NAMED_SECRET_STARTUP_FINISHED: &str = "isolated named secret startup finished";
+
 fn isolated_startup_test(name: &str) -> bool {
     let full_name = format!("resources::tests::{name}");
-    if std::env::var("KANTO_STARTUP_TEST").as_deref() == Ok(full_name.as_str()) {
+    if std::env::var("KANTO_STARTUP_TEST").as_deref() == Ok(full_name.as_str())
+        && STARTUP_STORAGE_OVERRIDES
+            .iter()
+            .all(|key| std::env::var_os(key).is_none())
+    {
         return false;
     }
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
         .args(["--exact", &full_name, "--nocapture"])
-        .env("KANTO_STARTUP_TEST", &full_name)
-        .env_remove("KANTO_DATABASE_URL")
-        .env_remove("KANTO_STORAGE_PATH")
-        .env_remove("KANTO_STORAGE_KIND")
-        .status()
-        .unwrap();
+        .env("KANTO_STARTUP_TEST", &full_name);
+    for key in STARTUP_STORAGE_OVERRIDES {
+        child.env_remove(key);
+    }
+    let status = child.status().unwrap();
     assert!(status.success(), "isolated startup test failed: {name}");
     true
 }
 
 #[tokio::test]
-async fn startup_ignores_and_preserves_invalid_legacy_provider_snapshots() {
-    if isolated_startup_test("startup_ignores_and_preserves_invalid_legacy_provider_snapshots") {
+async fn startup_preserves_invalid_legacy_provider_usage() {
+    if isolated_startup_test("startup_preserves_invalid_legacy_provider_usage") {
         return;
     }
     let root = temporary_root("legacy-provider-snapshots");
     let resources = RuntimeResources::open(&root).await.unwrap();
     let pool = resources.store.database.sqlite_pool().unwrap();
-    sqlx::query("insert into provider_model_catalog(provider_id,model_id,label,payload_json,cached_at) values('openrouter','legacy','Legacy','invalid catalog JSON',7)")
-        .execute(pool).await.unwrap();
     sqlx::query("insert into provider_remote_usage(provider_id,account_id,usage_json,cached_at) values('openrouter','legacy','invalid usage JSON',7)")
         .execute(pool).await.unwrap();
     // Force app metadata to run its seed path as well as ordinary startup.
@@ -733,13 +768,6 @@ async fn startup_ignores_and_preserves_invalid_legacy_provider_snapshots() {
 
     let restarted = RuntimeResources::open(&root).await.unwrap();
     let pool = restarted.store.database.sqlite_pool().unwrap();
-    let catalog: String = sqlx::query_scalar(
-        "select payload_json from provider_model_catalog where provider_id='openrouter'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(catalog, "invalid catalog JSON");
     let usage: String = sqlx::query_scalar(
         "select usage_json from provider_remote_usage where provider_id='openrouter'",
     )
@@ -770,21 +798,23 @@ fn startup_fixtures_leave_inherited_sentinel_stores_unchanged() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "resources::tests::unrelated_physical_resources_compose_independently",
-            "--nocapture",
-        ])
-        .env_remove("KANTO_STARTUP_TEST")
+    let case = format!("resources::tests::{NAMED_SECRET_STARTUP_CASE}");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &case, "--nocapture"])
+        .env("KANTO_STARTUP_TEST", &case)
         .env(
             "KANTO_DATABASE_URL",
             format!("sqlite://{}", database.display()),
         )
         .env("KANTO_STORAGE_PATH", &blobs)
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains(NAMED_SECRET_STARTUP_FINISHED),
+        "the isolated startup case must finish: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let connection = rusqlite::Connection::open(&database).unwrap();
     let tables: i64 = connection
         .query_row(
@@ -807,31 +837,11 @@ fn startup_fixtures_leave_inherited_sentinel_stores_unchanged() {
         );
     }
     drop(connection);
-    std::fs::remove_dir_all(root).unwrap();
 }
-
-fn account(id: &str) -> ProviderAccount {
-    ProviderAccount {
-        region: String::new(),
-        method: String::new(),
-        id: id.into(),
-        provider_id: "test".into(),
-        label: "Custody".into(),
-        enabled: true,
-        credential_present: false,
-    }
-}
-
-// Configuration at root A must not silently move a SQLite runtime's
-// provider custody off root B: a pre-existing database-adjacent
-// `bootstrap://` secret keeps resolving through the same handle and file
-// lock across a boot, a restart and concurrent settings/credential writes.
 
 #[tokio::test]
 async fn exclusive_startup_drains_named_secret_orphans_and_preserves_active_values() {
-    if isolated_startup_test(
-        "exclusive_startup_drains_named_secret_orphans_and_preserves_active_values",
-    ) {
+    if isolated_startup_test(NAMED_SECRET_STARTUP_CASE) {
         return;
     }
     use crate::credentials::named::NamedSecrets;
@@ -848,8 +858,9 @@ async fn exclusive_startup_drains_named_secret_orphans_and_preserves_active_valu
                 id: "active".into(),
                 expected_revision: None,
                 definition: SecretDefinition {
+                    owner: kanto_contracts::secrets::SecretOwner::You,
+                    metadata: None,
                     name: "Active".into(),
-                    project_id: None,
                     expires_at: None,
                     consumers: vec![SecretConsumer {
                         kind: SecretConsumerKind::HookEnvironment,
@@ -866,17 +877,11 @@ async fn exclusive_startup_drains_named_secret_orphans_and_preserves_active_valu
     let mut tx = opened.store.database.write_transaction().await.unwrap();
     for index in 0..205 {
         let key = format!("named.orphan{index}");
-        queries::stage_value(&mut tx, "owner", "interrupted", &key, 2)
+        queries::insert_value(&mut tx, &key, "remove-me")
             .await
             .unwrap();
     }
     tx.commit().await.unwrap();
-    for index in 0..205 {
-        opened
-            .credentials
-            .set_credential(&format!("named.orphan{index}"), "remove-me")
-            .unwrap();
-    }
     drop(secrets);
     drop(opened);
     let gate = std::fs::OpenOptions::new()
@@ -890,31 +895,27 @@ async fn exclusive_startup_drains_named_secret_orphans_and_preserves_active_valu
     let reopened = RuntimeResources::open_exclusive(&root, lease)
         .await
         .unwrap();
-    assert!(queries::unused_value_keys(&reopened.store.database)
-        .await
-        .unwrap()
-        .is_empty());
-    for index in 0..205 {
-        assert!(reopened
-            .credentials
-            .credential(&format!("named.orphan{index}"))
-            .unwrap()
-            .is_none());
-    }
     let mut tx = reopened.store.database.transaction().await.unwrap();
+    for index in 0..205 {
+        assert_eq!(
+            queries::value(&mut tx, &format!("named.orphan{index}"))
+                .await
+                .unwrap(),
+            None
+        );
+    }
     let active = queries::record(&mut tx, "owner", &saved.reference.id, 3)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        reopened
-            .credentials
-            .credential(active.value_key.as_deref().unwrap())
+        queries::value(&mut tx, active.value_key.as_deref().unwrap())
+            .await
             .unwrap()
             .as_deref(),
         Some("keep-me")
     );
     tx.commit().await.unwrap();
     drop(reopened);
-    std::fs::remove_dir_all(root).unwrap();
+    println!("{NAMED_SECRET_STARTUP_FINISHED}");
 }

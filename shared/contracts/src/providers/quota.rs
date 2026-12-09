@@ -15,6 +15,9 @@ pub struct SubjectSnapshot {
     pub verified_subject: Option<String>,
     pub revision: u64,
     pub observed_at: i64,
+    /// Precise provider read time when known; catalog publication is not a read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at_millis: Option<i64>,
     pub fresh_until: i64,
     pub source: String,
     /// Confirmed provider permission, not inferred from a rounded percentage or countdown.

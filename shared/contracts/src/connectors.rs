@@ -2,6 +2,11 @@
 //! protected input; no public view contains credential values or transport session data.
 use serde::{Deserialize, Serialize};
 
+/// Two provider reads can take 40 seconds before database admission starts.
+pub const CONNECTOR_CHECK_ADMISSION: std::time::Duration = std::time::Duration::from_secs(75);
+/// Leave room for SQLite's 30-second busy timeout at commit and for the reply.
+pub const CONNECTOR_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(115);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectorService {
@@ -24,6 +29,15 @@ impl ConnectorService {
             Self::Slack => "Slack",
         }
     }
+    pub fn supports_response_mode(self, mode: ResponseMode) -> bool {
+        self != Self::Discord || mode == ResponseMode::MentionOrDirect
+    }
+
+    pub fn accepts_message(self, text: &str) -> bool {
+        let limit = self.message_limit();
+        !text.trim().is_empty() && text.chars().take(limit + 1).count() <= limit
+    }
+
     pub fn message_limit(self) -> usize {
         match self {
             Self::Discord => 2000,
@@ -66,6 +80,15 @@ pub struct ConnectorAccess {
     pub actions: Vec<ConnectorAction>,
     pub response_mode: ResponseMode,
 }
+impl ConnectorAccess {
+    pub fn permits_message(&self, destination: &ExternalDestination) -> bool {
+        self.destinations.contains(destination)
+            && self.actions.contains(&ConnectorAction::SendText)
+            && (destination.thread_id.is_none()
+                || self.actions.contains(&ConnectorAction::ReplyInThread))
+    }
+}
+
 impl Default for ConnectorAccess {
     fn default() -> Self {
         Self {
@@ -169,6 +192,19 @@ pub struct ConnectorRevision {
     pub id: String,
     pub expected_revision: i64,
 }
+/// A short-lived pairing challenge. Never retain in settings or diagnostics.
+#[derive(Serialize, Deserialize)]
+pub struct ConnectorPairCode {
+    pub code: String,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorPairCandidate {
+    pub sender_id: String,
+    pub destination: ExternalDestination,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialCheck {
     pub connection_id: String,
@@ -237,14 +273,9 @@ pub struct ConnectorActivityPage {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectorTool {
-    // `list_files` is gone; a saved grant for it now means `glob`.
-    #[serde(alias = "list_files")]
     Glob,
     Grep,
-    #[serde(alias = "read_file")]
     FileRead,
-    // `write_file` is gone; a saved grant for it now means `file_patch`.
-    #[serde(alias = "edit_files", alias = "write_file")]
     FilePatch,
 }
 impl ConnectorTool {

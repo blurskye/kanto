@@ -1,18 +1,10 @@
 //! Append-only Git admission history; never delete records with their project/chat.
-use crate::storage::{db::Database, unix_timestamp};
+use super::bookkeeping::{applied_in, record_in};
+use crate::storage::db::Database;
 
 pub async fn migrate(database: &Database) -> anyhow::Result<()> {
-    let mut tx = database.pool().begin().await?;
-    let recorded: Option<String> =
-        sqlx::query_scalar("select name from canonical_schema_migrations where version=26")
-            .fetch_optional(&mut *tx)
-            .await?;
-    if let Some(name) = recorded {
-        anyhow::ensure!(
-            name == "git_operation_journal",
-            "Schema version 26 belongs to another migration; Git journal migration refused."
-        );
-    } else {
+    let mut tx = database.write_transaction().await?;
+    if !applied_in(&mut tx, 26, "git_operation_journal").await? {
         sqlx::query(
             "create table git_operation_journal (
             sequence integer primary key autoincrement,
@@ -24,16 +16,15 @@ pub async fn migrate(database: &Database) -> anyhow::Result<()> {
             unique(runtime_id, principal_id, request_id)
         )",
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx.transaction_mut())
         .await?;
         sqlx::query(
             "create index git_operation_scope_history on git_operation_journal
             (runtime_id, principal_id, project_directory_id, chat_id, sequence desc)",
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx.transaction_mut())
         .await?;
-        sqlx::query("insert into canonical_schema_migrations(version,name,applied_at) values(26,'git_operation_journal',$1)")
-            .bind(unix_timestamp()? as i64).execute(&mut *tx).await?;
+        record_in(&mut tx, 26, "git_operation_journal").await?;
     }
     tx.commit().await?;
     // Installed composition holds the physical database lease before migration.

@@ -10,7 +10,7 @@ use crossterm::event::{
 };
 use kanto_contracts::{
     providers::accounts::{ConnectProviderAccountRequest, UpdateProviderAccountRequest},
-    tools::policy::{RuleChoice, SaveToolPolicy},
+    tools::policy::{SaveToolPolicy, ToolApproval},
 };
 use kanto_frontend_shared::presentation::connection_methods::unofficial_warning;
 use kanto_frontend_shared::presentation::provider_accounts::{
@@ -24,7 +24,7 @@ fn inside(rect: Rect, x: u16, y: u16) -> bool {
 
 impl TuiApp {
     pub(in crate::tui) fn open_settings_hub(&mut self, section: Section) -> anyhow::Result<()> {
-        if !self.prepare_settings(super::super::mount::Panel::Hub) {
+        if !self.prepare_settings() {
             return Ok(());
         }
         let hub = &mut self.selected_mut().transcript.settings.hub;
@@ -41,10 +41,11 @@ impl TuiApp {
     /// Shows a section's screen and starts whatever it needs to read.
     fn hub_enter(&mut self, section: Section) -> anyhow::Result<()> {
         // A screen with unsaved edits or a save in flight keeps its owner; reading it again would drop them.
-        if section.embedded() && !self.embedded_blocked(section) {
+        if section == Section::Skills {
+            self.show_skills_settings()?;
+        } else if section.embedded() && !self.embedded_blocked(section) {
             match section {
                 Section::Mcp => self.show_mcp_settings()?,
-                Section::Skills => self.show_skills_settings()?,
                 Section::Memory => self.show_memory_settings()?,
                 Section::Context => self.show_context_settings()?,
                 _ => {}
@@ -70,6 +71,8 @@ impl TuiApp {
     /// Starts reads for the open section when its data is missing, or all of them on F5.
     fn hub_load_missing(&mut self, force: bool) -> anyhow::Result<()> {
         let tab = self.selected_id();
+        let motion = self.terminal_motion.choice;
+        let mut refresh_motion = false;
         let mut operations = Vec::new();
         {
             let hub = &mut self.selected_mut().transcript.settings.hub;
@@ -77,9 +80,29 @@ impl TuiApp {
             if !needed {
                 return Ok(());
             }
+            if !hub.config_writing && !hub.config_checking {
+                if let Some(request) = &hub.config_request {
+                    operations.push(Operation::CheckConfig(request.reference.clone()));
+                }
+            }
+            if hub.tools_request.is_some() && !hub.tools_writing && !hub.tools_loading {
+                operations.push(Operation::LoadTools);
+            }
+            if !hub.account_checking {
+                if let Some((id, _, _)) = hub
+                    .accounts_unknown
+                    .as_ref()
+                    .and_then(|change| change.operation.as_ref())
+                {
+                    operations.push(Operation::CheckAccount(id.clone()));
+                }
+            }
             match hub.section() {
-                Section::Appearance => hub.motion.reload(),
-                Section::Browser => return self.load_browser_profiles(),
+                Section::Appearance => {
+                    hub.motion = motion;
+                    refresh_motion = force;
+                }
+                Section::Browser => {}
                 Section::Machines => {
                     if (force || hub.config.is_none())
                         && !hub.config_loading
@@ -132,6 +155,9 @@ impl TuiApp {
                                         .map(|r| r.operation_id.clone()),
                                 ));
                             }
+                            if !people.options_loading && (force || !people.options_loaded) {
+                                operations.push(Operation::LoadPeopleOptions(people.key.clone()));
+                            }
                             if !people.loading
                                 && (force || people.grants.is_none())
                                 && people.draft.is_none()
@@ -149,10 +175,10 @@ impl TuiApp {
                 }
                 Section::Pools => {
                     if (force || hub.pools.is_none())
-                        && !hub.pools_loading
+                        && hub.pools_loading.is_none()
                         && hub.can_write().is_ok()
                     {
-                        operations.push(Operation::LoadPools(None));
+                        operations.push(Operation::LoadPools(new_operation_id()));
                     }
                     if force && hub.pool_routes_loading.is_none() {
                         if let Some(editor) = &hub.pool_editor {
@@ -184,11 +210,6 @@ impl TuiApp {
                     }
                 }
                 Section::Chat => {
-                    if hub.device_path.is_none() && !cfg!(test) {
-                        hub.device_path = kanto_platform::paths::default_data_dir()
-                            .ok()
-                            .map(|dir| dir.join("terminal-preferences.json"));
-                    }
                     if (force || hub.device.is_none()) && !hub.device_loading && !hub.device_writing
                     {
                         if let Some(path) = &hub.device_path {
@@ -202,13 +223,20 @@ impl TuiApp {
                 | Section::Editor
                 | Section::Search
                 | Section::Mcp => {
-                    if hub.section() == Section::Agents && hub.tools.is_none() && !hub.tools_loading
+                    if hub.section() == Section::Agents
+                        && hub.tools.is_none()
+                        && !hub.tools_loading
+                        && hub.tools_request.is_none()
                     {
                         operations.push(Operation::LoadTools);
                     }
+                    if hub.section() == Section::ModelDefaults && force {
+                        hub.invalidate_catalog();
+                        operations.push(Operation::LoadCatalog(new_operation_id()));
+                    }
                     if hub.section() == Section::Agents
                         && hub.agent_models_loading.is_none()
-                        && (force || hub.agent_models.is_empty())
+                        && (force || !hub.agent_models_ready)
                     {
                         operations.push(Operation::LoadAgentModels(
                             hub.agent_draft
@@ -227,6 +255,7 @@ impl TuiApp {
                     if (force || hub.tools().is_none())
                         && !hub.tools_loading()
                         && !hub.tools_writing()
+                        && hub.tools_request.is_none()
                     {
                         operations.push(Operation::LoadTools);
                     }
@@ -254,7 +283,52 @@ impl TuiApp {
         for operation in operations {
             self.start_hub_job(tab, operation, None)?;
         }
+        if refresh_motion {
+            self.reload_terminal_motion();
+        }
+        if self.selected().transcript.settings.hub.section() == Section::Browser {
+            self.load_browser_profiles()?;
+        }
         Ok(())
+    }
+
+    fn reload_terminal_motion(&mut self) {
+        if self.terminal_motion.loading
+            || self
+                .sessions
+                .states()
+                .any(|chat| chat.transcript.settings.hub.motion_writing)
+        {
+            return;
+        }
+        let (Some(path), Some(runtime)) = (&self.terminal_motion.path, &self.state.runtime) else {
+            return;
+        };
+        let path = path.clone();
+        let sender = self.sender.clone();
+        self.terminal_motion.loading = true;
+        runtime.spawn_blocking(move || {
+            let choice = read_terminal(&path).ok().map(|record| record.motion());
+            let _ = sender.send(Completion::TerminalMotion(choice));
+        });
+    }
+
+    pub(in crate::tui) fn terminal_motion_reply(&mut self, choice: Option<MotionChoice>) {
+        self.terminal_motion.loading = false;
+        if let Some(choice) = choice {
+            self.set_terminal_motion(choice);
+        }
+    }
+
+    fn set_terminal_motion(&mut self, choice: MotionChoice) {
+        self.terminal_motion.choice = choice;
+        self.device.motion = choice;
+        let tabs: Vec<_> = self.sessions.states().map(|chat| chat.id()).collect();
+        for tab in tabs {
+            if let Some(chat) = self.sessions.get_mut(tab) {
+                chat.transcript.settings.hub.motion = choice;
+            }
+        }
     }
 
     /// Captures a request on the window's tab, records it, and runs it on the runtime.
@@ -321,12 +395,7 @@ impl TuiApp {
     }
 
     fn hub_access(&self) -> AccessScope {
-        let chat = self.selected();
-        crate::access::NextRunAccess {
-            chat_id: chat.chat_id(),
-            requested: chat.context.selected_access,
-        }
-        .resolve(chat.saved_next_access)
+        self.selected().next_run_access()
     }
 
     pub(in crate::tui) fn hub_event(&mut self, event: &Event) -> anyhow::Result<Option<bool>> {
@@ -342,17 +411,34 @@ impl TuiApp {
         {
             return Ok(Some(false));
         }
+        if hub.config_writing
+            && matches!(hub.writing_row, Some(Id::DisplayName | Id::MachineName))
+            && matches!(
+                hub.modal(),
+                Some(Modal::Text {
+                    id: Id::DisplayName | Id::MachineName,
+                    ..
+                })
+            )
+            && !matches!(event, Event::Key(key)
+                if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            return Ok(Some(false));
+        }
         if self.leader_editor_event(event) {
             return Ok(Some(false));
         }
         {
             let hub = &mut self.selected_mut().transcript.settings.hub;
+            if hub.section == Section::Machines
+                && hub.can_write().is_err()
+                && !matches!(event, Event::Key(key) if key.code == KeyCode::F(5)
+                    || (key.code == KeyCode::Esc && !hub.config_writing
+                        && matches!(hub.modal, Some(Modal::Text { id: Id::MachineName, .. }))))
+            {
+                return Ok(Some(false));
+            }
             if hub.section == Section::Machines {
-                if hub.can_write().is_err()
-                    && !matches!(event, Event::Key(key) if key.code == KeyCode::F(5))
-                {
-                    return Ok(Some(false));
-                }
                 if let Some(Modal::Text {
                     id: Id::MachineName,
                     editor,
@@ -523,57 +609,6 @@ impl TuiApp {
             return self.hub_embedded_event(section, event);
         }
         let access = self.hub_access();
-        // Agent prompts and project paths exceed the ordinary one-line field limit.
-        // Keep their input in the retained editor, never in the chat composer.
-        {
-            let hub = &mut self.selected_mut().transcript.settings.hub;
-            if !hub.config_writing {
-                if let Some(Modal::Text {
-                    id: Id::AgentField(_, field),
-                    editor,
-                    error,
-                    ..
-                }) = hub.modal.as_mut()
-                {
-                    let limit = match field {
-                        AgentField::Instructions => 256 * 1024,
-                        AgentField::ReminderPath => 4096,
-                        _ => 256,
-                    };
-                    match event {
-                        Event::Paste(text) => {
-                            if editor.text().len().saturating_add(text.len()) <= limit {
-                                editor.insert(text);
-                                *error = None;
-                            }
-                            return Ok(Some(false));
-                        }
-                        Event::Key(key)
-                            if key.code == KeyCode::Enter
-                                && key.modifiers.contains(KeyModifiers::SHIFT)
-                                && *field == AgentField::Instructions =>
-                        {
-                            if editor.text().len() < limit {
-                                editor.insert("\n");
-                            }
-                            return Ok(Some(false));
-                        }
-                        Event::Key(key)
-                            if !matches!(
-                                key.code,
-                                KeyCode::Enter | KeyCode::Esc | KeyCode::PageUp | KeyCode::PageDown
-                            ) && !(key.code == KeyCode::Char('q')
-                                && key.modifiers.contains(KeyModifiers::CONTROL)) =>
-                        {
-                            super::super::input::edit_key(editor, key, limit);
-                            *error = None;
-                            return Ok(Some(false));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
         let action = match event {
             Event::Key(key) => self.hub_key(key, access),
             Event::Mouse(mouse) => self.hub_mouse(*mouse, access),
@@ -650,31 +685,28 @@ impl TuiApp {
                 }
             }
         }
-        let max_scroll = super::render::geometry(self.viewport)
-            .and_then(|geometry| {
-                self.selected()
-                    .transcript
-                    .settings
-                    .hub
-                    .modal()
-                    .map(|modal| super::render::modal_scroll_max(modal, geometry.pane))
-            })
-            .unwrap_or(0);
-        let hub = &mut self.selected_mut().transcript.settings.hub;
-        let cycling = hub.modal.is_none();
-        let action = hub.key(key, access, max_scroll);
-        if cycling
-            && matches!(
-                &action,
-                Action::Choose {
-                    id: Id::ServiceRoute(_),
-                    ..
-                }
-            )
-        {
-            hub.network_choice = hub.network.clone();
-        }
-        action
+        let max_scroll = if matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+        ) {
+            super::render::geometry(self.viewport)
+                .and_then(|geometry| {
+                    self.selected()
+                        .transcript
+                        .settings
+                        .hub
+                        .modal()
+                        .map(|modal| super::render::modal_scroll_max(modal, geometry.pane))
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.selected_mut()
+            .transcript
+            .settings
+            .hub
+            .key(key, access, max_scroll)
     }
 
     /// Keys in an embedded screen go to that screen. It closes back to the section list.
@@ -710,10 +742,15 @@ impl TuiApp {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if inside(geometry.search, x, y) {
-                    hub.start_filter();
+                    if !hub.filtering {
+                        hub.start_filter();
+                    }
                     return Action::None;
                 }
                 if inside(geometry.sections, x, y) {
+                    if hub.filtering {
+                        return Action::None;
+                    }
                     hub.focus_sections();
                     if let Some(section) = super::render::section_at(&geometry, hub.section(), y) {
                         if section != hub.section() {
@@ -741,7 +778,9 @@ impl TuiApp {
                         .filter(|(_, row)| row.selectable())
                     {
                         hub.focus_rows();
-                        if index == hub.cursor() {
+                        let clears_filter =
+                            matches!(row.id, Id::ThisDevice | Id::AddPool | Id::Pool(_));
+                        if index == hub.cursor() && !(hub.filtering && clears_filter) {
                             return Action::Activate {
                                 id: row.id.clone(),
                                 space: false,
@@ -758,7 +797,7 @@ impl TuiApp {
                 } else {
                     1
                 };
-                if inside(geometry.sections, x, y) {
+                if inside(geometry.sections, x, y) && !hub.filtering {
                     hub.focus_sections();
                     hub.wheel(delta, access)
                 } else if inside(geometry.pane, x, y) && !hub.section().embedded() {
@@ -786,7 +825,13 @@ impl TuiApp {
             Action::Activate { id, space } => self.hub_activate(id, space)?,
             Action::Choose { id, value } => self.hub_choose(id, value)?,
             Action::Submit { id, text } => self.hub_submit(id, text)?,
-            Action::ListChanged { id, items } => self.hub_list_changed(id, items)?,
+            Action::ListChanged { id, items, cursor } => {
+                self.hub_list_changed(id, items, cursor)?
+            }
+            Action::CombineChanged(model) => self.hub_config_change(
+                Id::Search(SearchRow::Combine),
+                Change::Search(search_settings::Change::Combine(model)),
+            )?,
             Action::Confirm(id) => self.hub_confirm(id)?,
         }
         Ok(false)
@@ -800,14 +845,39 @@ impl TuiApp {
         match id {
             Id::HooksImport | Id::HooksJson => {
                 hub.hooks.importing = true;
-                let source = hub.hooks.source.clone();
-                hub.open_text(Id::HooksJson, "Hooks as JSON", &source, false);
+                if hub.hooks.retry.is_none() {
+                    let source = hub.hooks.source.clone();
+                    hub.open_text(Id::HooksJson, "Hooks as JSON", &source, false);
+                }
             }
             Id::HooksCancel => {
                 hub.hooks.importing = false;
+                // Going back must not erase the preview needed to reconcile
+                // an unconfirmed import. Only explicit discard does that.
+                if hub.hooks.retry.is_none() {
+                    hub.hooks.source.clear();
+                    hub.hooks.preview = None;
+                    hub.clear_error(&Id::HooksPreview);
+                    hub.clear_error(&Id::HooksCommit);
+                }
                 hub.cursor = 0;
             }
-            Id::HooksPreview => {
+            Id::HooksDiscard => {
+                if hub.hooks.retry.take().is_some() {
+                    hub.hooks.source.clear();
+                    hub.hooks.preview = None;
+                    hub.hooks.importing = false;
+                    hub.cursor = 0;
+                    hub.clear_error(&Id::HooksCommit);
+                    hub.set_status("Import not confirmed. Check the hook list.");
+                    return self.start_hub_job(
+                        self.selected_id(),
+                        Operation::Hooks(new_operation_id(), HooksOperation::List),
+                        None,
+                    );
+                }
+            }
+            Id::HooksPreview if hub.hooks.retry.is_none() => {
                 let parsed = serde_json::from_str::<Vec<HookDraft>>(&hub.hooks.source);
                 match parsed {
                     Ok(drafts)
@@ -843,11 +913,12 @@ impl TuiApp {
             Id::HooksCommit => {
                 if let Some(drafts) = hub.hooks.preview.clone() {
                     let source = hub.hooks.source.clone();
+                    let retry = hub.hooks.retry.clone();
                     return self.start_hub_job(
                         self.selected_id(),
                         Operation::Hooks(
                             new_operation_id(),
-                            HooksOperation::Import(source, drafts),
+                            HooksOperation::Import(source, drafts, retry),
                         ),
                         Some(id),
                     );
@@ -905,6 +976,32 @@ impl TuiApp {
                         None
                     };
                     operation = Some(ExtensionAction::Versions(view.reference.clone(), before));
+                }
+            }
+            Id::ExtensionEnabled | Id::ExtensionInstructions | Id::ExtensionTool(_) => {
+                if let Some(view) = &state.selected {
+                    let mut request = ConfigureExtension {
+                        reference: view.reference.clone(),
+                        policy_revision: view.policy_revision,
+                        enabled: view.enabled,
+                        allowed_tools: view.allowed_tools.clone(),
+                        instructions_granted: view.instructions_granted,
+                    };
+                    match &id {
+                        Id::ExtensionEnabled => request.enabled = !request.enabled,
+                        Id::ExtensionInstructions if view.kind == ExtensionKind::Instructions => {
+                            request.instructions_granted = !request.instructions_granted;
+                        }
+                        Id::ExtensionTool(tool) if view.available_tools.contains(tool) => {
+                            if request.allowed_tools.contains(tool) {
+                                request.allowed_tools.retain(|granted| granted != tool);
+                            } else {
+                                request.allowed_tools.push(tool.clone());
+                            }
+                        }
+                        _ => return Ok(()),
+                    }
+                    operation = Some(ExtensionAction::Configure(request));
                 }
             }
             Id::ExtensionAdd => {
@@ -988,6 +1085,7 @@ impl TuiApp {
                     | Id::Person(_)
                     | Id::MorePeople
                     | Id::PersonField(..)
+                    | Id::Attempt(AttemptRow::Check | AttemptRow::Paste)
             )
         {
             return Ok(());
@@ -1002,6 +1100,39 @@ impl TuiApp {
         }
         match &id {
             Id::ThisDevice => return self.open_settings_hub(Section::Machines),
+            Id::RetryConfig => {
+                let hub = &self.selected().transcript.settings.hub;
+                if hub.config_retry_available && !hub.config_writing && !hub.config_checking {
+                    if let Some(request) = hub.config_request.clone() {
+                        return self.start_hub_job(
+                            self.selected_id(),
+                            Operation::SaveConfig(request),
+                            hub.config_unknown.clone(),
+                        );
+                    }
+                }
+            }
+            Id::AbandonToolsSave => {
+                let hub = &mut self.selected_mut().transcript.settings.hub;
+                if hub.tools_can_abandon && hub.tools_request.is_some() && !hub.tools_loading {
+                    hub.tools_request = None;
+                    hub.tools_can_abandon = false;
+                    if let Some(row) = hub.tools_unknown.take() {
+                        hub.clear_error(&row);
+                    }
+                    hub.set_status("Save not confirmed. Showing the current tools.");
+                }
+            }
+            Id::AbandonAccountWrite => {
+                let hub = &mut self.selected_mut().transcript.settings.hub;
+                if hub.can_abandon_account_write() {
+                    hub.accounts_unknown = None;
+                    hub.account_can_abandon = false;
+                    hub.account_unknown_row = None;
+                    hub.clear_save_notice();
+                    hub.set_status("Account change not confirmed.");
+                }
+            }
             Id::DisplayName => {
                 let hub = &mut self.selected_mut().transcript.settings.hub;
                 let name = hub
@@ -1015,14 +1146,8 @@ impl TuiApp {
                 let Some(config) = hub.config.clone() else {
                     return Ok(());
                 };
-                let name = hub
-                    .machine_name_draft
-                    .clone()
-                    .or_else(|| config.machine_name.clone())
-                    .unwrap_or_default();
-                if hub.machine_name_draft.is_none() {
-                    hub.machine_name_base = Some(config);
-                }
+                let name = config.machine_name.clone().unwrap_or_default();
+                hub.machine_name_base = Some(config);
                 hub.open_text(id, "Machine name", &name, false);
                 return Ok(());
             }
@@ -1055,7 +1180,8 @@ impl TuiApp {
             | Id::HooksJson
             | Id::HooksPreview
             | Id::HooksCommit
-            | Id::HooksCancel => {
+            | Id::HooksCancel
+            | Id::HooksDiscard => {
                 return self.hub_hooks_activate(id);
             }
             Id::Extension(_)
@@ -1068,7 +1194,10 @@ impl TuiApp {
             | Id::ExtensionVersions
             | Id::ExtensionOlder
             | Id::ExtensionRestore(_)
-            | Id::ExtensionUninstall => {
+            | Id::ExtensionUninstall
+            | Id::ExtensionEnabled
+            | Id::ExtensionInstructions
+            | Id::ExtensionTool(_) => {
                 return self.hub_extension_activate(id);
             }
             Id::ConnectionField(key, field) => {
@@ -1097,6 +1226,13 @@ impl TuiApp {
                     ConnectionField::Message => {
                         let text = inspection.text.clone();
                         hub.open_text(id.clone(), "Message", &text, false);
+                        None
+                    }
+                    ConnectionField::NewTest => {
+                        if inspection.test_finished() && !inspection.reading {
+                            inspection.clear_test();
+                            hub.cursor = 1;
+                        }
                         None
                     }
                     ConnectionField::Cancel => {
@@ -1144,6 +1280,7 @@ impl TuiApp {
                         hub.modal = Some(Modal::Confirm {
                             id: id.clone(),
                             question: "Send a test message?".into(),
+                            scroll: 0,
                         });
                         None
                     }
@@ -1179,7 +1316,7 @@ impl TuiApp {
                             icon: String::new(),
                             provider: String::new(),
                             model: String::new(),
-                            default_thinking_variant: String::new(),
+                            default_thinking_variant: ThinkingVariant::Default.label().into(),
                             prompt: String::new(),
                             tools: None,
                             tail: None,
@@ -1214,13 +1351,15 @@ impl TuiApp {
             | Id::PoolSave
             | Id::PoolCancel
             | Id::PoolDelete => return self.hub_pool_activate(id, space),
-            Id::BrowserAdd | Id::BrowserDefault | Id::BrowserAgent => {
-                return self.browser_activate(id)
+            Id::BrowserAdd | Id::BrowserDefault | Id::BrowserAgent | Id::BrowserReload => {
+                return self.browser_activate(id);
             }
             Id::LeaderKey => self.open_leader_editor(),
-            Id::ImportFile | Id::ImportApply | Id::ImportCollision(_) | Id::ImportBot => {
-                return self.backup_activate(id)
-            }
+            Id::ImportFile
+            | Id::ImportApply
+            | Id::ImportDiscard
+            | Id::ImportCollision(_)
+            | Id::ImportBot => return self.backup_activate(id),
             Id::CheckDiagnostics => {
                 if self
                     .selected()
@@ -1249,6 +1388,7 @@ impl TuiApp {
                     hub.set_modal(Some(Modal::Info {
                         title: "Diagnostics".into(),
                         lines: vec![label.clone(), value.clone()],
+                        scroll: 0,
                     }));
                 }
             }
@@ -1333,7 +1473,7 @@ impl TuiApp {
                     hub.set_pending_model();
                     if !hub.catalog_loading() {
                         let tab = self.selected_id();
-                        self.start_hub_job(tab, Operation::LoadCatalog, None)?;
+                        self.start_hub_job(tab, Operation::LoadCatalog(new_operation_id()), None)?;
                     }
                 }
             }
@@ -1419,7 +1559,6 @@ impl TuiApp {
             Id::EditorCommand | Id::Shell => self.hub_open_program(id == Id::Shell),
             Id::ProgramField(field) => self.hub_program_field(*field)?,
             Id::LanguageField(field) => self.hub_language_field(*field)?,
-            Id::ModelControls => self.open_model_settings()?,
             Id::Editor(flag) => {
                 let current = self
                     .selected()
@@ -1450,7 +1589,7 @@ impl TuiApp {
                             .is_none_or(|view| {
                                 id.tool_members(view)
                                     .iter()
-                                    .all(|tool| Owner::tool_rule(view, tool).enabled)
+                                    .all(|tool| Owner::tool_rule(view, tool).approval.is_on())
                             });
                     self.hub_tool_change(id.clone(), Some(!enabled), None)?;
                 } else {
@@ -1480,7 +1619,10 @@ impl TuiApp {
             }
             Id::Attempt(AttemptRow::Check) => {
                 let hub = &self.selected().transcript.settings.hub;
-                if let Some(attempt) = hub.attempt() {
+                if let Some(attempt) = hub
+                    .attempt()
+                    .filter(|_| !hub.accounts_writing && !hub.oauth_checking)
+                {
                     let operation = Operation::OAuthStatus(attempt.id.clone());
                     let tab = self.selected_id();
                     self.start_hub_job(tab, operation, Some(id.clone()))?;
@@ -1508,28 +1650,35 @@ impl TuiApp {
                 let Some(saved) = self.selected().transcript.settings.hub.search().cloned() else {
                     return Ok(());
                 };
-                self.selected_mut().transcript.settings.hub.open_list(
+                let items = saved
+                    .model_overrides
+                    .into_iter()
+                    .map(|(model, provider)| ListItem::Override { model, provider })
+                    .collect();
+                self.selected_mut().transcript.settings.hub.open_list_items(
                     id.clone(),
                     &row.label,
-                    search_settings::override_items(&saved.model_overrides),
+                    items,
                 );
             }
             Id::Search(SearchRow::Combine) => {
                 let Some(saved) = self.selected().transcript.settings.hub.search().cloned() else {
                     return Ok(());
                 };
-                let initial = search_settings::combine_text(saved.combine_model.as_ref());
-                self.selected_mut().transcript.settings.hub.open_text(
-                    id.clone(),
-                    &row.label,
-                    &initial,
-                    false,
-                );
+                self.selected_mut()
+                    .transcript
+                    .settings
+                    .hub
+                    .open_search_combine(saved.combine_model.as_ref());
             }
             Id::Attempt(AttemptRow::Link) => {
                 self.selected_mut().transcript.settings.hub.open_link()
             }
-            Id::Note | Id::Credential { .. } | Id::Rename { .. } => {}
+            Id::Note
+            | Id::Credential { .. }
+            | Id::Rename { .. }
+            | Id::ConfirmConnection { .. }
+            | Id::ConfirmOAuth { .. } => {}
         }
         Ok(())
     }
@@ -1558,18 +1707,22 @@ impl TuiApp {
                 };
                 let key = new_operation_id();
                 let operation = Operation::LoadPeople(key.clone(), connector_revision(&view), None);
+                let options = Operation::LoadPeopleOptions(key.clone());
                 hub.people = Some(People {
                     key,
                     connection: view,
                     grants: None,
                     inspection: Inspection::default(),
                     loading: false,
+                    options_loading: false,
+                    options_loaded: false,
                     routes: Vec::new(),
                     projects: Vec::new(),
                     draft: None,
                 });
                 hub.cursor = 0;
-                Some(operation)
+                self.start_hub_job(self.selected_id(), operation, None)?;
+                Some(options)
             }
             Id::PeopleBack => {
                 if hub
@@ -1687,17 +1840,11 @@ impl TuiApp {
                             return Ok(());
                         }
                         draft.confirmed = Some(draft.request.clone());
-                        hub.set_modal(Some(Modal::Confirm {
-                            id,
-                            question: "Allow this person to start work?".into(),
-                        }));
+                        hub.open_confirm(id, "Allow this person to start work?".into());
                     }
                     PersonField::Revoke => {
                         draft.confirmed = Some(draft.request.clone());
-                        hub.set_modal(Some(Modal::Confirm {
-                            id,
-                            question: "Revoke sender permission?".into(),
-                        }));
+                        hub.open_confirm(id, "Revoke sender permission?".into());
                     }
                     PersonField::Chat | PersonField::Model | PersonField::Project => {
                         let title = match field {
@@ -1786,7 +1933,7 @@ impl TuiApp {
                     return Ok(());
                 }
                 match field {
-                    PoolRouting::Concurrency | PoolRouting::QueueWait => {
+                    PoolRouting::Concurrency => {
                         let value = field.value(&editor.request.draft);
                         hub.open_text(id, field.label(), &value, false);
                     }
@@ -1862,10 +2009,6 @@ impl TuiApp {
         };
         let id = Id::AgentField(key.clone(), field);
         match field {
-            AgentField::Icon => {
-                let current = draft.profile.icon.clone();
-                hub.open_choice(id, "Change avatar", Some(&current));
-            }
             AgentField::Name
             | AgentField::Description
             | AgentField::Instructions
@@ -2005,7 +2148,7 @@ impl TuiApp {
                 } else {
                     return Ok(());
                 }
-                self.start_hub_job(self.selected_id(), Operation::SaveConfig(request), Some(id))?;
+                self.save_hub_config(request, id)?;
             }
         }
         Ok(())
@@ -2126,7 +2269,10 @@ impl TuiApp {
                 let (title, text) = if field == ProgramField::Program {
                     ("Program", draft.command.executable.clone())
                 } else {
-                    ("Arguments", draft.command.arguments.join(" "))
+                    (
+                        "Arguments (JSON array)",
+                        program_arguments_text(&draft.command.arguments),
+                    )
                 };
                 hub.open_text(Id::ProgramField(field), title, &text, false);
             }
@@ -2150,11 +2296,7 @@ impl TuiApp {
                 } else {
                     request.preferences.editor.external_editor = command;
                 }
-                self.start_hub_job(
-                    self.selected_id(),
-                    Operation::SaveConfig(request),
-                    Some(Id::ProgramField(field)),
-                )?;
+                self.save_hub_config(request, Id::ProgramField(field))?;
             }
         }
         Ok(())
@@ -2198,11 +2340,7 @@ impl TuiApp {
                     _ => return Ok(()),
                 }
                 if request.preferences.editor.valid() {
-                    self.start_hub_job(
-                        self.selected_id(),
-                        Operation::SaveConfig(request),
-                        Some(Id::LanguageField(field)),
-                    )?;
+                    self.save_hub_config(request, Id::LanguageField(field))?;
                 }
             }
         }
@@ -2237,8 +2375,18 @@ impl TuiApp {
             return self.backup_choose(id, value);
         }
         if id == Id::ReduceMotion {
-            let hub = &mut self.selected_mut().transcript.settings.hub;
-            if hub.can_write().is_err() || hub.section() != Section::Appearance {
+            let hub = &self.selected().transcript.settings.hub;
+            if hub.can_write().is_err()
+                || hub.section() != Section::Appearance
+                || self.terminal_motion.loading
+            {
+                return Ok(());
+            }
+            if self
+                .sessions
+                .states()
+                .any(|chat| chat.transcript.settings.hub.motion_writing)
+            {
                 return Ok(());
             }
             let choice = match value.as_str() {
@@ -2247,22 +2395,8 @@ impl TuiApp {
                 "Off" => MotionChoice::Off,
                 _ => return Ok(()),
             };
-            if hub.motion.save(choice).is_err() {
-                hub.set_error(id, "Couldn't save. Try again".into());
-                return Ok(());
-            }
-            hub.clear_error(&id);
-            let selected = self.selected_id();
-            let tabs: Vec<_> = self.sessions.states().map(|chat| chat.id()).collect();
-            for tab in tabs {
-                if let Some(chat) = self.sessions.get_mut(tab) {
-                    chat.transcript.settings.hub.motion.choice = choice;
-                    if tab == selected {
-                        chat.transcript.settings.hub.set_status("Saved");
-                    }
-                }
-            }
-            return Ok(());
+            let operation = Operation::SaveMotion(self.terminal_motion.path.clone(), choice);
+            return self.start_hub_job(self.selected_id(), operation, Some(id));
         }
         if id == Id::EditorChoice {
             let hub = &mut self.selected_mut().transcript.settings.hub;
@@ -2284,7 +2418,7 @@ impl TuiApp {
                         executable: value,
                         arguments: vec!["--wait".into()],
                     });
-                self.start_hub_job(self.selected_id(), Operation::SaveConfig(request), Some(id))?;
+                self.save_hub_config(request, id)?;
             }
             return Ok(());
         }
@@ -2313,7 +2447,7 @@ impl TuiApp {
                     hub.cursor = 1;
                     hub.needs_load = true;
                 }
-                ConnectionField::Destination if people.inspection.submitted.is_none() => {
+                ConnectionField::Destination if !people.inspection.test_locked() => {
                     people.inspection.destination = value
                         .parse::<usize>()
                         .ok()
@@ -2361,16 +2495,8 @@ impl TuiApp {
                     }
                 }
                 PersonField::Model => {
-                    if let Some(route) = value
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|i| people.routes.get(i))
-                    {
-                        draft.request.restrictions.inference = ExactInference {
-                            provider_id: route.provider.clone(),
-                            account_id: route.account.clone(),
-                            model_id: route.model.clone(),
-                        };
+                    if let Ok(inference) = serde_json::from_str::<ExactInference>(&value) {
+                        draft.request.restrictions.inference = inference;
                     }
                 }
                 PersonField::Project => {
@@ -2390,15 +2516,12 @@ impl TuiApp {
                     .iter()
                     .any(|option| option.value == value)
                 || !hub.agent_draft.as_ref().is_some_and(|d| {
-                    &d.key == key
-                        && (d.profile.is_subagent
-                            || matches!(field, AgentField::Tools | AgentField::Icon))
+                    &d.key == key && (d.profile.is_subagent || matches!(field, AgentField::Tools))
                 })
             {
                 return Ok(());
             }
             match field {
-                AgentField::Icon => hub.agent_draft.as_mut().unwrap().profile.icon = value,
                 AgentField::Tools => {
                     let Some(view) = &hub.tools else {
                         return Ok(());
@@ -2446,6 +2569,13 @@ impl TuiApp {
                         }
                     }
                     profile.model_selection = Some(choice.selection.clone());
+                    if !choice
+                        .efforts
+                        .iter()
+                        .any(|effort| effort.label() == profile.default_thinking_variant)
+                    {
+                        profile.default_thinking_variant = ThinkingVariant::Default.label().into();
+                    }
                 }
                 AgentField::Effort => {
                     hub.agent_draft
@@ -2680,12 +2810,9 @@ impl TuiApp {
                 if hub.can_write().is_ok() {
                     if let Some(draft) = &mut hub.rule_draft {
                         match value.as_str() {
-                            "allow" => {
-                                draft.rule.enabled = true;
-                                draft.rule.granted = true;
-                                draft.rule.rule = RuleChoice::Allow;
-                            }
-                            "block" => draft.rule.rule = RuleChoice::Block,
+                            "allow" => draft.rule.set_approval(ToolApproval::Default),
+                            "block" => draft.rule.set_approval(ToolApproval::Off),
+                            "always_allow" => draft.rule.set_approval(ToolApproval::AlwaysAllow),
                             _ => {}
                         }
                     }
@@ -2744,14 +2871,14 @@ impl TuiApp {
                     .set_status(error),
             },
             Id::Tool(_) | Id::ToolGroup(_) => {
-                let choice = if value == "block" {
-                    RuleChoice::Block
-                } else {
-                    RuleChoice::Allow
+                let choice = match value.as_str() {
+                    "block" => ToolApproval::Off,
+                    "always_allow" => ToolApproval::AlwaysAllow,
+                    _ => ToolApproval::Default,
                 };
                 self.hub_tool_change(id.clone(), None, Some(choice))?;
             }
-            Id::AddAccount => self.hub_sign_in(value, None)?,
+            Id::AddAccount => self.hub_sign_in(value, None, None)?,
             Id::Account {
                 provider,
                 id: account,
@@ -2772,7 +2899,21 @@ impl TuiApp {
                 id: account,
             } => {
                 let (provider, account) = (provider.clone(), account.clone());
-                self.hub_connect_method(provider, account, &value)?;
+                // A choice is "method" or "method@region".
+                let (method, region) = value.split_once('@').unwrap_or((value.as_str(), ""));
+                if let Some(warning) = unofficial_warning(&provider, method) {
+                    self.selected_mut().transcript.settings.hub.open_confirm(
+                        Id::ConfirmConnection {
+                            provider,
+                            account,
+                            method: method.into(),
+                            region: region.into(),
+                        },
+                        warning.into(),
+                    );
+                } else {
+                    self.hub_connect_method(provider, account, method, region)?;
+                }
             }
             _ => {}
         }
@@ -2809,16 +2950,20 @@ impl TuiApp {
                 hub.text_error("Use 1–64 characters.");
                 return Ok(());
             }
-            let Some(mut request) = hub.machine_name_base.clone() else {
+            let (Some(base), Some(latest)) = (&hub.machine_name_base, &hub.config) else {
                 return Ok(());
             };
+            let changed = base.machine_name != latest.machine_name;
+            let mut request = latest.clone();
             hub.machine_name_draft = Some(text.clone());
+            hub.machine_name_base = Some(request.clone());
+            if changed {
+                let saved = request.machine_name.as_deref().unwrap_or("(not set)");
+                hub.text_error(&format!("Saved name: {saved}. Enter again to replace it."));
+                return Ok(());
+            }
             request.machine_name = Some(text.trim().into());
-            return self.start_hub_job(
-                self.selected_id(),
-                Operation::SaveConfig(request),
-                Some(id),
-            );
+            return self.save_hub_config(request, id);
         }
         if let Id::ProgramField(field @ (ProgramField::Program | ProgramField::Arguments)) = id {
             let hub = &mut self.selected_mut().transcript.settings.hub;
@@ -2836,12 +2981,16 @@ impl TuiApp {
                 }
                 draft.command.executable = text.trim().into();
             } else {
-                let arguments: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+                let Ok(arguments) = serde_json::from_str::<Vec<String>>(&text) else {
+                    hub.text_error("Use a JSON array of argument strings.");
+                    return Ok(());
+                };
                 if arguments.len() > 32
                     || arguments
                         .iter()
                         .any(|arg| arg.len() > 4096 || arg.contains('\0'))
                 {
+                    hub.text_error("Check the number and length of the arguments.");
                     return Ok(());
                 }
                 draft.command.arguments = arguments;
@@ -2853,6 +3002,7 @@ impl TuiApp {
             let hub = &mut self.selected_mut().transcript.settings.hub;
             if hub.can_write().is_ok()
                 && hub.hooks.importing
+                && hub.hooks.retry.is_none()
                 && matches!(&hub.modal, Some(Modal::Text { id: Id::HooksJson, editor, .. }) if editor.text() == text)
             {
                 if hub.hooks.source != text {
@@ -2898,10 +3048,14 @@ impl TuiApp {
             let Some(people) = hub
                 .people
                 .as_mut()
-                .filter(|p| &p.key == key && p.inspection.submitted.is_none())
+                .filter(|p| &p.key == key && !p.inspection.test_locked())
             else {
                 return Ok(());
             };
+            if text.chars().count() > people.connection.definition.draft.service.message_limit() {
+                hub.text_error("Message is too long.");
+                return Ok(());
+            }
             people.inspection.text = text;
             people.inspection.confirmed = None;
             hub.modal = None;
@@ -3007,7 +3161,6 @@ impl TuiApp {
                 }
                 let (min, max, message) = match field {
                     PoolRouting::Concurrency => (1, 256, "Enter 1–256"),
-                    PoolRouting::QueueWait => (0, 3600, "Enter 0–3600"),
                     _ => return Ok(()),
                 };
                 let Some(value) = text
@@ -3022,7 +3175,6 @@ impl TuiApp {
                 let draft = &mut hub.pool_editor.as_mut().unwrap().request.draft;
                 match field {
                     PoolRouting::Concurrency => draft.limits.concurrent_operations = value as u16,
-                    PoolRouting::QueueWait => draft.queue_deadline_seconds = value,
                     _ => {}
                 }
                 hub.modal = None;
@@ -3226,15 +3378,15 @@ impl TuiApp {
                     self.selected_mut().transcript.settings.hub.set_modal(None);
                     return Ok(());
                 };
-                if let Err(message) = self.selected().transcript.settings.hub.can_write_account() {
-                    self.selected_mut()
-                        .transcript
-                        .settings
-                        .hub
-                        .text_error(&message);
+                let hub = &mut self.selected_mut().transcript.settings.hub;
+                if hub.oauth_checking {
                     return Ok(());
                 }
-                self.selected_mut().transcript.settings.hub.set_modal(None);
+                if let Err(message) = hub.can_write_account() {
+                    hub.text_error(&message);
+                    return Ok(());
+                }
+                hub.set_modal(None);
                 let tab = self.selected_id();
                 self.start_hub_job(
                     tab,
@@ -3242,34 +3394,22 @@ impl TuiApp {
                     Some(Id::Attempt(AttemptRow::Paste)),
                 )
             }
-            Id::Search(SearchRow::Combine) => match search_settings::combine_from_text(&text) {
-                Ok(model) => {
-                    self.selected_mut().transcript.settings.hub.set_modal(None);
-                    self.hub_config_change(
-                        Id::Search(SearchRow::Combine),
-                        Change::Search(search_settings::Change::Combine(model)),
-                    )
-                }
-                Err(error) => {
-                    self.selected_mut()
-                        .transcript
-                        .settings
-                        .hub
-                        .text_error(&error);
-                    Ok(())
-                }
-            },
             _ => Ok(()),
         }
     }
 
     /// A list edit is one saved change, like a choice: the whole list is written.
-    fn hub_list_changed(&mut self, id: Id, items: Vec<String>) -> anyhow::Result<()> {
+    fn hub_list_changed(
+        &mut self,
+        id: Id,
+        items: Vec<ListItem>,
+        cursor: usize,
+    ) -> anyhow::Result<()> {
         if id == Id::ProxyField(ProxyField::Bypass) {
             let hub = &mut self.selected_mut().transcript.settings.hub;
             if hub.can_write().is_ok() {
                 if let Some(draft) = &mut hub.proxy_draft {
-                    draft.endpoint.bypass_hosts = items;
+                    draft.endpoint.bypass_hosts = search_settings::text_items(items);
                 }
             }
             return Ok(());
@@ -3278,29 +3418,53 @@ impl TuiApp {
             let hub = &mut self.selected_mut().transcript.settings.hub;
             if hub.can_write().is_ok() {
                 if let Some(draft) = &mut hub.rule_draft {
-                    *target.values(&mut draft.rule) = Some(items);
+                    *target.values(&mut draft.rule) = Some(search_settings::text_items(items));
                 }
             }
             return Ok(());
         }
+        let tab = self.selected_id();
+        let selection = items.get(cursor).cloned();
+        let hub = &mut self.selected_mut().transcript.settings.hub;
         let change = match &id {
-            Id::Search(SearchRow::Providers) => search_settings::Change::Providers(items),
-            Id::Search(SearchRow::Overrides) => {
-                match search_settings::overrides_from_items(&items) {
-                    Ok(overrides) => search_settings::Change::Overrides(overrides),
-                    Err(error) => {
-                        self.selected_mut()
-                            .transcript
-                            .settings
-                            .hub
-                            .set_error(id.clone(), error);
-                        return Ok(());
+            Id::Search(SearchRow::Providers) => {
+                search_settings::Change::Providers(search_settings::text_items(items))
+            }
+            Id::Search(SearchRow::Overrides) => search_settings::Change::Overrides(
+                items
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        ListItem::Override { model, provider } => Some((model, provider)),
+                        ListItem::Text(_) => None,
+                    })
+                    .collect(),
+            ),
+            _ => return Ok(()),
+        };
+        let next = hub.config_change(&Change::Search(change));
+        match next {
+            Ok(config) => {
+                self.save_hub_config(config, id.clone())?;
+                if let Some(Modal::List {
+                    id: current,
+                    adding,
+                    pending_edit,
+                    error,
+                    ..
+                }) = self.selected_mut().transcript.settings.hub.modal.as_mut()
+                {
+                    if *current == id {
+                        *pending_edit = Some(SearchListEdit {
+                            selection,
+                            submitted_text: adding.as_ref().map(|editor| editor.text().to_owned()),
+                        });
+                        *error = None;
                     }
                 }
             }
-            _ => return Ok(()),
-        };
-        self.hub_config_change(id, Change::Search(change))
+            Err(error) => hub.search_list_error(&id, error),
+        }
+        Ok(())
     }
 
     /// Saves one account's connection method through the account update, keeping its
@@ -3310,24 +3474,13 @@ impl TuiApp {
         provider: String,
         account: String,
         method: &str,
+        region: &str,
     ) -> anyhow::Result<()> {
         let row = Id::Connect {
             provider: provider.clone(),
             id: account.clone(),
         };
         let tab = self.selected_id();
-        // A choice is "method" or "method@region"; the region is empty for a method without regions.
-        let (method_id, region) = method.split_once('@').unwrap_or((method, ""));
-        if let Some(warning) = unofficial_warning(&provider, method_id) {
-            let choice = (provider.clone(), account.clone(), method.to_owned());
-            let hub = &mut self.selected_mut().transcript.settings.hub;
-            if hub.pending_confirm.as_ref() != Some(&choice) {
-                hub.pending_confirm = Some(choice);
-                hub.set_error(row, format!("{warning} Choose it again to confirm."));
-                return Ok(());
-            }
-        }
-        self.selected_mut().transcript.settings.hub.pending_confirm = None;
         let request: Result<Option<Operation>, String> = {
             let hub = &self.selected().transcript.settings.hub;
             hub.can_write_account().and_then(|()| {
@@ -3336,7 +3489,7 @@ impl TuiApp {
                     .and_then(|group| group.accounts.as_ref().ok())
                     .and_then(|list| list.iter().find(|view| view.id == account))
                     .ok_or_else(|| "No longer listed. Press F5 to reload".to_owned())?;
-                Ok(connection_update(view, method_id, region)?.map(Operation::Update))
+                Ok(connection_update(view, method, region)?.map(Operation::Update))
             })
         };
         match request {
@@ -3354,6 +3507,24 @@ impl TuiApp {
     }
 
     fn hub_confirm(&mut self, id: Id) -> anyhow::Result<()> {
+        match id {
+            Id::ConfirmConnection {
+                provider,
+                account,
+                method,
+                region,
+            } => {
+                return self.hub_connect_method(provider, account, &method, &region);
+            }
+            Id::ConfirmOAuth {
+                provider,
+                account,
+                method,
+            } => {
+                return self.hub_sign_in(provider, account, Some(&method));
+            }
+            _ => {}
+        }
         if let Id::RevokeDevice(device_id) = &id {
             let hub = &mut self.selected_mut().transcript.settings.hub;
             if hub.can_write().is_err() {
@@ -3446,7 +3617,7 @@ impl TuiApp {
             };
             let inspection = &mut people.inspection;
             let Some(request) = inspection.confirmed.clone().filter(|request| {
-                inspection.submitted.is_none()
+                !inspection.test_locked()
                     && request.text == inspection.text
                     && Some(&request.destination) == inspection.destination.as_ref()
                     && request.connection == connector_revision(&people.connection)
@@ -3520,11 +3691,7 @@ impl TuiApp {
                 return Ok(());
             }
             request.agents.retain(|agent| agent.id != draft.profile.id);
-            return self.start_hub_job(
-                self.selected_id(),
-                Operation::SaveConfig(request),
-                Some(id),
-            );
+            return self.save_hub_config(request, id);
         }
         if let Id::AgentField(key, AgentField::Subagent) = &id {
             let hub = &mut self.selected_mut().transcript.settings.hub;
@@ -3579,7 +3746,6 @@ impl TuiApp {
 
     /// Reads again for the open section, after a failed write or on F5.
     fn hub_config_change(&mut self, row: Id, change: Change) -> anyhow::Result<()> {
-        let tab = self.selected_id();
         let next = self
             .selected()
             .transcript
@@ -3587,7 +3753,7 @@ impl TuiApp {
             .hub
             .config_change(&change);
         match next {
-            Ok(config) => self.start_hub_job(tab, Operation::SaveConfig(config), Some(row)),
+            Ok(config) => self.save_hub_config(config, row),
             Err(message) => {
                 self.selected_mut()
                     .transcript
@@ -3603,7 +3769,7 @@ impl TuiApp {
         &mut self,
         row: Id,
         enabled: Option<bool>,
-        choice: Option<RuleChoice>,
+        choice: Option<ToolApproval>,
     ) -> anyhow::Result<()> {
         let tab = self.selected_id();
         let request = {
@@ -3614,10 +3780,10 @@ impl TuiApp {
                     for tool in row.tool_members(view) {
                         let mut rule = Owner::tool_rule(view, &tool);
                         if let Some(on) = enabled {
-                            rule.enabled = on;
+                            rule.set_on(on);
                         }
                         if let Some(choice) = choice {
-                            rule.rule = choice;
+                            rule.set_approval(choice);
                         }
                         match policy.rules.iter_mut().find(|other| other.tool == tool) {
                             Some(existing) => *existing = rule,
@@ -3645,7 +3811,12 @@ impl TuiApp {
     }
 
     /// Sign in with a key, or start the browser or device-code sign-in.
-    fn hub_sign_in(&mut self, provider: String, account: Option<String>) -> anyhow::Result<()> {
+    fn hub_sign_in(
+        &mut self,
+        provider: String,
+        account: Option<String>,
+        confirmed_method: Option<&str>,
+    ) -> anyhow::Result<()> {
         if self.selected().transcript.settings.hub.accounts_writing() {
             return Ok(());
         }
@@ -3690,12 +3861,14 @@ impl TuiApp {
         let method = method
             .or_else(|| spec.map(|spec| spec.default_method().id.to_owned()))
             .unwrap_or_default();
+        if confirmed_method.is_some_and(|confirmed| confirmed != method) {
+            return Ok(());
+        }
         let sign_in =
             spec.and_then(|spec| spec.method(&method))
                 .map_or(sign_in, |found| match found.auth {
                     AuthType::ApiKey { .. } => SignIn::Key,
                     AuthType::OAuth { .. } => SignIn::OAuth,
-                    AuthType::AwsCredentials => SignIn::Other,
                 });
         match sign_in {
             SignIn::Key => {
@@ -3725,22 +3898,40 @@ impl TuiApp {
                 }
                 let flow = default_oauth_flow(&provider, &method);
                 if let Some(warning) = unofficial_warning(&provider, &method) {
-                    let choice = (
-                        provider.clone(),
-                        account.clone().unwrap_or_default(),
-                        method.clone(),
-                    );
-                    let hub = &mut self.selected_mut().transcript.settings.hub;
-                    if hub.pending_confirm.as_ref() != Some(&choice) {
-                        hub.pending_confirm = Some(choice);
-                        hub.set_error(
-                            row.clone(),
-                            format!("{warning} Choose sign in again to confirm."),
+                    if confirmed_method.is_none() {
+                        self.selected_mut().transcript.settings.hub.open_confirm(
+                            Id::ConfirmOAuth {
+                                provider,
+                                account,
+                                method,
+                            },
+                            warning.into(),
                         );
                         return Ok(());
                     }
                 }
-                self.selected_mut().transcript.settings.hub.pending_confirm = None;
+                let hub = &mut self.selected_mut().transcript.settings.hub;
+                let target = match account {
+                    Some(id) => {
+                        let revision = hub
+                            .accounts_for_provider(&provider)
+                            .and_then(|group| group.accounts.as_ref().ok())
+                            .and_then(|list| list.iter().find(|view| view.id == id))
+                            .and_then(|view| view.revision);
+                        let Some(expected_revision) = revision else {
+                            hub.set_error(
+                                row,
+                                "Reload the account before signing in again.".into(),
+                            );
+                            return Ok(());
+                        };
+                        Some(OAuthTarget {
+                            account_id: id,
+                            expected_revision,
+                        })
+                    }
+                    None => None,
+                };
                 let attempt = new_operation_id();
                 self.selected_mut().transcript.settings.hub.start_attempt(
                     provider.clone(),
@@ -3749,16 +3940,15 @@ impl TuiApp {
                 );
                 self.start_hub_job(
                     tab,
-                    Operation::StartOAuth(provider, method, attempt, flow),
+                    Operation::StartOAuth(OAuthStartIntent {
+                        provider_id: provider,
+                        method,
+                        attempt_id: attempt,
+                        flow,
+                        target,
+                    }),
                     Some(row),
                 )?;
-            }
-            SignIn::Other => {
-                self.selected_mut()
-                    .transcript
-                    .settings
-                    .hub
-                    .set_status("Sign in to this provider from the desktop app");
             }
         }
         Ok(())
@@ -3910,7 +4100,7 @@ impl TuiApp {
                 let tab = self.selected_id();
                 return self.start_hub_job(tab, Operation::RefreshUsage(request), None);
             }
-            "signin" => return self.hub_sign_in(provider, Some(account)),
+            "signin" => return self.hub_sign_in(provider, Some(account), None),
             "rename" => {
                 let label = self.account_label(&provider, &account);
                 self.selected_mut().transcript.settings.hub.open_text(
@@ -3973,30 +4163,100 @@ impl TuiApp {
         }
     }
 
+    fn save_hub_config(&mut self, configuration: Configuration, row: Id) -> anyhow::Result<()> {
+        let runtime = self.selected().session().context().runtime_id.clone();
+        let reference = kanto_platform::request_identity::opaque_request_id()
+            .ok()
+            .and_then(|nonce| configuration_reference(runtime, nonce, &configuration).ok());
+        let Some(reference) = reference else {
+            self.selected_mut()
+                .transcript
+                .settings
+                .hub
+                .set_error(row, "Couldn't save settings.".into());
+            return Ok(());
+        };
+        self.start_hub_job(
+            self.selected_id(),
+            Operation::SaveConfig(SubmitConfigurationOperation {
+                reference,
+                configuration,
+            }),
+            Some(row),
+        )
+    }
+
     /// Applies a finished read or write. A read that must follow starts here.
     pub(in crate::tui) fn hub_completion(&mut self, outcome: Outcome) {
         let owner = outcome.owner.clone();
-        let saved = outcome.kind == Kind::SaveConfig;
+        let current_session = owner
+            .session
+            .reply(Ok(()))
+            .into_current(&self.state.connection)
+            .is_ok();
         let device_result = matches!(outcome.kind, Kind::LoadDevice | Kind::SaveDevice);
-        let (followup, default, device) = self
+        let provider_result = matches!(
+            outcome.kind,
+            Kind::AccountWrite
+                | Kind::CheckAccount
+                | Kind::StartOAuth
+                | Kind::OAuthRedirect
+                | Kind::OAuthStatus
+        );
+        let (followup, configuration, device, motion, provider_changed) = self
             .sessions
             .with_request(&owner, |chat| {
                 let hub = &mut chat.transcript.settings.hub;
                 let before = hub.config().map(|config| config.revision);
+                let previous_device = device_result.then(|| hub.device.clone()).flatten();
+                let motion = match (&outcome.kind, &outcome.result) {
+                    (Kind::SaveMotion, Ok(Data::MotionSaved(choice))) => Some(*choice),
+                    _ => None,
+                };
+                let refreshed = hub.refresh_confirmed(&outcome);
                 let followup = hub.accept(outcome);
+                // Refresh also reloads the account list after failures.
+                let provider_changed = refreshed
+                    || (provider_result && matches!(&followup, Some(Operation::LoadAccounts(_))));
                 // Only a save the window now holds changes the composer's defaults.
-                let default = hub
+                let configuration = hub
                     .config()
-                    .filter(|config| Some(config.revision) != before)
-                    .map(|config| config.default_runtime.clone());
+                    .filter(|config| current_session && Some(config.revision) != before)
+                    .cloned();
                 if let Some(config) = hub.config().cloned() {
                     chat.transcript.settings.context.observe_config(config);
                 }
-                let device = device_result.then(|| hub.device.clone()).flatten();
-                (followup, default, device)
+                let device = if device_result && hub.device != previous_device {
+                    hub.device.clone()
+                } else {
+                    None
+                };
+                (followup, configuration, device, motion, provider_changed)
             })
-            .unwrap_or((None, None, None));
-        if let Some(saved) = device {
+            .unwrap_or((None, None, None, None, false));
+        if provider_changed {
+            let tabs: Vec<_> = self
+                .sessions
+                .states()
+                .filter(|chat| {
+                    chat.id() != owner.tab
+                        && chat.session().context().runtime_id == owner.session.context().runtime_id
+                })
+                .map(|chat| chat.id())
+                .collect();
+            for tab in tabs {
+                if let Some(chat) = self.sessions.get_mut(tab) {
+                    chat.transcript.settings.hub.invalidate_catalog();
+                }
+            }
+        }
+        if let Some(choice) = motion {
+            self.set_terminal_motion(choice);
+        }
+        if let Some(device) = device.filter(|saved| saved.revision >= self.device.display.revision)
+        {
+            self.clipboard_copy = device.chat.clipboard_copy;
+            self.device.display = device.clone();
             // Display choices belong to the terminal, including closed retained chats.
             let tabs: Vec<_> = self.sessions.states().map(|chat| chat.id()).collect();
             for tab in tabs {
@@ -4005,10 +4265,11 @@ impl TuiApp {
                     if hub
                         .device
                         .as_ref()
-                        .is_some_and(|known| known.revision > saved.revision)
+                        .is_some_and(|known| known.revision > device.revision)
                     {
                         continue;
                     }
+                    let saved = &device;
                     hub.device = Some(saved.clone());
                     chat.transcript
                         .transcript
@@ -4021,16 +4282,10 @@ impl TuiApp {
             }
         }
         let _ = self.sessions.finish_request(&owner);
-        if saved {
-            // Open workbenches take their editor flags from the editor preferences owner.
-            if self.load_editor_preferences(None).is_err() {
-                // A read is already running and may predate this save; read again when it ends.
-                self.editor_refresh_queued = true;
-            }
-        }
-        if let Some(default) = default {
-            let runtime = self.state.connection.context().runtime_id.clone();
-            self.default_runtime = (Some(runtime), default);
+        if let Some(configuration) = configuration {
+            self.editor_preferences
+                .observe(&self.state.connection, configuration);
+            self.apply_editor_preferences();
         }
         if let Some(operation) = followup {
             let _ = self.start_hub_job(owner.tab, operation, None);
@@ -4050,20 +4305,36 @@ mod motion_tests {
             runtime: None,
             no_color: false,
             access: None,
-            extension_count: 0,
             codemode: kanto_contracts::configuration::Codemode::Only,
         })
     }
 
     #[test]
     fn motion_choice_dispatch_round_trips_and_survives_chat_display_save() {
-        let dir = std::env::temp_dir().join(format!("kanto-motion-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("terminal-preferences.json");
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("kanto-motion-{}", new_operation_id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).unwrap();
+        let dir = TempDir(dir);
+        let path = dir.0.join("terminal-preferences.json");
         std::fs::write(&path, r#"{"chat":{"thinking":"compact"}}"#).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         let mut app = app();
-        app.selected_mut().transcript.settings.hub.motion.path = Some(path.clone());
+        app.state.runtime = Some(runtime.handle().clone());
+        app.terminal_motion.path = Some(path.clone());
         app.open_settings_hub(Section::Appearance).unwrap();
+        crate::tui::settings::root_tests::pump(&mut app, |app| !app.terminal_motion.loading);
         for choice in [MotionChoice::On, MotionChoice::Off, MotionChoice::System] {
             for _ in 0..if choice == MotionChoice::On { 2 } else { 1 } {
                 app.handle_event(Event::Key(KeyEvent::new(
@@ -4071,31 +4342,30 @@ mod motion_tests {
                     KeyModifiers::NONE,
                 )))
                 .unwrap();
+                crate::tui::settings::root_tests::pump(&mut app, |app| {
+                    !app.selected().transcript.settings.hub.motion_writing
+                });
             }
-            assert_eq!(app.selected().transcript.settings.hub.motion.choice, choice);
-            let mut restored = TerminalMotion {
-                path: Some(path.clone()),
-                choice: MotionChoice::Off,
-            };
-            restored.reload();
-            assert_eq!(restored.choice, choice);
+            assert_eq!(app.terminal_motion.choice, choice);
+            assert_eq!(app.selected().transcript.settings.hub.motion, choice);
+            assert_eq!(read_terminal(&path).unwrap().motion(), choice);
             let saved = read_terminal_preferences(&path).unwrap();
             assert_eq!(saved.chat.thinking, ThinkingView::Compact);
             save_terminal_preferences(&path, saved).unwrap();
-            restored.reload();
-            assert_eq!(restored.choice, choice);
+            assert_eq!(read_terminal(&path).unwrap().motion(), choice);
         }
         app.selected_mut().transcript.settings.hub.device_writing = true;
         app.hub_choose(Id::ReduceMotion, "Off".into()).unwrap();
-        assert!(app.selected().transcript.settings.hub.reduced_motion());
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(app.terminal_motion.reduced());
     }
 
     #[test]
     fn reduced_motion_frames_keep_live_source_activity_elapsed_and_neutral_colors() {
         use crate::tui::events::RunTicket;
         use kanto_contracts::runs::{AgentEvent, SequencedAgentEvent};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         let mut app = app();
+        app.state.runtime = Some(runtime.handle().clone());
         let ticket = RunTicket {
             run_id: "motion-test".into(),
             chat_id: 7,
@@ -4134,6 +4404,9 @@ mod motion_tests {
                 for choice in ["Off", "On"] {
                     app.open_settings_hub(Section::Appearance).unwrap();
                     app.hub_choose(Id::ReduceMotion, choice.into()).unwrap();
+                    crate::tui::settings::root_tests::pump(&mut app, |app| {
+                        !app.selected().transcript.settings.hub.motion_writing
+                    });
                     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                     terminal
                         .draw(|frame| {
@@ -4211,20 +4484,6 @@ mod motion_tests {
             format!("{:?}", app.selected().transcript.transcript.lines()).contains("and tests")
         );
     }
-}
-
-/// The account update that moves an account to another connection method, or `None`
-/// when it already uses that method. The label, enabled state and revision carry over.
-pub(super) fn method_update(
-    view: &ProviderAccountView,
-    method: &str,
-) -> Result<Option<UpdateProviderAccountRequest>, String> {
-    let region = if view.method == method {
-        view.region.as_str()
-    } else {
-        ""
-    };
-    connection_update(view, method, region)
 }
 
 /// The update that saves an account's method and region. A connection it already uses saves nothing.

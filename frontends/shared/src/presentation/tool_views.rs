@@ -4,12 +4,22 @@
 
 use crate::conversations::run_projection::{ToolCall, ToolStatus};
 use kanto_contracts::tools::ToolPresentation;
+use std::collections::HashSet;
 
 /// Script output longer than this many lines folds behind "Show all n lines".
 pub const OUTPUT_FOLD: usize = 8;
 
 pub fn presentation(tool: &ToolCall) -> Option<ToolPresentation> {
-    serde_json::from_str(tool.presentation_json.as_deref()?).ok()
+    let mut presentation: ToolPresentation =
+        super::tools::decode_presentation(tool.presentation_json.as_deref()?).ok()?;
+    if presentation
+        .piece
+        .as_ref()
+        .is_some_and(|piece| piece.validate().is_err())
+    {
+        presentation.piece = None;
+    }
+    Some(presentation)
 }
 
 /// "120 ms" under a second, else "1.4 s".
@@ -75,53 +85,34 @@ pub fn call_index(id: &str) -> u64 {
 }
 
 /// One call the exec result's audit record lists.
+#[derive(serde::Deserialize)]
 struct AuditCall {
+    call_id: Option<String>,
+    #[serde(default)]
     name: String,
-    /// The script's own name for the call, such as `shell.execute`.
     method: Option<String>,
     target: Option<String>,
+    #[serde(default)]
     ok: bool,
     duration_ms: Option<u64>,
+    #[serde(default)]
     output_preview: String,
 }
 
 /// The exec result's audit record: the script, what it returned and each call it made.
+#[derive(serde::Deserialize)]
 struct Audit {
-    code: String,
+    code: Option<String>,
+    #[serde(default)]
     model: serde_json::Value,
+    #[serde(default)]
     calls: Vec<AuditCall>,
 }
 
-fn audit(details: &str) -> Option<Audit> {
-    let value: serde_json::Value = serde_json::from_str(details).ok()?;
-    let object = value.as_object()?;
-    let text = |value: &serde_json::Value, key: &str| {
-        value
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    };
-    Some(Audit {
-        code: text(&value, "code").unwrap_or_default(),
-        model: object.get("model").cloned().unwrap_or_default(),
-        calls: object
-            .get("calls")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|call| AuditCall {
-                name: text(call, "name").unwrap_or_default(),
-                method: text(call, "method"),
-                target: text(call, "target"),
-                ok: call
-                    .get("ok")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                duration_ms: call.get("duration_ms").and_then(serde_json::Value::as_u64),
-                output_preview: text(call, "output_preview").unwrap_or_default(),
-            })
-            .collect(),
-    })
+#[derive(serde::Deserialize)]
+struct AuditCalls {
+    #[serde(default)]
+    calls: Vec<AuditCall>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,13 +121,34 @@ pub struct ScriptCall {
     pub target: String,
     pub failed: bool,
     pub pending: bool,
-    pub duration: Option<String>,
+    pub duration_ms: Option<u64>,
+    /// The call's short result, such as "2 lines" or "4 passed", when it recorded one.
+    pub result: Option<String>,
     pub error: Option<String>,
+    /// Lines the call added and removed, when it recorded a file's before and after.
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// The lines an edit added and removed, from its recorded before and after.
+fn line_changes(shown: Option<&ToolPresentation>) -> (usize, usize) {
+    use super::diffs::{line_diff_preview, LineOp};
+    let Some((Some(before), Some(after))) = shown.map(|p| (&p.before, &p.after)) else {
+        return (0, 0);
+    };
+    let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+    let ops = line_diff_preview(&lines(before), &lines(after)).ops;
+    let added = ops.iter().filter(|op| matches!(op, LineOp::Add(_))).count();
+    let removed = ops
+        .iter()
+        .filter(|op| matches!(op, LineOp::Remove(_)))
+        .count();
+    (added, removed)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Script {
-    pub code: String,
+    pub code: Option<String>,
     pub output: String,
     pub calls: Vec<ScriptCall>,
 }
@@ -148,83 +160,123 @@ fn first_line(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// What the Script view shows for one exec call. The recorded calls come first; the
-/// audit's own list stands in when the call rows are not loaded.
-pub fn script(tool: &ToolCall, recorded: &[ToolCall]) -> Script {
-    let audit = audit(&tool.details);
-    let shown = presentation(tool);
+/// The recorded script, its exact output, and the calls it made.
+pub fn script<'a>(tool: &ToolCall, recorded: impl IntoIterator<Item = &'a ToolCall>) -> Script {
+    let audit = serde_json::from_str::<Audit>(&tool.details).ok();
     let argument = |arguments: &serde_json::Value| {
         arguments
             .get("code")
             .and_then(serde_json::Value::as_str)
-            // Long scripts are stored as "<N bytes>" in the presentation.
-            .filter(|code| !(code.starts_with('<') && code.ends_with(" bytes>")))
+            .filter(|code| {
+                // Long scripts are stored as "<N bytes>" in the presentation.
+                !code
+                    .strip_prefix('<')
+                    .and_then(|code| code.strip_suffix(" bytes>"))
+                    .is_some_and(|size| {
+                        !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
             .map(str::to_owned)
     };
-    let code = audit
-        .as_ref()
-        .map(|audit| audit.code.clone())
-        .filter(|code| !code.is_empty())
-        .or_else(|| shown.as_ref().and_then(|p| argument(&p.arguments)))
+    let (source, output, audited) = match audit {
+        Some(audit) => {
+            let output = ["text", "error"]
+                .iter()
+                .find_map(|key| audit.model.get(key).and_then(serde_json::Value::as_str))
+                .unwrap_or_default()
+                .to_owned();
+            (audit.code, output, audit.calls)
+        }
+        None => (None, tool.details.clone(), Vec::new()),
+    };
+    let code = source
+        .or_else(|| presentation(tool).and_then(|p| argument(&p.arguments)))
         .or_else(|| {
             serde_json::from_str::<serde_json::Value>(&tool.arguments_json)
                 .ok()
                 .and_then(|arguments| argument(&arguments))
-        })
+        });
+    let calls = merge_calls(audited, recorded);
+    Script {
+        code,
+        output,
+        calls,
+    }
+}
+
+/// Projects the call list without allocating the script source or output.
+pub fn script_calls<'a>(
+    tool: &ToolCall,
+    recorded: impl IntoIterator<Item = &'a ToolCall>,
+) -> Vec<ScriptCall> {
+    let audited = serde_json::from_str::<AuditCalls>(&tool.details)
+        .map(|audit| audit.calls)
         .unwrap_or_default();
-    let output = match &audit {
-        Some(audit) => ["text", "error"]
-            .iter()
-            .find_map(|key| audit.model.get(key).and_then(serde_json::Value::as_str))
-            .unwrap_or_default()
-            .to_owned(),
-        None => tool.details.clone(),
-    };
-    let calls = if recorded.is_empty() {
-        audit
-            .map(|audit| audit.calls)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|call| ScriptCall {
+    merge_calls(audited, recorded)
+}
+
+fn merge_calls<'a>(
+    audited: Vec<AuditCall>,
+    recorded: impl IntoIterator<Item = &'a ToolCall>,
+) -> Vec<ScriptCall> {
+    let mut seen = HashSet::new();
+    let mut calls = Vec::new();
+    for call in recorded {
+        if !seen.insert(call.id.clone()) {
+            continue;
+        }
+        let shown = presentation(call);
+        let bad = failed(call.status);
+        let (added, removed) = line_changes(shown.as_ref());
+        calls.push((
+            call_index(&call.id),
+            ScriptCall {
+                name: shown
+                    .as_ref()
+                    .and_then(|p| p.script_method.clone())
+                    .unwrap_or_else(|| call.name.clone()),
+                target: shown
+                    .as_ref()
+                    .and_then(|p| p.target.clone())
+                    .or_else(|| call.target.clone())
+                    .unwrap_or_default(),
+                failed: bad,
+                pending: call.status.is_running(),
+                duration_ms: duration_ms(call, shown.as_ref()),
+                result: shown
+                    .as_ref()
+                    .and_then(|p| p.script_result.clone())
+                    .filter(|result| !result.trim().is_empty()),
+                error: bad.then(|| first_line(&call.details)).flatten(),
+                added,
+                removed,
+            },
+        ));
+    }
+    for call in audited {
+        let order = call.call_id.as_deref().map_or(u64::MAX, call_index);
+        if call.call_id.is_some_and(|id| !seen.insert(id)) {
+            continue;
+        }
+        calls.push((
+            order,
+            ScriptCall {
                 name: call.method.unwrap_or(call.name),
                 target: call.target.unwrap_or_default(),
                 failed: !call.ok,
                 pending: false,
-                duration: call.duration_ms.map(format_duration),
+                duration_ms: call.duration_ms,
+                result: None,
                 error: (!call.ok)
                     .then(|| first_line(&call.output_preview))
                     .flatten(),
-            })
-            .collect()
-    } else {
-        recorded
-            .iter()
-            .map(|call| {
-                let shown = presentation(call);
-                let bad = failed(call.status);
-                ScriptCall {
-                    name: shown
-                        .as_ref()
-                        .and_then(|p| p.script_method.clone())
-                        .unwrap_or_else(|| call.name.clone()),
-                    target: shown
-                        .as_ref()
-                        .and_then(|p| p.target.clone())
-                        .or_else(|| call.target.clone())
-                        .unwrap_or_default(),
-                    failed: bad,
-                    pending: call.status.is_running(),
-                    duration: duration_ms(call, shown.as_ref()).map(format_duration),
-                    error: bad.then(|| first_line(&call.details)).flatten(),
-                }
-            })
-            .collect()
-    };
-    Script {
-        code,
-        output: output.trim_end_matches('\n').to_owned(),
-        calls,
+                added: 0,
+                removed: 0,
+            },
+        ));
     }
+    calls.sort_by_key(|(index, _)| *index);
+    calls.into_iter().map(|(_, call)| call).collect()
 }
 
 /// The kinds of script text the Script card colours.
@@ -446,7 +498,7 @@ pub struct SpawnedAgent {
     pub task: String,
     /// Started in the background rather than waited for.
     pub background: bool,
-    /// The run a background start returned.
+    /// The worker run named by the tool result.
     pub run_id: Option<String>,
 }
 
@@ -488,11 +540,22 @@ pub fn spawned_agent(tool: &ToolCall) -> SpawnedAgent {
         .get("background")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    // A background start returns its run; a waited one returns the agent's report.
-    let run_id = background
-        .then(|| serde_json::from_str::<serde_json::Value>(&tool.details).ok())
-        .flatten()
-        .and_then(|handle| handle.get("run_id")?.as_str().map(str::to_owned));
+    let run_id = shown
+        .as_ref()
+        .and_then(|view| match &view.project_details {
+            Some(kanto_contracts::tools::project::ProjectToolDetails::StartedWorker { run_id }) => {
+                Some(run_id.clone())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            // The background result is itself a worker handle.
+            let handle = background
+                .then(|| serde_json::from_str::<serde_json::Value>(&tool.details).ok())
+                .flatten()?;
+            handle.get("run_id")?.as_str().map(str::to_owned)
+        })
+        .filter(|id| !id.trim().is_empty());
     SpawnedAgent {
         label,
         agent,
@@ -565,6 +628,12 @@ mod tests {
     }
 
     #[test]
+    fn a_template_string_spans_lines() {
+        let lines = highlight("const a = `one\ntwo`;", "script.ts");
+        assert_eq!(lines[1][0], (Some(Syntax::String), "two`".to_owned()));
+    }
+
+    #[test]
     fn an_unclosed_escape_at_the_end_does_not_overrun() {
         let lines = highlight("\"a\\", "script.ts");
         assert_eq!(
@@ -582,7 +651,6 @@ mod tests {
             presentation_json: Some(presentation.to_owned()),
             arguments_json: String::new(),
             details: details.to_owned(),
-            success: status == ToolStatus::Succeeded,
             status,
             duration_ms: Some(1_400),
         }
@@ -593,13 +661,21 @@ mod tests {
         let exec = ToolCall {
             name: "exec".to_owned(),
             presentation_json: None,
-            details: r#"{"code":"return 1;","model":{"text":"done\n"},"calls":[]}"#.to_owned(),
+            details: serde_json::json!({
+                "code": "return 1;",
+                "model": {"text": "done\n"},
+                "calls": [
+                    {"call_id": "x:js:1", "name": "preview", "ok": false},
+                    {"call_id": "x:js:3", "name": "unloaded", "ok": false, "output_preview": "late error"},
+                ],
+            })
+            .to_string(),
             ..call("x", ToolStatus::Succeeded, "", "")
         };
         let ok = call(
             "x:js:1",
             ToolStatus::Succeeded,
-            r#"{"version":1,"kind":"command","title":"Run","target":"bun test","parent_call_id":"x","script_method":"shell.execute","arguments":{},"before":null,"after":null,"preview_omitted":null,"duration_ms":null}"#,
+            r#"{"version":1,"kind":"command","title":"Run","target":"bun test","parent_call_id":"x","script_method":"shell.execute","script_result":"4 passed","arguments":{},"before":null,"after":null,"preview_omitted":null,"duration_ms":null}"#,
             "",
         );
         let bad = call(
@@ -609,16 +685,39 @@ mod tests {
             "\nFile not found: a.py\nmore",
         );
         let script = script(&exec, &[ok, bad]);
-        assert_eq!(script.code, "return 1;");
-        assert_eq!(script.output, "done");
+        assert_eq!(script.code.as_deref(), Some("return 1;"));
+        assert_eq!(script.output, "done\n");
         assert_eq!(script.calls[0].name, "shell.execute");
         assert_eq!(script.calls[0].target, "bun test");
-        assert_eq!(script.calls[0].duration.as_deref(), Some("1.4 s"));
+        assert_eq!(script.calls[0].duration_ms, Some(1_400));
+        assert_eq!(script.calls[0].result.as_deref(), Some("4 passed"));
         assert_eq!(script.calls[1].name, "file.read");
+        assert_eq!(script.calls[1].result, None);
         assert_eq!(
             script.calls[1].error.as_deref(),
             Some("File not found: a.py")
         );
+        assert!(!script.calls[0].failed);
+        assert_eq!(script.calls.len(), 3);
+        assert!(script.calls[2].failed);
+        assert_eq!(script.calls[2].error.as_deref(), Some("late error"));
+    }
+
+    #[test]
+    fn a_script_edit_counts_the_lines_it_added_and_removed() {
+        let exec = ToolCall {
+            name: "exec".to_owned(),
+            presentation_json: None,
+            ..call("x", ToolStatus::Succeeded, "", "")
+        };
+        let edit = call(
+            "x:js:1",
+            ToolStatus::Succeeded,
+            r#"{"version":1,"kind":"edit","title":"Edit","target":"a.py","parent_call_id":"x","script_method":"file.patch","arguments":{},"before":"a\nb\n","after":"a\nc\nd\n","preview_omitted":null,"duration_ms":null}"#,
+            "",
+        );
+        let script = script(&exec, &[edit]);
+        assert_eq!((script.calls[0].added, script.calls[0].removed), (2, 1));
     }
 
     #[test]
@@ -628,8 +727,8 @@ mod tests {
             ..call(
                 "a",
                 ToolStatus::Succeeded,
-                r#"{"version":1,"kind":"delegate","title":"Start","target":null,"arguments":{"agent_id":"Atlas","task":"Compare the source evidence\nthen report","background":true},"before":null,"after":null,"preview_omitted":null,"duration_ms":null}"#,
-                r#"{"run_id":"run-7"}"#,
+                r#"{"version":1,"kind":"delegate","title":"Start","target":null,"arguments":{"agent_id":"Atlas","task":"Compare the source evidence\nthen report","background":false},"before":null,"after":null,"preview_omitted":null,"duration_ms":null,"project_details":{"type":"started_worker","run_id":"run-7"}}"#,
+                "The source evidence agrees.",
             )
         };
         let agent = spawned_agent(&tool);
@@ -643,6 +742,23 @@ mod tests {
         };
         assert!(agent_matches(&agent, &worker("run-7", "", false)));
         assert!(!agent_matches(&agent, &worker("run-8", "", false)));
+
+        let background = ToolCall {
+            presentation_json: Some(
+                r#"{"version":1,"kind":"delegate","title":"Start","arguments":{"agent_id":"Atlas","task":"Compare the source evidence","background":true}}"#
+                    .into(),
+            ),
+            details: r#"{"run_id":"run-8","agent_id":"Atlas","status":"running","delivery":"The final report reaches you automatically."}"#.into(),
+            ..tool
+        };
+        let background = spawned_agent(&background);
+        assert!(background.background);
+        assert!(agent_matches(&background, &worker("run-8", "", false)));
+        assert!(!agent_matches(
+            &background,
+            &worker("run-7", "Compare the source evidence", false)
+        ));
+
         let waited = SpawnedAgent {
             run_id: None,
             ..agent.clone()

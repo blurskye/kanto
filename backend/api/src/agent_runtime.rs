@@ -8,8 +8,9 @@ pub mod questions;
 #[cfg(feature = "server")]
 pub(crate) mod resume;
 pub mod submissions;
-#[cfg(feature = "server")]
-mod tail;
+#[cfg(all(test, feature = "server", unix))]
+#[path = "agent_runtime/tail/integration_tests.rs"]
+mod tail_tests;
 
 use dioxus::fullstack::JsonStream;
 #[cfg(feature = "server")]
@@ -63,9 +64,9 @@ async fn visible_run(
     else {
         return Ok(None);
     };
-    let visible = crate::conversations::access::authorize_chat(database, principal, run.chat_id)
+    let visible = crate::conversations::access::chat_in_scope(database, principal, run.chat_id)
         .await
-        .is_ok();
+        .map_err(|_| ServerFnError::new("Chat storage is unavailable."))?;
     Ok(visible.then_some(run))
 }
 
@@ -143,18 +144,14 @@ pub async fn active_agent_run(chat_id: i64) -> Result<Option<ActiveAgentRun>, Se
             .map_err(server_error)?;
         // A shared chat's run belongs to the principal that started it; others see nothing.
         let active = match active {
-            Some(active)
-                if kanto_runtime::tasks::authorize_run(
-                    &store.database,
-                    &principal,
-                    &active.run_id,
-                )
-                .await
-                .is_ok() =>
-            {
-                Some(active)
+            Some(active) => {
+                let visible =
+                    kanto_runtime::tasks::run_in_scope(&store.database, &principal, &active.run_id)
+                        .await
+                        .map_err(server_error)?;
+                visible.then_some(active)
             }
-            _ => None,
+            None => None,
         };
         // Observation never grants startup/recovery authority. Admission and
         // the existing daemon/coordinator owner alone start accepted work.
@@ -174,19 +171,37 @@ pub async fn inspect_workers(
 ) -> Result<kanto_contracts::runs::workers::WorkerTree, ServerFnError> {
     #[cfg(feature = "server")]
     {
+        use kanto_runtime::runs::workers::{inspect, InspectError};
         if !principal.is_admin() {
-            return Err(ServerFnError::new("Worker access is not authorized."));
+            return Err(worker_inspection_error(InspectError::Forbidden));
         }
-        let store = crate::resources::store().await.map_err(server_error)?;
-        crate::conversations::access::authorize_chat(&store.database, &principal, chat_id).await?;
-        kanto_runtime::runs::workers::inspect(&store.database, principal.user_id(), chat_id)
+        let store = crate::resources::store()
             .await
-            .map_err(server_error)
+            .map_err(|_| worker_inspection_error(InspectError::Unavailable))?;
+        crate::conversations::access::authorize_chat(&store.database, &principal, chat_id).await?;
+        inspect(&store.database, principal.user_id(), chat_id)
+            .await
+            .map_err(worker_inspection_error)
     }
     #[cfg(not(feature = "server"))]
     {
         let _ = chat_id;
         unreachable!("generated client invokes backend")
+    }
+}
+
+#[cfg(feature = "server")]
+fn worker_inspection_error(error: kanto_runtime::runs::workers::InspectError) -> ServerFnError {
+    use kanto_runtime::runs::workers::InspectError::*;
+    let (code, message) = match error {
+        InvalidChat => (400, "Choose a saved chat."),
+        Forbidden => (403, "Worker access is not authorized."),
+        Unavailable => (503, "Workers are temporarily unavailable."),
+    };
+    ServerFnError::ServerError {
+        code,
+        message: message.into(),
+        details: None,
     }
 }
 
@@ -197,24 +212,68 @@ pub async fn list_runs(
 ) -> Result<kanto_contracts::runs::history::RunPage, ServerFnError> {
     #[cfg(feature = "server")]
     {
+        let store = crate::resources::store().await.map_err(server_error)?;
+        kanto_runtime::runs::history::list(&store.database, &principal, request)
+            .await
+            .map_err(run_history_error)
+    }
+    #[cfg(not(feature = "server"))]
+    {
+        let _ = request;
+        unreachable!("the generated client invokes the backend")
+    }
+}
+
+#[post("/api/runs/active-chats", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+pub async fn active_run_chats() -> Result<Vec<i64>, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
         use kanto_runtime::runs::history::Failure;
         let store = crate::resources::store().await.map_err(server_error)?;
-        return kanto_runtime::runs::history::list(&store.database, &principal, request)
+        return kanto_runtime::runs::history::active_chats(&store.database, &principal)
             .await
             .map_err(|failure| ServerFnError::ServerError {
                 code: match failure {
-                    Failure::Invalid(_) => 400,
                     Failure::Forbidden => 403,
-                    Failure::Unavailable => 503,
+                    _ => 503,
                 },
                 message: failure.to_string(),
                 details: None,
             });
     }
     #[cfg(not(feature = "server"))]
+    unreachable!("the generated client invokes the backend")
+}
+
+#[post("/api/runs/active-roots", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+pub async fn list_active_root_runs(
+    request: kanto_contracts::runs::history::RunListRequest,
+) -> Result<kanto_contracts::runs::history::RunPage, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let store = crate::resources::store().await.map_err(server_error)?;
+        kanto_runtime::runs::history::list_active_roots(&store.database, &principal, request)
+            .await
+            .map_err(run_history_error)
+    }
+    #[cfg(not(feature = "server"))]
     {
         let _ = request;
-        unreachable!("the generated client invokes the backend")
+        unreachable!("generated client invokes backend")
+    }
+}
+
+#[cfg(feature = "server")]
+fn run_history_error(failure: kanto_runtime::runs::history::Failure) -> ServerFnError {
+    use kanto_runtime::runs::history::Failure;
+    ServerFnError::ServerError {
+        code: match failure {
+            Failure::Invalid(_) => 400,
+            Failure::Forbidden => 403,
+            Failure::Unavailable => 503,
+        },
+        message: failure.to_string(),
+        details: None,
     }
 }
 
@@ -232,9 +291,12 @@ pub async fn inspect_agent_run(
             });
         }
         let store = crate::resources::store().await.map_err(server_error)?;
-        kanto_runtime::tasks::authorize_run(&store.database, &principal, &run_id)
+        if !kanto_runtime::tasks::run_in_scope(&store.database, &principal, &run_id)
             .await
-            .map_err(server_error)?;
+            .map_err(server_error)?
+        {
+            return Ok(None);
+        }
         return visible_run(&store.database, &principal, &run_id).await;
     }
     #[cfg(not(feature = "server"))]
@@ -244,45 +306,20 @@ pub async fn inspect_agent_run(
     }
 }
 
-#[post("/api/agent/run/cancel", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/agent/run/cancel", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn cancel_agent_run(run_id: String) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
-        if !principal.is_admin() {
-            return Err(ServerFnError::ServerError {
-                message: "Run access is not authorized.".into(),
-                code: 403,
-                details: None,
-            });
+        let resources = run_context().await?;
+        if !caller.runtime_matches(&resources) {
+            return Err(ServerFnError::new("Run access is not authorized."));
         }
-        let store = crate::resources::store().await.map_err(server_error)?;
-        if visible_run(&store.database, &principal, &run_id)
-            .await?
-            .is_none()
-        {
-            return Err(ServerFnError::new("Agent run was not found."));
-        }
-        // Recovery reloads the frozen attempt by stored run identity and
-        // rechecks the caller's current enabled admin grant before cancelling.
-        if kanto_runtime::runs::service::load_authorized_execution(
-            &store.database,
-            &principal,
-            &run_id,
-        )
-        .await
-        .map_err(server_error)?
-        .is_none()
-        {
-            return Err(ServerFnError::new("Agent run was not found."));
-        }
-        let changed =
-            kanto_runtime::runs::cancellation::request_cancellation(&store.database, &run_id)
-                .await
-                .map_err(server_error)?;
+        let changed = kanto_runtime::runs::cancellation::request_cancellation_by(&caller, &run_id)
+            .await
+            .map_err(server_error)?;
         if !changed {
             return Ok(());
         }
-        let resources = run_context().await?;
         let context = resources.run_context();
         kanto_runtime::runs::coordinator::ensure_run_started(&context, &run_id)
             .await
@@ -343,8 +380,10 @@ pub async fn stream_agent_run(
         // producer/unbounded queue and observation never starts/restarts work.
         // SAME pre-stop reader survives owned terminal drain, not revocation.
         let lifecycle = resources.handles.lifecycle.clone();
-        let facts =
-            futures_util::stream::unfold((reader, after_sequence), move |(reader, cursor)| {
+        let changes = resources.store.database.signals().subscribe_run(&run_id);
+        let facts = futures_util::stream::unfold(
+            (reader, changes, after_sequence),
+            move |(reader, mut changes, cursor)| {
                 let lifecycle = lifecycle.clone();
                 async move {
                     loop {
@@ -357,7 +396,7 @@ pub async fn stream_agent_run(
                         };
                         if let Some(event) = observed.event {
                             let next = event.sequence;
-                            return Some((event, (reader, next)));
+                            return Some((event, (reader, changes, next)));
                         }
                         if kanto_runtime::runs::lifecycle::is_terminal(observed.status) {
                             return None;
@@ -368,10 +407,18 @@ pub async fn stream_agent_run(
                         if observed.status == RunLifecycleState::Queued && lifecycle.is_stopping() {
                             return None;
                         }
-                        tokio::time::sleep(Duration::from_millis(75)).await;
+                        // Recheck the caller and durable cursor after this
+                        // run changes or the heartbeat expires.
+                        tokio::select! {
+                            _ = changes.changed() => {},
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                            _ = lifecycle.wait_for_stop(),
+                                if observed.status == RunLifecycleState::Queued => {},
+                        }
                     }
                 }
-            });
+            },
+        );
         return Ok(JsonStream::new(facts));
     }
     #[cfg(not(feature = "server"))]

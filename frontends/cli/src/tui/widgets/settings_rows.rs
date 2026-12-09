@@ -1,9 +1,10 @@
+use super::text::field_view;
 use crate::{
     render::display_text,
     tui::{
         editor::{Editor, Viewport},
         theme,
-        views::shell::fit_text,
+        widgets::fit_text,
     },
 };
 use ratatui::{
@@ -12,7 +13,6 @@ use ratatui::{
     text::{Line, Span},
     Frame,
 };
-use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{hint_footer, section_head, setting_row};
@@ -176,18 +176,23 @@ impl<'a> SettingsRows<'a> {
         }
     }
 
+    pub fn multiline_columns(width: u16) -> u16 {
+        value_columns(width).saturating_sub(2).max(1)
+    }
+
     pub fn multiline_field(
         &mut self,
         name: &'a str,
         editor: &'a Editor,
         width: u16,
+        max_rows: usize,
         selected: bool,
         changed: bool,
     ) {
         let columns = value_columns(width);
         let view = editor.viewport(
-            columns.saturating_sub(2).max(1),
-            if selected { 6 } else { 1 },
+            Self::multiline_columns(width),
+            if selected { max_rows } else { 1 },
         );
         self.row(
             name,
@@ -369,20 +374,7 @@ impl<'a> SettingsRows<'a> {
                         room
                     };
                     let (control, column) = if let Some(editor) = editor {
-                        let before = display_text(&editor.text()[..editor.cursor_byte()]);
-                        let after = display_text(&editor.text()[editor.cursor_byte()..]);
-                        let mut start = before.len();
-                        let mut width = 0;
-                        for (index, part) in before.grapheme_indices(true).rev() {
-                            let next = width + part.width();
-                            if next >= room {
-                                break;
-                            }
-                            start = index;
-                            width = next;
-                        }
-                        let value = fit_text(&format!("{}{}", &before[start..], after), room);
-                        let column = width.min(value.width());
+                        let (value, column) = field_view(editor.text(), editor.cursor_byte(), room);
                         (
                             Span::styled(value, theme::style(no_color, theme::TEXT, theme::INPUT)),
                             Some(column),

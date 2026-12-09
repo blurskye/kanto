@@ -68,10 +68,14 @@ async fn protecting_the_blob_store_refuses_a_project_that_contains_it() {
         crate::resources::RuntimeHandles::new(BlobStore::new(f.0.join("project/blobs")).unwrap());
     let bytes = b"canonical attachment".to_vec();
     let hash = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&bytes));
+    let fixture_path = f.0.join("attachment.zst");
+    let mut compressed = std::fs::File::create(&fixture_path).unwrap();
+    zstd::stream::copy_encode(bytes.as_slice(), &mut compressed, 3).unwrap();
+    drop(compressed);
     let location = resources
         .handles
         .blobs
-        .put(&hash, bytes.clone())
+        .put_file(&hash, std::fs::File::open(fixture_path).unwrap())
         .await
         .unwrap();
     // The daemon passes the blob store root with the other private roots.
@@ -81,12 +85,10 @@ async fn protecting_the_blob_store_refuses_a_project_that_contains_it() {
         .is_err());
     assert!(f.directory("project").with_protection(guard).is_err());
     assert_eq!(
-        resources
-            .handles
-            .blobs
-            .get(&location.object_key)
-            .await
-            .unwrap(),
+        zstd::stream::decode_all(
+            std::fs::File::open(resources.handles.blobs.root().join(location.object_key)).unwrap()
+        )
+        .unwrap(),
         bytes
     );
 }
@@ -116,7 +118,7 @@ fn retained_private_directory_remains_excluded_after_rename_and_project_alias() 
     std::fs::create_dir(f.0.join("private")).unwrap();
     std::fs::create_dir(f.0.join("project")).unwrap();
     let guard = ProtectedFiles::from_roots(&[f.0.join("private")]).unwrap();
-    let retained = open_root(&f.0.join("private")).unwrap();
+    let retained = Directory::root(f.0.join("private")).unwrap();
     std::fs::rename(f.0.join("private"), f.0.join("project/renamed-private")).unwrap();
     assert!(guard.check_directory(&retained).is_err());
     assert!(guard
@@ -145,6 +147,53 @@ fn captured_private_inode_is_still_denied_after_file_rename_out_of_private_names
         .validate_project(&f.directory("project").protection_root().unwrap())
         .is_err());
 }
+#[test]
+fn sealing_one_recorded_copy_still_excludes_other_runtime_files() {
+    let f = Fixture::new();
+    let copy = "bots/one/projects/shared";
+    let other = "bots/two/projects/shared";
+    for dir in [copy, other, "custody"] {
+        std::fs::create_dir_all(f.0.join(dir)).unwrap();
+    }
+    std::fs::write(f.0.join(copy).join("allowed"), "copied text").unwrap();
+    for private in ["custody/value", "bots/two/projects/shared/value"] {
+        std::fs::write(f.0.join(private), "private text").unwrap();
+    }
+    let protection =
+        ProtectedFiles::capture_with_bot_projects(std::slice::from_ref(&f.0), &f.0).unwrap();
+    assert!(f
+        .directory(copy)
+        .with_protection(protection.clone())
+        .is_err());
+
+    let pinned_root =
+        ProtectedFiles::capture_with_bot_projects(&[f.0.clone(), f.0.join(copy)], &f.0).unwrap();
+    let directory = f.directory(copy);
+    let scoped = pinned_root
+        .for_bot_copy(&f.0.join(copy), &directory)
+        .unwrap();
+    assert!(directory.with_protection(scoped).is_err());
+
+    let directory = f.directory(copy);
+    let scoped = protection
+        .for_bot_copy(&f.0.join(copy), &directory)
+        .unwrap();
+    assert!(f.directory(other).with_protection(scoped.clone()).is_err());
+    let guarded = directory.with_protection(scoped).unwrap();
+    assert_eq!(guarded.read("allowed").unwrap(), "copied text");
+
+    for (index, private) in ["custody/value", "bots/two/projects/shared/value"]
+        .into_iter()
+        .enumerate()
+    {
+        let alias = format!("moved-{index}");
+        std::fs::rename(f.0.join(private), f.0.join(copy).join(&alias)).unwrap();
+        assert!(guarded.read(&alias).is_err(), "{private} must stay private");
+    }
+    std::fs::rename(f.0.join(copy), f.0.join("relocated")).unwrap();
+    assert!(guarded.read("allowed").is_err());
+}
+
 #[test]
 fn private_inventory_limits_do_not_block_runtime_protection_capture() {
     let f = Fixture::new();

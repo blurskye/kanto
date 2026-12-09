@@ -1,6 +1,6 @@
 //! Media-service fixtures; no project-tool dispatch setup.
-#[path = "../../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
+use crate::accepted_fixture;
+mod dictation;
 mod video;
 use crate::{
     identity::caller::AuthenticatedCaller,

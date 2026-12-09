@@ -3,13 +3,13 @@
 use crate::components::shared::icons::IconSend;
 use crate::features::chat_sessions::MessageEditors;
 use crate::features::conversations::composer::{
-    context::AccessStatus,
     layout::{self, Slot},
-    model_picker_value, parse_model_picker_value, restore_mounted_focus, slash, RuntimePicker,
-    RuntimePickerOption,
+    runtime::{readable_model_label, RuntimeControl, RuntimeOpen, RuntimePanel},
+    slash, RuntimePickerOption,
 };
 use crate::features::formatting::{format_cost, format_tokens};
 use crate::features::provider_catalog::state::RuntimePickerView as RuntimePickerKind;
+use crate::features::settings_controls::{model_picker_value, parse_model_picker_value};
 use crate::models::AppState;
 use crate::primitives::controls::{Button, Div, Section};
 use dioxus::prelude::*;
@@ -17,11 +17,7 @@ use dioxus::prelude::*;
 pub(super) mod compact;
 mod files;
 mod request_bar;
-mod runtime_control;
-use files::UploadMenu;
-use runtime_control::RuntimeControl;
-
-const AGENT_DEFAULT_VARIANT: &str = "__agent_default_variant__";
+use files::AddFiles;
 
 #[component]
 pub(crate) fn LandingView(
@@ -39,28 +35,30 @@ pub(crate) fn RetainedComposer(
     on_send: EventHandler<()>,
     #[props(default)] phone: Option<crate::components::responsive::PhoneComposer>,
     #[props(default)] shell_sheet: bool,
-    #[props(default)] on_editor_pointer: EventHandler<PointerEvent>,
-    #[props(default)] on_editor_focus: EventHandler<FocusEvent>,
-    #[props(default)] on_editor_blur: EventHandler<FocusEvent>,
 ) -> Element {
     // This component and the editor slot below are never keyed by presentation.
     // Phone/wide chrome changes attributes or siblings, not the native receiver.
     let phone_layout = phone.is_some();
-    let web_queue = try_consume_context::<crate::models::AppPlatform>()
-        == Some(crate::models::AppPlatform::Web);
-    let media = try_consume_context::<crate::features::media_interaction::ForegroundMedia>();
+    let media =
+        use_hook(try_consume_context::<crate::features::media_interaction::ForegroundMedia>);
+    let voice = use_hook(try_consume_context::<crate::features::voice_call::VoiceCall>);
     let mut geometry = layout::provide();
     let adaptive = crate::routes::use_adaptive_layout();
     let compact = !phone_layout && adaptive() == crate::routes::AdaptiveLayout::Mobile;
     let wide = !phone_layout && !compact;
+    let squeeze = if wide {
+        geometry.squeeze()
+    } else {
+        Default::default()
+    };
     // Production shell hosts the sheet outside the contained workspace. Keep
     // the standalone composer fixtures usable without inventing another root.
     let shell_controls = try_use_context::<compact::Compact>();
     let local_controls = compact::provide();
-    let compact_controls = shell_controls.unwrap_or(local_controls);
-    let mut runtime_open = use_signal(|| false);
-    let mut open_picker = use_signal(|| None::<RuntimePickerKind>);
-    let model_picker_open = use_memo(move || open_picker() == Some(RuntimePickerKind::Model));
+    let mut compact_controls = shell_controls.unwrap_or(local_controls);
+    let mut open_picker = use_signal(|| None::<RuntimeOpen>);
+    let model_picker_open =
+        use_memo(move || open_picker().is_some_and(|open| open.panel == RuntimePanel::Model));
     crate::features::provider_catalog::use_picker_refresh(model_picker_open, app);
     let source = crate::features::run_view::capture(app);
     let question_source = source.clone();
@@ -81,8 +79,7 @@ pub(crate) fn RetainedComposer(
         }
     });
     let guarded_queue = use_callback(move |()| {
-        if web_queue
-            && queue_source.current()
+        if queue_source.current()
             && phone.is_none_or(|controls| !(controls.open)())
             && focus.branch_active(&branch)
             && !crate::primitives::focus::modal_open()
@@ -91,7 +88,10 @@ pub(crate) fn RetainedComposer(
         }
     });
     let snapshot = app.read();
-    let can_queue = web_queue && crate::features::conversations::queue::can_enqueue(&snapshot);
+    let write_to = crate::features::conversations::botchat::write_to(&snapshot);
+    let messenger = write_to.is_some();
+    let bot_place = crate::features::conversations::botchat::place(&snapshot);
+    let can_queue = crate::features::conversations::queue::can_enqueue(&snapshot);
     use_effect(use_reactive!(|phone| {
         if let Some(mut controls) = phone {
             let picker = app.read().runtime.picker;
@@ -109,14 +109,12 @@ pub(crate) fn RetainedComposer(
                 controls.open.set(true);
                 crate::primitives::focus::request("mobile-composer-drawer");
             }
-            runtime_open.set(false);
-            open_picker.set(None);
+            if open_picker.peek().is_some() {
+                open_picker.set(None);
+            }
             return;
         }
         if app.read().chat.loading_chat {
-            if *runtime_open.peek() {
-                runtime_open.set(false);
-            }
             if open_picker.peek().is_some() {
                 open_picker.set(None);
             }
@@ -140,24 +138,21 @@ pub(crate) fn RetainedComposer(
                 );
                 app.write().runtime.picker = None;
             }
-            runtime_open.set(false);
-            open_picker.set(None);
+            if open_picker.peek().is_some() {
+                open_picker.set(None);
+            }
             return;
         }
-        if let Some(picker) = picker.filter(|p| *p != RuntimePickerKind::Project) {
-            runtime_open.set(true);
-            open_picker.set(Some(picker));
-            app.write().runtime.picker = None;
-        }
-    }));
-    let model_error = snapshot
-        .settings
-        .runtime_error
-        .clone()
-        .filter(|message| message != "Couldn't open settings. Try again.");
-    use_effect(use_reactive!(|model_error| {
-        if model_error.is_some() {
-            app.write().runtime.picker = Some(RuntimePickerKind::Model);
+        if let Some(picker) = picker {
+            let has_agent = app
+                .read()
+                .published_agents()
+                .iter()
+                .any(|agent| agent.is_main_agent);
+            if let Some(next) = RuntimeOpen::request(picker, has_agent) {
+                open_picker.set(Some(next));
+                app.write().runtime.picker = None;
+            }
         }
     }));
     let appearance = try_consume_context::<crate::features::appearance::Appearance>();
@@ -171,6 +166,25 @@ pub(crate) fn RetainedComposer(
         .and_then(|d| d.composer_motion)
         .unwrap_or(snapshot.chat.composer_motion);
     let stage_modifiers = composer_stage_modifiers(composer_at_bottom, motion);
+    // The empty-chat heading fades up and out while the composer glides down,
+    // only when this chat's own composer leaves the middle (not on a switch).
+    let reduced = appearance.is_some_and(|a| a.value().reduce_motion((a.system)()));
+    let chat_key = snapshot.chat.selected_chat;
+    let mut intro_shown = use_signal(|| (chat_key, composer_at_bottom));
+    let intro_leaving = motion && !reduced && composer_at_bottom && {
+        let (shown_chat, shown_bottom) = *intro_shown.read();
+        shown_chat == chat_key && !shown_bottom
+    };
+    use_effect(use_reactive!(|chat_key,
+                              composer_at_bottom,
+                              motion,
+                              reduced| {
+        let current = *intro_shown.peek();
+        let next = (chat_key, composer_at_bottom);
+        if current != next && (current.0 != chat_key || !composer_at_bottom || !motion || reduced) {
+            intro_shown.set(next);
+        }
+    }));
     let input_value = snapshot.chat.input.clone();
     let slash_menu = slash::use_slash_menu(&input_value);
     let slash_open = slash_menu.open();
@@ -183,7 +197,6 @@ pub(crate) fn RetainedComposer(
     let slash_input_value = input_value.clone();
     let attachments = snapshot.chat.attachments.clone();
     let attachment_uploads = snapshot.chat.attachment_uploads;
-    let attachment_error = snapshot.chat.attachment_error.clone();
     let input_has_text = !input_value.trim().is_empty() || !attachments.is_empty();
     let run_active = snapshot.chat.pending_run_chat_id == Some(snapshot.chat.selected_chat as i64);
     let mut held_question = use_signal(|| {
@@ -203,6 +216,40 @@ pub(crate) fn RetainedComposer(
                 .flatten()
         });
     let asking = question.is_some();
+    let reply = use_signal(|| None::<request_bar::ReplyEditor>);
+    let reply_field = reply
+        .read()
+        .as_ref()
+        .filter(|editor| {
+            question
+                .as_ref()
+                .is_some_and(|pending| pending.id == editor.question_id)
+        })
+        .cloned();
+    let modal_open = crate::primitives::focus::use_modal_open();
+    let mut dictation = use_signal(|| None::<crate::features::media_interaction::Dictation>);
+    let insert_dictation = use_callback(move |transcript| {
+        if let Some(mut controls) = phone {
+            if *controls.open.peek() {
+                controls.open.set(false);
+            }
+        }
+        if *compact_controls.open.peek() {
+            compact_controls.open.set(false);
+        }
+        dictation.set(Some(transcript));
+    });
+    // The focus owner must release the popup before the editor can accept text.
+    use_effect(use_reactive!(|modal_open, asking| {
+        if !modal_open && !asking && dictation.read().is_some() {
+            if let Some(transcript) = dictation.with_mut(Option::take) {
+                crate::features::conversations::composer::dictation::insert(app, transcript);
+            }
+        }
+    }));
+    if let Some(media) = media {
+        crate::features::media_interaction::use_dictation(app, media, insert_dictation);
+    }
     let effective_provider = snapshot.effective_provider();
     let effective_model = snapshot.effective_model();
     let connected_providers = snapshot
@@ -257,13 +304,13 @@ pub(crate) fn RetainedComposer(
     }));
     let available_models = available_models.read();
     let has_runtime_catalog = !available_models.is_empty();
-    let active_agent_name = snapshot
-        .active_agent()
-        .map(|agent| agent.name.clone())
-        .unwrap_or_else(|| "Agent".to_owned());
+    let active_agent_name = snapshot.chat_agent_label();
+    let agent_unavailable = snapshot.chat_agent_unavailable();
     let agent_default_thinking = snapshot
         .active_agent()
-        .map(|agent| agent.default_thinking_variant)
+        .map(|agent| {
+            kanto_contracts::providers::ThinkingVariant::from_label(&agent.default_thinking_variant)
+        })
         .unwrap_or(kanto_contracts::providers::ThinkingVariant::Default);
     let effective_thinking = snapshot.effective_thinking();
     let active_model = available_models
@@ -313,15 +360,18 @@ pub(crate) fn RetainedComposer(
                 if wide && effective_model.is_empty() {
                     "Choose model".into()
                 } else {
-                    effective_model.clone()
+                    readable_model_label(&effective_model)
                 }
             })
     };
-    let provider_label = kanto_contracts::providers::inventory::find_provider(&effective_provider)
-        .map_or_else(
-            || effective_provider.clone(),
-            |provider| provider.label.to_owned(),
-        );
+    // The pill names who serves the model while a panel is open; a pool has no one provider.
+    let provider_label = if pool_alias.is_some() || effective_model.is_empty() {
+        String::new()
+    } else {
+        kanto_contracts::providers::inventory::find_provider(&effective_provider)
+            .map(|provider| provider.label.to_string())
+            .unwrap_or_default()
+    };
     let goal_command = kanto_frontend_shared::commands::goal::parse(&input_value).is_some();
     let goal_pending = crate::features::goal::pending(&snapshot);
     let runtime_ready = snapshot.auth.accounts.iter().any(|account| {
@@ -336,33 +386,46 @@ pub(crate) fn RetainedComposer(
         && !snapshot.chat.loading_chat
         && !snapshot.chat.conversation_pending
         && snapshot.projects.pending.is_none()
-        && (goal_command || crate::features::projects::selection_ready(&snapshot))
+        && (goal_command
+            || (!agent_unavailable && crate::features::projects::selection_ready(&snapshot)))
+        // A signed-out account doesn't hold the send: the message goes into
+        // the chat with its sign-in line under it.
         && (goal_command
             || pool_alias.is_some()
-            || (active_model.is_some() && (!phone_layout || runtime_ready)))
+            || active_model.is_some()
+            || !effective_model.is_empty())
         && attachment_uploads == 0
         && !crate::features::attachments::blocks_send(&snapshot)
         && !goal_pending
         && !crate::features::conversations::composer::access::blocked(app);
     let agent_options = snapshot
-        .agents
-        .items
+        .published_agents()
         .iter()
         .filter(|agent| !phone_layout && agent.is_main_agent)
         .map(|agent| RuntimePickerOption {
+            group: None,
+            provider_id: None,
             value: agent.id.clone(),
             label: agent.name.clone(),
-            detail: "Main agent".to_owned(),
+            detail: if agent.model.is_empty() {
+                "Agent".to_owned()
+            } else {
+                agent.model.clone()
+            },
             notice: None,
         })
         .collect::<Vec<_>>();
+    let model_picker_open = model_picker_open();
     let model_options = available_models
         .iter()
+        .take_while(|_| model_picker_open)
         .map(|(provider_id, model)| {
             let provider_label = kanto_contracts::providers::inventory::find_provider(provider_id)
                 .map(|provider| provider.label)
                 .unwrap_or(provider_id);
             RuntimePickerOption {
+                group: None,
+                provider_id: Some(provider_id.clone()),
                 value: model_picker_value(provider_id, &model.id),
                 label: model.label.clone(),
                 detail: format!("{} · {}", provider_label, model_capability_summary(model)),
@@ -385,47 +448,29 @@ pub(crate) fn RetainedComposer(
     } else {
         kanto_contracts::providers::ThinkingVariant::Default
     };
-    let mut variant_options = Vec::new();
-    if !discovered_variants.is_empty() {
-        variant_options.push(RuntimePickerOption {
-            value: AGENT_DEFAULT_VARIANT.to_owned(),
-            label: "Use agent default".to_owned(),
-            detail: valid_agent_default.label().to_owned(),
+    let discovered_levels = discovered_variants.clone();
+    // Effort lists the model's real levels only; there is no "default" row.
+    let variant_options = discovered_variants
+        .into_iter()
+        .map(|variant| RuntimePickerOption {
+            group: None,
+            provider_id: None,
+            value: variant.label().to_owned(),
+            label: variant.label().to_owned(),
             notice: None,
-        });
-        variant_options.extend(discovered_variants.into_iter().map(|variant| {
-            RuntimePickerOption {
-                value: variant.label().to_owned(),
-                label: variant.label().to_owned(),
-                notice: None,
-                detail: if variant == valid_agent_default {
-                    "Agent default".to_owned()
-                } else {
-                    String::new()
-                },
-            }
-        }));
-    }
-    let variants_available = !variant_options.is_empty();
-    let variant_label = if variants_available {
-        effective_thinking.label()
-    } else if active_reasoning.is_some() {
-        "Default"
-    } else {
-        ""
-    };
-    // The wide pill names a real level only; with the provider's own default
-    // (or no reasoning at all) the effort part is left out.
-    let variant_label = if wide && variant_label == "Default" {
-        ""
-    } else {
-        variant_label
-    };
-    let selected_variant = if snapshot.runtime.thinking_override.is_some() {
-        effective_thinking.label().to_owned()
-    } else {
-        AGENT_DEFAULT_VARIANT.to_owned()
-    };
+            detail: if variant == valid_agent_default {
+                "Agent default".to_owned()
+            } else {
+                String::new()
+            },
+        })
+        .collect::<Vec<_>>();
+    // As the mock's effortFor: the wanted level when the model offers it (the provider's
+    // default wants the agent's level), else Medium, else the model's first level. A model
+    // with levels always shows one; a model without shows none, never "Default".
+    let shown_variant = shown_effort(&discovered_levels, effective_thinking, valid_agent_default);
+    let variant_label = shown_variant.map_or("", |variant| variant.label());
+    let selected_variant = variant_label.to_owned();
     // Speed is advertised per model by its adapter; only then does the picker exist.
     let speed_variants = active_model
         .as_ref()
@@ -435,39 +480,42 @@ pub(crate) fn RetainedComposer(
         .as_ref()
         .and_then(|model| model.capabilities.speed.value())
         .and_then(|speed| speed.notice.clone());
-    let mut speed_options = Vec::new();
-    if speed_variants.len() > 1 {
-        speed_options.push(RuntimePickerOption {
-            value: AGENT_DEFAULT_VARIANT.to_owned(),
-            label: "Use model default".to_owned(),
-            detail: "Normal".to_owned(),
-            notice: None,
-        });
-        for variant in speed_variants {
-            if variant == kanto_contracts::providers::SpeedVariant::Default {
-                continue;
-            }
-            speed_options.push(RuntimePickerOption {
+    let speed_options = if speed_variants.len() > 1 {
+        speed_variants
+            .into_iter()
+            .filter(|variant| *variant != kanto_contracts::providers::SpeedVariant::Default)
+            .map(|variant| RuntimePickerOption {
+                group: None,
+                provider_id: None,
                 value: variant.label().to_owned(),
-                label: variant.label().to_owned(),
-                detail: "Per-model speed tier".to_owned(),
+                label: if variant == kanto_contracts::providers::SpeedVariant::Normal {
+                    "Standard".to_owned()
+                } else {
+                    variant.label().to_owned()
+                },
+                detail: String::new(),
                 notice: (variant == kanto_contracts::providers::SpeedVariant::Fast)
                     .then(|| speed_notice.clone())
                     .flatten(),
-            });
-        }
-    }
-    let speed_available = !speed_options.is_empty();
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let speed_label = snapshot
         .runtime
         .speed_override
         .map(|variant| variant.label())
-        .unwrap_or("Default");
-    let selected_speed = if snapshot.runtime.speed_override.is_some() {
-        speed_label.to_owned()
-    } else {
-        AGENT_DEFAULT_VARIANT.to_owned()
-    };
+        .unwrap_or("Normal");
+    let selected_speed = speed_label.to_owned();
+    // Nothing typed and no files: send is the call button (wide window; the
+    // phone keeps Call in its drawer).
+    let call_ready = !phone_layout
+        && voice.is_some()
+        && !asking
+        && !run_active
+        && !input_has_text
+        && attachment_uploads == 0;
     let send_runtime_ready = if phone_layout {
         runtime_ready
     } else {
@@ -486,21 +534,34 @@ pub(crate) fn RetainedComposer(
         if app.read().chat.model_unavailable.is_some() {
             app.with_mut(|state| {
                 state.chat.model_unavailable = None;
-                state.settings.runtime_error = Some("Choose another model.".into());
                 state.runtime.picker = Some(RuntimePickerKind::Model);
             });
+            crate::features::notice::show(app, "Choose another model.");
         }
     });
     let mut agent_pick = use_signal(|| false);
+    let mut tried_mid_run = use_signal(|| false);
+    use_effect(use_reactive!(|run_active| {
+        if !run_active && *tried_mid_run.peek() {
+            tried_mid_run.set(false);
+        }
+    }));
+    // One quiet line under the card when Send is blocked by the runtime.
+    let blocked = blocked_line(Blocked {
+        quiet: phone_layout || asking || goal_command || !input_has_text,
+        running: run_active,
+        tried_mid_run: tried_mid_run(),
+        model_ready: pool_alias.is_some() || (active_model.is_some() && runtime_ready),
+        model_chosen: !effective_model.is_empty(),
+        any_provider: !connected_providers.is_empty(),
+    });
     rsx! {
         crate::features::conversations::composer::ComposerStyles {}
         if wide { style { dangerous_inner_html: include_str!("composer.css") } }
         if shell_controls.is_none() && !shell_sheet && !phone_layout { compact::Sheet { app, controls: compact_controls, compact } }
-        // The wide empty state is the composer alone on the backdrop.
-        if !phone_layout && !wide && !has_messages && composer_at_bottom {
-            Section { class: "pointer-events-none absolute inset-x-5 top-[42%] -translate-y-1/2 text-center",
-                if !wide { h1 { class: "m-0 text-[27px] font-medium tracking-[-0.025em] text-kanto-primary", "How can I help with this repo?" } }
-            }
+        // A chat kept at the bottom still greets in the middle of its transcript.
+        if !phone_layout && !has_messages && composer_at_bottom && !intro_leaving {
+            Section { class: "composer-empty-heading", EmptyChatHeading { app } }
         }
         Div { class: if phone_layout {
                 "mobile-composer-wrap relative shrink-0 z-[60] bg-kanto-canvas px-3.5 pb-[calc(8px+env(safe-area-inset-bottom,0px))] pt-2".to_owned()
@@ -518,20 +579,25 @@ pub(crate) fn RetainedComposer(
                 crate::features::run_view::SubmissionNotice { app }
                 if !asking { {completion.clone()} }
             }
-            if !composer_at_bottom && !wide {
-                Div { class: "composer-intro w-full text-center",
-                    if !wide { h1 { class: "mb-0 text-[27px] font-medium tracking-[-0.025em] text-kanto-primary", "How can I help with this repo?" } }
+            if !phone_layout && (!composer_at_bottom || intro_leaving) {
+                div { class: "composer-greeting", "data-leaving": intro_leaving.to_string(),
+                    inert: intro_leaving.then_some("true"),
+                    onanimationend: move |_| if intro_leaving { intro_shown.set((chat_key, true)); },
+                    EmptyChatHeading { app }
                 }
             }
 
-            if phone_layout {
-                crate::components::mobile::composer::subagent_bar::PhoneSubagentBar { app }
-            } else {
-                crate::features::conversations::subagent_bar::SubagentBar { app, armed: agent_pick }
-            }
+            crate::features::conversations::subagent_bar::SubagentBar { app, armed: agent_pick, phone: phone_layout }
             crate::features::conversations::todo_list::TodoList { app }
-            if web_queue { crate::features::conversations::queue::Tray { app } }
-            Div { class: if phone_layout { "mobile-input-row w-full" } else { "w-full" },
+            crate::features::conversations::queue::Tray { app }
+            if let Some(question) = question {
+                // Keep the question attached to the composer across layout changes.
+                div { class: if phone_layout { "request-slot phone-request-slot" } else { "request-slot" },
+                    request_bar::RequestBar { key: "{question.id}", question, app, phone: phone_layout, editor: reply,
+                        on_hold: move |value: Option<kanto_contracts::runs::questions::PendingQuestion>| held_question.set(value.map(|q| (q, question_source.clone()))) }
+                }
+            }
+            Div { class: if phone_layout { "mobile-input-row w-full request-composer" } else { "w-full request-composer" },
                 Div { class: if phone_layout {
                         "mobile-input-pill flex w-full min-w-0 min-h-[104px] flex-col overflow-hidden rounded-[26px] border border-kanto-border bg-kanto-content [padding:14px_10px_8px_18px] shadow-none"
                     } else { "composer-surface composer-parity relative min-h-[92px] rounded-[26px] border border-kanto-border bg-kanto-content px-3.5 pb-[9px] pt-3 shadow-none" },
@@ -541,30 +607,11 @@ pub(crate) fn RetainedComposer(
                     crate::features::goal::GoalContext { app, class: if phone_layout { "-mt-[14px] -mr-[10px] -ml-[18px] mb-3 pl-[18px] pr-[10px]".to_owned() } else { "-mx-3.5 -mt-3 mb-3 px-3.5".to_owned() } }
                     if !asking && !phone_layout { {completion} }
                     crate::features::attachments::AttachmentStrip { app, attachments }
-                    if let Some(error) = attachment_error.as_deref() {
-                        Div { class: if phone_layout { "mobile-composer-status flex min-h-9 items-center gap-2 rounded-lg bg-kanto-raised py-1 pl-2.5 text-[12px] leading-4 text-kanto-danger" } else { "mb-1.5 flex min-h-7 items-start gap-2 rounded-lg bg-kanto-raised px-2.5 py-1.5 text-[11px] leading-4 text-kanto-danger" }, role: "alert",
-                            span { class: "min-w-0 flex-1", crate::features::errors::InlineError { message: error.to_owned() } }
-                            Button {
-                                class: if phone_layout { "-my-1 grid size-11 shrink-0 place-items-center rounded-lg border-0 bg-transparent text-base text-kanto-muted active:bg-kanto-hover focus-visible:outline-2 focus-visible:outline-kanto-accent" } else { "grid size-5 shrink-0 place-items-center rounded border-0 bg-transparent text-kanto-muted hover:bg-kanto-hover hover:text-kanto-primary focus-visible:outline-2 focus-visible:outline-kanto-accent" },
-                                r#type: "button",
-                                aria_label: "Dismiss attachment error",
-                                onclick: move |_| app.write().chat.attachment_error = None,
-                                "×"
-                            }
-                        }
+                    if let Some(editor) = reply_field.clone() {
+                        request_bar::ReplyField { key: "{editor.question_id}", reply: editor }
                     }
-                    if let Some(question) = question {
-                        {
-                            let request = rsx! {
-                                request_bar::RequestBar { key: "{question.id}", question, app, phone: phone_layout,
-                                    on_hold: move |value: Option<kanto_contracts::runs::questions::PendingQuestion>| held_question.set(value.map(|q| (q, question_source.clone()))) }
-                            };
-                            if phone_layout {
-                                rsx! { crate::components::mobile::PhoneRequestBar { {request} } }
-                            } else {
-                                request
-                            }
-                        }
+                    if let Some(media) = media.filter(|_| !asking) {
+                        crate::features::media_interaction::DictationRow { media }
                     }
                     Div { class: if asking { "hidden" } else if phone_layout { "mobile-textarea-slot flex [min-height:24px] min-w-0 [flex:1_1_auto]" } else { "composer-editor-slot flex min-h-[34px]" },
                         hidden: asking, inert: asking.then_some("true"),
@@ -575,10 +622,12 @@ pub(crate) fn RetainedComposer(
                             phone_chips: phone_layout,
                             active: !asking && phone.map_or(!(compact_controls.open)(), |controls| !(controls.open)()),
                             class: if phone_layout { "composer-text-input w-full min-w-0 min-h-6 max-h-[min(42dvh,264px)] flex-1 resize-none overflow-y-auto border-0 bg-transparent p-0 text-base leading-6 text-kanto-primary outline-none placeholder:text-kanto-secondary" } else { "composer-text-input min-w-0 min-h-8 max-h-[200px] flex-1 resize-none overflow-y-auto border-0 bg-transparent px-0.5 py-1 text-base leading-6 text-kanto-primary outline-none placeholder:text-kanto-muted" },
-                            onpointerdown: on_editor_pointer,
-                            onfocus: on_editor_focus,
-                            onblur: move |event| { agent_pick.set(false); on_editor_blur.call(event); },
-                            placeholder: if phone_layout { "Message" } else { "Message..." },
+                            onblur: move |_| agent_pick.set(false),
+                            placeholder: match (&write_to, phone_layout) {
+                                (Some(name), _) => format!("Message {name}"),
+                                (None, true) => "Message".to_owned(),
+                                (None, false) => "Message…".to_owned(),
+                            },
                             oninput: move |_| slash_input.rearm(),
                             oncommand: move |event: KeyboardEvent| {
                                 !phone_layout && crate::features::conversations::subagent_bar::composer_key(app, agent_pick, &event)
@@ -592,7 +641,9 @@ pub(crate) fn RetainedComposer(
                                     if !event.is_auto_repeating() {
                                         if can_queue {
                                             guarded_queue.call(());
-                                        } else if can_send && !run_active {
+                                        } else if run_active {
+                                            tried_mid_run.set(true);
+                                        } else if can_send {
                                             guarded_send.call(());
                                         }
                                     }
@@ -600,8 +651,14 @@ pub(crate) fn RetainedComposer(
                             },
                         }
                     }
+                    if agent_unavailable && !asking {
+                        p { class: "text-xs text-kanto-secondary", role: "status",
+                            if phone_layout || compact { "{active_agent_name}. Choose another agent before sending." }
+                            else { "Choose another agent before sending." }
+                        }
+                    }
                     if !phone_layout { crate::features::run_view::SubmissionNotice { app } }
-                    Div { class: if phone_layout { "mobile-toolbar-row flex min-w-0 w-full items-center justify-between [gap:10px] [margin-top:8px]" } else { "composer-toolbar text-xs text-kanto-muted" }, "data-stacked": (!phone_layout && !compact && geometry.stacked()).to_string(),
+                    Div { class: if phone_layout { "mobile-toolbar-row flex min-w-0 w-full items-center justify-between [gap:10px] [margin-top:8px]" } else { "composer-toolbar text-xs text-kanto-muted" }, "data-squeeze": squeeze.level.to_string(), style: squeeze.style(if wide { geometry.runtime_room() } else { None }),
                         onresize: move |event: ResizeEvent| if let Ok(size) = event.data().get_border_box_size() {
                             geometry.measure(None, size.width);
                         },
@@ -620,19 +677,22 @@ pub(crate) fn RetainedComposer(
                                     },
                                     crate::components::shared::icons::IconPlus {}
                                 }
-                                crate::components::mobile::PhoneAccess { app, controls }
+                                if !messenger { crate::components::mobile::PhoneAccess { app, controls } }
                             } else if compact { compact::Trigger { app, controls: compact_controls } }
-                            else { UploadMenu { app } }
+                            else { AddFiles { app } }
                         }
-                        if !phone_layout {
+                        if !phone_layout && !messenger {
                         if compact { compact::Access { app, controls: compact_controls } }
-                        else { AccessStatus { app } }
+                        else {
+                            // Project | access: one pill like agent | model, one panel.
+                            crate::features::conversations::composer::place::PlacePicker { app, started: has_messages }
+                        }
                         Div { class: "composer-selectors", hidden: compact,
-                            inert: if compact || snapshot.chat.loading_chat { Some("true") } else { None },
+                            inert: if compact || snapshot.chat.loading_chat || snapshot.chat.runtime_unread { Some("true") } else { None },
                             if wide && connected_providers.is_empty() {
                                 Div { class: "runtime-control", "data-reduced": appearance.is_some_and(|a| a.value().reduce_motion((a.system)())).to_string(),
                                     Button {
-                                        class: "runtime-summary runtime-connect", r#type: "button",
+                                        class: "runtime-trigger runtime-connect", r#type: "button",
                                         onresize: move |event: ResizeEvent| {
                                             if let Ok(size) = event.data().get_border_box_size() {
                                                 geometry.measure(Some(Slot::Runtime), size.width);
@@ -649,55 +709,21 @@ pub(crate) fn RetainedComposer(
                                 }
                             } else {
                             RuntimeControl {
-                                agent: active_agent_name.clone(), provider: provider_label.clone(), model: model_label.clone(), effort: variant_label,
-                                open: runtime_open(), speed: speed_available.then(|| speed_label.to_owned()),
-                                selection: open_picker(), on_back: move |_| open_picker.set(None),
-                                on_toggle: move |_| { runtime_open.toggle(); open_picker.set(None); },
-                                on_close: move |_| { runtime_open.set(false); open_picker.set(None); },
-                            RuntimePicker {
-                                nested: true,
-                                kind: RuntimePickerKind::Agent,
-                                label: active_agent_name,
-                                aria_label: "Choose agent",
-                                open: open_picker() == Some(RuntimePickerKind::Agent),
-                                disabled: agent_options.is_empty() || crate::features::conversations::run::runtime_save_pending(&app.read()),
-                                options: agent_options,
-                                selected_value: snapshot.effective_agent_id(),
-                                on_toggle: move |_| {
-                                    open_picker.set(Some(RuntimePickerKind::Agent));
-                                },
-                                on_close: move |_| open_picker.set(None),
-                                on_select: move |agent_id: String| {
+                                open: open_picker,
+                                agent: active_agent_name.clone(),
+                                agents: agent_options,
+                                agent_selected: snapshot.effective_agent_id(),
+                                on_agent: move |agent_id: String| {
                                     if crate::features::conversations::run::runtime_save_pending(&app.peek()) { return; }
-                                    app.with_mut(|state| {
-                                        if let Some(agent) = state.agents.items.iter().find(|agent| agent.id == agent_id).cloned() {
-                                            state.select_agent_runtime(agent);
-                                        }
-                                    });
-                                    crate::features::conversations::run::persist_runtime(app);
-                                    open_picker.set(None);
+                                    if app.with_mut(|state| state.select_chat_agent(&agent_id)) {
+                                        crate::features::conversations::run::persist_runtime(app);
+                                    }
                                 },
-                            }
-                            RuntimePicker {
-                                nested: true,
-                                initial_focus: open_picker().is_none(),
-                                kind: RuntimePickerKind::Model,
-                                label: if pool_alias.is_some() { model_label.clone() } else { format!("{provider_label}/{model_label}") },
-                                aria_label: "Choose model",
-                                open: open_picker() == Some(RuntimePickerKind::Model),
-                                disabled: connected_providers.is_empty() || crate::features::conversations::run::runtime_save_pending(&app.read()),
-                                app,
-                                action_error: crate::features::conversations::composer::model_action_error(snapshot.settings.runtime_error.as_deref().filter(|message| *message != "Couldn't open settings. Try again.")).map(str::to_owned),
-                                options: model_options,
-                                has_pools: true,
-                                pool_selected: pool_alias.is_some(),
-                                pool_choices: rsx! { crate::features::provider_catalog::pool_picker::ComposerPoolSelection { app, active: open_picker() == Some(RuntimePickerKind::Model), on_selected: move |_| open_picker.set(None) } },
-                                selected_value: model_picker_value(&effective_provider, &effective_model),
-                                on_toggle: move |_| {
-                                    open_picker.set(Some(RuntimePickerKind::Model));
-                                },
-                                on_close: move |_| open_picker.set(None),
-                                on_select: move |selection: String| {
+                                model: model_label.clone(),
+                                provider: provider_label.clone(),
+                                models: model_options,
+                                model_selected: model_picker_value(&effective_provider, &effective_model),
+                                on_model: move |selection: String| {
                                     if crate::features::conversations::run::runtime_save_pending(&app.peek()) { return; }
                                     let Some((provider_id, model_id)) = parse_model_picker_value(&selection) else {
                                         return;
@@ -710,73 +736,28 @@ pub(crate) fn RetainedComposer(
                                     crate::features::conversations::run::persist_runtime(app);
                                     // Root-owned refresh uses the captured authenticated service.
                                     drop(crate::features::connections::capture(app).selection(provider_id));
-                                    open_picker.set(None);
                                 },
-                            }
-                            RuntimePicker {
-                                nested: true,
-                                kind: RuntimePickerKind::Variant,
-                                label: variant_label,
-                                aria_label: "Choose effort",
-                                open: open_picker() == Some(RuntimePickerKind::Variant),
-                                disabled: !variants_available || crate::features::conversations::run::runtime_save_pending(&app.read()),
-                                options: variant_options,
-                                selected_value: selected_variant,
-                                on_toggle: move |_| {
-                                    open_picker.set(Some(RuntimePickerKind::Variant));
-                                },
-                                on_close: move |_| open_picker.set(None),
-                                on_select: move |variant: String| {
+                                effort: variant_label,
+                                efforts: variant_options,
+                                effort_selected: selected_variant,
+                                on_effort: move |variant: String| {
                                     if crate::features::conversations::run::runtime_save_pending(&app.peek()) { return; }
-                                    if variant == AGENT_DEFAULT_VARIANT {
-                                        app.write().runtime.reset_thinking_to_agent(valid_agent_default);
-                                    } else {
-                                        app.write().runtime.set_thinking_override(kanto_contracts::providers::ThinkingVariant::from_label(&variant));
-                                    }
+                                    app.write().runtime.set_thinking_override(kanto_contracts::providers::ThinkingVariant::from_label(&variant));
                                     crate::features::conversations::run::persist_runtime(app);
-                                    open_picker.set(None);
                                 },
-                            }
-                            if speed_available {
-                                RuntimePicker {
-                                    nested: true,
-                                    kind: RuntimePickerKind::Speed,
-                                    label: speed_label.to_owned(),
-                                    aria_label: "Choose speed",
-                                    open: open_picker() == Some(RuntimePickerKind::Speed),
-                                    disabled: false,
-                                    options: speed_options,
-                                    selected_value: selected_speed,
-                                    on_toggle: move |_| {
-                                        open_picker.set(Some(RuntimePickerKind::Speed));
-                                    },
-                                    on_close: move |_| open_picker.set(None),
-                                    on_select: move |value: String| {
-                                        app.with_mut(|state| {
-                                            if value == AGENT_DEFAULT_VARIANT {
-                                                state.runtime.speed_override = None;
-                                            } else {
-                                                state.runtime.set_speed_override(kanto_contracts::providers::SpeedVariant::from_label(&value));
-                                            }
-                                        });
-                                        open_picker.set(None);
-                                    },
-                                }
-                            }
-                            AdvancedSettingsEntry {
-                                error: snapshot.settings.runtime_error.clone().filter(|message| message == "Couldn't open settings. Try again."),
-                                on_open: move |_| {
-                                    app.write().settings.runtime_error = None;
-                                    if crate::features::model_settings::open(app).is_err() {
-                                        app.write().settings.runtime_error = Some("Couldn't open settings. Try again.".into());
-                                    } else {
-                                        runtime_open.set(false); open_picker.set(None);
-                                    }
+                                speeds: speed_options,
+                                speed_selected: selected_speed,
+                                on_speed: move |value: String| {
+                                    app.write().runtime.set_speed_override(kanto_contracts::providers::SpeedVariant::from_label(&value));
                                 },
-                            }
+                                pools: Some(rsx! { crate::features::provider_catalog::pool_picker::ComposerPoolSelection { app, active: model_picker_open, on_selected: move |_| open_picker.set(None) } }),
+                                pool_selected: pool_alias.is_some(),
+                                app,
+                                disabled: crate::features::conversations::run::runtime_save_pending(&app.read()),
                             }
                             }
                             ContextUsageIndicator {
+                                estimate: transcript_tokens(&snapshot.chat.messages),
                                 chat_id: snapshot.chat.selected_chat as i64,
                                 usage: snapshot.chat.context_usage.clone(),
                                 provider_id: effective_provider.clone(),
@@ -784,51 +765,90 @@ pub(crate) fn RetainedComposer(
                             }
                         }
                         }
+                        // The whole right group (call controls, mic, queue, stop, send) is
+                        // the Send slot, so the mic's width counts before pills reflow.
                         Div { class: if phone_layout { "mobile-toolbar-right flex min-w-0 items-center [gap:8px] [flex:0_0_auto]" } else { "composer-actions" },
+                            onresize: move |event: ResizeEvent| if let Ok(size) = event.data().get_border_box_size() {
+                                geometry.measure(Some(Slot::Send), size.width);
+                            },
                             crate::features::voice_call::CallControls {
                                 app,
                                 compact: compact || phone_layout,
-                                entry: compact && !phone_layout,
                             }
-                            if let Some(media) = media.filter(|_| compact) {
+                            // Dictation sits beside send, as in ChatGPT; the phone keeps it in its drawer.
+                            if let Some(media) = media.filter(|_| !phone_layout) {
                                 crate::features::media_interaction::DictationMic {
-                                    app, media,
-                                    class: "grid size-9 shrink-0 place-items-center rounded-full border-0 bg-transparent text-kanto-secondary outline-none hover:bg-kanto-hover focus-visible:outline-2 focus-visible:outline-kanto-accent".to_string(),
-                                    on_insert: move |dictation| crate::features::conversations::composer::dictation::insert(app, dictation),
+                                    app, media, class: "composer-mic".to_string(),
                                 }
                             }
-                            if can_queue {
+                            if can_queue && !asking {
                                 Button { class: "composer-queue-add sk-btn", r#type: "button",
                                     aria_label: "Queue message", title: "Queue message",
                                     onclick: move |_| guarded_queue.call(()),
                                     IconSend {}
                                 }
                             }
+                            if asking && run_active {
+                                Button { class: "composer-stop", r#type: "button",
+                                    aria_label: "Stop generating", title: "Stop generating",
+                                    onclick: move |_| crate::features::conversations::run::cancel_current_run(app),
+                                    svg { width: "18", height: "18", view_box: "0 0 24 24", "aria-hidden": "true", style: "fill:currentColor;stroke:none",
+                                        rect { x: "5", y: "5", width: "14", height: "14", rx: "3" }
+                                    }
+                                }
+                            }
+                            if asking {
+                                Button { class: "request-answer", r#type: "button",
+                                    aria_label: "Answer the question",
+                                    disabled: !reply_field.as_ref().is_some_and(request_bar::ReplyEditor::ready),
+                                    onclick: move |_| {
+                                        if let Some(editor) = &reply_field { editor.advance.call(()); }
+                                    },
+                                    "Answer"
+                                }
+                            } else {
                             Button {
-                                class: if phone_layout { (if can_send || run_active { "mobile-send-btn grid size-11 shrink-0 place-items-center rounded-full border-0 bg-kanto-primary text-kanto-inverse outline-none transition-[opacity,transform] duration-150 hover:opacity-85 focus-visible:outline-2 focus-visible:outline-kanto-accent active:scale-[.96] active" } else { "mobile-send-btn grid size-11 shrink-0 place-items-center rounded-full border-0 bg-kanto-raised text-kanto-muted outline-none focus-visible:outline-2 focus-visible:outline-kanto-accent disabled:opacity-100" }).to_owned() } else { format!("{} {}", if compact { "min-h-[max(44px,calc(44px/var(--ui-scale,1)))] min-w-[max(44px,calc(44px/var(--ui-scale,1)))]" } else { "" }, if can_send || run_active {
+                                class: if phone_layout { (if can_send || run_active { "mobile-send-btn grid size-11 shrink-0 place-items-center rounded-full border-0 bg-kanto-primary text-kanto-inverse outline-none transition-[opacity,transform] duration-150 hover:opacity-85 focus-visible:outline-2 focus-visible:outline-kanto-accent active:scale-[.96] active" } else { "mobile-send-btn grid size-11 shrink-0 place-items-center rounded-full border-0 bg-kanto-raised text-kanto-muted outline-none focus-visible:outline-2 focus-visible:outline-kanto-accent disabled:opacity-100" }).to_owned() } else { format!("{} {}", if compact { "min-h-[max(44px,calc(44px/var(--ui-scale,1)))] min-w-[max(44px,calc(44px/var(--ui-scale,1)))]" } else { "" }, if can_send || run_active || call_ready {
                                     "composer-send flex cursor-pointer items-center justify-center rounded-full border-0 bg-kanto-primary text-kanto-inverse outline-none transition-opacity duration-150 hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kanto-accent active:opacity-70"
                                 } else {
                                     "composer-send flex cursor-default items-center justify-center rounded-full border-0 bg-kanto-raised text-kanto-muted"
                                 }) },
-                                onresize: move |event: ResizeEvent| if let Ok(size) = event.data().get_border_box_size() {
-                                    geometry.measure(Some(Slot::Send), size.width);
-                                },
-                                aria_label: if run_active { "Stop generating" } else if attachment_uploads > 0 { "Wait for attachments to finish" } else if phone_layout && attachments_block_send { "Resolve attachment before sending" } else if goal_pending { "Wait for goal command" } else if goal_command { "Apply goal command" } else if send_runtime_ready { "Send message" } else { "Connect a provider before sending" },
-                                disabled: !can_send && !run_active,
-                                onclick: move |_| guarded_send.call(()),
-                                if run_active { StopIcon { phone: phone_layout } } else { IconSend {} }
+                                "data-reduced": (!phone_layout).then(|| reduced.to_string()),
+                                aria_label: if run_active { "Stop generating" } else if call_ready { "Start a call" } else if attachment_uploads > 0 { "Wait for attachments to finish" } else if phone_layout && attachments_block_send { "Resolve attachment before sending" } else if goal_pending { "Wait for goal command" } else if goal_command { "Apply goal command" } else if send_runtime_ready { "Send message" } else { "Connect a provider before sending" },
+                                disabled: !can_send && !run_active && !call_ready,
+                                onclick: move |_| if call_ready { crate::features::voice_call::start_call(app) } else { guarded_send.call(()) },
+                                if run_active { StopIcon { phone: phone_layout } } else if phone_layout { IconSend {} } else { SendIcons { call: call_ready } }
+                            }
                             }
                         }
                     }
                 }
-                if !phone_layout && !compact {
-                    Div { class: "composer-checkout", aria_label: "Project context",
-                        Div { class: "composer-project-slot", crate::features::projects::ProjectPicker { app } }
-                        // The middle: the last reply's stats, nothing before the first reply.
-                        Div { class: "composer-checkout-stats",
-                            if has_messages { crate::features::developer::MetricsFooter { app, inline: true } }
+                if let Some(line) = blocked {
+                    p { class: "composer-blocked", role: "status", "{line}" }
+                }
+                // A chat a bot started: where it works, quietly, where the
+                // working copy would show. The phone's header names the
+                // project, so its line starts at the copy.
+                if let Some(place) = bot_place.as_ref() {
+                    if let Some(text) = if phone_layout { place.copy.clone() } else { Some(place.line.clone()).filter(|l| !l.is_empty()) } {
+                        Div { class: "composer-bot-place", title: "{place.title}",
+                            span { class: "composer-branch",
+                                BranchIcon {}
+                                span { class: "composer-bot-place-text", "{text}" }
+                            }
                         }
-                        Div { class: "composer-checkout-end", crate::features::projects::worktrees::WorktreePicker { app } }
+                    }
+                }
+                if !phone_layout && !compact && !has_messages && !messenger {
+                    // The project is picked in the toolbar pill; with none, no git either, so
+                    // the row has only the recovery entry.
+                    Div { class: "composer-checkout",
+                        Div { class: "composer-checkout-end",
+                            if !crate::features::projects::selected_value(&snapshot).is_empty() {
+                                crate::features::projects::worktrees::WorktreePicker { app }
+                            }
+                            crate::features::recovered_drafts::RecoveryEntry { app, compact: true }
+                        }
                     }
                 }
             }
@@ -837,53 +857,83 @@ pub(crate) fn RetainedComposer(
 }
 
 #[component]
-fn AdvancedSettingsEntry(
-    on_open: EventHandler<()>,
-    #[props(default)] error: Option<String>,
-) -> Element {
-    let layout = try_use_context::<crate::features::conversations::composer::Cascading>();
-    let inactive =
-        layout.is_some_and(|layout| !(layout.available)() && (layout.selected)().is_some());
-    rsx! { Button { class: "runtime-category runtime-advanced", r#type: "button", aria_haspopup: "dialog",
-        inert: inactive.then_some("true"), onclick: move |_| on_open.call(()),
-        span { "Advanced model settings" } crate::components::shared::icons::IconChevronDown {}
+fn StopIcon(#[props(default)] phone: bool) -> Element {
+    if !phone {
+        // Desktop: the mock's 20px stop square.
+        return rsx! {
+            svg { class: "send-stop", style: "fill:currentColor;stroke:none", view_box: "0 0 24 24", "aria-hidden": "true",
+                rect { x: "5", y: "5", width: "14", height: "14", rx: "3" }
+            }
+        };
     }
-    if let Some(error) = error {
-        p { class: "px-2 py-2 text-xs text-kanto-danger", role: "alert", "{error}" }
-    } }
+    rsx! {
+        svg { style: "fill:currentColor;stroke:none", view_box: "0 0 24 24", class: "size-[18px]",
+            rect { x: "7", y: "7", width: "10", height: "10", rx: "1.5" }
+        }
+    }
 }
 
+/// The send button's two faces, stacked in place: the up arrow, and the
+/// waveform that starts a call while nothing is typed. They cross-fade; the
+/// button never moves or resizes.
 #[component]
-fn StopIcon(#[props(default)] phone: bool) -> Element {
+fn SendIcons(call: bool) -> Element {
     rsx! {
-        svg { style: "fill:currentColor;stroke:none", view_box: "0 0 24 24", class: if phone { "size-[18px]" } else { "size-4 fill-current" },
-            rect { x: "7", y: "7", width: "10", height: "10", rx: "1.5" }
+        span { class: "send-icons", "data-mode": if call { "call" } else { "send" }, "aria-hidden": "true",
+            span { class: "send-icon send-icon-up",
+                svg { width: "19", height: "19", view_box: "0 0 24 24", style: "fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round",
+                    path { d: "m5 12 7-7 7 7" }
+                    path { d: "M12 19V5" }
+                }
+            }
+            span { class: "send-icon send-icon-call",
+                svg { width: "18", height: "18", view_box: "0 0 24 24", style: "fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round",
+                    path { d: "M2 10v3" }
+                    path { d: "M6 6v11" }
+                    path { d: "M10 3v18" }
+                    path { d: "M14 8v7" }
+                    path { d: "M18 5v13" }
+                    path { d: "M22 10v3" }
+                }
+            }
         }
     }
 }
 
 #[component]
 fn ContextUsageIndicator(
+    estimate: u64,
     chat_id: i64,
     usage: Option<kanto_contracts::conversations::sessions::ChatContextUsage>,
     provider_id: String,
     model: Option<kanto_contracts::providers::catalog::CatalogModelView>,
 ) -> Element {
+    use kanto_frontend_shared::presentation::usage::{context_usage, ContextWindow};
+
     let model_id = model
         .as_ref()
         .map(|model| model.id.clone())
         .unwrap_or_default();
-    let projected = crate::features::conversations::composer::usage::project(
+    let projected = context_usage(
         usage.as_ref(),
         chat_id,
         &provider_id,
         &model_id,
-        model
-            .as_ref()
-            .and_then(|model| model.capabilities.context_window.value().copied()),
+        ContextWindow::CatalogFirst(
+            model
+                .as_ref()
+                .and_then(|model| model.capabilities.context_window.value().copied()),
+        ),
     );
-    let percent = projected.percent();
-    let costs = projected.costs;
+    // Reported counts win; otherwise the transcript gives an estimate, which
+    // the tooltip says plainly ("About …").
+    let estimated = projected.used.is_none();
+    let used = projected.used.unwrap_or(estimate);
+    let percent = projected
+        .window
+        .filter(|_| used > 0)
+        .map(|window| (used as f64 / window as f64 * 100.0).min(100.0))
+        .filter(|percent| *percent >= 1.0 || !estimated);
     let total_cost = projected.total_cost();
     let geometry = try_use_context::<layout::ComposerLayout>();
     // With no measured share there is nothing to show, and the toolbar gets
@@ -897,20 +947,13 @@ fn ContextUsageIndicator(
     let Some(progress) = percent else {
         return rsx! {};
     };
-    let context_label = format!(
-        "{} / {}",
-        projected
-            .used
-            .map(format_tokens)
-            .unwrap_or_else(|| "—".into()),
-        projected
-            .window
-            .map(format_tokens)
-            .unwrap_or_else(|| "—".into()),
-    );
     let share = format_percent(progress);
-    let headline = format!("{share}% context");
-    let label = format!("{headline}; cost {}", format_cost(total_cost));
+    let headline = context_line(progress, estimated);
+    let tokens = format!(
+        "{} of {} tokens",
+        format_tokens(used),
+        projected.window.map(format_tokens).unwrap_or_default()
+    );
     let level = if progress >= 95.0 {
         "full"
     } else if progress >= 80.0 {
@@ -928,7 +971,7 @@ fn ContextUsageIndicator(
                 geometry.measure(Some(Slot::Context), size.width + 8.0);
             },
             tabindex: "0",
-            aria_label: label,
+            aria_label: "{headline}",
             svg { class: "overflow-visible", width: "20", height: "20", view_box: "0 0 20 20", "aria-hidden": "true",
                 g { transform: "rotate(-90 10 10)",
                     circle { class: "context-ring-track", fill: "none", stroke_width: "2", cx: "10", cy: "10", r: "8" }
@@ -942,20 +985,10 @@ fn ContextUsageIndicator(
             span { class: "context-percent", aria_hidden: "true", "{share}%" }
             Div { class: "composer-context-tooltip absolute bottom-[calc(100%+10px)] right-0 z-30 hidden group-hover:block group-focus-visible:block", role: "tooltip",
                 strong { class: "usage-headline", "{headline}" }
-                Div { class: "mt-2 h-1 overflow-hidden rounded-full bg-kanto-selected",
-                    Div { class: "h-full bg-kanto-accent", style: "width: {progress}%;" }
+                span { "{tokens}" }
+                if total_cost.is_some() {
+                    span { "{format_cost(total_cost)} so far" }
                 }
-                dl { class: "usage-rows",
-                    Div { dt { "Context" } dd { "{context_label}" } }
-                }
-                dl { class: "usage-rows",
-                    Div { dt { strong { "Cost" } } dd { strong { "{format_cost(total_cost)}" } } }
-                    CostRow { label: "Input", cost: costs[0] }
-                    CostRow { label: "Cache read", cost: costs[1] }
-                    CostRow { label: "Cache write", cost: costs[2] }
-                    CostRow { label: "Output", cost: costs[3] }
-                }
-                Div { class: "usage-source", "{provider_id}/{model_id}" }
             }
         }
     }
@@ -970,9 +1003,114 @@ fn format_percent(value: f64) -> String {
     }
 }
 
+/// "42% of context used", or "About 42% …" while the figure is an estimate.
+fn context_line(percent: f64, estimated: bool) -> String {
+    format!(
+        "{}{}% of context used",
+        if estimated { "About " } else { "" },
+        format_percent(percent)
+    )
+}
+
+/// The transcript's size when the provider has not reported a count: about
+/// four characters a token, from the latest compaction on, reasoning left out.
+fn transcript_tokens(messages: &[crate::features::conversations::state::ChatMessage]) -> u64 {
+    use crate::features::conversations::state::MessageRole;
+    let start = messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::Compaction)
+        .unwrap_or(0);
+    messages[start..]
+        .iter()
+        .filter(|message| message.role != MessageRole::Thinking)
+        .map(|message| (message.content.len() as u64).div_ceil(4))
+        .sum()
+}
+
+#[derive(Clone, Copy)]
+struct Blocked {
+    quiet: bool,
+    running: bool,
+    tried_mid_run: bool,
+    model_ready: bool,
+    model_chosen: bool,
+    any_provider: bool,
+}
+
+/// Why Send can't go, in one short line; nothing while it can. Only a
+/// missing model holds it: a signed-out account says so in the chat.
+fn blocked_line(state: Blocked) -> Option<String> {
+    if state.quiet {
+        return None;
+    }
+    if state.running {
+        return state
+            .tried_mid_run
+            .then(|| "Still replying. Stop it to send this.".to_owned());
+    }
+    if state.model_ready || state.model_chosen {
+        None
+    } else if state.any_provider {
+        Some("Pick a model to send".to_owned())
+    } else {
+        Some("Connect a provider to send".to_owned())
+    }
+}
+
 #[component]
-fn CostRow(label: &'static str, cost: Option<f64>) -> Element {
-    rsx! { Div { dt { "{label}" } dd { "{format_cost(cost)}" } } }
+fn BranchIcon() -> Element {
+    rsx! {
+        svg { width: "13", height: "13", view_box: "0 0 24 24", "aria-hidden": "true",
+            style: crate::components::shared::icons::OUTLINE_ICON_STYLE,
+            circle { cx: "6", cy: "6", r: "3" }
+            circle { cx: "18", cy: "6", r: "3" }
+            circle { cx: "6", cy: "18", r: "3" }
+            path { d: "M18 9a9 9 0 0 1-9 9M6 9v6" }
+        }
+    }
+}
+
+/// The empty chat's greeting: a bot's own face and starters, the project it
+/// works in, or an open question.
+#[component]
+fn EmptyChatHeading(app: Signal<AppState>) -> Element {
+    let state = app.read();
+    if let Some(bot) = crate::features::conversations::botchat::intro_bot(&state) {
+        drop(state);
+        return rsx! { crate::features::conversations::botchat::Intro { app, bot } };
+    }
+    let project = crate::features::projects::selected_title(&state);
+    let locked =
+        crate::features::projects::directory_locked(&state) || state.projects.pending.is_some();
+    drop(state);
+    rsx! {
+        if let Some(project) = project {
+            h1 { "What’s next in " strong { "{project}" } "?" }
+            Button { class: "composer-empty-skip", r#type: "button", disabled: locked,
+                onclick: move |_| crate::features::projects::select_value(app, String::new(), || {}),
+                "or just chat"
+            }
+        } else {
+            h1 { "What’s on your mind?" }
+        }
+    }
+}
+
+/// The level the pill shows, as the mock's `effortFor`: `wanted` when the model offers it (the
+/// provider's default wants the agent's level), else Medium, else the model's first level.
+/// None only for a model without levels.
+fn shown_effort(
+    levels: &[kanto_contracts::providers::ThinkingVariant],
+    wanted: kanto_contracts::providers::ThinkingVariant,
+    agent: kanto_contracts::providers::ThinkingVariant,
+) -> Option<kanto_contracts::providers::ThinkingVariant> {
+    use kanto_contracts::providers::ThinkingVariant::{Default, Medium};
+    let wanted = if wanted == Default { agent } else { wanted };
+    let offered = |level| level != Default && levels.contains(&level);
+    [wanted, Medium]
+        .into_iter()
+        .find(|level| offered(*level))
+        .or_else(|| levels.iter().copied().find(|level| *level != Default))
 }
 
 fn model_capability_summary(
@@ -1008,6 +1146,19 @@ fn composer_stage_modifiers(at_bottom: bool, animate: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pill_always_names_a_real_effort_when_the_model_has_levels() {
+        use kanto_contracts::providers::ThinkingVariant::{Default, High, Low, Max, Medium};
+        let claude = [Low, Medium, High, Max];
+        assert_eq!(shown_effort(&claude, High, Default), Some(High));
+        // The provider's default shows the agent's level, else Medium.
+        assert_eq!(shown_effort(&claude, Default, Max), Some(Max));
+        assert_eq!(shown_effort(&claude, Default, Default), Some(Medium));
+        // A level the model lacks falls back the same way; a model without Medium shows its first.
+        assert_eq!(shown_effort(&[Low, High], Max, Default), Some(Low));
+        assert_eq!(shown_effort(&[], High, Default), None);
+    }
 
     fn authenticated() -> AppState {
         let mut state = AppState::default();
@@ -1070,12 +1221,13 @@ mod tests {
             assert!(turn < 63, "Project picker did not settle");
         }
         let html = dioxus::ssr::pre_render(&dom);
-        // The wide popup matches the mock: no ellipsis, no group heading, the agent row first.
-        assert!(html.contains("placeholder=\"Search projects\""));
+        // The project | access panel, as the mock: Chat, then each project with its path.
+        assert!(html.contains("placeholder=\"Search projects…\""));
         assert!(html.contains("aria-label=\"Search projects\""));
         assert!(html.contains("/projects/kanto"));
         // Hydration markers wrap dynamic text, so match the words alone.
-        assert!(html.contains("Let the agent pick"));
+        assert!(html.contains("Chat"));
+        assert!(!html.contains("Let the agent pick"));
         assert!(!html.contains("class=\"composer-picker-group"));
         assert!(!html.contains("private working folder"));
         assert!(!html.contains("<details"));
@@ -1109,29 +1261,80 @@ mod tests {
         // the live wide composer, not hidden controls in the other presentation.
         let html = full.split_once("class=\"composer-surface").unwrap().1;
         assert_eq!(html.matches("aria-label=\"Add files\"").count(), 1);
-        assert_eq!(html.matches("aria-label=\"Choose project\"").count(), 1);
-        assert!(
-            html.find("aria-label=\"Add files\"").unwrap()
-                < html.find("aria-label=\"Choose project\"").unwrap()
-        );
-        // The wide strip names the project without a "Project:" prefix.
-        assert!(html.contains("class=\"composer-picker-label\">workspace</span>"));
-        assert!(html.contains("title=\"Choose project: workspace\""));
         assert!(!html.contains(">Saved files<"));
         assert!(!html.contains("Choose thinking variant"));
         assert_eq!(html.matches("<textarea").count(), 1);
         let toolbar = html.find("class=\"composer-toolbar").unwrap();
+        let add = html.find("aria-label=\"Add files\"").unwrap();
+        let pill = html
+            .find("class=\"runtime-trigger place-trigger\"")
+            .unwrap();
         let checkout = html.find("class=\"composer-checkout\"").unwrap();
-        let project = html.find("aria-label=\"Choose project\"").unwrap();
-        assert!(
-            toolbar < checkout && checkout < project,
-            "Project must be below the composer toolbar"
+        // Project | access is one pill in the toolbar right after +; the row
+        // under the card keeps the branch and worktree only.
+        assert!(toolbar < add && add < pill && pill < checkout, "{html}");
+        assert_eq!(
+            html.matches("class=\"runtime-trigger place-trigger\"")
+                .count(),
+            1
         );
+        // Attributes render in name order, so the pill starts at its button.
+        let pill = &html[html[..pill].rfind("<button").unwrap()..checkout];
+        assert!(
+            pill.contains("class=\"project-label\">workspace</span>"),
+            "{pill}"
+        );
+        assert!(pill.contains("title=\"Project and access\""), "{pill}");
+        assert!(pill.contains("aria-haspopup=\"dialog\""), "{pill}");
+        // A project always names its access: Write in the pill, in full for the label.
+        let label = "aria-label=\"Project: workspace, access: Workspace write\"";
+        assert!(pill.contains(label), "{pill}");
+        assert!(
+            pill.contains("class=\"composer-access-value\">Write</span>"),
+            "{pill}"
+        );
+        assert!(!html.contains("place-panel"));
         assert!(!html.contains("composer-access-trigger"));
+        assert!(!html.contains("aria-label=\"Choose project\""));
         assert!(!html.contains("Branch: Auto, not available yet"));
         // The branch chip waits for the real branch; it never says Auto.
         assert!(!html[checkout..].contains("Choose branch and worktree"));
         assert!(!html[checkout..].contains("Auto"));
+    }
+
+    #[test]
+    fn a_bot_chat_has_a_messenger_box_and_greets_with_the_bot() {
+        fn fixture() -> Element {
+            let app = use_signal(|| {
+                let mut state = authenticated();
+                state.bots.items.push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "b1", "name": "Juno", "icon": "", "instructions": "",
+                        "agent_id": "a", "provider": "p", "model": "m",
+                        "thinking_variant": "Default", "created_at": 1, "tag": "Plans your week",
+                    }))
+                    .unwrap(),
+                );
+                state.bots.pending_chat_bot = Some("b1".into());
+                state
+            });
+            rsx! { LandingView { has_messages: false, app, on_send: |_| {} } }
+        }
+        let mut dom = VirtualDom::new(fixture);
+        dom.rebuild_in_place();
+        let html = dioxus::ssr::render(&dom);
+        assert!(html.contains("placeholder=\"Message Juno\""), "{html}");
+        assert!(
+            html.contains("<h1>Juno</h1>") && html.contains("Plans your week"),
+            "{html}"
+        );
+        assert!(!html.contains("What’s on your mind?"), "{html}");
+        let surface = html.split_once("class=\"composer-surface").unwrap().1;
+        // + and send only: the bot's model and access are its own.
+        assert!(!surface.contains("class=\"composer-selectors"), "{surface}");
+        assert!(!surface.contains("composer-place"), "{surface}");
+        assert!(!surface.contains("aria-label=\"Model: "), "{surface}");
+        assert!(surface.contains("aria-label=\"Add files\""), "{surface}");
     }
 
     #[test]
@@ -1143,11 +1346,27 @@ mod tests {
         let mut dom = VirtualDom::new(fixture);
         dom.rebuild_in_place();
         let html = dioxus::ssr::render(&dom);
-        let strip = &html[html.find("class=\"composer-checkout\"").unwrap()..];
+        let place = html.find("class=\"composer-place\"").unwrap();
+        let place = &html[place..place + html[place..].find("composer-selectors").unwrap()];
+        // No project reads as Chat (its temp folder), never "No project", and
+        // the pill names its access: Chat | Write.
         assert!(
-            strip.contains("class=\"composer-picker-label\">No project</span>"),
-            "{strip}"
+            place.contains("class=\"project-label\">Chat</span>"),
+            "{place}"
         );
+        let label = "aria-label=\"Project: Chat, access: Workspace write\"";
+        assert!(place.contains(label), "{place}");
+        assert!(
+            place.contains("class=\"composer-access-value\">Write</span>"),
+            "{place}"
+        );
+        assert!(
+            !place.contains("No project") && !place.contains(">Auto<"),
+            "{place}"
+        );
+        assert!(!place.to_lowercase().contains("machine"), "{place}");
+        let strip = &html[html.find("class=\"composer-checkout\"").unwrap()..];
+        assert!(!strip.contains("Choose project"), "{strip}");
         assert!(!strip.contains("Auto"), "{strip}");
         assert!(!strip.to_lowercase().contains("machine"), "{strip}");
         assert!(!strip.contains(&"a".repeat(32)), "{strip}");
@@ -1157,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_empty_state_has_no_heading_and_the_context_ring_hides_when_unknown() {
+    fn wide_empty_state_greets_and_the_context_ring_hides_when_unknown() {
         fn fixture() -> Element {
             let app = use_signal(authenticated);
             rsx! { LandingView { has_messages: false, app, on_send: |_| {} } }
@@ -1165,7 +1384,8 @@ mod tests {
         let mut dom = VirtualDom::new(fixture);
         dom.rebuild_in_place();
         let html = dioxus::ssr::render(&dom);
-        assert!(!html.contains("<h1"), "{html}");
+        assert!(html.contains("What’s on your mind?"), "{html}");
+        assert!(!html.contains("How can I help"), "{html}");
         assert!(!html.contains("Connect a model provider in Settings to start chatting."));
         assert!(html.contains("Connect a provider"));
         assert!(!html.contains("class=\"composer-context-usage"));
@@ -1201,11 +1421,8 @@ mod tests {
             dom.rebuild_in_place();
             let html = dioxus::ssr::render(&dom);
             assert_eq!(html.contains(">Connect a provider</span>"), !picker);
-            assert_eq!(
-                html.contains("aria-label=\"Choose agent, model and effort\""),
-                picker
-            );
-            assert!(!html.contains("runtime-summary runtime-unavailable"));
+            assert_eq!(html.contains("aria-label=\"Model: "), picker);
+            assert!(!html.contains("runtime-unavailable"));
         }
     }
 
@@ -1215,6 +1432,7 @@ mod tests {
             CapabilityStatus, CatalogModelView, ModelProtocol,
         };
         let mut model = CatalogModelView {
+            family: None,
             id: "model".into(),
             label: "Model".into(),
             protocol: ModelProtocol::OpenAiResponses,
@@ -1231,6 +1449,174 @@ mod tests {
             model_capability_summary(&model),
             "OpenAI Responses · 1.0K context"
         );
+    }
+
+    #[test]
+    fn send_is_blocked_with_one_quiet_reason() {
+        let base = Blocked {
+            quiet: false,
+            running: false,
+            tried_mid_run: false,
+            model_ready: false,
+            model_chosen: true,
+            any_provider: true,
+        };
+        assert_eq!(
+            blocked_line(Blocked {
+                quiet: true,
+                ..base
+            }),
+            None
+        );
+        assert_eq!(
+            blocked_line(Blocked {
+                model_ready: true,
+                ..base
+            }),
+            None
+        );
+        assert_eq!(
+            blocked_line(Blocked {
+                running: true,
+                ..base
+            }),
+            None
+        );
+        assert_eq!(
+            blocked_line(Blocked {
+                running: true,
+                tried_mid_run: true,
+                ..base
+            })
+            .as_deref(),
+            Some("Still replying. Stop it to send this.")
+        );
+        // A chosen model on a signed-out account sends; the chat says why it didn't go.
+        assert_eq!(blocked_line(base), None);
+        assert_eq!(
+            blocked_line(Blocked {
+                model_chosen: false,
+                ..base
+            })
+            .as_deref(),
+            Some("Pick a model to send")
+        );
+        assert_eq!(
+            blocked_line(Blocked {
+                model_chosen: false,
+                any_provider: false,
+                ..base
+            })
+            .as_deref(),
+            Some("Connect a provider to send")
+        );
+    }
+
+    #[test]
+    fn context_line_says_about_only_for_an_estimate() {
+        assert_eq!(context_line(42.4, false), "42% of context used");
+        assert_eq!(context_line(42.4, true), "About 42% of context used");
+    }
+
+    #[test]
+    fn the_checkout_row_shows_before_the_first_message_only() {
+        fn fixture(has_messages: bool) -> Element {
+            let app = use_signal(authenticated);
+            rsx! { LandingView { has_messages, app, on_send: |_| {} } }
+        }
+        for has_messages in [false, true] {
+            let mut dom = VirtualDom::new_with_props(fixture, has_messages);
+            dom.rebuild_in_place();
+            let html = dioxus::ssr::render(&dom);
+            assert_eq!(html.contains("class=\"composer-checkout\""), !has_messages);
+            // No project, no git: the row stays quiet instead of saying "No worktree".
+            assert!(!html.contains("No worktree"), "{html}");
+            // The pill stays: a started chat opens the same panel.
+            let place = html.find("class=\"composer-place\"").unwrap();
+            let end = place + html[place..].find("composer-selectors").unwrap();
+            let pill = &html[place..end];
+            assert!(
+                pill.contains("class=\"project-label\">Chat</span>"),
+                "{pill}"
+            );
+            assert!(pill.contains("aria-haspopup=\"dialog\""), "{pill}");
+        }
+    }
+
+    #[test]
+    fn the_place_panel_lists_chat_first_and_the_access_levels_beside() {
+        use crate::features::conversations::composer::access;
+        use kanto_contracts::runs::access::AccessScope;
+        fn fixture(has_messages: bool) -> Element {
+            let app = use_signal(|| {
+                let mut state = authenticated();
+                state
+                    .projects
+                    .registered
+                    .push(kanto_contracts::projects::ProjectDirectory {
+                        id: "fixture-directory".into(),
+                        label: "workspace".into(),
+                        path: "/projects/workspace".into(),
+                        record_id: None,
+                    });
+                state.runtime.picker = Some(RuntimePickerKind::Project);
+                state
+            });
+            access::provide();
+            rsx! { LandingView { has_messages, app, on_send: |_| {} } }
+        }
+        for has_messages in [false, true] {
+            let mut dom = VirtualDom::new_with_props(fixture, has_messages);
+            dom.rebuild_in_place();
+            let html = dioxus::ssr::render(&dom);
+            let start = "class=\"runtime-menu runtime-panel place-panel with-side\"";
+            let at = html.find(start).expect(&html);
+            let panel = &html[html[..at].rfind("<div").unwrap()..];
+            assert!(
+                panel.contains("aria-label=\"Project and access\""),
+                "{panel}"
+            );
+            assert!(
+                panel.contains("placeholder=\"Search projects…\""),
+                "{panel}"
+            );
+            assert!(
+                panel.contains("<h3 class=\"runtime-group-name\">Project</h3>"),
+                "{panel}"
+            );
+            let chat = panel.find("<span>Chat</span>").expect(panel);
+            assert!(
+                chat < panel.find("<span>workspace</span>").expect(panel),
+                "{panel}"
+            );
+            assert!(panel.contains(">/projects/workspace</small>"), "{panel}");
+            assert!(panel.contains("<span>Add project…</span>"), "{panel}");
+            let head = "<div class=\"runtime-side-head\"><span>Access</span></div>";
+            assert!(panel.contains(head), "{panel}");
+            for scope in [
+                AccessScope::ReadOnly,
+                AccessScope::WorkspaceWrite,
+                AccessScope::AutoReview,
+                AccessScope::FullAccess,
+            ] {
+                let level = format!("<span>{}</span>", access::label(scope));
+                assert!(panel.contains(&level), "{panel}");
+            }
+            // The Access column is a group, its levels enabled while nothing runs,
+            // with a check on the chat's level.
+            let group = "<div class=\"runtime-side\" role=\"group\" aria-label=\"Access\">";
+            let side = &panel[panel.find(group).expect(panel)..];
+            let side = &side[..side.find("composer-selectors").expect(side)];
+            assert!(!side.contains("disabled"), "{side}");
+            let checked = "<span>Workspace write</span><span class=\"runtime-option-check\"><svg";
+            assert!(side.contains(checked), "{side}");
+            // A started chat keeps its project: the others open a new chat.
+            assert_eq!(
+                panel.contains("Opens a new chat here"),
+                has_messages,
+                "{panel}"
+            );
+        }
     }
 
     #[test]
@@ -1266,10 +1652,10 @@ mod tests {
         assert!(rules > 40);
         assert!(!css.contains('#'), "colours come from tokens");
         for value in [
-            "border-radius: 18px",
-            "height: 46px",
-            "margin: -14px 0 0",
-            "border-radius: 0 0 16px 16px",
+            "min-height: 96px; padding: 14px 16px 10px",
+            "border-radius: 26px",
+            "transition: stroke-dashoffset 340ms cubic-bezier(.22, 1, .36, 1)",
+            "margin: 6px 0 0; padding: 0 10px; border: 0",
         ] {
             assert!(css.contains(value), "{value}");
         }

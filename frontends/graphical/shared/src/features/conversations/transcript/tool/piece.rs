@@ -110,7 +110,7 @@ fn ProgressBar(label: String, value: f64, max: f64) -> Element {
                 span { class: "shrink-0 tabular-nums text-kanto-secondary", "{percent}%" }
             }
             div { class: "h-2 w-full overflow-hidden rounded-full bg-kanto-hover", role: "progressbar", "aria-label": "{label}",
-                "aria-valuemin": "0", "aria-valuemax": "{limit}", "aria-valuenow": "{shown}",
+                "aria-valuemin": "0", "aria-valuemax": "{max}", "aria-valuenow": "{value}",
                 div { class: "h-full rounded-full bg-kanto-accent", style: "width: {percent}%" }
             }
             if max != 100.0 {

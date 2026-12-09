@@ -1,21 +1,23 @@
-.kanto-source-editor[data-phone=true] .kanto-ide { position: relative; }
-.kanto-source-editor[data-phone=true] :is(.kanto-ide-activity, .kanto-ide-splitter) { display: none; }
-.kanto-source-editor[data-phone=true] .kanto-ide-side { display: none; }
-/* The open files are the screen's top row, drawn like the other tools' tops
-   (design mock phone-tools.css): soft pills, no strip lines. Mock px ×0.9. */
-.kanto-source-editor[data-phone=true] { --phone-editor-top: calc(52px / var(--ui-scale, 1) + env(safe-area-inset-top, 0px)); }
-.kanto-source-editor[data-phone=true][data-explorer=true] .kanto-ide-side { display: flex; position: absolute; inset: var(--phone-editor-top) 0 0 0; width: 100% !important; z-index: 5; }
-.kanto-source-editor[data-phone=true] .kanto-editor-file-tabs { align-items: center; gap: 3.6px; height: var(--phone-editor-top); min-height: 0; padding: env(safe-area-inset-top, 0px) 3.6px 0 7.2px; border-bottom: 0; background: var(--kanto-canvas); scrollbar-width: none; }
-.kanto-source-editor[data-phone=true] .kanto-editor-file { max-width: 70vw; min-height: calc(44px / var(--ui-scale, 1)); border-right: 0; border-radius: 10.8px; }
-.kanto-source-editor[data-phone=true] .kanto-editor-file.selected { background: var(--kanto-raised); }
-.kanto-source-editor[data-phone=true] .kanto-editor-file-tab { gap: 5.4px; min-height: calc(44px / var(--ui-scale, 1)); padding-left: 10.8px; border-bottom: 0; border-radius: 10.8px; color: var(--kanto-text-secondary); font-size: 12.6px; font-weight: 500; }
-.kanto-source-editor[data-phone=true] .kanto-editor-file.selected .kanto-editor-file-tab { color: var(--kanto-text-primary); background: transparent; box-shadow: none; }
-.kanto-source-editor[data-phone=true] .kanto-editor-close { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: calc(44px / var(--ui-scale, 1)); margin-right: 1.8px; border-radius: 9px; }
-.kanto-source-editor[data-phone=true] .kanto-editor-dirty { color: var(--kanto-warning); }
-.kanto-source-editor[data-phone=true] .phone-editor-file-icon { color: var(--kanto-link); flex: none; }
-.phone-editor-explorer { order: 1; margin-left: auto; display: grid; place-items: center; width: max(44px, calc(44px / var(--ui-scale, 1))); height: max(44px, calc(44px / var(--ui-scale, 1))); flex: none; border: 0; border-radius: 10.8px; background: transparent; color: var(--kanto-text-secondary); }
-.phone-editor-explorer svg { width: 16px; height: 16px; }
-.phone-editor-statusbar { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 10px env(safe-area-inset-bottom, 0px); border-top: 1px solid var(--kanto-border); color: var(--kanto-text-muted); font-size: 11px; }
-.phone-editor-statusbar > span:first-child { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.phone-editor-statusbar button { min-height: 44px; border: 0; background: transparent; color: var(--kanto-text-secondary); font-size: 11px; }
-.kanto-source-editor[data-phone=true] .kanto-editor-viewport { font-size: 12px; }
+/* The phone editor, after the design mock: the open file as the top bar's
+   title, the open files in a sheet behind Files, touch-sized rows. */
+.kanto-source-editor[data-phone=true] { --phone-touch: max(44px, calc(44px / var(--ui-scale, 1))); }
+.kanto-editor-phonebar { gap: 4px; padding-inline: 4px; }
+.kanto-editor-phonebar h2 { flex: 1; min-width: 0; margin: 0; overflow: hidden; color: var(--kanto-text-primary); font-size: 15px; font-weight: 600; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
+.kanto-editor-phonebar-icon { display: grid; flex: none; place-items: center; width: var(--phone-touch); height: var(--phone-touch); padding: 0; border: 0; border-radius: 10px; background: transparent; color: var(--kanto-text-primary); }
+.kanto-editor-phonebar-icon:disabled { opacity: .45; }
+.kanto-editor-phonebar > h2:first-child { padding-left: var(--phone-touch); }
+.kanto-source-editor[data-phone=true] .kanto-editor-tree { padding-bottom: 0; }
+.kanto-source-editor[data-phone=true] .kanto-editor-layout[data-tree=open] .kanto-editor-main > :not(.kanto-editor-phonebar) { visibility: hidden; }
+.kanto-source-editor[data-phone=true] .kanto-editor-layout[data-tree=open] .kanto-editor-tree { top: calc(var(--phone-touch) + 1px); }
+.kanto-source-editor[data-phone=true] .kanto-explorer-tools { flex-wrap: wrap; }
+.kanto-source-editor[data-phone=true] :is(.kanto-tree-row, .kanto-history-row, .kanto-segmented > button, .kanto-history-more) { min-height: var(--phone-touch); }
+.kanto-source-editor[data-phone=true] .kanto-editor-icon { min-width: var(--phone-touch); min-height: var(--phone-touch); }
+.kanto-source-editor[data-phone=true] .kanto-history-row { flex: none; line-height: 1.5; }
+.kanto-source-editor[data-phone=true] .kanto-history-message { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+.kanto-source-editor[data-phone=true] .kanto-editor-status { gap: 8px; min-height: var(--phone-touch); padding: 0 12px env(safe-area-inset-bottom, 0px); font-size: 12px; }
+.kanto-source-editor[data-phone=true] .kanto-editor-status .grow,
+.kanto-source-editor[data-phone=true] .kanto-editor-status .kanto-editor-cursor { display: none; }
+.kanto-editor-language-trigger { min-width: var(--phone-touch); min-height: var(--phone-touch); margin-left: auto; padding: 0 4px; border: 0; background: transparent; color: var(--kanto-text-secondary); font: inherit; }
+.kanto-editor-sheet-title { margin: 0 0 8px; padding: 0 4px; color: var(--kanto-text-primary); font-size: 15px; font-weight: 600; }
+.kanto-editor-sheet-empty { padding: 12px 4px; color: var(--kanto-text-muted); font-size: 13px; }
+.kanto-editor-sheet-check { display: inline-flex; flex: none; margin-left: auto; color: var(--kanto-text-primary); }

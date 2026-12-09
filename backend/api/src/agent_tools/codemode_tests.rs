@@ -1,44 +1,21 @@
-use kanto_contracts::{configuration::Codemode, providers::wire::ToolCall};
-use kanto_runtime::tools::{codemode::execute, codemode::expose, registry::builtin_tools};
+use kanto_contracts::{
+    configuration::Codemode, providers::wire::ToolCall, runs::AgentEvent, tools::ToolPresentation,
+};
+use kanto_runtime::tools::{codemode::execute, registry::builtin_tools};
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicUsize;
-
-#[test]
-fn only_offers_exec_with_compact_js_signatures() {
-    let mut config = kanto_contracts::configuration::Configuration::default();
-    config.preferences.codemode = Codemode::Only;
-    let request = serde_json::from_value(json!({"chat_id":1,"prompt":"fixture","execution_principal":"owner","access_scope":"full_access","configuration":config})).unwrap();
-    let tools = builtin_tools().to_vec();
-    let exposed = expose(&request, tools.clone());
-    assert_eq!(exposed.len(), 1);
-    assert_eq!(exposed[0].name, "exec");
-    assert!(exposed[0]
-        .description
-        .contains("file.read(path | {path, offset?, limit?}): Promise<string>"));
-    assert!(!exposed[0].description.contains("file.grep"));
-    assert!(!exposed[0].description.contains("\"properties\""));
-    println!(
-        "Only-mode definitions: {} characters",
-        serde_json::to_string(&exposed).unwrap().chars().count()
-    );
-    let off = crate::agent_runtime::rebind_admitted(&request, |map| {
-        map["configuration"]["preferences"]["codemode"] = json!("off");
-    });
-    assert_eq!(expose(&off, tools.clone()), tools);
-}
+use std::{collections::HashMap, sync::atomic::AtomicUsize};
 
 #[tokio::test]
 async fn javascript_uses_normal_tools_and_records_inner_events() {
-    use std::os::unix::fs::DirBuilderExt;
-    let root = std::env::temp_dir().join(format!("js-tools-{}", uuid::Uuid::new_v4()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .unwrap();
-    let root = std::fs::canonicalize(&root).unwrap();
-    let store = kanto_runtime::storage::installed::DurableStore::connect("sqlite::memory:")
-        .await
-        .unwrap();
+    let fixture = crate::test_directory::TestDirectory::new("js-tools");
+    let root = fixture.canonicalize().unwrap();
+    let data_dir = root.join("data");
+    std::fs::create_dir(&data_dir).unwrap();
+    let resources =
+        kanto_runtime::policy::access::native_effect_fixture::in_memory_resources(&data_dir)
+            .await
+            .unwrap();
+    let store = &resources.store;
     let pool = store.database.sqlite_pool().unwrap();
     sqlx::query("insert into users(id,username,role,enabled,created_at,updated_at) values('owner','owner','admin',true,1,1)").execute(pool).await.unwrap();
     let now = kanto_runtime::storage::unix_timestamp().unwrap() as i64;
@@ -49,18 +26,16 @@ async fn javascript_uses_normal_tools_and_records_inner_events() {
         .await
         .unwrap()
         .unwrap();
+    let source = root.join("project");
+    std::fs::create_dir(&source).unwrap();
     let project = kanto_runtime::projects::selection::select(
         &store.database,
         &owner,
-        kanto_contracts::projects::ProjectTarget::Directory(root.to_str().unwrap().into()),
+        kanto_contracts::projects::ProjectTarget::Directory(source.to_str().unwrap().into()),
         None,
     )
     .await
     .unwrap();
-    let data_dir = root.join("data");
-    std::fs::create_dir_all(&data_dir).unwrap();
-    let resources =
-        crate::resources::RuntimeResources::from_store(store.clone(), &data_dir).unwrap();
     let caller = kanto_runtime::identity::caller::AuthenticatedCaller::from_session(
         resources.clone(),
         session.token,
@@ -71,18 +46,20 @@ async fn javascript_uses_normal_tools_and_records_inner_events() {
     let mut configuration = kanto_runtime::configuration::service::load(&store.database, &owner)
         .await
         .unwrap();
-    configuration.preferences.codemode = Codemode::Only;
+    configuration.preferences.model_rules.all.codemode = Some(Codemode::Only);
     kanto_runtime::configuration::service::save_verified(&resources, &caller, configuration)
         .await
         .unwrap();
-    let request = super::execution_tests::saved_budget::admit_bot_for_project(
+    let grant = project.directory.unwrap().id;
+    let (request, _) = super::execution_tests::saved_budget::admit_bot_for_project(
         &resources,
         &caller,
         "js-test",
         "Write fixture files",
-        project.directory.map(|directory| directory.id),
+        &grant,
     )
     .await;
+    let copy = kanto_runtime::bots::grants::copy_path(&data_dir, request.bot_id().unwrap(), &grant);
     let budget = AtomicUsize::new(0);
     let chat = request.chat_id();
     kanto_runtime::policy::access::native_effect_fixture::scope(&resources, &caller, &request, "js-test", async {
@@ -90,7 +67,8 @@ async fn javascript_uses_normal_tools_and_records_inner_events() {
         let call = ToolCall { id:"first".into(), name:"exec".into(), arguments:json!({"code":code}) };
         let result = execute(&store.database, &data_dir, &resources.credential_store, &resources.credentials, &resources.handles, &request, chat, "js-test", 0, &call, &budget, builtin_tools()).await;
         assert!(result.ok, "{}", result.output);
-        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "hello\n");
+        assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "hello\n");
+        assert!(!source.join("a.txt").exists());
         let audit: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(audit["calls"].as_array().unwrap().len(), 4);
         assert!(audit["calls"].as_array().unwrap().iter().all(|c| c["event_recorded"] == true));
@@ -99,29 +77,57 @@ async fn javascript_uses_normal_tools_and_records_inner_events() {
         assert_eq!(methods, ["file.write", "file.read", "todo.write", "todo.list"]);
         let events = kanto_runtime::storage::db::queries::runs::agent_events_after(&store.database, "js-test", 0).await.unwrap();
         assert!(events.len() >= 8, "Each inner call has start and result events.");
-        let mut starts = 0;
-        let mut results = 0;
+        let mut starts = HashMap::new();
+        let mut results = HashMap::new();
         for (_, event) in &events {
-            // The finished call keeps the link to the exec call that made it.
-            if let kanto_contracts::runs::AgentEvent::ToolResult { call_id, presentation_json, .. } = serde_json::from_str(event).unwrap() {
-                let view: kanto_contracts::tools::ToolPresentation = serde_json::from_str(&presentation_json.unwrap()).unwrap();
-                assert!(call_id.starts_with("first:js:"), "{call_id}");
-                assert_eq!(view.parent_call_id.as_deref(), Some("first"));
-                results += 1;
-            }
-            if let kanto_contracts::runs::AgentEvent::ToolStarted { name, presentation_json, .. } = serde_json::from_str(event).unwrap() {
-                let view: kanto_contracts::tools::ToolPresentation = serde_json::from_str(&presentation_json.unwrap()).unwrap();
-                let nested = ToolCall { id: String::new(), name, arguments: view.arguments.clone() };
-                let mut direct = kanto_runtime::tools::presentation::presentation(&nested).await;
-                direct.parent_call_id = Some(call.id.clone());
-                direct.script_method = view.script_method.clone();
-                assert!(view.script_method.as_deref().is_some_and(|name| name.contains('.')));
-                assert_eq!(view, direct);
-                starts += 1;
+            match serde_json::from_str::<AgentEvent>(event).unwrap() {
+                AgentEvent::ToolResult {
+                    call_id,
+                    name,
+                    presentation_json,
+                    ..
+                } => {
+                    let view: ToolPresentation =
+                        serde_json::from_str(&presentation_json.unwrap()).unwrap();
+                    assert!(call_id.starts_with("first:js:"), "{call_id}");
+                    assert_eq!(view.parent_call_id.as_deref(), Some("first"));
+                    assert!(results
+                        .insert(call_id, (name, view.script_method.unwrap()))
+                        .is_none());
+                }
+                AgentEvent::ToolStarted {
+                    call_id,
+                    name,
+                    presentation_json,
+                    ..
+                } => {
+                    let view: ToolPresentation =
+                        serde_json::from_str(&presentation_json.unwrap()).unwrap();
+                    let nested = ToolCall {
+                        id: call_id.clone(),
+                        name: name.clone(),
+                        arguments: view.arguments.clone(),
+                    };
+                    let mut direct = kanto_runtime::tools::presentation::presentation(&nested).await;
+                    direct.parent_call_id = Some(call.id.clone());
+                    direct.script_method = view.script_method.clone();
+                    assert!(view.script_method.as_deref().is_some_and(|name| name.contains('.')));
+                    assert_eq!(view, direct);
+                    assert!(starts
+                        .insert(call_id, (name, view.script_method.unwrap()))
+                        .is_none());
+                }
+                _ => {}
             }
         }
-        assert_eq!(starts, 4);
-        assert_eq!(results, 4);
+        assert_eq!(starts, results);
+        for entry in audit["calls"].as_array().unwrap() {
+            let id = entry["call_id"].as_str().unwrap();
+            let (name, method) = starts.remove(id).expect("audit entry must have a unique start");
+            assert_eq!(entry["name"].as_str(), Some(name.as_str()), "{id}");
+            assert_eq!(entry["method"].as_str(), Some(method.as_str()), "{id}");
+        }
+        assert!(starts.is_empty(), "every start must appear in the audit");
         let second = ToolCall { id:"second".into(), arguments:json!({"code":"typeof saved"}), ..call.clone() };
         let result = execute(&store.database, &data_dir, &resources.credential_store, &resources.credentials, &resources.handles, &request, chat, "js-test", 0, &second, &budget, builtin_tools()).await;
         assert!(result.ok && result.output.contains("undefined"), "{}", result.output);
@@ -142,8 +148,7 @@ async fn javascript_uses_normal_tools_and_records_inner_events() {
         let write = ToolCall { id:"denied".into(), arguments:json!({"code":"await file.write({path:'denied.txt',content:'no'})"}), ..call };
         let result = execute(&store.database, &data_dir, &resources.credential_store, &resources.credentials, &resources.handles, &readonly, chat, "js-test", 0, &write, &budget, builtin_tools()).await;
         assert!(!result.ok);
-        assert!(!root.join("denied.txt").exists());
+        assert!(!copy.join("denied.txt").exists());
         Ok(())
     }).await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }

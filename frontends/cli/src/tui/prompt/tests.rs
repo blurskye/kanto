@@ -10,7 +10,6 @@ fn bracketed_paste_is_one_grapheme_safe_multiline_undo_transaction() {
     let result = handle_event(
         &mut editor,
         &Event::Paste("a👩‍💻e\u{301}界\r\nsecond\x1b\0".into()),
-        false,
         2,
         false,
     );
@@ -23,7 +22,6 @@ fn bracketed_paste_is_one_grapheme_safe_multiline_undo_transaction() {
     handle_event(
         &mut editor,
         &key(KeyCode::Char('z'), KeyModifiers::CONTROL),
-        false,
         2,
         false,
     );
@@ -31,7 +29,6 @@ fn bracketed_paste_is_one_grapheme_safe_multiline_undo_transaction() {
     handle_event(
         &mut editor,
         &key(KeyCode::Char('y'), KeyModifiers::CONTROL),
-        false,
         2,
         false,
     );
@@ -42,21 +39,18 @@ fn bracketed_paste_is_one_grapheme_safe_multiline_undo_transaction() {
     handle_event(
         &mut editor,
         &key(KeyCode::Home, KeyModifiers::NONE),
-        false,
         2,
         false,
     );
     handle_event(
         &mut editor,
         &key(KeyCode::Left, KeyModifiers::NONE),
-        false,
         2,
         false,
     );
     handle_event(
         &mut editor,
         &key(KeyCode::Backspace, KeyModifiers::NONE),
-        false,
         2,
         false,
     );
@@ -71,7 +65,7 @@ fn explicit_newline_conventions_do_not_send_and_plain_enter_returns_intent_witho
     ] {
         let mut editor = Editor::default();
         editor.insert("draft");
-        let result = handle_event(&mut editor, &event, false, 0, false);
+        let result = handle_event(&mut editor, &event, 0, false);
         assert_eq!(editor.text(), "draft\n");
         assert!(result.intent.is_none());
         assert!(result.edited);
@@ -79,22 +73,12 @@ fn explicit_newline_conventions_do_not_send_and_plain_enter_returns_intent_witho
         let result = handle_event(
             &mut editor,
             &key(KeyCode::Enter, KeyModifiers::NONE),
-            false,
             0,
             false,
         );
         assert_eq!(result.intent, Some(UiIntent::Send));
         assert_eq!(editor.revision(), revision);
         assert_eq!(editor.text(), "draft\n");
-        assert!(handle_event(
-            &mut editor,
-            &key(KeyCode::Enter, KeyModifiers::NONE),
-            true,
-            0,
-            false,
-        )
-        .intent
-        .is_none());
     }
 }
 #[test]
@@ -104,13 +88,7 @@ fn tiny_width_multiline_cursor_motion_keeps_buffer_and_undo() {
     let revision = editor.revision();
     for width in [0, 1, 2, 80, 0] {
         for code in [KeyCode::Up, KeyCode::Left, KeyCode::Right, KeyCode::Down] {
-            let result = handle_event(
-                &mut editor,
-                &key(code, KeyModifiers::NONE),
-                false,
-                width,
-                false,
-            );
+            let result = handle_event(&mut editor, &key(code, KeyModifiers::NONE), width, false);
             assert!(result.consumed && !result.edited);
             let view = editor.viewport(width.max(1), 1);
             assert!(view.cursor_column < width.max(1) as usize);
@@ -134,7 +112,7 @@ fn prompt_does_not_steal_escape_stop_reading_or_shortcut_focus() {
         key(KeyCode::End, KeyModifiers::NONE),
         key(KeyCode::Char('k'), KeyModifiers::CONTROL),
     ] {
-        let result = handle_event(&mut editor, &event, true, 80, false);
+        let result = handle_event(&mut editor, &event, 80, false);
         assert!(!result.consumed);
         assert!(!result.edited);
         assert!(result.intent.is_none());
@@ -150,11 +128,10 @@ fn key_release_and_empty_enter_have_no_control_or_content_side_effects() {
         KeyModifiers::NONE,
         KeyEventKind::Release,
     ));
-    assert!(!handle_event(&mut editor, &release, false, 1, false).consumed);
+    assert!(!handle_event(&mut editor, &release, 1, false).consumed);
     let result = handle_event(
         &mut editor,
         &key(KeyCode::Enter, KeyModifiers::NONE),
-        false,
         1,
         false,
     );
@@ -163,19 +140,16 @@ fn key_release_and_empty_enter_have_no_control_or_content_side_effects() {
     assert!(editor.is_empty());
 }
 #[test]
-fn empty_or_blank_enter_sends_selected_attachments_only_when_idle() {
+fn empty_or_blank_enter_requests_a_send_only_with_attachments() {
     for text in ["", " \n\t"] {
         let mut editor = Editor::default();
         editor.insert(text);
         let enter = key(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
-            handle_event(&mut editor, &enter, false, 80, true).intent,
+            handle_event(&mut editor, &enter, 80, true).intent,
             Some(UiIntent::Send)
         );
-        assert!(handle_event(&mut editor, &enter, true, 80, true)
-            .intent
-            .is_none());
-        assert!(handle_event(&mut editor, &enter, false, 80, false)
+        assert!(handle_event(&mut editor, &enter, 80, false)
             .intent
             .is_none());
     }

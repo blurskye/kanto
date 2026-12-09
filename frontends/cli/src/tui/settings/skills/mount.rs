@@ -5,10 +5,20 @@ impl TuiApp {
     /// Loads the skills screen; the settings window's Skills section comes here.
     pub(in crate::tui) fn show_skills_settings(&mut self) -> anyhow::Result<()> {
         let project = self.selected().effective_project();
+        let panel = &mut self.selected_mut().transcript.settings.skills;
+        if panel.blockers().pending_effect {
+            panel.requested_project = project;
+            panel.reread_before_change = true;
+            panel.retry_more = false;
+            return Ok(());
+        }
+        if let Some(old) = panel.pending.take_if(|pending| pending.operation.read()) {
+            let _ = self.sessions.finish_request(&old.owner);
+        }
         self.request_skills(Operation::Load(project))
     }
     fn request_skills(&mut self, operation: Operation) -> anyhow::Result<()> {
-        let kind = if matches!(operation, Operation::Load(_) | Operation::Preview(_)) {
+        let kind = if operation.read() {
             RequestKind::View
         } else {
             RequestKind::Mutation
@@ -48,7 +58,16 @@ impl TuiApp {
         &mut self,
         event: &Event,
     ) -> anyhow::Result<Option<bool>> {
-        match self.selected_mut().transcript.settings.skills.input(event) {
+        let pane = super::super::hub::render::geometry(self.viewport).map(|geometry| geometry.pane);
+        let panel = &mut self.selected_mut().transcript.settings.skills;
+        let action = panel.input(event);
+        if let (Some(scroll), Some(pane), Some(instructions)) =
+            (panel.instruction_scroll, pane, panel.instructions())
+        {
+            panel.instruction_scroll =
+                Some(scroll.min(render::instruction_scroll_max(instructions, pane)));
+        }
+        match action {
             Some(Action::Closed) => {
                 let chat = self.selected_mut();
                 chat.transcript.focus = chat.transcript.restore_focus;
@@ -71,7 +90,7 @@ impl TuiApp {
         // Reading the list again only helps the tab that is on screen.
         if reload
             && self.selected_id() == owner.tab
-            && self.selected().selection_generation() == owner.selection_generation
+            && self.selected().transcript.settings.skills.visible
         {
             let project = self.selected().transcript.settings.skills.project();
             let _ = self.request_skills(Operation::Load(project));

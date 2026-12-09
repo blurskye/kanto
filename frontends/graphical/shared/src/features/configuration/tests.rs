@@ -79,11 +79,7 @@ fn invalid_machine_name_is_rejected_before_spawning_a_save() {
     assert_eq!(app.peek().configuration.as_ref().unwrap().revision, 1);
 }
 
-#[cfg(all(
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn disposed_editor_does_not_abandon_save_or_erase_newer_composition() {
     use operations::tests::{mount, pump, Transport};
@@ -150,11 +146,7 @@ fn accepted_load_is_quiet_and_clears_the_previous_settings_error() {
     assert_eq!(state.preferences, saved.preferences);
 }
 
-#[cfg(all(
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn failed_internal_load_keeps_drafts_and_publishes_to_the_settings_error_owner() {
     use operations::tests::{mount, pump, Transport};
@@ -295,7 +287,7 @@ fn immediate_switches_keep_existing_load_pending_and_ime_guards() {
         let edit = app.peek().configuration_edit.edit.clone();
         dom.in_scope(ScopeId::ROOT, || {
             set_codemode(app, kanto_contracts::configuration::Codemode::Only);
-            set_compaction(app, kanto_contracts::configuration::CompactionMode::Harness);
+            set_compaction(app, kanto_contracts::configuration::CompactionMode::Kanto);
         });
         assert_eq!(app.peek().preferences, preferences, "{blocked}");
         assert_eq!(app.peek().configuration_edit.edit, edit, "{blocked}");

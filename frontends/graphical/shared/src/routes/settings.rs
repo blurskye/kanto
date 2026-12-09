@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 
 #[component]
 pub(super) fn SettingsPresentation(
-    destination: Option<(String, Option<String>, bool)>,
+    destination: Option<(String, Option<String>, bool, Option<String>)>,
     mut presented: Signal<bool>,
 ) -> Element {
     let open = destination.is_some();
@@ -30,7 +30,8 @@ pub(super) fn SettingsPresentation(
             }
         }
     }));
-    let (section, item, mobile_section_route) = destination.unwrap_or_else(|| previous());
+    let (section, item, mobile_section_route, skills_project) =
+        destination.unwrap_or_else(|| previous());
     rsx! {
         if presented() {
             Div {
@@ -46,7 +47,7 @@ pub(super) fn SettingsPresentation(
                     if !open { presented.set(false); }
                 },
                 div { class: "h-full", ontransitionend: move |event: TransitionEvent| event.stop_propagation(),
-                    super::SettingsDestination { section, item, mobile_section_route, active: open }
+                    super::SettingsDestination { section, item, skills_project, mobile_section_route, active: open }
                 }
             }
         }

@@ -1,7 +1,7 @@
 //! Versioned schema-migration bookkeeping. Each domain query module owns its
 //! own schema statements; this module owns the shared record of what ran.
 
-use super::super::connection::Database;
+use super::super::{connection::Database, Transaction};
 
 /// Whether a versioned migration has already been recorded as applied.
 pub async fn applied(database: &Database, version: i64) -> anyhow::Result<bool> {
@@ -15,13 +15,30 @@ pub async fn applied(database: &Database, version: i64) -> anyhow::Result<bool> 
     })
 }
 
-/// Record a versioned migration inside the caller's transaction, so the schema change
-/// and its record commit together.
-pub async fn record_in(
-    tx: &mut crate::storage::db::Transaction<'_>,
+/// Checks a version and its owner in the same transaction as the schema change.
+pub(crate) async fn applied_in(
+    tx: &mut Transaction<'_>,
     version: i64,
     name: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    let recorded: Option<String> =
+        sqlx::query_scalar("select name from canonical_schema_migrations where version=$1")
+            .bind(version)
+            .fetch_optional(&mut **tx.transaction_mut())
+            .await?;
+    if let Some(owner) = recorded {
+        anyhow::ensure!(
+            owner == name,
+            "Schema version {version} belongs to {owner}, not {name}."
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Record a versioned migration inside the caller's transaction, so the schema change
+/// and its record commit together.
+pub async fn record_in(tx: &mut Transaction<'_>, version: i64, name: &str) -> anyhow::Result<()> {
     let query = "insert into canonical_schema_migrations(version,name,applied_at) values($1,$2,$3)";
     let applied_at = crate::storage::unix_timestamp()? as i64;
     sqlx::query(query)
@@ -49,20 +66,39 @@ pub async fn record(database: &Database, version: i64, name: &str) -> anyhow::Re
     Ok(())
 }
 
-/// Add a statically declared column when upgrading an older table.
-pub(crate) async fn add_column(
-    tx: &mut crate::storage::db::Transaction<'_>,
+/// Check whether a dependent schema has been installed yet.
+pub(super) async fn has_table(tx: &mut Transaction<'_>, table: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from sqlite_schema where type='table' and name=$1)",
+    )
+    .bind(table)
+    .fetch_one(&mut **tx.transaction_mut())
+    .await?)
+}
+
+/// Inspect a column when its presence selects a migration branch.
+pub(crate) async fn has_column(
+    tx: &mut Transaction<'_>,
     table: &str,
     column: &str,
-    statement: &'static str,
-) -> anyhow::Result<()> {
-    let exists: bool =
+) -> anyhow::Result<bool> {
+    Ok(
         sqlx::query_scalar("select exists(select 1 from pragma_table_info($1) where name=$2)")
             .bind(table)
             .bind(column)
             .fetch_one(&mut **tx.transaction_mut())
-            .await?;
-    if !exists {
+            .await?,
+    )
+}
+
+/// Add a statically declared column when upgrading an older table.
+pub(crate) async fn add_column(
+    tx: &mut Transaction<'_>,
+    table: &str,
+    column: &str,
+    statement: &'static str,
+) -> anyhow::Result<()> {
+    if !has_column(tx, table, column).await? {
         sqlx::query(statement)
             .execute(&mut **tx.transaction_mut())
             .await?;
@@ -72,18 +108,12 @@ pub(crate) async fn add_column(
 
 /// Drop a column the code no longer writes when an older table still has it.
 pub(crate) async fn drop_column(
-    tx: &mut crate::storage::db::Transaction<'_>,
+    tx: &mut Transaction<'_>,
     table: &str,
     column: &str,
     statement: &'static str,
 ) -> anyhow::Result<()> {
-    let exists: bool =
-        sqlx::query_scalar("select exists(select 1 from pragma_table_info($1) where name=$2)")
-            .bind(table)
-            .bind(column)
-            .fetch_one(&mut **tx.transaction_mut())
-            .await?;
-    if exists {
+    if has_column(tx, table, column).await? {
         sqlx::query(statement)
             .execute(&mut **tx.transaction_mut())
             .await?;

@@ -1,6 +1,7 @@
 //! Disposable composition fixtures. No registry server/provider is launched.
 mod ingress;
 use super::*;
+use crate::test_directory::TestDirectory;
 use dioxus::server::axum::{
     body::{to_bytes, Body},
     extract::Extension,
@@ -8,19 +9,20 @@ use dioxus::server::axum::{
     routing::get,
 };
 use kanto_contracts::projects::language::*;
-use kanto_runtime::{identity::Principal, projects::selection, storage::installed::DurableStore};
+use kanto_runtime::{
+    projects::{language::LiveLanguageCaller, selection},
+    storage::installed::DurableStore,
+};
 use tower::ServiceExt;
 
-async fn fixture() -> (RuntimeResources, HttpState, Principal, String) {
-    use std::os::unix::fs::DirBuilderExt;
-    let root = std::env::temp_dir().join(format!(
-        "kanto-language-composition-{:032x}",
-        rand::random::<u128>()
-    ));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .unwrap();
+async fn fixture() -> (
+    TestDirectory,
+    RuntimeResources,
+    HttpState,
+    LiveLanguageCaller,
+    String,
+) {
+    let root = TestDirectory::new("kanto-language-composition");
     let project = root.join("project");
     std::fs::create_dir(&project).unwrap();
     std::fs::write(project.join("a.rs"), "fn saved() {}\n").unwrap();
@@ -54,17 +56,30 @@ async fn fixture() -> (RuntimeResources, HttpState, Principal, String) {
     .await
     .unwrap();
     let resources = RuntimeResources::from_store(store, &root).unwrap();
-    let security = HttpState::new(&resources.store, root, "http://localhost:4178").unwrap();
+    let security = HttpState::new(
+        &resources.store,
+        root.to_path_buf(),
+        "http://localhost:4178",
+    )
+    .unwrap();
+    let caller = LiveLanguageCaller::from_session(
+        security.runtime_id.clone(),
+        resources.store.identity().clone(),
+        session.token,
+    )
+    .await
+    .unwrap();
     (
+        root,
         resources,
         security,
-        principal,
+        caller,
         selected.directory.unwrap().id,
     )
 }
 #[tokio::test]
 async fn supplied_router_clones_and_private_ingress_share_one_real_parser_instance() {
-    let (resources, security, principal, grant) = fixture().await;
+    let (_root, resources, security, caller, grant) = fixture().await;
     let owner = LanguageRuntime::new(&resources, &security).unwrap();
     assert!(LanguageRuntime::new(&resources, &security).is_err());
     assert!(Arc::ptr_eq(
@@ -81,7 +96,7 @@ async fn supplied_router_clones_and_private_ingress_share_one_real_parser_instan
         .0
         .owner
         .open(
-            &principal,
+            &caller,
             OpenDocument {
                 scope: LanguageScope {
                     runtime_id: security.runtime_id.clone(),
@@ -101,7 +116,7 @@ async fn supplied_router_clones_and_private_ingress_share_one_real_parser_instan
         .0
         .owner
         .change(
-            &principal,
+            &caller,
             ChangeDocument {
                 document: document.document.clone(),
                 next_revision: 4,
@@ -144,7 +159,7 @@ async fn supplied_router_clones_and_private_ingress_share_one_real_parser_instan
         .0
         .owner
         .syntax(
-            &principal,
+            &caller,
             SyntaxRequest {
                 document: version.clone(),
                 range: ByteRange { start: 0, end: 17 },
@@ -167,7 +182,7 @@ async fn supplied_router_clones_and_private_ingress_share_one_real_parser_instan
         .0
         .owner
         .syntax(
-            &principal,
+            &caller,
             SyntaxRequest {
                 document: version,
                 range: ByteRange { start: 0, end: 1 }
@@ -175,16 +190,11 @@ async fn supplied_router_clones_and_private_ingress_share_one_real_parser_instan
         )
         .await
         .is_err());
-    let root = resources.data_dir.clone();
-    drop(resources);
-    drop(owner);
-    drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
 }
 #[tokio::test]
 async fn missing_extension_fails_closed_and_isolated_installations_do_not_share_owner() {
-    let (a, security_a, _, _) = fixture().await;
-    let (b, security_b, _, _) = fixture().await;
+    let (_root_a, a, security_a, _, _) = fixture().await;
+    let (_root_b, b, security_b, _, _) = fixture().await;
     let owner_a = LanguageRuntime::new(&a, &security_a).unwrap();
     let owner_b = LanguageRuntime::new(&b, &security_b).unwrap();
     assert!(!Arc::ptr_eq(&owner_a.0.owner, &owner_b.0.owner));
@@ -209,15 +219,10 @@ async fn missing_extension_fails_closed_and_isolated_installations_do_not_share_
         response.status(),
         axum::http::StatusCode::INTERNAL_SERVER_ERROR
     );
-    for resources in [a, b] {
-        let root = resources.data_dir.clone();
-        drop(resources);
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }
 #[tokio::test]
 async fn timed_out_maintenance_cleanup_cannot_become_clean_on_retry() {
-    let (resources, security, _, _) = fixture().await;
+    let (_root, resources, security, _, _) = fixture().await;
     let owner = LanguageRuntime::new(&resources, &security).unwrap();
     owner.start().unwrap();
     // Keep the real maintenance owner alive without signalling runtime stop.
@@ -235,25 +240,14 @@ async fn timed_out_maintenance_cleanup_cannot_become_clean_on_retry() {
             .is_err(),
         "a retry cannot erase an unconfirmed cleanup"
     );
-    let root = resources.data_dir.clone();
-    drop(owner);
-    drop(resources);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn forced_maintenance_cleanup_cannot_become_clean_on_retry() {
-    let (resources, security, _, _) = fixture().await;
+    let (_root, resources, security, _, _) = fixture().await;
     let owner = LanguageRuntime::new(&resources, &security).unwrap();
     owner.start().unwrap();
-    owner
-        .0
-        .maintenance
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .abort();
+    owner.0.maintenance.lock().await.as_ref().unwrap().abort();
     resources.handles.lifecycle.request_stop();
     assert!(owner.shutdown(Duration::from_secs(2)).await.is_err());
     let report = resources.shutdown_owned_work(Duration::from_secs(2)).await;
@@ -267,17 +261,18 @@ async fn forced_maintenance_cleanup_cannot_become_clean_on_retry() {
             .is_err(),
         "a forced join cannot become clean on another clone"
     );
-    let root = resources.data_dir.clone();
-    drop(owner);
-    drop(resources);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn concurrent_cleanup_clones_cannot_skip_the_pending_owner() {
-    let (resources, security, _, _) = fixture().await;
+    let (_root, resources, security, _, _) = fixture().await;
     let owner = LanguageRuntime::new(&resources, &security).unwrap();
     owner.start().unwrap();
+    let mut abandoned = Box::pin(owner.shutdown(Duration::from_secs(2)));
+    assert!(futures_util::poll!(&mut abandoned).is_pending());
+    drop(abandoned);
+    assert!(owner.0.maintenance.lock().await.is_some());
+
     let other = owner.clone();
     let (first, second) = tokio::join!(
         owner.shutdown(Duration::from_millis(20)),
@@ -293,22 +288,17 @@ async fn concurrent_cleanup_clones_cannot_skip_the_pending_owner() {
     assert_eq!(report.unjoined, 0);
     assert_eq!(resources.handles.lifecycle.outstanding(), 0);
     assert!(owner.shutdown(Duration::from_secs(2)).await.is_err());
-    let root = resources.data_dir.clone();
-    drop(owner);
-    drop(other);
-    drop(resources);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn maintenance_ownership_error_does_not_skip_service_cleanup() {
-    let (resources, security, principal, grant) = fixture().await;
+    let (_root, resources, security, caller, grant) = fixture().await;
     let owner = LanguageRuntime::new(&resources, &security).unwrap();
     let opened = owner
         .0
         .owner
         .open(
-            &principal,
+            &caller,
             OpenDocument {
                 scope: LanguageScope {
                     runtime_id: security.runtime_id.clone(),
@@ -324,13 +314,8 @@ async fn maintenance_ownership_error_does_not_skip_service_cleanup() {
         )
         .await
         .unwrap();
-    let poisoned = owner.clone();
-    assert!(std::thread::spawn(move || {
-        let _guard = poisoned.0.maintenance.lock().unwrap();
-        panic!("disposable ownership poison");
-    })
-    .join()
-    .is_err());
+    owner.start().unwrap();
+    owner.0.maintenance.lock().await.as_ref().unwrap().abort();
     assert!(owner.shutdown(Duration::from_secs(2)).await.is_err());
     assert!(
         !resources.handles.lifecycle.is_stopping(),
@@ -340,7 +325,7 @@ async fn maintenance_ownership_error_does_not_skip_service_cleanup() {
         .0
         .owner
         .syntax(
-            &principal,
+            &caller,
             SyntaxRequest {
                 document: opened.document,
                 range: ByteRange { start: 0, end: 1 },
@@ -354,15 +339,11 @@ async fn maintenance_ownership_error_does_not_skip_service_cleanup() {
         .shutdown(Duration::from_secs(2))
         .await
         .is_err());
-    let root = resources.data_dir.clone();
-    drop(owner);
-    drop(resources);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn owned_maintenance_starts_once_and_joins_with_runtime_stop() {
-    let (resources, security, _, _) = fixture().await;
+    let (_root, resources, security, _, _) = fixture().await;
     let owner = LanguageRuntime::new(&resources, &security).unwrap();
     owner.start().unwrap();
     assert!(owner.clone().start().is_err());
@@ -375,9 +356,5 @@ async fn owned_maintenance_starts_once_and_joins_with_runtime_stop() {
     closed.unwrap();
     assert!(report.clean());
     assert_eq!(resources.handles.lifecycle.outstanding(), 0);
-    assert!(owner.0.maintenance.lock().unwrap().is_none());
-    let root = resources.data_dir.clone();
-    drop(owner);
-    drop(resources);
-    std::fs::remove_dir_all(root).unwrap();
+    assert!(owner.0.maintenance.lock().await.is_none());
 }

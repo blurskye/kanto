@@ -12,22 +12,33 @@ use dioxus::prelude::*;
 /// acquire today's endpoint or epoch. Backend effects still validate separately.
 pub(crate) fn use_verified_source(app: Signal<AppState>, enabled: bool) -> Option<Source> {
     let mut refresh = use_signal(|| 0_u64);
-    let shown = use_memo(use_reactive!(|enabled| enabled));
+    let mut shown = use_signal(|| enabled);
     let identity = use_memo(move || super::state::Stamp::capture(&app.read()));
     let mut retained = use_signal(|| None::<Source>);
-    let validated = use_resource(move || {
+    let mut validated = use_resource(move || {
         let _ = identity();
         let _ = refresh();
         let enabled = shown();
         let source = run_view::capture(app);
         async move {
-            if !enabled {
-                return (false, source, false);
+            if enabled {
+                let valid = source.revalidate().await.is_ok();
+                if *shown.peek() && source.runtime_current() {
+                    retained.set(valid.then_some(source));
+                }
             }
-            let valid = source.revalidate().await.is_ok();
-            (true, source, valid)
         }
     });
+    // The panes stay mounted. Invalidate before rendering either visibility
+    // change and cancel the old request even if both changes arrive in one tick.
+    let was_shown = *shown.peek();
+    if was_shown != enabled {
+        retained.set(None);
+        shown.set(enabled);
+        if !enabled {
+            validated.cancel();
+        }
+    }
     use_future(move || async move {
         loop {
             futures_timer::Delay::new(std::time::Duration::from_secs(2)).await;
@@ -36,13 +47,6 @@ pub(crate) fn use_verified_source(app: Signal<AppState>, enabled: bool) -> Optio
             }
         }
     });
-    use_effect(move || {
-        if let Some((enabled, source, valid)) = validated.read().as_ref() {
-            if *enabled && source.runtime_current() {
-                retained.set(valid.then(|| source.clone()));
-            }
-        }
-    });
     let current = retained.read().clone();
-    current.filter(Source::current)
+    current.filter(|source| enabled && source.current())
 }

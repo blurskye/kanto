@@ -5,8 +5,8 @@ edition = "2021"
 
 [dependencies]
 kanto-api = { workspace = true, features = ["server"] }
-# Authenticated SSR composition is the sole production frontend-client exception.
-kanto-client = { workspace = true, features = ["in-process-client"] }
+# Authenticated SSR talks to the runtime through the in-process client.
+kanto-client = { workspace = true, features = ["in-process-client", "local-client"] }
 kanto-contracts = { workspace = true }
 kanto-platform = { workspace = true, features = ["installation"] }
 kanto-runtime = { workspace = true }
@@ -15,16 +15,16 @@ data-encoding = { workspace = true }
 dioxus = { workspace = true, features = ["fullstack", "server"] }
 futures-util = { workspace = true }
 rand = { workspace = true }
-rustix = { version = "1.1.4", features = ["fs", "process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
 [dev-dependencies]
-# The installation fixture drives the local attach client against the real socket.
-kanto-client = { workspace = true, features = ["local-client"] }
 # Disposable presentation fixtures: raw driver handles and fixture-only store
 # constructors stay test-only; production SQL lives in `kanto-runtime`.
 kanto-runtime = { workspace = true, features = ["test-support"] }
@@ -33,5 +33,5 @@ rusqlite = { workspace = true }
 sqlx = { workspace = true }
 
 [features]
-# Machine pairing, the Iroh application transport and pairing-ticket output.
+# Machine pairing and the Iroh application transport.
 iroh = ["kanto-api/iroh"]

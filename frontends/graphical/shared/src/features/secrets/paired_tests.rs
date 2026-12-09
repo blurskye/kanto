@@ -16,8 +16,9 @@ fn transport() -> Transport {
                     revision: 2,
                 },
                 definition: SecretDefinition {
+                    metadata: None,
                     name: "Paired credential metadata".into(),
-                    project_id: None,
+                    owner: SecretOwner::You,
                     consumers: vec![SecretConsumer {
                         kind: SecretConsumerKind::HookEnvironment,
                         id: "installed-hook".into(),
@@ -25,7 +26,6 @@ fn transport() -> Transport {
                     }],
                     expires_at: None,
                 },
-                source: SecretSource::Stored,
                 state: SecretState::Configured,
                 updated_at: 7,
             }],
@@ -59,37 +59,81 @@ async fn delayed_secret_metadata_without_fresh_proof_is_not_published() {
     transport.status.borrow_mut().authenticated = false;
     release.send(()).unwrap();
     pump(&mut dom);
-    assert!(!dioxus::ssr::render(&dom).contains("Paired credential metadata"));
+    let html = dioxus::ssr::render(&dom);
+    assert!(!html.contains("Paired credential metadata"));
+    assert!(html.contains("Retry"));
     assert_eq!(transport.calls.borrow().last().unwrap(), "/api/auth/status");
 }
 #[tokio::test]
 async fn original_editor_project_edit_aba_keeps_write_only_exact_input_and_activity() {
     let transport = transport();
-    let (_dom, probe) = mount(transport.owner().await);
+    let (mut dom, probe) = mount(transport.owner().await);
     let mut app = probe.borrow().app.unwrap();
     let source = RequestOwner::view(probe.borrow().source.clone().unwrap());
     assert_eq!(source.revalidate().await, Ok(()));
-    let mut draft = Editor {
+    let draft = Editor {
         id: "unchanged-operation".into(),
         expected: Some(3),
         definition: SecretDefinition {
+            metadata: None,
             name: "Draft".into(),
-            project_id: Some("project-a".into()),
+            owner: SecretOwner::Project {
+                id: "project-a".into(),
+            },
             consumers: vec![],
             expires_at: None,
         },
         expiry: Expiry::Never,
         baseline: None,
+        conflict: false,
+        saved_conflict: None,
         replacement: ProtectedValue(EXACT.into()),
         activity: Activity::default(),
         source,
     };
-    let edit = draft.activity.edit.clone();
-    app.write().ui.project_selection_view = Default::default();
-    app.write().ui.project_selection_view = Default::default();
+    let activity = draft.activity.clone();
+    let release = transport.delay("/api/auth/status");
+    let before = transport.calls.borrow().len();
+    let (mut editor, busy) = dom.in_scope(ScopeId::APP, || {
+        let editor = Signal::new(Some(draft));
+        let busy = Signal::new(false);
+        submit_secret(
+            editor,
+            busy,
+            app,
+            Signal::new(Default::default()),
+            Signal::new(0),
+            || panic!("the stale save must not reach conflict handling"),
+        );
+        (editor, busy)
+    });
+    pump(&mut dom);
+    assert!(*busy.peek());
+    assert_eq!(&transport.calls.borrow()[before..], ["/api/auth/status"]);
+
+    app.with_mut(|state| {
+        state.projects.selected_id = Some("project-b".into());
+        state.ui.project_selection_view = Default::default();
+    });
+    app.with_mut(|state| {
+        state.projects.selected_id = Some("project-a".into());
+        state.ui.project_selection_view = Default::default();
+    });
+    release.send(()).unwrap();
+    pump(&mut dom);
+
+    assert!(!*busy.peek());
+    assert!(!transport
+        .calls
+        .borrow()
+        .iter()
+        .any(|route| route == "/api/settings/secrets/save"));
+    let mut editor = editor.write();
+    let draft = editor.as_mut().unwrap();
     assert!(!draft.source.current());
+    assert_eq!(draft.activity, activity);
     draft.activity.composition(true);
-    assert!(!draft.activity.accepts(&edit));
+    assert!(!draft.activity.accepts(&activity.edit));
     assert_eq!(
         draft
             .request()

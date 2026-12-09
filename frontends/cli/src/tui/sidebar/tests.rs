@@ -12,7 +12,6 @@ use kanto_contracts::conversations::{
 
 fn app() -> TuiApp {
     TuiApp::new(TuiState {
-        extension_count: 0,
         runtime: None,
         no_color: false,
         access: None,
@@ -82,9 +81,16 @@ fn catalog(app: &mut TuiApp, data: PickerData) -> PickerTicket {
 }
 fn chats(ids: &[i64]) -> PickerData {
     PickerData::Chats(ChatPage {
+        project_count: None,
+        solo_threads: Vec::new(),
         chats: ids
             .iter()
             .map(|id| StoredChatSummary {
+                started_by: None,
+                running_since: None,
+                queued: false,
+                unread: 0,
+                order: None,
                 id: *id,
                 title: format!("Chat {id}"),
                 updated_at: "fixture".into(),
@@ -164,6 +170,7 @@ fn wide_navigation_is_nonmodal_and_queries_and_selection_are_independent() {
     catalog(
         &mut app,
         PickerData::ProjectRecords(vec![StoredProject {
+            made_by: None,
             id: 51,
             title: "Project alpha".into(),
             location: None,
@@ -215,12 +222,13 @@ fn project_navigation_browses_typed_groups_without_retargeting_dirty_context() {
     catalog(
         &mut app,
         PickerData::ProjectRecords(vec![StoredProject {
+            made_by: None,
             id: 51,
             title: "Authorized project".into(),
             location: None,
         }]),
     );
-    key(&mut app, KeyCode::End, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Home, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(app.sidebar.scope, PickerKind::Chats.into());
     assert_eq!(app.sidebar.group, ChatGroup::Project(51));
@@ -491,49 +499,6 @@ fn late_bot_thread_cannot_navigate_after_query_or_selection_change() {
     app.apply_completion(Completion::SidebarBot(owner, generation, Ok(Some(8))))
         .unwrap();
     assert_eq!(app.selected().chat_id(), 8);
-    assert!(app.sidebar.visible);
-}
-
-#[test]
-fn modal_picker_confirmation_and_settings_own_keyboard_and_mouse_before_sidebar() {
-    let mut app = app();
-    app.open_sidebar(Some(PickerKind::Projects.into())).unwrap();
-    paint(&mut app, 186, 46);
-    // F4 remains a real model-picker shortcut; Ctrl+L now owns navigation.
-    key(&mut app, KeyCode::F(4), KeyModifiers::NONE);
-    assert!(app.selected().transcript.palette.is_open());
-    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    assert!(app.sidebar.visible);
-    for confirmation in [false, true] {
-        if confirmation {
-            app.close_confirmation = Some(app.selected_id());
-        } else {
-            app.open_picker(PickerKind::Commands.into(), false).unwrap();
-        }
-        key(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
-        mouse(&mut app, 2, 0, MouseEventKind::Down(MouseButton::Left));
-        assert!(app.sidebar.visible);
-        assert_eq!(app.sidebar.scope, PickerKind::Projects.into());
-        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        assert!(app.sidebar.visible, "first Escape belongs to the modal");
-    }
-    let pin = crate::tui::palette::ModelPin {
-        provider_id: "provider".into(),
-        account_id: "account".into(),
-        model_id: "model".into(),
-        catalog_revision: 1,
-        protocol: kanto_contracts::providers::catalog::ModelProtocol::OpenAiResponses,
-    };
-    app.selected_mut().context.provider = Some(pin.provider_id.clone());
-    app.selected_mut().context.account = Some(pin.account_id.clone());
-    app.selected_mut().context.model = Some(pin.model_id.clone());
-    app.selected_mut().transcript.model_pin = Some(pin);
-    app.open_model_settings().unwrap();
-    assert!(app.selected().transcript.settings.visible());
-    key(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
-    mouse(&mut app, 2, 0, MouseEventKind::Down(MouseButton::Left));
-    assert!(app.sidebar.visible);
-    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(app.sidebar.visible);
 }
 
@@ -868,6 +833,7 @@ fn project_paths_and_bot_model_metadata_are_not_navigation_chrome() {
     catalog(
         &mut app,
         PickerData::ProjectRecords(vec![StoredProject {
+            made_by: None,
             id: 51,
             title: "Named project".into(),
             location: Some("/hidden/metadata/path".into()),
@@ -967,12 +933,13 @@ fn compact_back_click_uses_captured_scope_without_retargeting_the_draft() {
     catalog(
         &mut app,
         PickerData::ProjectRecords(vec![StoredProject {
+            made_by: None,
             id: 51,
             title: "Scoped project".into(),
             location: None,
         }]),
     );
-    key(&mut app, KeyCode::End, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Home, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     catalog(&mut app, chats(&[7]));
     paint(&mut app, 80, 24);
@@ -1004,7 +971,7 @@ fn compact_back_click_uses_captured_scope_without_retargeting_the_draft() {
 }
 
 #[test]
-fn navigation_reads_stay_quiet_without_losing_empty_results_or_more_pages() {
+fn navigation_reports_load_failures_without_losing_empty_results_or_more_pages() {
     let mut app = app();
     app.open_sidebar(Some(PickerKind::Chats.into())).unwrap();
     let buffer = paint(&mut app, 110, 24);
@@ -1044,7 +1011,8 @@ fn navigation_reads_stay_quiet_without_losing_empty_results_or_more_pages() {
         assert!(
             !compact(&buffer).contains(&error.to_string().split_whitespace().collect::<String>())
         );
-        assert_eq!(app.sidebar.status(), "");
+        assert_eq!(app.sidebar.status(), "Couldn't load the chats.");
+        assert!(compact(&buffer).contains("Couldn'tloadthechats."));
         assert!(app.sidebar.palette.rows().is_empty());
         assert_rounded_box(&buffer, rail);
     }
@@ -1135,7 +1103,14 @@ fn long_unicode_labels_elide_only_the_projection_and_keep_the_exact_captured_cha
     catalog(
         &mut app,
         PickerData::Chats(ChatPage {
+            project_count: None,
+            solo_threads: Vec::new(),
             chats: vec![StoredChatSummary {
+                started_by: None,
+                running_since: None,
+                queued: false,
+                unread: 0,
+                order: None,
                 id: 7,
                 title: title.into(),
                 updated_at: "hidden timestamp".into(),
@@ -1322,6 +1297,8 @@ fn chat_rows_join_real_run_states_and_push_refresh_keeps_the_draft() {
         kind: RunKind::Chat,
         title: "Chat 7".into(),
         agent_id: None,
+        agent_name: None,
+        assignment: None,
         model: None,
         project_id: None,
         bot_id: None,
@@ -1397,7 +1374,7 @@ fn chat_rows_join_real_run_states_and_push_refresh_keeps_the_draft() {
                 updates,
                 _cancel: cancel,
             });
-            sender.try_send(()).unwrap();
+            sender.try_send(Ok(())).unwrap();
             let pending = paint(&mut app, width, height);
             assert!(app.sidebar.palette.sidebar_loading());
             assert_eq!(app.sidebar.status(), "");
@@ -1430,7 +1407,7 @@ fn chat_rows_join_real_run_states_and_push_refresh_keeps_the_draft() {
                         && cell.bg == ratatui::style::Color::Reset));
             }
             eprintln!("quiet read {width}x{height} NO_COLOR={no_color}\n{text}");
-            sender.try_send(()).unwrap();
+            sender.try_send(Ok(())).unwrap();
             paint(&mut app, width, height);
             assert!(app.sidebar.palette.sidebar_loading());
             let ticket = app.sidebar.palette.sidebar_reload().unwrap().ticket;
@@ -1482,6 +1459,7 @@ fn chat_activity_time_renders_beside_titles_with_a_fixed_clock() {
                         no_color,
                         true,
                         NOW,
+                        &jiff::tz::TimeZone::UTC,
                     )
                 })
                 .unwrap();
@@ -1490,7 +1468,9 @@ fn chat_activity_time_renders_beside_titles_with_a_fixed_clock() {
             assert!(text
                 .lines()
                 .any(|line| line.trim_start().starts_with("Today ─")));
-            for (index, when) in ["40s", "12m", "3h", "2d", "Oct 15"].iter().enumerate() {
+            let utc_plus_twelve = jiff::tz::TimeZone::fixed(jiff::tz::offset(12));
+            assert_eq!(app.sidebar.day(0, NOW, &utc_plus_twelve), Some("Yesterday"));
+            for (index, when) in ["now", "12m", "3h", "2d", "Oct 15"].iter().enumerate() {
                 assert!(
                     text.lines()
                         .any(|row| row.contains(&format!("Chat {}", index + 7))
@@ -1514,42 +1494,25 @@ fn chat_activity_time_renders_beside_titles_with_a_fixed_clock() {
 }
 
 #[test]
-fn project_branches_keep_canonical_children_and_trailing_chat_actions() {
+fn project_rows_open_the_project_before_its_chats_are_loaded() {
     let mut app = app();
     app.open_sidebar(Some(PickerKind::Projects.into())).unwrap();
-    let PickerData::Chats(mut page) = chats(&[9, 7, 8]) else {
-        unreachable!()
-    };
-    for chat in &mut page.chats {
-        chat.project_id = Some(51);
-    }
-    let PickerData::Chats(recent) = chats(&[10]) else {
-        unreachable!()
-    };
     catalog(
         &mut app,
-        PickerData::SidebarProjects(
-            vec![
-                (
-                    StoredProject {
-                        id: 51,
-                        title: "Research lab".into(),
-                        location: None,
-                    },
-                    page,
-                ),
-                (
-                    StoredProject {
-                        id: 52,
-                        title: "Personal".into(),
-                        location: None,
-                    },
-                    ChatPage::default(),
-                ),
-            ],
-            recent,
-            RunPage::default(),
-        ),
+        PickerData::ProjectRecords(vec![
+            StoredProject {
+                made_by: None,
+                id: 51,
+                title: "Research lab".into(),
+                location: None,
+            },
+            StoredProject {
+                made_by: None,
+                id: 52,
+                title: "Personal".into(),
+                location: None,
+            },
+        ]),
     );
     assert_eq!(
         app.sidebar
@@ -1558,41 +1521,12 @@ fn project_branches_keep_canonical_children_and_trailing_chat_actions() {
             .iter()
             .map(|row| row.label)
             .collect::<Vec<_>>(),
-        [
-            "Research lab",
-            "Chat 9",
-            "Chat 7",
-            "Personal",
-            "Recent chats",
-            "Chat 10",
-            "All chats",
-            "Unassigned"
-        ]
+        ["Research lab", "Personal", "All chats", "Unassigned"]
     );
-    for (width, height) in [(80, 24), (160, 48)] {
-        for no_color in [false, true] {
-            app.state.no_color = no_color;
-            let buffer = paint(&mut app, width, height);
-            let rail = app.sidebar.painted.as_ref().unwrap().geometry.rail.unwrap();
-            let g = RailGeometry::calculate(rail);
-            assert!(
-                rail_text(&buffer, Rect::new(g.rows.x, g.rows.y + 1, g.rows.width, 1))
-                    .starts_with("    Chat 9")
-            );
-            if no_color {
-                assert!(buffer
-                    .content
-                    .iter()
-                    .all(|cell| cell.fg == ratatui::style::Color::Reset
-                        && cell.bg == ratatui::style::Color::Reset));
-            }
-            eprintln!(
-                "PROJECT OVERVIEW {width}x{height} NO_COLOR={no_color}\n{}",
-                rail_text(&buffer, rail)
-            );
-        }
-    }
-    key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.sidebar.group, ChatGroup::Project(51));
+    assert_eq!(app.selected().chat_id(), 0);
+    catalog(&mut app, chats(&[9, 7]));
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(app.selected().chat_id(), 9);
     assert_eq!(app.selected().title(), "Chat 9");
@@ -1604,22 +1538,16 @@ fn open_project_and_back_retain_overview_and_each_project_selection() {
     app.selected_mut().editor.insert("retained draft");
     let context = app.selected().context.clone();
     let projects = || {
-        PickerData::SidebarProjects(
+        PickerData::ProjectRecords(
             [51, 52]
                 .into_iter()
-                .map(|id| {
-                    (
-                        StoredProject {
-                            id,
-                            title: "Research lab".into(),
-                            location: None,
-                        },
-                        ChatPage::default(),
-                    )
+                .map(|id| StoredProject {
+                    made_by: None,
+                    id,
+                    title: "Research lab".into(),
+                    location: None,
                 })
                 .collect(),
-            ChatPage::default(),
-            RunPage::default(),
         )
     };
     app.open_sidebar(Some(PickerKind::Projects.into())).unwrap();

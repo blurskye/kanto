@@ -13,7 +13,9 @@ use crate::{
 };
 use kanto_contracts::providers::{
     quota::SubjectSnapshot,
-    usage::reporting::{RedeemReset, ResetOperation, ResetState},
+    usage::reporting::{
+        RedeemReset, ResetHistoryPage, ResetHistoryRequest, ResetOperation, ResetState,
+    },
 };
 use std::future::Future;
 
@@ -33,6 +35,35 @@ pub async fn refresh_quota(
         bridge.refresh_and_publish().await
     })
     .await
+}
+
+/// Read saved-reset history for a currently owned account without provider I/O.
+pub async fn history(
+    caller: &AuthenticatedCaller,
+    request: ResetHistoryRequest,
+) -> anyhow::Result<ResetHistoryPage> {
+    if request.before.as_ref().is_some_and(|cursor| {
+        !kanto_contracts::configuration::SearchSettings::valid_id(&cursor.operation_id)
+    }) {
+        return Err(Failure::NotFound.into());
+    }
+    let database = &caller.resources().store.database;
+    let principal = caller.principal().user_id();
+    let mut tx = database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    if !crate::storage::db::queries::providers::owns_account_in(
+        &mut tx,
+        principal,
+        &request.provider_id,
+        &request.account_id,
+    )
+    .await?
+    {
+        return Err(Failure::NotFound.into());
+    }
+    let page = queries::history_in(&mut tx, principal, &request).await?;
+    tx.commit().await?;
+    Ok(page)
 }
 
 /// Manual redemption of one banked reset. A known operation ID returns its persisted record with no
@@ -139,10 +170,13 @@ async fn check_owned(
         }
         // Only Confirmed reaches here; the refresh is best effort and the operation is returned either way.
         _ => {
-            if let Ok(bridge) =
-                codex_bridge(caller, &request.provider_id, &request.account_id).await
-            {
-                settle_confirmed(caller, &bridge, &request).await;
+            caller.verify().await?;
+            if !owner.verify_recovery(principal, &request).await? {
+                if let Ok(bridge) =
+                    codex_bridge(caller, &request.provider_id, &request.account_id).await
+                {
+                    settle_confirmed(caller, &bridge, &request).await;
+                }
             }
             owner
                 .inspect(principal, &request.operation_id)
@@ -176,8 +210,8 @@ async fn settle_confirmed(
     }
 }
 
-/// The account-bound Codex bridge. The adapter checks ownership, enablement and identity before it
-/// returns the bridge. Its errors are not shown to clients.
+/// The adapter checks ownership and enablement before binding the bridge to the account.
+/// The bridge verifies upstream identity in its authenticated usage read.
 async fn codex_bridge(
     caller: &AuthenticatedCaller,
     provider_id: &str,

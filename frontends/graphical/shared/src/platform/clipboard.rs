@@ -17,15 +17,25 @@ impl Drop for Release {
 
 #[derive(Clone, Default)]
 pub(crate) struct Clipboard(
-    /// Populated by the webview writers; the browser writes through
+    /// Filled only by test writers; the browser writes through
     /// `navigator.clipboard` directly and never reads the slot.
-    #[cfg_attr(
-        not(all(feature = "webview", not(feature = "server"))),
-        allow(dead_code)
-    )]
+    #[allow(dead_code)]
     Rc<RefCell<Option<Writer>>>,
     Option<PreferenceGate>,
 );
+
+#[cfg(test)]
+impl Clipboard {
+    pub(crate) fn recording(sink: Rc<RefCell<Vec<String>>>) -> Self {
+        Self(
+            Rc::new(RefCell::new(Some(Rc::new(move |text, _| {
+                sink.borrow_mut().push(text);
+                Box::pin(std::future::ready(Ok(())))
+            })))),
+            None,
+        )
+    }
+}
 
 /// Reuse the window's physical writer, with this application's acknowledged
 /// preferences. No native editor Copy/Paste handling is changed.
@@ -54,57 +64,7 @@ pub(crate) fn provide_preferences(device: crate::features::device_preferences::D
 }
 
 pub(crate) fn provide() {
-    let clipboard = use_context_provider(Clipboard::default);
-    #[cfg(all(feature = "webview", not(feature = "server")))]
-    {
-        let owned = clipboard.clone();
-        use_hook(move || {
-            let system = RefCell::new(None::<arboard::Clipboard>);
-            *clipboard.0.borrow_mut() = Some(Rc::new(move |text, permit| {
-                Box::pin(std::future::ready((|| {
-                    if !permit.current() {
-                        return Err("Clipboard settings changed. Try again.");
-                    }
-                    let mut slot = system.borrow_mut();
-                    if slot.is_none() {
-                        *slot = Some(arboard::Clipboard::new().map_err(|_| UNAVAILABLE)?);
-                    }
-                    slot.as_mut()
-                        .ok_or(UNAVAILABLE)?
-                        .set_text(text)
-                        .map_err(|_| UNAVAILABLE)
-                })()))
-            }));
-        });
-        use_drop(move || {
-            owned.0.borrow_mut().take();
-        });
-    }
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    {
-        let owned = clipboard.clone();
-        use_hook(move || {
-            *clipboard.0.borrow_mut() = Some(Rc::new(move |text, permit| {
-                Box::pin(write_native(text, permit))
-            }));
-        });
-        use_drop(move || {
-            owned.0.borrow_mut().take();
-        });
-    }
-    #[cfg(not(any(
-        all(feature = "webview", not(feature = "server")),
-        all(
-            target_os = "android",
-            feature = "remote-client",
-            not(feature = "server")
-        )
-    )))]
-    let _ = clipboard;
+    use_context_provider(Clipboard::default);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "server")))]
@@ -168,7 +128,7 @@ mod tests {
                 Box::pin(async move {
                     wait.await.map_err(|_| UNAVAILABLE)?;
                     if !permit.current() {
-                        return Err("Clipboard settings changed. Try again.");
+                        return Err("Clipboard settings changed.");
                     }
                     sink.borrow_mut().push(text);
                     Ok(())
@@ -210,59 +170,15 @@ mod tests {
                 .write("x".repeat(kanto_contracts::data_maintenance::MAX_BACKUP_BYTES + 1))
                 .as_mut()
                 .poll(&mut context),
-            Poll::Ready(Err("Text exceeds the 8 MiB clipboard limit."))
+            Poll::Ready(Err("Text is too large to copy."))
         );
         assert_eq!(received.borrow().len(), 1);
     }
 }
 
-/// Use Android's clipboard service without focusing or modifying an editor.
-#[cfg(all(
-    target_os = "android",
-    feature = "remote-client",
-    not(feature = "server")
-))]
-async fn write_native(text: String, permit: Permit) -> Result<(), &'static str> {
-    let copied = super::android::call(move |env, activity| {
-        if !permit.current() {
-            return Ok(false);
-        }
-        let service = env.new_string("clipboard")?;
-        let manager = env
-            .call_method(
-                activity,
-                "getSystemService",
-                "(Ljava/lang/String;)Ljava/lang/Object;",
-                &[(&service).into()],
-            )?
-            .l()?;
-        let label = env.new_string("Kanto Bot")?;
-        let text = env.new_string(text)?;
-        let clip = env
-            .call_static_method(
-                "android/content/ClipData",
-                "newPlainText",
-                "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;",
-                &[(&label).into(), (&text).into()],
-            )?
-            .l()?;
-        if !permit.current() {
-            return Ok(false);
-        }
-        env.call_method(
-            manager,
-            "setPrimaryClip",
-            "(Landroid/content/ClipData;)V",
-            &[(&clip).into()],
-        )?;
-        Ok(true)
-    })
-    .await
-    .map_err(|_| UNAVAILABLE)?;
-    if copied {
-        Ok(())
-    } else {
-        Err("Clipboard settings changed. Try again.")
+pub(crate) fn can_copy_text(text: &str) -> bool {
+    {
+        text.len() <= kanto_contracts::data_maintenance::MAX_BACKUP_BYTES
     }
 }
 
@@ -283,12 +199,8 @@ impl Clipboard {
         // Construct before returning the future: disposal BEFORE first polling
         // must also release bounded device custody.
         let release = Release(permit.clone());
-        // Portable exports use this bridge and must round-trip the full 8 MiB
-        // backup bound. Message-copy owners keep their smaller allocation limit.
-        if text.len() > kanto_contracts::data_maintenance::MAX_BACKUP_BYTES {
-            return Box::pin(std::future::ready(Err(
-                "Text exceeds the 8 MiB clipboard limit.",
-            )));
+        if !can_copy_text(&text) {
+            return Box::pin(std::future::ready(Err("Text is too large to copy.")));
         }
         #[cfg(target_arch = "wasm32")]
         {

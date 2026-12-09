@@ -15,7 +15,7 @@ use crate::{
     },
 };
 use kanto_contracts::{
-    connectors::{ConnectorAction, ConnectorRevision},
+    connectors::{ConnectorAction, ConnectorRevision, ExternalDestination},
     providers::wire::ToolCall,
 };
 
@@ -28,17 +28,14 @@ impl std::fmt::Display for GrantRefused {
 }
 impl std::error::Error for GrantRefused {}
 
-pub(crate) fn grant_id(
+fn grant_id(
     connection: &str,
-    restrictions: &ConnectorRestrictions,
+    destination: &ExternalDestination,
+    sender_id: &str,
 ) -> anyhow::Result<String> {
     Ok(format!(
         "grant_{}",
-        communication::event_digest(&serde_json::to_vec(&(
-            connection,
-            &restrictions.destination,
-            &restrictions.sender_id
-        ))?)
+        communication::event_digest(&serde_json::to_vec(&(connection, destination, sender_id))?)
     ))
 }
 
@@ -96,7 +93,11 @@ pub async fn save(
     )
     .await?
     .ok_or(GrantRefused)?;
-    let id = grant_id(&connection.id, &restrictions)?;
+    let id = grant_id(
+        &connection.id,
+        &restrictions.destination,
+        &restrictions.sender_id,
+    )?;
     let revision = grants::save_grant(
         &mut tx,
         &id,
@@ -137,6 +138,7 @@ pub async fn revoke(
     let mut tx = database.write_transaction().await?;
     let grant = grants::grant(&mut tx, id)
         .await?
+        .filter(|grant| grant.principal_id == principal.user_id())
         .ok_or_else(|| anyhow::anyhow!("Connector sender grant is unavailable."))?;
     // Use the current verified session for administrative revoke, not the old
     // grant's expired/revoked session; safe stopping must remain possible.
@@ -261,14 +263,11 @@ pub(crate) async fn capture(
         "Connector sender/destination grant was revoked."
     );
     // The grant key is independent of the other requested restrictions.
-    let key = format!(
-        "grant_{}",
-        communication::event_digest(&serde_json::to_vec(&(
-            &row.connection_id,
-            &input.reply_binding.destination,
-            &input.sender_id
-        ))?)
-    );
+    let key = grant_id(
+        &row.connection_id,
+        &input.reply_binding.destination,
+        &input.sender_id,
+    )?;
     let grant = grants::grant(tx,&key).await?.ok_or_else(|| anyhow::anyhow!("Explicit sender-scoped Kanto grant is missing. External senders cannot borrow administrator authority."))?;
     let authority = DelegatedAuthority {
         event_id: event.into(),
@@ -302,7 +301,7 @@ pub(crate) async fn require_current(
 }
 
 async fn current(tx: &mut Transaction<'_>, authority: &DelegatedAuthority) -> anyhow::Result<bool> {
-    if admissions::incompatible_hooks(tx, authority).await? {
+    if admissions::required_hooks_apply(tx, authority).await? {
         return Ok(false);
     }
     let Some(grant) = grants::grant(tx, &authority.grant_id).await? else {
@@ -387,12 +386,13 @@ pub(crate) fn matches_request(
 }
 
 /// A connector run may use the `memory` tool only when the owner's captured
-/// memory mode is Direct. Its records stay in the sender's own thread.
+/// record layer is on. Its records stay in the sender's own thread.
 pub(crate) fn permits_memory(request: &crate::runs::context::AdmittedRunRequest) -> bool {
     request.connector_delegation.is_some()
-        && request.memory_settings.as_ref().is_some_and(|memory| {
-            memory.settings.mode == kanto_contracts::memory::MemoryMode::Direct
-        })
+        && request
+            .memory_settings
+            .as_ref()
+            .is_some_and(|memory| memory.settings.layers.agent)
 }
 
 pub(crate) fn require_tool(authority: &DelegatedAuthority, call: &ToolCall) -> anyhow::Result<()> {
@@ -439,20 +439,11 @@ pub(crate) async fn require_bound(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Connector authority is missing."))?;
     let mut tx = database.transaction().await?;
-    let bound = admissions::bound(&mut tx, run)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Connector run has no durable sender admission."))?;
     anyhow::ensure!(
-        bound.authority == *authority
-            && bound.chat_id == request.chat_id
-            && bound.deadline > communication::now()?
-            && !bound.stopped
-            && bound.active
-            && matches_request(authority, request)
-            && admissions::thread_current(&mut tx, authority, request.chat_id).await?,
-        "Connector effect differs from its captured authority, stopped or expired work."
+        bound_current(&mut tx, run, request, authority, true).await?,
+        "Connector delegated authority was revoked, stopped or expired; no new effect is authorized."
     );
-    require_current(&mut tx, authority).await?;
+    authority.restrictions.validate()?;
     tx.commit().await
 }
 pub(crate) async fn require_inference(
@@ -480,25 +471,32 @@ pub(crate) async fn current_authority_denial(
     run: &str,
     request: &crate::runs::context::AdmittedRunRequest,
 ) -> anyhow::Result<Option<&'static str>> {
-    // Propagate DB errors. Policy denial is evaluated from explicit predicates;
-    // require_bound's anyhow errors are not all assumed revocation by recovery.
     let authority = request
         .connector_delegation
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Connector authority is missing."))?;
     let mut tx = database.transaction().await?;
-    let bound = admissions::bound(&mut tx, run).await?;
-    let valid = if let Some(bound) = bound {
-        bound.authority == *authority
-            && bound.chat_id == request.chat_id
-            && bound.deadline > communication::now()?
-            && !bound.stopped
-            && matches_request(authority, request)
-            && admissions::thread_current(&mut tx, authority, request.chat_id).await?
-            && current(&mut tx, authority).await?
-    } else {
-        false
-    };
+    let valid = bound_current(&mut tx, run, request, authority, false).await?;
     tx.commit().await?;
     Ok((!valid).then_some("Connector delegated authority was revoked, stopped or expired; no new effect is authorized."))
+}
+
+async fn bound_current(
+    tx: &mut Transaction<'_>,
+    run: &str,
+    request: &crate::runs::context::AdmittedRunRequest,
+    authority: &DelegatedAuthority,
+    require_active: bool,
+) -> anyhow::Result<bool> {
+    let Some(bound) = admissions::bound(tx, run).await? else {
+        return Ok(false);
+    };
+    Ok(bound.authority == *authority
+        && bound.chat_id == request.chat_id
+        && bound.deadline > communication::now()?
+        && !bound.stopped
+        && (!require_active || bound.active)
+        && matches_request(authority, request)
+        && admissions::thread_current(tx, authority, request.chat_id).await?
+        && current(tx, authority).await?)
 }

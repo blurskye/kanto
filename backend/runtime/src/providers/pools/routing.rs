@@ -56,72 +56,44 @@ pub(super) async fn validate_binding(
         return Err(Failure::Conflict.into());
     }
     let now = crate::storage::unix_timestamp()? as i64;
-    for key in [
-        format!("provider:{}", route.provider_id),
-        target_capacity_key(&route.exact())?,
-    ] {
-        if queries::capacity_facts(tx, &key)
-            .await?
-            .is_some_and(|f| f.cooldown_until.is_some_and(|until| now < until))
-        {
-            return Err(Failure::Unavailable(RouteUnavailable::CoolingDown).into());
-        }
+    let account = queries::capacity_facts(tx, &format!("account:{}", route.account_id)).await?;
+    let subject = match &route.subject_key {
+        Some(key) => queries::capacity_facts(tx, key).await?,
+        None => None,
+    };
+    if account.as_ref().map(|facts| facts.revision) != route.account_capacity_revision
+        || subject.as_ref().map(|facts| facts.revision) != route.subject_capacity_revision
+    {
+        return Err(Failure::Conflict.into());
     }
-    for (key, expected) in [
-        (
-            Some(format!("account:{}", route.account_id)),
-            route.account_capacity_revision,
-        ),
-        (route.subject_key.clone(), route.subject_capacity_revision),
-    ] {
-        let Some(key) = key else {
-            continue;
-        };
-        let current = queries::capacity_facts(tx, &key).await?;
-        if current.as_ref().map(|facts| facts.revision) != expected {
-            return Err(Failure::Conflict.into());
-        }
-        if let Some(facts) = current {
-            if facts.quota_blocked == Some(true) {
-                return Err(Failure::Unavailable(RouteUnavailable::QuotaExhausted).into());
-            }
-            if facts.cooldown_until.is_some_and(|until| now < until) {
-                return Err(Failure::Unavailable(RouteUnavailable::CoolingDown).into());
-            }
-            let p = if key.starts_with("account:") {
-                queries::pressure(tx, Some(&route.account_id), None, None).await?
-            } else {
-                queries::pressure(tx, None, Some(&key), None).await?
-            };
-            // This reservation is included in pressure, so equality is permitted.
-            if p.active > u64::from(facts.max_concurrent) {
-                return Err(Failure::Unavailable(RouteUnavailable::SharedCapacity).into());
-            }
-        }
+    let account_active = queries::active_slots(tx, Some(&route.account_id), None).await?;
+    let subject_active = match &route.subject_key {
+        Some(key) if subject.is_some() => queries::active_slots(tx, None, Some(key)).await?,
+        _ => 0,
+    };
+    let reasons = capacity_reasons(
+        tx,
+        &route.exact(),
+        (account.as_ref(), account_active),
+        (subject.as_ref(), subject_active),
+        CapacityCheck::Dispatching,
+        now,
+    )
+    .await?;
+    if let Some(reason) = reasons.into_iter().next() {
+        return Err(Failure::Unavailable(reason).into());
     }
     Ok(())
 }
 
-pub(super) async fn pool_limit(
-    tx: &mut Transaction<'_>,
-    accepted: &AcceptedSelection,
-    required: &CapabilityRequirements,
-) -> anyhow::Result<bool> {
-    let Some(pool) = &accepted.pool else {
-        return Ok(false);
-    };
-    let pressure = queries::pressure(tx, None, None, Some(&pool.id)).await?;
-    let tokens = required
-        .input_tokens
-        .checked_add(required.output_tokens)
-        .ok_or(Failure::Invalid("Token reservation overflows."))?;
+pub(super) fn pool_limit(pool: &PoolView, pressure: &queries::Pressure, tokens: u64) -> bool {
     let limits = &pool.configuration.limits;
-    Ok(limits
+    limits
         .physical_attempts
         .is_some_and(|n| pressure.attempts >= n)
         || limits
             .reserved_tokens
-            .is_some_and(|n| tokens > n.saturating_sub(pressure.tokens)))
+            .is_some_and(|n| tokens > n.saturating_sub(pressure.tokens))
 }
 
 pub(super) async fn candidates(
@@ -132,7 +104,33 @@ pub(super) async fn candidates(
     now: i64,
 ) -> anyhow::Result<Vec<Candidate>> {
     let required = capabilities::merge(accepted.alias.as_ref().map(|a| &a.requirements), actual)?;
-    let limited = pool_limit(tx, accepted, &required).await?;
+    let limited = if let Some(pool) = &accepted.pool {
+        let limits = &pool.configuration.limits;
+        if limits.physical_attempts.is_some() || limits.reserved_tokens.is_some() {
+            let pressure =
+                queries::pool_pressure(tx, &pool.id, limits.reserved_tokens.is_some()).await?;
+            let tokens = required
+                .input_tokens
+                .checked_add(required.output_tokens)
+                .ok_or(Failure::Invalid("Token reservation overflows."))?;
+            pool_limit(pool, &pressure, tokens)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    candidates_with_limit(tx, accepted, &required, continuity, now, limited).await
+}
+
+pub(super) async fn candidates_with_limit(
+    tx: &mut Transaction<'_>,
+    accepted: &AcceptedSelection,
+    required: &CapabilityRequirements,
+    continuity: &Continuity,
+    now: i64,
+    limited: bool,
+) -> anyhow::Result<Vec<Candidate>> {
     let targets = if let Some(alias) = &accepted.alias {
         alias.targets.clone()
     } else if let ModelSelection::Direct {
@@ -168,31 +166,24 @@ pub(super) async fn candidates(
             .as_ref()
             .filter(|a| a.valid)
             .and_then(|a| a.observation.as_deref())
-            .filter(|payload| payload.len() <= 4 * 1024 * 1024)
-            .and_then(|payload| serde_json::from_str::<Observation>(payload).ok())
-            .map(|observation| observation.models)
-            .unwrap_or_default();
+            .and_then(|payload| Observation::from_persisted(payload).ok())
+            .map(|observation| observation.models);
         accounts.insert(target.account_id.clone(), (account, models));
     }
     // Multiple aliases/models in one account reuse this metadata/pressure fetch.
     type CachedPressure = (
         Option<String>,
         Option<i64>,
-        queries::Pressure,
-        queries::Pressure,
+        u64,
+        u64,
         Option<CapacityFacts>,
         Option<CapacityFacts>,
     );
     let mut pressures: BTreeMap<String, CachedPressure> = BTreeMap::new();
     let mut result = Vec::with_capacity(targets.len());
     for target in targets {
-        let member = accepted.pool.as_ref().and_then(|p| {
-            p.configuration
-                .members
-                .iter()
-                .find(|m| m.account_id == target.account_id && m.provider_id == target.provider_id)
-        });
-        let enabled = target.enabled && member.is_none_or(|m| m.enabled);
+        let member = accepted.target_member(&target);
+        let enabled = accepted.target_enabled(&target);
         let target_id = target.id.clone().ok_or(Failure::Conflict)?;
         let mut view = RoutePreflight {
             target_id: target_id.clone(),
@@ -217,17 +208,16 @@ pub(super) async fn candidates(
             if !account.enabled {
                 view.reasons.push(RouteUnavailable::AccountDisabled);
             }
-            if !account.valid {
-                view.reasons.push(RouteUnavailable::CatalogUnavailable);
-            }
-            if account.valid {
+            if let Some(models) = models {
                 model = models
                     .iter()
                     .find(|m| m.id == target.model_id && m.is_selectable())
                     .cloned();
-            }
-            if model.is_none() {
-                view.reasons.push(RouteUnavailable::ModelMissing);
+                if model.is_none() {
+                    view.reasons.push(RouteUnavailable::ModelMissing);
+                }
+            } else {
+                view.reasons.push(RouteUnavailable::CatalogUnavailable);
             }
         } else {
             view.reasons.push(RouteUnavailable::OwnershipLost);
@@ -246,7 +236,7 @@ pub(super) async fn candidates(
                 if model.protocol != target.protocol {
                     view.reasons.push(RouteUnavailable::ProtocolChanged);
                 }
-                let mut reasons = capabilities::reasons(adapter, model, &required);
+                let mut reasons = capabilities::reasons(adapter, model, required);
                 // Direct chat can try the adapter's tool transport. An alias
                 // promising tools still needs affirmative catalog evidence.
                 if accepted.alias.is_none()
@@ -279,10 +269,10 @@ pub(super) async fn candidates(
                 None => None,
             };
             let account_pressure =
-                queries::pressure(tx, Some(&target.account_id), None, None).await?;
+                queries::active_slots(tx, Some(&target.account_id), None).await?;
             let subject_pressure = match &subject {
-                Some(key) => queries::pressure(tx, None, Some(key), None).await?,
-                None => queries::Pressure::default(),
+                Some(key) => queries::active_slots(tx, None, Some(key)).await?,
+                None => 0,
             };
             let value = (
                 subject,
@@ -295,41 +285,23 @@ pub(super) async fn candidates(
             pressures.insert(target.account_id.clone(), value.clone());
             value
         };
-        if account_pressure.active
-            >= u64::from(account_facts.as_ref().map_or(1, |c| c.max_concurrent))
-            || subject_facts
-                .as_ref()
-                .is_some_and(|facts| subject_pressure.active >= u64::from(facts.max_concurrent))
-        {
-            view.reasons.push(RouteUnavailable::SharedCapacity);
-        }
-        for facts in [&account_facts, &subject_facts].into_iter().flatten() {
-            // Exhaustion does not become available because the predicted reset
-            // timestamp passed, or because a stale availability TTL elapsed.
-            if facts.quota_blocked == Some(true) {
-                view.reasons.push(RouteUnavailable::QuotaExhausted);
-            }
-            if facts.cooldown_until.is_some_and(|until| now < until) {
-                view.reasons.push(RouteUnavailable::CoolingDown);
-            }
-        }
         let exact = ExactRoute {
             provider_id: target.provider_id.clone(),
             account_id: target.account_id.clone(),
             model_id: target.model_id.clone(),
             protocol: target.protocol,
         };
-        for key in [
-            format!("provider:{}", target.provider_id),
-            target_capacity_key(&exact)?,
-        ] {
-            if queries::capacity_facts(tx, &key)
-                .await?
-                .is_some_and(|f| f.cooldown_until.is_some_and(|until| now < until))
-            {
-                view.reasons.push(RouteUnavailable::CoolingDown);
-            }
-        }
+        view.reasons.extend(
+            capacity_reasons(
+                tx,
+                &exact,
+                (account_facts.as_ref(), account_pressure),
+                (subject_facts.as_ref(), subject_pressure),
+                CapacityCheck::Reserving,
+                now,
+            )
+            .await?,
+        );
         if matches!(continuity, Continuity::Http { .. })
             && exact.protocol == ModelProtocol::ClaudeAgentSdk
         {
@@ -341,8 +313,8 @@ pub(super) async fn candidates(
         let ranking = [subject_facts.as_ref(), account_facts.as_ref()]
             .into_iter()
             .flatten()
-            .filter(|c| c.observed_at <= now && now < c.valid_until)
-            .max_by_key(|c| c.observed_at);
+            .filter(|c| c.observed_at.floor() <= now as f64 && now < c.valid_until)
+            .max_by(|a, b| a.observed_at.total_cmp(&b.observed_at));
         let route = ConcreteRoute {
             provider_id: target.provider_id,
             account_id: target.account_id.clone(),
@@ -371,7 +343,7 @@ pub(super) async fn candidates(
                     .into_iter()
                     .flatten()
                     .filter(|facts| facts.quota_blocked == Some(true))
-                    .map(|facts| facts.next_reset_at.filter(|reset| *reset >= now))
+                    .map(|facts| facts.recovery_at.filter(|reset| *reset >= now))
                     .collect::<Option<Vec<_>>>()
                     .and_then(|resets| resets.into_iter().max());
                 RunStop::UsageLimit {
@@ -400,6 +372,43 @@ pub(super) async fn candidates(
         });
     }
     Ok(result)
+}
+
+impl Candidate {
+    pub(super) fn only_capacity_blocks(&self) -> bool {
+        self.view.reasons.iter().all(|reason| {
+            matches!(
+                reason,
+                RouteUnavailable::QuotaExhausted
+                    | RouteUnavailable::CoolingDown
+                    | RouteUnavailable::SharedCapacity
+            )
+        })
+    }
+}
+
+// Apply the same exact native commitment to route choice and reset demand.
+pub(super) fn native_tokens(
+    candidate: &mut Candidate,
+    required: &CapabilityRequirements,
+    remaining: Option<u64>,
+) -> Option<u64> {
+    let model = candidate.model.as_ref()?;
+    let output = (required.output_tokens > 0).then_some(required.output_tokens);
+    let Ok(tokens) =
+        direct_reservation_ceilings(model, output).and_then(ReservationCeilings::total)
+    else {
+        candidate
+            .view
+            .reasons
+            .push(RouteUnavailable::OutputBoundUnsupported);
+        return None;
+    };
+    if remaining.is_some_and(|limit| tokens > limit) {
+        candidate.view.reasons.push(RouteUnavailable::PoolLimit);
+        return None;
+    }
+    Some(tokens)
 }
 
 pub(super) fn no_routes(accepted: &AcceptedSelection, candidates: Vec<Candidate>) -> anyhow::Error {
@@ -480,11 +489,16 @@ pub(super) fn choose(
     }
     let priority = eligible.iter().map(|c| c.priority).min().unwrap_or(0);
     eligible.retain(|c| c.priority == priority);
-    eligible.sort_by(|a, b| a.route.target_id.cmp(&b.route.target_id));
     let strategy = accepted
         .pool
         .as_ref()
         .map_or(RoutingStrategy::Ordered, |p| p.configuration.strategy);
+    if matches!(
+        strategy,
+        RoutingStrategy::Weighted | RoutingStrategy::RoundRobin
+    ) {
+        eligible.sort_by(|a, b| a.route.target_id.cmp(&b.route.target_id));
+    }
     match strategy {
         RoutingStrategy::Ordered => {}
         RoutingStrategy::Weighted => {

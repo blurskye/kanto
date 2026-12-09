@@ -14,6 +14,7 @@ pub(crate) struct Claim {
     pub session: String,
     pub resume: bool,
     pub last_message: i64,
+    pub previous_run: Option<String>,
 }
 const RECOVERY: &str = "Claude SDK session binding changed or the previous attempt did not finish cleanly. Resume requires the original principal, API-key account, exact model, directory, instructions, tool configuration and SDK runtime. Restore that binding or start a new chat for an explicit portable-context handoff; no fresh session or account substitution was attempted.";
 
@@ -37,6 +38,17 @@ pub(crate) async fn all_sessions(database: &Database) -> Result<Vec<String>> {
     )
 }
 
+#[derive(Debug)]
+pub(crate) struct IncompatibleSelection;
+
+impl std::fmt::Display for IncompatibleSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(RECOVERY)
+    }
+}
+
+impl std::error::Error for IncompatibleSelection {}
+
 pub(crate) async fn require_selection(
     database: &Database,
     chat: i64,
@@ -52,24 +64,44 @@ pub(crate) async fn require_selection(
             && id == provider
             && a == account
             && m == model),
-        "{RECOVERY}"
+        IncompatibleSelection
     );
     Ok(())
 }
+const EXACT_RETRY: &str = "select exists(select 1 from run_retry_receipts where run_id=$1 and chat_id=$2 and source_run_id=$3)";
+
 /// Read only the retained input boundary; validation must precede claiming it.
 pub(crate) async fn input_boundary(
     database: &Database,
+    run: &str,
     request: &crate::runs::context::AdmittedRunRequest,
 ) -> Result<Option<i64>> {
-    if request.fresh_retry.is_some() {
+    let mut tx = database.transaction().await?;
+    if is_exact_retry_in(&mut tx, run, request).await? {
         return Ok(None);
     }
     Ok(
         sqlx::query_scalar("select last_message from provider_sessions where chat_id=$1")
             .bind(request.chat_id)
-            .fetch_optional(database.pool())
+            .fetch_optional(&mut **tx.transaction_mut())
             .await?,
     )
+}
+
+async fn is_exact_retry_in(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    run: &str,
+    request: &crate::runs::context::AdmittedRunRequest,
+) -> Result<bool> {
+    let Some(retry) = &request.fresh_retry else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(EXACT_RETRY)
+        .bind(run)
+        .bind(request.chat_id)
+        .bind(&retry.source_run_id)
+        .fetch_one(&mut **tx.transaction_mut())
+        .await?)
 }
 
 pub(crate) async fn claim(database: &Database, binding: Binding<'_>, run: &str) -> Result<Claim> {
@@ -92,12 +124,22 @@ pub(crate) async fn claim(database: &Database, binding: Binding<'_>, run: &str) 
     );
     let old: Option<(String,String,String,String,String,String,String,i64,String)> = sqlx::query_as("select principal_id,provider_id,account_id,model_id,compatibility,session_id,state,last_message,run_id from provider_sessions where chat_id=$1")
         .bind(binding.chat).fetch_optional(&mut **tx.transaction_mut()).await?;
-    let old = if admitted.fresh_retry.is_some() {
+    let old = if is_exact_retry_in(&mut tx, run, &admitted).await? {
         if let Some((principal, _, _, _, _, session, state, _, previous_run)) = &old {
+            let terminal_owner = if state == "active" {
+                sqlx::query_scalar::<_, bool>("select exists(select 1 from agent_runs where id=$1 and lifecycle_status in ('completed','failed','cancelled','interrupted'))")
+                    .bind(previous_run)
+                    .fetch_one(&mut **tx.transaction_mut())
+                    .await?
+            } else {
+                false
+            };
             // Retain custody of the old files, but never let the new claim read
             // their context. An active or already claimed generation can't rotate.
             ensure!(
-                principal == binding.principal && state != "active" && previous_run != run,
+                principal == binding.principal
+                    && (state != "active" || terminal_owner)
+                    && previous_run != run,
                 "{RECOVERY}"
             );
             sqlx::query("insert into retired_provider_sessions(session_id,chat_id) values($1,$2)")
@@ -145,6 +187,7 @@ pub(crate) async fn claim(database: &Database, binding: Binding<'_>, run: &str) 
             session,
             resume: true,
             last_message,
+            previous_run: Some(previous_run),
         }
     } else {
         let session = uuid::Uuid::new_v4().to_string();
@@ -155,26 +198,90 @@ pub(crate) async fn claim(database: &Database, binding: Binding<'_>, run: &str) 
             session,
             resume: false,
             last_message: 0,
+            previous_run: None,
         }
     };
     tx.commit().await?;
     Ok(result)
 }
+pub(crate) enum Finish<'a> {
+    Ready(i64),
+    Interrupted,
+    Unsent(Option<&'a str>),
+    /// A new session that never passed its init check: retired, so the next turn
+    /// starts a new one instead of being refused.
+    NeverStarted,
+}
+
 pub(crate) async fn finish(
     database: &Database,
     chat: i64,
     run: &str,
-    success: bool,
-    input_boundary: i64,
+    outcome: Finish<'_>,
 ) -> Result<()> {
-    let changed = sqlx::query("update provider_sessions set state=$3,last_message=$4 where chat_id=$1 and run_id=$2 and state='active'")
-        .bind(chat).bind(run).bind(if success { "ready" } else { "interrupted" }).bind(input_boundary).execute(database.pool()).await?.rows_affected();
+    let pool = database.pool();
+    let changed = match outcome {
+        Finish::Ready(boundary) => {
+            sqlx::query("update provider_sessions set state='ready',last_message=$3 where chat_id=$1 and run_id=$2 and state='active'")
+                .bind(chat).bind(run).bind(boundary).execute(pool).await?
+        }
+        Finish::Interrupted => {
+            sqlx::query("update provider_sessions set state='interrupted' where chat_id=$1 and run_id=$2 and state='active'")
+                .bind(chat).bind(run).execute(pool).await?
+        }
+        Finish::Unsent(Some(previous_run)) => {
+            sqlx::query("update provider_sessions set state='ready',run_id=$3 where chat_id=$1 and run_id=$2 and state='active'")
+                .bind(chat).bind(run).bind(previous_run).execute(pool).await?
+        }
+        Finish::Unsent(None) => {
+            sqlx::query("delete from provider_sessions where chat_id=$1 and run_id=$2 and state='active'")
+                .bind(chat).bind(run).execute(pool).await?
+        }
+        Finish::NeverStarted => {
+            // Retired, not dropped: the chat keeps custody of whatever the engine
+            // wrote, so deleting the chat still removes it.
+            let mut tx = database.write_transaction().await?;
+            sqlx::query("insert into retired_provider_sessions(session_id,chat_id) select session_id,chat_id from provider_sessions where chat_id=$1 and run_id=$2 and state='active'")
+                .bind(chat).bind(run).execute(&mut **tx.transaction_mut()).await?;
+            let changed = sqlx::query("delete from provider_sessions where chat_id=$1 and run_id=$2 and state='active'")
+                .bind(chat).bind(run).execute(&mut **tx.transaction_mut()).await?;
+            tx.commit().await?;
+            changed
+        }
+    };
     ensure!(
-        changed == 1,
+        changed.rows_affected() == 1,
         "Protected provider session owner changed during settlement."
     );
     Ok(())
 }
+/// Interrupt only the binding owned by the abandoned run.
+pub(crate) async fn interrupt_abandoned_in(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    run: &str,
+) -> Result<()> {
+    sqlx::query("update provider_sessions set state='interrupted' where chat_id=(select chat_id from agent_runs where id=$1) and run_id=$1 and state='active'")
+        .bind(run)
+        .execute(&mut **tx.transaction_mut())
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn interrupt_abandoned(database: &Database, run: &str) -> Result<()> {
+    let mut tx = database.write_transaction().await?;
+    interrupt_abandoned_in(&mut tx, run).await?;
+    tx.commit().await
+}
+
+pub(crate) async fn has_active_binding(database: &Database, run: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from provider_sessions where chat_id=(select chat_id from agent_runs where id=$1) and run_id=$1 and state='active')",
+    )
+    .bind(run)
+    .fetch_one(database.pool())
+    .await?)
+}
+
 /// Refuse a wait only when ancestors alone occupy the constrained capacity.
 pub(crate) async fn ancestor_blocks_account(
     database: &Database,
@@ -184,26 +291,56 @@ pub(crate) async fn ancestor_blocks_account(
     Ok(sqlx::query_scalar("with recursive ancestors(id) as (select parent_run_id from agent_runs where id=$1 and parent_run_id is not null union select r.parent_run_id from agent_runs r join ancestors a on r.id=a.id where r.parent_run_id is not null), held as (select r.account_id,r.subject_key from provider_route_reservations r join ancestors a on r.run_id=a.id join provider_sessions s on s.run_id=a.id where s.state='active' and r.state in ('reserved','dispatching')) select (select count(*) from held where account_id=$2)>=coalesce((select max_concurrent from provider_route_capacity where capacity_key='account:' || $2),1) or exists(select 1 from provider_route_capacity c where c.capacity_key=(select subject_key from provider_route_subject_bindings where account_id=$2) and (select count(*) from held where subject_key=c.capacity_key)>=c.max_concurrent)")
         .bind(run).bind(account).fetch_one(database.pool()).await?)
 }
-/// Public input rows and their steering application facts from one incremental read.
-/// Role selection and SDK prompt formatting belong to the session owner.
-#[derive(sqlx::FromRow)]
-pub(crate) struct PortableMessage {
-    pub id: i64,
-    pub role: String,
-    pub content: String,
-    pub applied_steering: bool,
-}
+/// Read only portable input, rejecting oversized tails before building the SDK
+/// frame. The transcript boundary includes skipped roles from the same snapshot.
 pub(crate) async fn portable_since(
     database: &Database,
     chat: i64,
     after: i64,
-) -> Result<(Vec<PortableMessage>, i64)> {
-    let rows: Vec<PortableMessage> = sqlx::query_as("select m.id,m.role,m.content,(exists(select 1 from task_steering s where s.applied_message_id=m.id) or exists(select 1 from worker_steering s where s.applied_message_id=m.id)) as applied_steering from messages m where m.chat_id=$1 and m.id>$2 order by m.id")
-        .bind(chat).bind(after).fetch_all(database.pool()).await?;
-    // The boundary comes from the same rows as the input, so later writes
-    // remain owed to the next run, including roles the SDK does not consume.
-    let boundary = rows.last().map_or(after, |row| row.id);
-    Ok((rows, boundary))
+    resume: bool,
+    byte_limit: usize,
+) -> Result<(Vec<(String, String)>, i64)> {
+    use futures_util::TryStreamExt as _;
+
+    let mut tx = database.transaction().await?;
+    let boundary: i64 =
+        sqlx::query_scalar("select coalesce(max(id),$2) from messages where chat_id=$1 and id>$2")
+            .bind(chat)
+            .bind(after)
+            .fetch_one(&mut **tx.transaction_mut())
+            .await?;
+
+    let mut input = Vec::new();
+    let mut bytes = 0usize;
+    let mut rows = sqlx::query_as::<_, (String, Option<String>)>(
+        "select m.role,case when length(cast(m.content as blob))<$5 then m.content end
+         from messages m where m.chat_id=$1 and m.id>$2 and m.id<=$3
+         and (not $4 and m.role in ('user','assistant','tool')
+              or $4 and m.role='user'
+                 and not exists(select 1 from task_steering s where s.applied_message_id=m.id)
+                 and not exists(select 1 from worker_steering s where s.applied_message_id=m.id))
+         and not exists(select 1 from unsent_messages u where u.message_id=m.id)
+         order by m.id",
+    )
+    .bind(chat)
+    .bind(after)
+    .bind(boundary)
+    .bind(resume)
+    .bind(i64::try_from(byte_limit)?)
+    .fetch(&mut **tx.transaction_mut());
+    while let Some((role, text)) = rows.try_next().await? {
+        let text = text
+            .ok_or_else(|| anyhow::anyhow!("Engine frame exceeds its bound; nothing was sent."))?;
+        // Count a lower bound, including the per-message wrapper, even for
+        // empty transcript rows. The caller checks exact escaping and extras.
+        bytes += "Kanto user message:\nKanto conversation ():\n".len() + role.len() + text.len();
+        ensure!(
+            bytes < byte_limit,
+            "Engine frame exceeds its bound; nothing was sent."
+        );
+        input.push((role, text));
+    }
+    Ok((input, boundary))
 }
 
 /// Save the cumulative SDK observation and its reportable turn delta together.
@@ -214,37 +351,48 @@ pub(crate) async fn observe(
     metadata: &serde_json::Value,
 ) -> Result<()> {
     let mut tx = database.write_transaction().await?;
-    let payload = serde_json::to_string(metadata)?;
-    ensure!(
-        payload.len() <= 64 * 1024,
-        "SDK aggregate metadata exceeds its bound."
-    );
     use kanto_contracts::providers::usage::reporting::*;
     let prompt = metadata["prompt"]
         .as_u64()
         .filter(|p| *p > 0)
         .ok_or_else(|| anyhow::anyhow!("SDK observation has no session turn."))?;
     let id = format!("sdk:{run}:{prompt}");
-    let (chat, principal, provider, account, model, account_label, request, origin):
-        (i64, String, String, String, String, String, String, String) = sqlx::query_as("select s.chat_id,s.principal_id,s.provider_id,s.account_id,s.model_id,coalesce(a.label,s.account_id),r.request_json,case when r.parent_run_id is not null then 'worker' when exists(select 1 from prompt_schedule_occurrences o join task_executions t on t.principal_id=o.principal_id and t.operation_id=o.operation_id and t.intent_hash=o.intent_hash where t.run_id=r.id and t.principal_id=s.principal_id) then 'schedule' when exists(select 1 from task_executions t where t.run_id=r.id and t.principal_id=s.principal_id) then 'other' else 'chat' end from provider_sessions s join agent_runs r on r.id=s.run_id left join provider_accounts a on a.id=s.account_id where s.run_id=$1")
+    let (chat, session, principal, provider, account, model, account_label, request, origin):
+        (i64, String, String, String, String, String, String, String, String) = sqlx::query_as("select s.chat_id,s.session_id,s.principal_id,s.provider_id,s.account_id,s.model_id,coalesce(a.label,s.account_id),r.request_json,case when r.parent_run_id is not null then 'worker' when exists(select 1 from prompt_schedule_occurrences o join task_executions t on t.principal_id=o.principal_id and t.operation_id=o.operation_id and t.intent_hash=o.intent_hash where t.run_id=r.id and t.principal_id=s.principal_id) then 'schedule' when exists(select 1 from task_executions t where t.run_id=r.id and t.principal_id=s.principal_id) then 'other' else 'chat' end from provider_sessions s join agent_runs r on r.id=s.run_id left join provider_accounts a on a.id=s.account_id where s.run_id=$1")
         .bind(run).fetch_one(&mut **tx.transaction_mut()).await?;
     let queries =
         super::super::providers::usage_reporting::attempt_in(&mut tx, &principal, &id).await?;
     if queries.is_some() {
         return tx.commit().await;
     }
-    let previous: Option<String> = sqlx::query_scalar("select o.payload_json from provider_session_observations o join agent_runs r on r.id=o.run_id where r.chat_id=$1 order by o.rowid desc limit 1")
-        .bind(chat).fetch_optional(&mut **tx.transaction_mut()).await?;
-    let previous: Option<serde_json::Value> = previous
+    let mut observation = metadata.clone();
+    observation["session_id"] = serde_json::Value::String(session.clone());
+    let payload = serde_json::to_string(&observation)?;
+    ensure!(
+        payload.len() <= 64 * 1024,
+        "SDK aggregate metadata exceeds its bound."
+    );
+    // An older untagged sample is ambiguous after rotation. Never subtract it
+    // from a new session or charge an already resumed session from zero.
+    let previous: Option<String> = sqlx::query_scalar("select o.payload_json from provider_session_observations o join agent_runs r on r.id=o.run_id where r.chat_id=$1 and o.session_id=$2 order by o.rowid desc limit 1")
+        .bind(chat).bind(&session).fetch_optional(&mut **tx.transaction_mut()).await?;
+    let request: serde_json::Value = serde_json::from_str(&request)?;
+    let mut previous: Option<serde_json::Value> = previous
         .map(|value| serde_json::from_str(&value))
         .transpose()?;
+    if previous.is_none() && request["fresh_retry"].is_null() {
+        let unscoped: bool = sqlx::query_scalar("select exists(select 1 from provider_session_observations o join agent_runs r on r.id=o.run_id where r.chat_id=$1 and o.session_id is null)")
+            .bind(chat).fetch_one(&mut **tx.transaction_mut()).await?;
+        if unscoped {
+            previous = Some(serde_json::Value::Null);
+        }
+    }
     let now = crate::providers::usage_reporting::now();
     let (tokens, costs) = crate::providers::adapters::claude::agent_sdk::input::usage_delta(
         metadata,
         previous.as_ref(),
         now,
     )?;
-    let request: serde_json::Value = serde_json::from_str(&request)?;
     let row = AttemptView {
         logical_id: id.clone(),
         attempt_id: id,
@@ -279,6 +427,7 @@ pub(crate) async fn observe(
         generation_ms: None,
         tokens,
         costs,
+        cost_parts: None,
         failover_reason: None,
     };
     crate::providers::usage_reporting::validate_attempt(&row)?;
@@ -291,8 +440,8 @@ pub(crate) async fn observe(
         .bind(serde_json::to_value(row.outcome)?.as_str().unwrap())
         .bind(&row.route.account_label).bind(serde_json::to_string(&row)?)
         .execute(&mut **tx.transaction_mut()).await?;
-    sqlx::query("insert into provider_session_observations(run_id,sequence,payload_json) select $1,coalesce(max(sequence),0)+1,$2 from provider_session_observations where run_id=$1")
-        .bind(run).bind(payload).execute(&mut **tx.transaction_mut()).await?;
+    sqlx::query("insert into provider_session_observations(run_id,sequence,payload_json,session_id) select $1,coalesce(max(sequence),0)+1,$2,$3 from provider_session_observations where run_id=$1")
+        .bind(run).bind(payload).bind(&session).execute(&mut **tx.transaction_mut()).await?;
     tx.commit().await
 }
 
@@ -373,8 +522,10 @@ mod tests {
                 .is_err(),
             "An active owner cannot reopen its own session."
         );
-        let (_, boundary) = portable_since(database, chat, 0).await.unwrap();
-        finish(database, chat, &first.run_id, true, boundary)
+        let (_, boundary) = portable_since(database, chat, 0, false, 16 * 1024)
+            .await
+            .unwrap();
+        finish(database, chat, &first.run_id, Finish::Ready(boundary))
             .await
             .unwrap();
         assert!(require_selection(
@@ -429,13 +580,15 @@ mod tests {
         assert!(resumed.resume);
         assert_eq!(resumed.session, initial.session);
         assert_eq!(resumed.last_message, boundary);
-        let (new_input, next_boundary) = portable_since(database, chat, boundary).await.unwrap();
+        let (new_input, _) = portable_since(database, chat, boundary, true, 16 * 1024)
+            .await
+            .unwrap();
         assert_eq!(
             new_input.len(),
             1,
             "Only the new public user prompt is imported on resume."
         );
-        finish(database, chat, &second.run_id, false, next_boundary)
+        finish(database, chat, &second.run_id, Finish::Interrupted)
             .await
             .unwrap();
         lifecycle::settle(
@@ -491,15 +644,10 @@ mod incremental_tests {
             .await
             .unwrap();
         sqlx::query("insert into messages(chat_id,role,content) values(1,'user','New tail'),(1,'runtime_injection','New context')").execute(db.pool()).await.unwrap();
-        let (rows, boundary) = portable_since(&db, 1, after).await.unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].content, "New tail");
-        assert_eq!(rows[1].role, "runtime_injection");
-        assert_eq!(boundary, rows[1].id);
-        assert!(rows
-            .iter()
-            .all(|row| row.id > after && !row.applied_steering));
-        let (empty, unchanged) = portable_since(&db, 1, boundary).await.unwrap();
+        let (rows, boundary) = portable_since(&db, 1, after, true, 1024).await.unwrap();
+        assert_eq!(rows, [(String::from("user"), String::from("New tail"))]);
+        assert_eq!(boundary, after + 2);
+        let (empty, unchanged) = portable_since(&db, 1, boundary, true, 1024).await.unwrap();
         assert!(empty.is_empty());
         assert_eq!(unchanged, boundary);
     }

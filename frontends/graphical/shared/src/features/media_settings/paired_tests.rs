@@ -74,7 +74,7 @@ async fn media_settings_desktop_page_uses_rows_and_dropdowns() {
     ] {
         assert!(html.contains(label), "missing {label}");
     }
-    assert_eq!(html.contains("Speaker"), media_audio::native_supported());
+    assert!(!html.contains("Speaker"));
     assert!(!html.contains("<select"));
     // Nothing is chosen, so no row opens options and nothing is saved.
     assert!(!html.contains("sk-chevron"));

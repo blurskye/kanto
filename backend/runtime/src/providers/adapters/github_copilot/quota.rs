@@ -3,39 +3,48 @@
 use crate::providers::quota::{Period, Snapshot, Window, WindowKind};
 use serde_json::Value;
 
-pub(crate) fn parse(raw: &Value) -> anyhow::Result<Snapshot> {
+pub(super) fn parse(raw: &Value) -> Option<Snapshot> {
     let reset_at = raw
         .get("quota_reset_date_utc")
         .or_else(|| raw.get("quota_reset_date"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let snapshots = raw
+    let plan = nonempty_string(raw.get("copilot_plan"));
+    let windows = raw
         .get("quota_snapshots")
         .and_then(Value::as_object)
-        .ok_or_else(|| anyhow::anyhow!("Copilot quota response has no quota_snapshots object"))?;
-    let windows = snapshots
-        .iter()
+        .into_iter()
+        .flatten()
         .filter_map(|(name, snapshot)| parse_window(name, snapshot, reset_at.clone()))
         .collect::<Vec<_>>();
-    if windows.is_empty() {
-        anyhow::bail!("Copilot quota response has no usable quota snapshots")
+    if plan.is_none() && windows.is_empty() {
+        return None;
     }
-    Ok(Snapshot {
-        plan: raw
-            .get("copilot_plan")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+    Some(Snapshot {
+        plan,
         windows,
         ..Snapshot::default()
     })
 }
 
-pub(crate) fn account_label(raw: &Value) -> Option<String> {
-    raw.get("login")
-        .and_then(Value::as_str)
+pub(super) fn account_label(raw: &Value) -> Option<String> {
+    nonempty_string(raw.get("login"))
+}
+
+fn nonempty_string(value: Option<&Value>) -> Option<String> {
+    value?
+        .as_str()
         .map(str::trim)
-        .filter(|login| !login.is_empty())
+        .filter(|value| !value.is_empty())
         .map(str::to_owned)
+}
+
+fn request_count(value: Option<&Value>) -> Option<f64> {
+    // Reject counts beyond the exact integer range of the quota view's f64.
+    const MAX_REQUESTS: f64 = 9_007_199_254_740_991.0;
+    value?
+        .as_f64()
+        .filter(|count| (0.0..=MAX_REQUESTS).contains(count))
 }
 
 fn parse_window(name: &str, raw: &Value, reset_at: Option<String>) -> Option<Window> {
@@ -43,22 +52,27 @@ fn parse_window(name: &str, raw: &Value, reset_at: Option<String>) -> Option<Win
     if snapshot.get("unlimited").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let limit = snapshot.get("entitlement").and_then(Value::as_f64);
-    let remaining = snapshot
-        .get("remaining")
-        .or_else(|| snapshot.get("quota_remaining"))
-        .and_then(Value::as_f64);
-    let remaining_percent = snapshot.get("percent_remaining").and_then(Value::as_f64);
-    let used = match (limit, remaining) {
-        (Some(limit), Some(remaining)) => Some((limit - remaining).max(0.0)),
-        _ => None,
+    let limit = request_count(snapshot.get("entitlement"));
+    let remaining = request_count(
+        snapshot
+            .get("remaining")
+            .or_else(|| snapshot.get("quota_remaining")),
+    )
+    .filter(|remaining| limit.is_none_or(|limit| *remaining <= limit));
+    let used = limit
+        .zip(remaining)
+        .map(|(limit, remaining)| limit - remaining);
+    // If both counts are known, derive the ratio from them rather than
+    // publishing a contradictory reported percentage.
+    let used_percent = match (limit, used) {
+        (Some(limit), _) if limit == 0.0 => None,
+        (Some(limit), Some(used)) => Some((used / limit) * 100.0),
+        _ => snapshot
+            .get("percent_remaining")
+            .and_then(Value::as_f64)
+            .filter(|percent| (0.0..=100.0).contains(percent))
+            .map(|remaining| 100.0 - remaining),
     };
-    let used_percent = remaining_percent
-        .map(|remaining| (100.0 - remaining).clamp(0.0, 100.0))
-        .or_else(|| match (used, limit) {
-            (Some(used), Some(limit)) if limit > 0.0 => Some((used / limit) * 100.0),
-            _ => None,
-        });
     if limit.is_none() && remaining.is_none() && used_percent.is_none() {
         return None;
     }

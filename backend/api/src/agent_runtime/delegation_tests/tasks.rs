@@ -27,6 +27,16 @@ pub(super) async fn check(
     calls: &Calls,
     scenario: Scenario,
 ) {
+    // The parent is a bot run, so its tasks work in the bot's copy of the
+    // project, never in the original folder.
+    let proof_path = kanto_runtime::bots::grants::copy_path(
+        &context.data_dir,
+        parent.bot_id().expect("the parent fixture is a bot run"),
+        parent
+            .project_directory_id()
+            .expect("the parent fixture has a project"),
+    )
+    .join("proof.txt");
     // Public intent goes through common preparation and the SAME task writer;
     // no serialized admitted snapshot supplies authority to a new task.
     let intent: kanto_contracts::runs::AgentChatIntent =
@@ -59,6 +69,8 @@ pub(super) async fn check(
     // temporaries so the initial admission race does not carry every later
     // limit, restart and caller-revocation check on its default test stack.
     let mut evidence = Box::pin(async {
+        let proof = proof_path.clone();
+        std::fs::remove_file(&proof).unwrap();
         let baseline = calls.lock().unwrap().len();
         let (first, replay) = tokio::join!(
             kanto_runtime::runs::admission::admit_task(context, principal, &input),
@@ -124,8 +136,31 @@ pub(super) async fn check(
             .workers
             .iter()
             .all(|w| w.status == RunLifecycleState::Completed));
+        let children =
+            kanto_runtime::storage::db::queries::runs::descendant_agent_runs(
+                context.database,
+                &first.run_id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(children.len(), 1);
+        let events = kanto_runtime::runs::events::events_after(context.database, &children[0], 0)
+            .await
+            .unwrap();
+        let writes: Vec<_> = events
+            .iter()
+            .filter_map(|(_, event)| {
+                if let kanto_contracts::runs::AgentEvent::ToolResult { name, ok, .. } = event {
+                    if name == "file_patch" {
+                        return Some(*ok);
+                    }
+                }
+                None
+            })
+            .collect();
+        assert_eq!(writes, [true], "the task worker must write its own proof");
         assert_eq!(
-            std::fs::read_to_string(context.data_dir.join("project/proof.txt")).unwrap(),
+            std::fs::read_to_string(proof).unwrap(),
             "verified fixture marker\n"
         );
         drop(dispatcher);
@@ -139,11 +174,7 @@ pub(super) async fn check(
         input.request.prompt = "Read, write and verify proof.txt".into();
         input.limits.tool_calls = 1;
         input.limits.model_attempts = 8;
-        std::fs::write(
-            context.data_dir.join("project/proof.txt"),
-            "must remain unchanged\n",
-        )
-        .unwrap();
+        std::fs::write(&proof_path, "must remain unchanged\n").unwrap();
         let limited = kanto_runtime::runs::admission::admit_task(context, principal, &input)
             .await
             .unwrap();
@@ -161,7 +192,7 @@ pub(super) async fn check(
         assert_eq!(view.tool_calls_used, 1);
         assert_eq!(view.model_attempts_used, 2);
         assert_eq!(
-            std::fs::read_to_string(context.data_dir.join("project/proof.txt")).unwrap(),
+            std::fs::read_to_string(&proof_path).unwrap(),
             "must remain unchanged\n"
         );
         evidence["toolBudget"] = serde_json::to_value(view).unwrap();
@@ -176,7 +207,9 @@ pub(super) async fn check(
         lifecycle::mark_running(context.database, &ambiguous.run_id)
             .await
             .unwrap();
-        tasks::dispatch::tick(context, 0).await.unwrap();
+        tasks::dispatch::tick(context, 0, 0, &mut 0, &mut 0)
+            .await
+            .unwrap();
         let view = tasks::inspect(context.database, principal, ambiguous.task_id)
             .await
             .unwrap();
@@ -202,7 +235,9 @@ pub(super) async fn check(
             .execute(pool)
             .await
             .unwrap();
-        tasks::dispatch::tick(context, 0).await.unwrap();
+        tasks::dispatch::tick(context, 0, 0, &mut 0, &mut 0)
+            .await
+            .unwrap();
         let view = tasks::inspect(context.database, principal, expired.task_id)
             .await
             .unwrap();
@@ -227,7 +262,9 @@ pub(super) async fn check(
         let capacity = kanto_runtime::runs::admission::admit_task(context, principal, &input)
             .await
             .unwrap();
-        tasks::dispatch::tick(context, 0).await.unwrap();
+        tasks::dispatch::tick(context, 0, 0, &mut 0, &mut 0)
+            .await
+            .unwrap();
         let view = terminal(context, principal, capacity.task_id).await;
         assert_eq!(view.execution_status, TaskExecutionStatus::Completed);
         assert_eq!(view.model_attempts_used, 2);
@@ -246,15 +283,34 @@ pub(super) async fn check(
             // Only one discovery pass: the executing root, not a polling view or the
             // dispatcher cursor, must interrupt an outstanding provider request.
             input.operation_id = "running-deadline".into();
+            const RUN_BUDGET_SECONDS: u32 = 15;
+            const SETTLEMENT_GRACE_SECONDS: u64 = 3;
             input.request.prompt = "WAIT_FOR_CANCELLATION task deadline".into();
-            input.limits.elapsed_seconds = 2;
+            // The budget starts at admission. Leave time for a real provider
+            // request before testing cancellation of the blocked inference.
+            input.limits.elapsed_seconds = RUN_BUDGET_SECONDS;
+            let baseline = calls.lock().unwrap().len();
             let timed = kanto_runtime::runs::admission::admit_task(context, principal, &input)
                 .await
                 .unwrap();
             let started = std::time::Instant::now();
-            tasks::dispatch::tick(context, 0).await.unwrap();
+            tasks::dispatch::tick(context, 0, 0, &mut 0, &mut 0)
+                .await
+                .unwrap();
             let view = terminal(context, principal, timed.task_id).await;
-            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            assert!(
+                started.elapsed()
+                    < std::time::Duration::from_secs(
+                        u64::from(RUN_BUDGET_SECONDS) + SETTLEMENT_GRACE_SECONDS
+                    ),
+                "The executing root must settle promptly after its own deadline"
+            );
+            assert!(
+                calls.lock().unwrap()[baseline..].iter().any(|body| body
+                    .to_string()
+                    .contains("WAIT_FOR_CANCELLATION task deadline")),
+                "The deadline must cancel an in-flight provider request"
+            );
             assert_eq!(view.execution_status, TaskExecutionStatus::Cancelled);
             assert_eq!(
                 view.limit_reason.as_deref(),
@@ -273,7 +329,9 @@ pub(super) async fn check(
             .unwrap();
         set_enabled(context, false).await;
         let baseline = calls.lock().unwrap().len();
-        tasks::dispatch::tick(context, 0).await.unwrap();
+        tasks::dispatch::tick(context, 0, 0, &mut 0, &mut 0)
+            .await
+            .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let status = lifecycle::status(context.database, &revoked.run_id)
@@ -326,7 +384,9 @@ pub(super) async fn check(
         )
         .await
         .unwrap();
-        let current = resources.run_context().with_authenticated_admission(caller);
+        let current = resources
+            .run_context()
+            .with_authenticated_admission(caller.clone());
         let context = &current;
         if scenario == Scenario::Steering {
             // The independently intended steering operation owns another installation.
@@ -339,7 +399,9 @@ pub(super) async fn check(
                 .await
                 .unwrap();
             let baseline = calls.lock().unwrap().len();
-            tasks::dispatch::tick(context, 0).await.unwrap();
+            tasks::dispatch::tick(context, 0, 0, &mut 0, &mut 0)
+                .await
+                .unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while calls.lock().unwrap().len() == baseline {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -352,17 +414,13 @@ pub(super) async fn check(
                 operation_id: "steer-once".into(),
                 message: "STEERING_NEW_REQUIREMENT".into(),
             };
-            let received = tasks::steering::submit(context.database, principal, &message)
-                .await
-                .unwrap();
+            let received = tasks::steering::submit(&caller, &message).await.unwrap();
             assert_eq!(
                 received.applied_message_id, None,
                 "Outstanding provider request was not rewritten"
             );
             assert_eq!(
-                tasks::steering::submit(context.database, principal, &message)
-                    .await
-                    .unwrap(),
+                tasks::steering::submit(&caller, &message).await.unwrap(),
                 received
             );
             super::steering_gate().notify_one();

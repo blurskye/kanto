@@ -13,7 +13,11 @@ use unicode_width::UnicodeWidthStr;
 use crate::tui::theme::{
     self, style, ACCENT, BG, GROUND, MUTED, PURPLE, RAISED, TAB_ACTIVE, TAB_STRIP, TEXT,
 };
-use crate::tui::{events::TabId, todo_list, widgets};
+use crate::tui::{
+    events::TabId,
+    todo_list,
+    widgets::{self, fit_text},
+};
 use kanto_frontend_shared::presentation::row_status::RowStatus;
 
 pub(crate) fn draw(frame: &mut Frame<'_>, p: &ShellProjection<'_>) -> RenderFeedback {
@@ -117,16 +121,19 @@ pub(in crate::tui) fn draw_body(
     }
     let pinned = carve_pinned(&mut g, p);
     draw_branding(frame, g.branding, p.no_color);
-    let (reading, blocks) = draw_transcript(frame, g, p);
+    let (reading, blocks, copy_hits) = draw_transcript(frame, g, p);
     draw_pinned(frame, pinned, p);
     draw_notice(frame, g.notice, p);
-    draw_composer(frame, g, p);
+    let question_view = draw_composer(frame, g, p);
     RenderFeedback {
         geometry: g,
         overlay_rows: 0,
+        question_view,
+        agent_numbers: 0,
         editor_width: g.editor.width,
         reading,
         blocks,
+        copy_hits,
     }
 }
 
@@ -319,6 +326,7 @@ pub(crate) struct VisualRow {
     /// Typed user surface identity, independent of color and source text.
     pub user_inset: bool,
     pub line: Line<'static>,
+    pub copy_columns: Option<std::ops::Range<u16>>,
 }
 
 /// Styled grapheme wrapping with one source identity per visual row. This is
@@ -342,20 +350,28 @@ pub(crate) fn wrap_source_lines(lines: &[SourceLine], width: u16) -> Vec<VisualR
             SourceLayout::CardTop { trailing, tone } => {
                 let new = Card::new(width.into(), *tone, source.line.style.fg.is_some());
                 card = Some(new);
-                Some((new.rule(source.line.clone(), trailing, true), false))
+                let (line, columns) = new.rule(source.line.clone(), trailing, true);
+                let copy_columns = if matches!(tone, CardTone::Code) {
+                    columns
+                } else {
+                    None
+                };
+                Some((line, false, copy_columns))
             }
-            SourceLayout::CardBottom => card
-                .take()
-                .map(|card| (card.rule(Line::default(), &Line::default(), false), true)),
+            SourceLayout::CardBottom => card.take().map(|card| {
+                let (line, _) = card.rule(Line::default(), &Line::default(), false);
+                (line, true, None)
+            }),
             _ => None,
         };
-        if let Some((line, padding)) = decoration {
+        if let Some((line, padding, copy_columns)) = decoration {
             rows.push(VisualRow {
                 source: source.anchor,
                 aliases: Vec::new(),
                 padding,
                 user_inset: false,
                 line,
+                copy_columns,
             });
         } else if !matches!(source.layout, SourceLayout::CardBottom) {
             let mut wrapped = wrap_rows(
@@ -388,6 +404,7 @@ fn wrap_rows(lines: &[SourceLine], width: u16) -> Vec<VisualRow> {
                 aliases: Vec::new(),
                 padding: true,
                 user_inset: true,
+                copy_columns: None,
                 line: crate::tui::widgets::trailing_line(
                     source.line.clone(),
                     trailing,
@@ -449,6 +466,7 @@ fn wrap_rows(lines: &[SourceLine], width: u16) -> Vec<VisualRow> {
                         aliases: Vec::new(),
                         padding: false,
                         user_inset: false,
+                        copy_columns: None,
                         line: Line::from(std::mem::replace(&mut spans, next))
                             .style(source.line.style),
                     });
@@ -463,6 +481,7 @@ fn wrap_rows(lines: &[SourceLine], width: u16) -> Vec<VisualRow> {
                             aliases: Vec::new(),
                             padding: false,
                             user_inset: false,
+                            copy_columns: None,
                             line: Line::from(std::mem::take(&mut spans)).style(source.line.style),
                         });
                         cells = 0;
@@ -508,6 +527,7 @@ fn wrap_rows(lines: &[SourceLine], width: u16) -> Vec<VisualRow> {
             aliases: Vec::new(),
             padding: false,
             user_inset: false,
+            copy_columns: None,
             line: Line::from(spans).style(source.line.style),
         });
     }
@@ -612,25 +632,6 @@ fn draw_branding(frame: &mut Frame<'_>, area: Rect, no_color: bool) {
     );
 }
 
-pub(in crate::tui) fn fit_text(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.to_owned();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut result = String::new();
-    let mut cells = 0;
-    for grapheme in text.graphemes(true) {
-        if cells + grapheme.width() > width - 1 {
-            break;
-        }
-        cells += grapheme.width();
-        result.push_str(grapheme);
-    }
-    result.push('…');
-    result
-}
 fn user_left_inset(width: u16) -> u16 {
     if width >= 12 {
         2
@@ -762,10 +763,14 @@ fn draw_transcript(
     frame: &mut Frame<'_>,
     g: ShellGeometry,
     p: &ShellProjection<'_>,
-) -> (ReadingPosition, Vec<Option<SourceAnchor>>) {
+) -> (
+    ReadingPosition,
+    Vec<Option<SourceAnchor>>,
+    Vec<(Rect, SourceAnchor)>,
+) {
     let area = g.transcript;
     if area.height == 0 || area.width == 0 {
-        return (p.reading, Vec::new());
+        return (p.reading, Vec::new(), Vec::new());
     }
     let rows = wrap_source_lines(p.transcript, area.width);
     let (start, reading) = transcript_viewport(&rows, area.height, p.reading, p.scroll_rows);
@@ -775,6 +780,22 @@ fn draw_transcript(
     let mut blocks: Vec<Option<SourceAnchor>> = vec![None; lead as usize];
     blocks.extend(painted_blocks(&rows, start, visible));
     let end = start + visible as usize;
+    let copy_hits = rows[start..end]
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let columns = row.copy_columns.as_ref()?;
+            Some((
+                Rect::new(
+                    area.x + columns.start,
+                    area.y + lead + index as u16,
+                    columns.end - columns.start,
+                    1,
+                ),
+                row.source,
+            ))
+        })
+        .collect();
     let cut_band = |before: usize, after: usize| {
         let (before, after) = (rows.get(before)?, rows.get(after)?);
         (before.user_inset && after.user_inset && before.source.block == after.source.block)
@@ -811,23 +832,29 @@ fn draw_transcript(
         p.no_color,
     );
     draw_fresh(frame, area, &blocks, p);
-    (reading, blocks)
+    (reading, blocks, copy_hits)
 }
 
-fn draw_composer(frame: &mut Frame<'_>, g: ShellGeometry, p: &ShellProjection<'_>) {
+fn draw_composer(
+    frame: &mut Frame<'_>,
+    g: ShellGeometry,
+    p: &ShellProjection<'_>,
+) -> Option<QuestionViewport> {
     frame.render_widget(
         Block::default().style(style(p.no_color, TEXT, RAISED)),
         g.composer,
     );
     if g.composer.width == 0 || g.composer.height == 0 {
-        return;
+        return None;
     }
-    if p.question.is_some() {
-        draw_question(frame, p, g);
+    let question_view = if p.question.is_some() {
+        draw_question(frame, p, g)
     } else {
         draw_prompt(frame, g, p);
-    }
+        None
+    };
     draw_composer_controls(frame, g, p);
+    question_view
 }
 
 fn draw_prompt(frame: &mut Frame, g: ShellGeometry, p: &ShellProjection<'_>) {
@@ -1013,36 +1040,48 @@ fn question_lines(
         } else {
             "Enter Send"
         };
-        let field_width = usize::from(width)
-            .saturating_sub(controls.width() + 2)
-            .max(1);
+        let width = usize::from(width);
+        let field_width = if !controls.is_empty() && controls.width() + 2 < width {
+            width - controls.width() - 2
+        } else {
+            width
+        };
         let editor = editor.filter(|editor| !editor.is_empty());
-        let viewport = editor.map(|editor| editor.viewport(field_width as u16, 1));
-        let text = viewport
-            .as_ref()
-            .map_or_else(|| "Your answer".into(), |view| view.lines[0].clone());
+        let (text, column) = editor.map_or_else(
+            || ("Your answer".into(), 0),
+            |editor| widgets::field_view(editor.text(), editor.cursor_byte(), field_width),
+        );
         let field = Line::styled(text, surface(if editor.is_some() { TEXT } else { MUTED }));
-        cursor = Some((
-            viewport.as_ref().map_or(0, |view| view.cursor_column),
-            lines.len(),
-        ));
+        cursor = Some((column, lines.len()));
         lines.push(widgets::trailing_line(
             field,
             &hint(controls),
-            usize::from(width),
+            width,
             2,
             " ",
         ));
     } else if q.item.kind == QuestionKind::Checkbox {
         let label = if q.checked { "[x] Yes" } else { "[ ] Yes" };
         let line = Line::styled(label, surface(TEXT));
-        lines.push(widgets::trailing_line(
-            line,
-            &hint("Space  Enter Send"),
-            usize::from(width),
-            2,
-            " ",
-        ));
+        let width = usize::from(width);
+        let controls: &[&str] = if q.held {
+            &[]
+        } else if q.step > 0 {
+            &[
+                "Shift+Tab Back  Space  Enter Send",
+                "⇧Tab Space Enter",
+                "Space  Enter Send",
+                "Space Enter",
+            ]
+        } else {
+            &["Space  Enter Send", "Space Enter"]
+        };
+        let controls = controls
+            .iter()
+            .copied()
+            .find(|text| line.width() + 2 + text.width() <= width)
+            .unwrap_or_default();
+        lines.push(widgets::trailing_line(line, &hint(controls), width, 2, " "));
     } else {
         for (index, (label, description)) in q
             .item
@@ -1105,8 +1144,12 @@ fn question_lines(
     (lines, cursor, selected_row)
 }
 
-fn draw_question(frame: &mut Frame, p: &ShellProjection<'_>, g: ShellGeometry) {
-    let Some(q) = &p.question else { return };
+fn draw_question(
+    frame: &mut Frame<'_>,
+    p: &ShellProjection<'_>,
+    g: ShellGeometry,
+) -> Option<QuestionViewport> {
+    let q = p.question.as_ref()?;
     let focused =
         matches!(p.focus, FocusTarget::Composer | FocusTarget::Transcript) && p.overlay.is_none();
     if g.composer.width >= 5 && g.composer.height >= g.editor.height + 2 {
@@ -1118,14 +1161,50 @@ fn draw_question(frame: &mut Frame, p: &ShellProjection<'_>, g: ShellGeometry) {
         );
     }
     let (mut lines, mut cursor, selected) = question_lines(p, g.editor.width);
-    let height = g.editor.height as usize;
-    if height >= 2 && lines.len() > height {
-        let target = cursor.map_or(selected, |(_, row)| row);
-        let skip = (target + 1)
-            .saturating_sub(height)
-            .min(lines.len() - height);
-        lines.drain(1..1 + skip);
-        cursor = cursor.map(|(col, row)| (col, row - skip));
+    let height = usize::from(g.editor.height);
+    let mut view = QuestionViewport {
+        scroll: 0,
+        page_rows: height,
+        max_scroll: 0,
+    };
+    if height > 0 && lines.len() > height {
+        let pinned = cursor.map_or(selected, |(_, row)| row);
+        let mut head = lines.remove(0);
+        let answer = lines.remove(pinned.saturating_sub(1).min(lines.len() - 1));
+        let show_head = height >= 3;
+        let rows = height - usize::from(show_head) - 1;
+        // In the smallest layout the page keys alternate between the answer
+        // and individual prompt rows rather than making the prompt unreachable.
+        let max_scroll = lines.len().saturating_sub(rows);
+        let scroll = if q.held { 0 } else { q.scroll.min(max_scroll) };
+        let mut visible = Vec::with_capacity(height);
+        if show_head {
+            head = widgets::trailing_line(
+                head,
+                &Line::styled(
+                    if q.held { "" } else { "PgUp/PgDn · Esc" },
+                    style(p.no_color, MUTED, RAISED),
+                ),
+                usize::from(g.editor.width),
+                2,
+                " ",
+            );
+            visible.push(head);
+        }
+        if rows == 0 && scroll > 0 {
+            visible.extend(lines.into_iter().skip(scroll - 1).take(1));
+            cursor = None;
+        } else {
+            visible.extend(lines.into_iter().skip(scroll).take(rows));
+            cursor = cursor.map(|(col, _)| (col, visible.len()));
+            visible.push(answer);
+        }
+        lines = visible;
+        view = QuestionViewport {
+            scroll,
+            page_rows: rows,
+            max_scroll,
+        };
     }
     frame.render_widget(
         Paragraph::new(lines).style(style(p.no_color, TEXT, RAISED)),
@@ -1136,6 +1215,7 @@ fn draw_question(frame: &mut Frame, p: &ShellProjection<'_>, g: ShellGeometry) {
             frame.set_cursor_position((g.editor.x + col as u16, g.editor.y + row as u16));
         }
     }
+    (!q.held).then_some(view)
 }
 
 fn routine_status(status: &str) -> bool {
@@ -1178,6 +1258,8 @@ fn notice_tone(p: &ShellProjection<'_>, text: &str) -> ratatui::style::Color {
         p.status,
         crate::tui::runs::STOP_UNCONFIRMED
             | crate::tui::runs::GOAL_UNCONFIRMED
+            | crate::tui::runs::GOAL_CREATE_UNCONFIRMED
+            | crate::tui::runs::OBSERVATION_LOST
             | crate::tui::runs::GOAL_PLAN_UNCONFIRMED
             | "Check the chat before sending again."
             | crate::tui::commands::JOB_STOP_UNCONFIRMED
@@ -1382,7 +1464,7 @@ mod tests {
         assert!(lines[g.notice.y as usize]
             .contains("Save outcome unknown; edits retained · 2 attached"));
 
-        p.status = "Couldn't send the message. Try again.";
+        p.status = "Couldn't send the message.";
         p.attachments = 0;
         let g = shell_geometry(area, &p, false);
         let buffer = paint(&p);
@@ -1412,6 +1494,7 @@ mod tests {
                     aliases: Vec::new(),
                     padding: false,
                     user_inset: false,
+                    copy_columns: None,
                     line: Line::styled("short", Style::default().bg(theme::PANEL)),
                 };
                 draw_rows(

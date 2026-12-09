@@ -10,7 +10,7 @@ pub fn reference(
     configuration: &Configuration,
 ) -> Result<ConfigurationOperationReference, ClientError> {
     let bytes = serde_json::to_vec(configuration).map_err(|_| ClientError::InvalidRequest)?;
-    if bytes.len() > 1024 * 1024 {
+    if bytes.len() > kanto_contracts::configuration::MAX_CONFIGURATION_BYTES {
         return Err(ClientError::InvalidRequest);
     }
     let digest = Sha256::digest(bytes);
@@ -62,6 +62,7 @@ impl<T: crate::service::Transport> ConfigurationOperationsConnection
             .map_err(route_error)?;
         if !status.matches(&submitted)
             || matches!(&status, ConfigurationOperationStatus::NotObserved { .. })
+            || !valid_pictures(&status)
         {
             return Err(ClientError::InvalidResponse);
         }
@@ -78,12 +79,30 @@ impl<T: crate::service::Transport> ConfigurationOperationsConnection
             .json(STATUS, serde_json::json!({"reference":reference}))
             .await
             .map_err(route_error)?;
-        if !status.valid_for(&reference) {
+        if !status.valid_for(&reference) || !valid_pictures(&status) {
             return Err(ClientError::InvalidResponse);
         }
         Ok(status)
     }
 }
+#[cfg(any(
+    feature = "native-client",
+    feature = "browser-client",
+    feature = "iroh-client",
+    feature = "in-process-client"
+))]
+fn valid_pictures(status: &ConfigurationOperationStatus) -> bool {
+    match status {
+        ConfigurationOperationStatus::Accepted(receipt) => {
+            receipt.configuration.agents.iter().all(|agent| {
+                !agent.icon.starts_with("data:")
+                    || kanto_platform::avatar::validate_saved(&agent.icon).is_ok()
+            })
+        }
+        _ => true,
+    }
+}
+
 fn route_error(error: ClientError) -> ClientError {
     match error {
         ClientError::Rejected(404) => ClientError::Incompatible,

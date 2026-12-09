@@ -232,6 +232,9 @@ impl Scenario {
 
 async fn harness(scenario: Scenario) -> Harness {
     let h = Harness::start(false, 4, true).await;
+    if matches!(scenario, Scenario::Stop) {
+        h.script.allow_disconnect.store(true, Ordering::Relaxed);
+    }
     *h.script.controls.lock().unwrap() = Some(scenario);
     accepted_fixture::consent(&h.resources, &h.caller, 50, 40, 120).await;
     h
@@ -247,30 +250,75 @@ async fn tool_output(h: &Harness, id: &str) -> String {
         .find_map(|input| result(input, id).map(str::to_owned));
     output.unwrap_or_else(|| panic!("Model never received tool result {id}"))
 }
+// A run in this fixture can be admitted for 120 seconds. Give it time to
+// settle and deliver the commit notification, but fail if anything is left.
+const SETTLEMENT_WAIT: Duration = Duration::from_secs(150);
+// The provider barriers must be reached well within the fixture's run budget.
+const REQUEST_WAIT: Duration = Duration::from_secs(60);
+
 async fn complete(h: &Harness) {
-    until!(h, "all runs to settle", h.count("select count(*) from agent_runs where lifecycle_status in ('queued','running','cancelling')").await == 0);
+    use kanto_contracts::events::AppEvent;
+    use tokio::sync::broadcast::error::RecvError;
+
+    let mut changes = h.database().signals().subscribe();
+    let settled = tokio::time::timeout(SETTLEMENT_WAIT, async {
+        loop {
+            let active = h
+                .count(
+                    "select count(*) from agent_runs where lifecycle_status in ('queued','running','cancelling')",
+                )
+                .await;
+            if active == 0 {
+                return;
+            }
+            loop {
+                match changes.recv().await {
+                    Ok(change) if matches!(change.event, AppEvent::RunSettled { .. }) => break,
+                    Ok(_) => continue,
+                    Err(RecvError::Lagged(_)) => break,
+                    Err(RecvError::Closed) => panic!("run settlement notifications closed"),
+                }
+            }
+        }
+    })
+    .await;
+    if settled.is_err() {
+        panic!(
+            "timed out waiting for all runs to settle\n{}",
+            h.explain().await
+        );
+    }
+}
+
+async fn wait_for_request(h: &Harness, what: &str, matches: impl Fn(&Value) -> bool) {
+    let mut changed = h.script.requests_changed.subscribe();
+    let reached = tokio::time::timeout(REQUEST_WAIT, async {
+        loop {
+            if h.script.requests.lock().unwrap().iter().any(&matches) {
+                return;
+            }
+            changed
+                .changed()
+                .await
+                .expect("fixture request notifications closed");
+        }
+    })
+    .await;
+    if reached.is_err() {
+        panic!("timed out waiting for {what}\n{}", h.explain().await);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_workers_scopes_descendants_and_stop_worker_cancels_subtree() {
     let h = harness(Scenario::Stop).await;
     h.start_root().await;
-    until!(
-        h,
-        "worker's refused stop",
-        h.script.requests_containing("forbidden-stop") > 0
-    );
+    wait_for_request(&h, "worker's refused stop", |input| {
+        result(input, "forbidden-stop").is_some()
+    })
+    .await;
     // Both worker and grandchild are held in actual provider requests.
-    until!(
-        h,
-        "leaf provider request",
-        h.script
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|input| has_user(input, "LEAF"))
-    );
+    wait_for_request(&h, "leaf provider request", |input| has_user(input, "LEAF")).await;
     let listed: Value = serde_json::from_str(&tool_output(&h, "worker-list").await).unwrap();
     assert_eq!(listed["workers"].as_array().unwrap().len(), 1);
     assert_eq!(listed["workers"][0]["task"], "LEAF");
@@ -439,18 +487,38 @@ async fn profile_tools_intersect_parent_declarations_and_block_undeclared_calls(
     h.close().await;
 }
 
-fn git(root: &std::path::Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.test",
-        ])
-        .args(args)
-        .current_dir(root)
-        .output()
-        .unwrap();
+async fn git(root: &std::path::Path, args: &[&str]) -> String {
+    let mut command = tokio::process::Command::new("git");
+    command.env_clear();
+    for key in ["PATH", "SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join(".no-global-git-config"))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "core.hooksPath=.no-fixture-hooks",
+            ])
+            .args(args)
+            .current_dir(root)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("fixture Git command timed out")
+    .expect("run fixture Git command");
     assert!(
         output.status.success(),
         "{}",
@@ -460,15 +528,17 @@ fn git(root: &std::path::Path, args: &[&str]) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires real Git commands in a non-root user-systemd session"]
 async fn worktree_isolation_runs_inside_checkout_cleans_or_keeps_changes_and_commits() {
     for mode in 0..=2 {
         let h = harness(Scenario::Worktree(mode)).await;
         let root = h.fixture.root.join("project");
         std::fs::create_dir(&root).unwrap();
-        git(&root, &["init"]);
+        git(&root, &["init", "--template="]).await;
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
         std::fs::write(root.join("seed.txt"), "original seed").unwrap();
-        git(&root, &["add", "seed.txt"]);
-        git(&root, &["commit", "-m", "initial"]);
+        git(&root, &["add", "seed.txt"]).await;
+        git(&root, &["commit", "-m", "initial"]).await;
         let directory = crate::projects::selection::select(
             h.database(),
             h.caller.principal(),
@@ -500,8 +570,8 @@ async fn worktree_isolation_runs_inside_checkout_cleans_or_keeps_changes_and_com
             .unwrap();
             let stored: Value = serde_json::from_str(&stored).unwrap();
             let checkout = root.join(stored["worktree"]["path"].as_str().unwrap());
-            git(&checkout, &["add", "changed.txt"]);
-            git(&checkout, &["commit", "-m", "worker"]);
+            git(&checkout, &["add", "changed.txt"]).await;
+            git(&checkout, &["commit", "-m", "worker"]).await;
             h.script.worker_gate.send_replace(true);
         }
         original_fixture::terminal(h.database(), ROOT).await;
@@ -537,7 +607,7 @@ async fn worktree_isolation_runs_inside_checkout_cleans_or_keeps_changes_and_com
                 .count(),
             1
         );
-        let branches = git(&root, &["branch", "--list", "kanto/*"]);
+        let branches = git(&root, &["branch", "--list", "kanto/*"]).await;
         if mode == 0 {
             assert!(!target.exists());
             assert!(branches.is_empty());
@@ -556,7 +626,7 @@ async fn worktree_isolation_runs_inside_checkout_cleans_or_keeps_changes_and_com
                     .unwrap();
                 assert!(report.contains(target.to_str().unwrap()) && report.contains(branch));
             } else {
-                assert_eq!(git(&target, &["log", "-1", "--format=%s"]), "worker");
+                assert_eq!(git(&target, &["log", "-1", "--format=%s"]).await, "worker");
                 let output = tool_output(&h, "worker").await;
                 assert!(output.contains(target.to_str().unwrap()) && output.contains(branch));
             }
@@ -566,6 +636,7 @@ async fn worktree_isolation_runs_inside_checkout_cleans_or_keeps_changes_and_com
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires real Git commands in a non-root user-systemd session"]
 async fn worktree_isolation_without_git_fails_clearly() {
     let h = harness(Scenario::Worktree(0)).await;
     let root = h.fixture.root.join("not-git");
@@ -629,18 +700,22 @@ async fn worktree_isolation_is_refused_for_read_only_runs() {
     h.close().await;
 }
 
-/// A fresh install: the subagent profile names no model, memory is in agent mode,
-/// and nothing else is configured. The worker runs on the chat's model, the first
-/// question finds a saved memory, and neither shows up as a chat of its own.
+/// The subagent inherits the chat's model, while memory uses its explicit route.
+/// Neither worker creates a visible chat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blank_subagent_models_and_first_memory_questions_work_and_the_runs_stay_out_of_the_sidebar(
 ) {
     use crate::memory::service::MemoryService;
-    use kanto_contracts::memory::{
-        MemoryKind, MemoryMode, MemoryScope, MemorySettings, RememberMemoryRequest,
+    use kanto_contracts::{
+        memory::{MemoryKind, MemoryLayers, MemoryScope, MemorySettings, RememberMemoryRequest},
+        providers::{catalog::ModelProtocol, pools::ModelSelection},
     };
 
-    for scope in [AccessScope::WorkspaceWrite, AccessScope::ReadOnly] {
+    for (scope, memory_model) in [
+        (AccessScope::WorkspaceWrite, MODEL),
+        (AccessScope::WorkspaceWrite, MEMORY_MODEL),
+        (AccessScope::ReadOnly, MEMORY_MODEL),
+    ] {
         let h = harness(Scenario::Defaults).await;
         let mut configuration =
             crate::configuration::service::load(h.database(), h.caller.principal())
@@ -667,7 +742,13 @@ async fn blank_subagent_models_and_first_memory_questions_work_and_the_runs_stay
             .save_settings_snapshot(kanto_contracts::memory::MemorySettingsSnapshot {
                 revision,
                 settings: MemorySettings {
-                    mode: MemoryMode::Agent,
+                    layers: MemoryLayers::LEARNER,
+                    agent_model: Some(ModelSelection::Direct {
+                        provider_id: "custom".into(),
+                        account_id: ACCOUNT.into(),
+                        model_id: memory_model.into(),
+                        protocol: ModelProtocol::OpenAiCompatible,
+                    }),
                     ..Default::default()
                 },
             })
@@ -703,17 +784,40 @@ async fn blank_subagent_models_and_first_memory_questions_work_and_the_runs_stay
         complete(&h).await;
         assert_eq!(h.status(ROOT).await, Some(RunLifecycleState::Completed));
         assert!(tool_output(&h, "worker").await.contains("WORKER-DONE"));
+        let snapshot: String = sqlx::query_scalar(
+            "select request_json from agent_runs where parent_run_id=$1 and json_extract(request_json,'$.memory_worker')=1",
+        )
+        .bind(ROOT)
+        .fetch_one(h.database().sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        let worker =
+            crate::runs::context::AdmittedRunRequest::decode_stored_snapshot(&snapshot).unwrap();
+        let expected_model = memory_model;
+        assert_eq!(worker.preferred_model_id(), Some(expected_model));
+        assert_eq!(worker.preferred_account_id(), Some(ACCOUNT));
+        {
+            let requests = h.script.requests.lock().unwrap();
+            let memory_request = requests
+                .iter()
+                .find(|input| has_user(input, MEMORY_QUESTION))
+                .expect("the memory worker reached inference");
+            assert_eq!(memory_request["model"], expected_model);
+            let tools = memory_request["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["function"]["name"], "memory");
+        }
         assert!(
             tool_output(&h, "ask").await.contains("HIT"),
             "the memory agent's first search missed"
         );
         assert_eq!(
-        h.count("select count(*) from agent_runs where parent_run_id is not null and lifecycle_status='completed'")
-            .await,
-        2,
-        "{}",
-        h.explain().await
-    );
+            h.count("select count(*) from agent_runs where parent_run_id is not null and lifecycle_status='completed' and json_extract(request_json,'$.prompt') not like 'Review this completed turn only for durable user preferences,%'")
+                .await,
+            2,
+            "{}",
+            h.explain().await
+        );
 
         let chats = h.count("select count(*) from chats").await;
         let listed = crate::storage::db::queries::conversations::sidebar::list_chats(h.database())

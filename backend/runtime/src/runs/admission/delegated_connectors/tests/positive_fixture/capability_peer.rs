@@ -111,25 +111,44 @@ pub(super) fn tool_or_answer(input: &Value) -> String {
             m["role"] == "user"
                 && m["content"] == "Read the original fixture allowed.txt through a tool."
         });
+    let project_write = !returned_tool
+        && messages.iter().any(|m| {
+            m["role"] == "user" && m["content"] == "Write the project-message fixture file."
+        });
     // Named/required choice is a constraint on THIS response, even with tool
     // history. Unknown names cannot get a fabricated empty argument object.
-    if let Some(name) = forced.or(ordinary_read.then_some("file_read")) {
-        assert_eq!(
-            name, "file_read",
-            "this peer implements only its actual file-read assignment"
-        );
+    if let Some(name) = forced
+        .or(ordinary_read.then_some("file_read"))
+        .or(project_write.then_some("file_write"))
+    {
+        let arguments = match name {
+            "file_read" => json!({"path":"allowed.txt"}),
+            "file_write" if project_write => {
+                json!({"path":"allowed.txt","content":"written by the destination agent"})
+            }
+            _ => panic!("unimplemented fixture tool assignment: {name}"),
+        };
         assert!(input["tools"]
             .as_array()
             .unwrap()
             .iter()
             .any(|t| t.pointer("/function/name").and_then(Value::as_str) == Some(name)));
-        let arguments = json!({"path":"allowed.txt"});
         let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"original-tool","type":"function",
             "function":{"name":name,"arguments":arguments.to_string()}}]},"finish_reason":null}]});
         let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
         return format!("data: {call}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
     }
-    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"original answer 雪\\r\\n\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()
+    let text = if messages
+        .iter()
+        .any(|m| m["role"] == "user" && m["content"] == "CONNECTOR_PLAIN_REPLY")
+    {
+        "  *original answer 雪* <b>plain</b>\r\n"
+    } else {
+        "original answer 雪\r\n"
+    };
+    let delta = json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]});
+    let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    format!("data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n")
 }
 
 /// The memory conversation of a connector bot: one message saves a fact, a later

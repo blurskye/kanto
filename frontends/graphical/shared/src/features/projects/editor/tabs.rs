@@ -1,7 +1,7 @@
 //! Editor tabs in the chat tab strip. A tab is one editor view bound to the chat
 //! that opened it. Open files and their text stay in the editor store.
-use super::link::EditorLink;
 use crate::features::chat_sessions::EditorOwner;
+use kanto_frontend_shared::editor::link::EditorLink;
 
 /// Editor tabs use their own view ids. Workspace tool tabs count up from 1 and
 /// must never share a Workspace entry with an Editor tab.
@@ -33,7 +33,7 @@ impl EditorTabs {
     /// Opens the project's tab for this chat, or focuses it when it exists.
     /// A link with a file queues that file; the tab then opens or focuses it.
     pub(crate) fn open(&mut self, owner: EditorOwner, link: &EditorLink, label: String) -> u64 {
-        let file = (!link.path.is_empty()).then(|| link.path.clone());
+        let file = link.path.clone();
         let existing = self
             .items
             .iter()
@@ -117,7 +117,7 @@ mod tests {
     fn link(project: &str, path: &str) -> EditorLink {
         EditorLink {
             project: project.into(),
-            path: path.into(),
+            path: (!path.is_empty()).then(|| path.into()),
         }
     }
 

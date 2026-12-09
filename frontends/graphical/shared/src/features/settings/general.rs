@@ -1,188 +1,176 @@
-//! Device profile and personal visibility, using existing owners only.
-use super::{appearance::AppearanceSaveError, general_preferences::Setting};
-use super::{
-    catalog::SettingsTab,
-    panels::{NavigateRow, SettingsFact, SupportRow},
-};
+//! App › General on both layouts: the device, startup and a few app-wide switches.
 use crate::{
     features::device_preferences::{
         Change, DeviceConsumers, DeviceExperience, DeviceSetting, StartupChoices,
     },
-    models::{AppPlatform, AppState},
-    primitives::controls::{Button, Input, Section, Select},
+    models::AppState,
+    primitives::controls::{Button, Input, Section},
 };
 use dioxus::prelude::*;
 use kanto_contracts::device_preferences::{GeneralPreferences, StartupMachine};
+use kanto_contracts::runs::access::AccessScope;
+
+const ACCESS: [AccessScope; 4] = [
+    AccessScope::ReadOnly,
+    AccessScope::WorkspaceWrite,
+    AccessScope::AutoReview,
+    AccessScope::FullAccess,
+];
+const ACCESS_LABELS: [&str; 4] = ["Read only", "Workspace write", "Auto-review", "Full access"];
 
 #[component]
 pub(super) fn GeneralProfilePanel(
     app: Signal<AppState>,
     active: bool,
     #[props(default)] compact: bool,
-    on_navigate: EventHandler<SettingsTab>,
 ) -> Element {
     if compact {
-        rsx! { PhoneGeneralProfilePanel { app, active, on_navigate } }
+        rsx! { PhoneGeneralProfilePanel { app, active } }
     } else {
         rsx! { DesktopGeneralProfilePanel { app, active } }
     }
 }
 
+/// Edits one of the app-wide choices through its owner.
+fn change_general(
+    owner: Option<super::general_preferences::GeneralPreferences>,
+    edit: &dyn Fn(&mut super::general_preferences::Choices),
+) {
+    if let Some(owner) = owner {
+        let mut next = *owner.value.peek();
+        edit(&mut next);
+        owner.change(next);
+    }
+}
+
+/// Leaves Settings for the chat and opens setup over it.
+fn run_setup_again(app: Signal<AppState>) {
+    navigator().push(crate::routes::AppRoute::Chat {});
+    crate::features::setup::again(app);
+}
+
+/// Phone › General: the app, its machines, startup, chat, sounds and confirmations.
 #[component]
-fn PhoneGeneralProfilePanel(
-    app: Signal<AppState>,
-    active: bool,
-    on_navigate: EventHandler<SettingsTab>,
-) -> Element {
-    let platform = try_consume_context::<AppPlatform>().unwrap_or(AppPlatform::Web);
-    let profile_available = crate::features::identity::device_profile_available();
-    let principal_name = app.read().auth.username.clone();
+fn PhoneGeneralProfilePanel(app: Signal<AppState>, active: bool) -> Element {
+    use super::general_preferences::{GeneralPreferences, OpenWith};
+    use super::kit::{SkRow, SkSeg};
+    use crate::components::shared::dropdown::{Dropdown, DropdownOption};
+    const OPEN_WITH: [OpenWith; 3] = [OpenWith::LastChat, OpenWith::NewChat, OpenWith::Dashboard];
+    let general = try_consume_context::<GeneralPreferences>();
+    let choices = general.map(|owner| (owner.value)());
+    let busy = general.is_none_or(|owner| !(owner.ready)() || (owner.saving)());
+    let access_options: Vec<DropdownOption> = ACCESS
+        .iter()
+        .zip(ACCESS_LABELS)
+        .map(|(scope, label)| DropdownOption {
+            value: format!("{scope:?}"),
+            label: label.into(),
+        })
+        .collect();
     rsx! {
-        Fragment {
-            Section { class: "phone-settings-section", aria_label: "Machines",
-                h2 { "Machines" }
+        Section { class: "phone-settings-section phone-general-controls", aria_label: "Machines",
+            h2 { "Machines" }
+            div { class: "phone-settings-card", crate::features::machines::MachinesPanel { compact: true } }
+        }
+        Section { class: "phone-settings-section phone-general-controls", aria_label: "Startup",
+            h2 { "Startup" }
+            GeneralLoadFeedback { compact: true }
+            if let Some(choices) = choices {
                 div { class: "phone-settings-card",
-                    crate::features::machines::MachinesPanel { compact: true }
-                    NavigateRow { title: "Connected machines", target: SettingsTab::Machines, on_navigate }
+                    SkRow { title: "Open with", icon: "window",
+                        end: rsx! { SkSeg { label: "Open with", labels: vec!["Last chat", "New chat", "Dashboard"], disabled: busy,
+                            selected: OPEN_WITH.iter().position(|choice| *choice == choices.open_with),
+                            on_change: move |index: usize| change_general(general, &|next| next.open_with = OPEN_WITH[index]) } }
+                    }
+                    Dropdown { value: format!("{:?}", choices.access), options: access_options, aria_label: "Access for new chats", disabled: busy,
+                        row: "New chats start with".to_owned(), row_icon: "shield".to_owned(),
+                        on_change: move |raw: String| if let Some(scope) = ACCESS.into_iter().find(|scope| format!("{scope:?}") == raw) {
+                            change_general(general, &|next| next.access = scope);
+                        } }
+                    SkRow { title: "Run setup again", icon: "refresh", onclick: move |_| run_setup_again(app) }
                 }
             }
-            Section { class: "phone-settings-section phone-settings-startup", aria_label: "Startup",
-                h2 { "Startup" }
-                div { class: "settings-card", StartupChoicesEditor {} }
-            }
-            super::chat_input::TranscriptInputPreferences { app }
-            PhoneConfirmations {}
-            crate::features::developer::DeveloperSettings { app }
         }
-        // Keep the password, address and identity editors reachable on the phone.
-        details { class: "phone-settings-general-more", open: false,
-            summary { "More settings" }
-            if platform != AppPlatform::Web && profile_available {
-                crate::features::identity::DeviceProfile { active }
-                p { class: "settings-release-help", "Saved on this device and shared with paired machines." }
-            } else {
-                SupportRow { label: "Device name and picture", reason: "Device name and picture are set in the desktop and mobile apps." }
-            }
-            if let Some(name) = principal_name {
-                SettingsFact { label: "Signed in as", value: name }
-            } else { SettingsFact { label: "Signed in as", value: "Not available" } }
-            super::owner_password::OwnerPassword { app, active }
-            NavigateRow { title: "Startup and connected machines", target: SettingsTab::Machines, on_navigate }
-            StartupPreference { app }
-            if platform == AppPlatform::Web {
-                crate::features::machines::MachinesPanel {}
-            }
-            SettingsFact { label: "Background work", value: "Work keeps running on its computer when you close this window" }
-            p { class: "settings-release-help", "Notifications need the app to stay running and connected." }
-            if platform == AppPlatform::Mobile { p { class: "settings-release-help", "Android may stop the app in the background, so notifications can be delayed or missed." } }
-            SettingsFact { label: "Interface language", value: "English" }
-            super::chat_input::PhoneChatExtras { app }
-            Fragment {
-                super::chat_input::ChatInputPanel { app, on_navigate, compact: true }
-                NavigateRow { title: "Schedules", target: SettingsTab::Schedules, on_navigate }
-                NavigateRow { title: "Skills", target: SettingsTab::Skills, on_navigate }
+        super::chat_input::PhoneChatCard { app }
+        Section { class: "phone-settings-section phone-general-controls", aria_label: "Sounds",
+            h2 { "Sounds" }
+            div { class: "phone-settings-card", super::notifications::PhoneSoundRow {} }
+        }
+        if let Some(choices) = choices {
+            Section { class: "phone-settings-section phone-general-controls", aria_label: "Confirmations",
+                h2 { "Confirmations" }
+                div { class: "phone-settings-card",
+                    SkRow { title: "Ask before deleting a chat", icon: "trash", meta: "Off deletes right away",
+                        end: rsx! { super::kit::SkSwitch { label: "Ask before deleting a chat", value: choices.confirm_delete, disabled: busy,
+                            on_change: move |confirm: bool| change_general(general, &|next| next.confirm_delete = confirm) } }
+                    }
+                }
             }
         }
     }
 }
 
-#[component]
-fn PhoneConfirmations() -> Element {
-    use super::general_preferences::GeneralPreferences;
-    use super::kit::{SkRow, SkSwitch};
-    let Some(owner) = try_consume_context::<GeneralPreferences>() else {
-        return rsx! {};
-    };
-    let value = (owner.value)();
-    rsx! {
-        Section { class: "phone-settings-section phone-general-controls", aria_label: "Confirmations",
-            h2 { "Confirmations" }
-            div { class: "phone-settings-card",
-                SkRow { title: "Ask before deleting a chat", meta: "Off deletes right away",
-                    end: rsx! { SkSwitch { label: "Ask before deleting a chat", value: value.confirm_delete,
-                        disabled: !(owner.ready)() || (owner.saving)(),
-                        on_change: move |confirm: bool| {
-                            let mut next = *owner.value.peek();
-                            next.confirm_delete = confirm;
-                            owner.change(next, Setting::ConfirmDelete);
-                        }
-                    } }
-                }
-                AppearanceSaveError { failed: (owner.failed)() == Some(Setting::ConfirmDelete), compact: true }
-            }
-        }
-    }
-}
-
-/// App › General: how this device starts and a few app-wide switches.
+/// App › General: the profile, how this device starts and a few app-wide switches.
 #[component]
 fn DesktopGeneralProfilePanel(app: Signal<AppState>, active: bool) -> Element {
     use super::general_preferences::{GeneralPreferences, OpenWith};
-    use super::kit::{SkCard, SkPage, SkRow, SkSection, SkSeg, SkSwitch};
-    use kanto_contracts::runs::access::AccessScope;
+    use super::kit::{SkCard, SkField, SkPage, SkRow, SkSection, SkSeg, SkSwitch};
     const OPEN_WITH: [OpenWith; 3] = [OpenWith::LastChat, OpenWith::NewChat, OpenWith::Dashboard];
-    const ACCESS: [AccessScope; 4] = [
-        AccessScope::ReadOnly,
-        AccessScope::WorkspaceWrite,
-        AccessScope::AutoReview,
-        AccessScope::FullAccess,
-    ];
-    let platform = try_consume_context::<AppPlatform>().unwrap_or(AppPlatform::Web);
-    let profile_available = crate::features::identity::device_profile_available();
     let general = try_consume_context::<GeneralPreferences>();
+    let startup_device = try_consume_context::<DeviceConsumers>()
+        .filter(|consumers| consumers.startup_machine)
+        .and_then(|_| try_consume_context::<DeviceExperience>());
     let choices = general.map(|owner| (owner.value)());
     let busy = general.is_none_or(|owner| !(owner.ready)() || (owner.saving)());
     let (username, display_name, name_locked) = {
         let state = app.read();
+        let username = state.auth.username.clone().unwrap_or_default();
+        let shown = Some(state.preferences.display_name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| username.clone());
         (
-            state.auth.username.clone().unwrap_or_default(),
-            state.preferences.display_name.clone(),
+            username,
+            shown,
             state.configuration.is_none()
                 || state.configuration_pending
                 || state.settings.original.blocked(),
         )
     };
-    let change = move |setting, edit: &dyn Fn(&mut super::general_preferences::Choices)| {
-        if let Some(owner) = general {
-            let mut next = *owner.value.peek();
-            edit(&mut next);
-            owner.change(next, setting);
-        }
-    };
+    let own_name = username.clone();
     rsx! {
         SkPage { label: "General",
-            SkSection { title: "You",
-                SkCard {
-                    SkRow { title: "Your name",
-                        end: rsx! {
-                            Input { class: "sk-input sk-control", aria_label: "Your name", placeholder: username, value: display_name, disabled: name_locked,
-                                onchange: move |event: FormEvent| crate::features::configuration::set_display_name(app, &event.value()) }
-                        }
+            SkSection { title: "Profile",
+                crate::features::identity::ThisDeviceRow {}
+                div { class: "sk-form",
+                    SkField { label: "Your name",
+                        Input { class: "sk-input", aria_label: "Your name", placeholder: username, value: display_name, disabled: name_locked,
+                            onchange: move |event: FormEvent| {
+                                let next = event.value().trim().to_owned();
+                                // Your own sign-in name is the default, so it's stored as no name.
+                                let next = if next == own_name { String::new() } else { next };
+                                crate::features::configuration::set_display_name(app, &next);
+                            } }
                     }
-                }
-                // A browser has no installation profile of its own.
-                if platform != AppPlatform::Web && profile_available {
-                    div { class: "sk-card sk-device-profile", crate::features::identity::DeviceProfile { active } }
                 }
             }
             SkSection { title: "Startup",
+                GeneralLoadFeedback {}
+                if let Some(device) = startup_device { DeviceLoadFeedback { app, device } }
                 SkCard {
                     if let Some(choices) = choices {
                         SkRow { title: "Open with",
                             end: rsx! { SkSeg { label: "Open with", labels: vec!["Last chat", "New chat", "Dashboard"], disabled: busy,
                                 selected: OPEN_WITH.iter().position(|choice| *choice == choices.open_with),
-                                on_change: move |index: usize| change(Setting::OpenWith, &|next| next.open_with = OPEN_WITH[index]) } }
+                                on_change: move |index: usize| change_general(general, &|next| next.open_with = OPEN_WITH[index]) } }
                         }
-                        AppearanceSaveError { failed: general.and_then(|owner| (owner.failed)()) == Some(Setting::OpenWith) }
                     }
                     StartupMachineRow { app }
                     if let Some(choices) = choices {
                         SkRow { title: "New chats start with",
-                            end: rsx! { SkSeg { label: "New chats start with", labels: vec!["Read only", "Workspace write", "Auto-review", "Full access"], disabled: busy,
+                            end: rsx! { SkSeg { label: "New chats start with", labels: ACCESS_LABELS.to_vec(), disabled: busy,
                                 selected: ACCESS.iter().position(|scope| *scope == choices.access),
-                                on_change: move |index: usize| change(Setting::Access, &|next| next.access = ACCESS[index]) } }
+                                on_change: move |index: usize| change_general(general, &|next| next.access = ACCESS[index]) } }
                         }
-                        AppearanceSaveError { failed: general.and_then(|owner| (owner.failed)()) == Some(Setting::Access) }
                     }
                 }
             }
@@ -191,13 +179,11 @@ fn DesktopGeneralProfilePanel(app: Signal<AppState>, active: bool) -> Element {
                     if let Some(choices) = choices {
                         SkRow { title: "Confirm before delete",
                             end: rsx! { SkSwitch { label: "Confirm before delete", value: choices.confirm_delete, disabled: busy,
-                                on_change: move |value: bool| change(Setting::ConfirmDelete, &|next| next.confirm_delete = value) } }
+                                on_change: move |value: bool| change_general(general, &|next| next.confirm_delete = value) } }
                         }
-                        AppearanceSaveError { failed: general.and_then(|owner| (owner.failed)()) == Some(Setting::ConfirmDelete) }
                     }
-                    crate::features::developer::DesktopVisibilityRows { app }
+                    crate::features::developer::DesktopVisibilityRows {}
                 }
-                crate::features::developer::DesktopVisibilityError {}
             }
         }
     }
@@ -261,102 +247,138 @@ fn StartupMachineRow(app: Signal<AppState>) -> Element {
 }
 
 #[component]
+pub(super) fn DeviceLoadFeedback(
+    app: Signal<AppState>,
+    device: DeviceExperience,
+    #[props(default)] compact: bool,
+) -> Element {
+    use crate::features::device_preferences::LoadFailure;
+    let failure = device.load_failure.read();
+    let invalid = matches!(&*failure, Some(LoadFailure::Invalid(_)));
+    let show = invalid || (failure.is_some() && (device.failed_setting)().is_none());
+    let view = use_signal(|| ());
+    let button = if compact {
+        "settings-release-action"
+    } else {
+        "sk-btn"
+    };
+    rsx! {
+        if show {
+            div { class: "sk-device-save-feedback",
+                p { role: "alert", class: if compact { "settings-release-error" } else { "sk-alert" },
+                    if invalid { "Saved device settings are damaged. Resetting restores the defaults for startup, chat and notifications." }
+                    else { "Couldn't read device settings." }
+                }
+                Button { r#type: "button", class: button, disabled: (device.saving)(),
+                    onclick: move |_| device.reconcile(app, Some(view)), "Retry" }
+                if invalid {
+                    Button { r#type: "button", class: button, disabled: (device.saving)(),
+                        onclick: move |_| device.reset_invalid(app), "Reset device settings" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 pub(super) fn DeviceSaveFeedback(
     app: Signal<AppState>,
     device: DeviceExperience,
     setting: DeviceSetting,
     #[props(default)] compact: bool,
 ) -> Element {
-    let failed = (device.failed_setting)() == Some(setting);
+    // The failure itself is a notice; an unconfirmed save keeps a way to check it.
+    let unconfirmed = (device.failed_setting)() == Some(setting)
+        && !(device.ready)()
+        && device.load_failure.read().is_none();
     let view = use_signal(|| ());
     rsx! {
-        if failed {
+        if unconfirmed {
             div { class: "sk-device-save-feedback",
-                AppearanceSaveError { failed, compact }
-                if !(device.ready)() {
-                    Button { r#type: "button", class: if compact { "settings-release-action sk-device-check" } else { "sk-btn sk-device-check" },
-                        disabled: (device.saving)(), onclick: move |_| device.reconcile(app, Some(view)), "Check again" }
-                }
+                Button { r#type: "button", class: if compact { "settings-release-action sk-device-check" } else { "sk-btn sk-device-check" },
+                    disabled: (device.saving)(), onclick: move |_| device.reconcile(app, Some(view)), "Check again" }
             }
         }
     }
 }
 
 #[component]
-fn StartupChoicesEditor() -> Element {
-    use super::general_preferences::{GeneralPreferences, OpenWith};
-    use kanto_contracts::runs::access::AccessScope;
-    let Some(owner) = try_consume_context::<GeneralPreferences>() else {
+fn GeneralLoadFeedback(#[props(default)] compact: bool) -> Element {
+    let Some(mut owner) = try_consume_context::<super::general_preferences::GeneralPreferences>()
+    else {
         return rsx! {};
     };
-    let value = (owner.value)();
-    let busy = !(owner.ready)() || (owner.saving)();
     rsx! {
-        div { class: "settings-release-fact",
-            strong { "Open with" }
-            div { class: "settings-release-choice-group", role: "group", aria_label: "Open with",
-                for (choice, label) in [(OpenWith::LastChat, "Last chat"), (OpenWith::NewChat, "New chat"), (OpenWith::Dashboard, "Dashboard")] {
-                    Button { class: "settings-release-action", disabled: busy, aria_pressed: value.open_with == choice,
-                        onclick: move |_| { let mut next = *owner.value.peek(); next.open_with = choice; owner.change(next, Setting::OpenWith); }, "{label}" }
-                }
-            }
+        if (owner.load_failed)() {
+            p { role: "alert", class: if compact { "settings-release-error" } else { "sk-alert" }, "Couldn't read general settings." }
+            Button { r#type: "button", class: if compact { "settings-release-action" } else { "sk-btn" },
+                onclick: move |_| owner.retry.set(crate::features::draft::Edit::default()), "Retry" }
         }
-        AppearanceSaveError { failed: (owner.failed)() == Some(Setting::OpenWith), compact: true }
-        label { class: "settings-media-row", span { "New chats start with" }
-            Select { aria_label: "Access for new chats", disabled: busy, value: format!("{:?}", value.access),
-                onchange: move |event: FormEvent| {
-                    let mut next = *owner.value.peek();
-                    next.access = match event.value().as_str() { "ReadOnly" => AccessScope::ReadOnly, "AutoReview" => AccessScope::AutoReview, "FullAccess" => AccessScope::FullAccess, _ => AccessScope::WorkspaceWrite };
-                    owner.change(next, Setting::Access);
-                },
-                option { value: "ReadOnly", selected: value.access == AccessScope::ReadOnly, "Read only" }
-                option { value: "WorkspaceWrite", selected: value.access == AccessScope::WorkspaceWrite, "Workspace write" }
-                option { value: "AutoReview", selected: value.access == AccessScope::AutoReview, "Auto-review" }
-                option { value: "FullAccess", selected: value.access == AccessScope::FullAccess, "Full access" }
-            }
-        }
-        AppearanceSaveError { failed: (owner.failed)() == Some(Setting::Access), compact: true }
     }
 }
 
-#[component]
-fn StartupPreference(app: Signal<AppState>) -> Element {
-    let device = try_consume_context::<DeviceExperience>();
-    let consumers = try_consume_context::<DeviceConsumers>().unwrap_or_default();
-    let choices = try_consume_context::<StartupChoices>();
-    let selected = device
-        .map(|d| d.value.read().general.startup_machine.clone())
-        .unwrap_or_default();
-    if !consumers.startup_machine {
-        return rsx! {};
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A phone-sized scene with the owners the phone General page reads.
+    fn phone_scene() -> Element {
+        let app = use_signal(AppState::default);
+        use_context_provider(|| app);
+        let size = use_signal(|| (390.0, 844.0));
+        use_context_provider(|| crate::Viewport(size.into()));
+        crate::components::shared::dropdown::mobile::provide();
+        crate::features::device_preferences::provide(app);
+        use_context_provider(|| DeviceConsumers {
+            paste_attachments: true,
+            ..Default::default()
+        });
+        super::super::general_preferences::provide_for_test(Default::default());
+        crate::features::notifications::retained_state_for_test();
+        rsx! { PhoneGeneralProfilePanel { app, active: true } }
     }
-    let busy = device.is_none_or(|d| !(d.ready)() || (d.saving)());
-    let rows = choices.map(|c| c.0()).unwrap_or_default();
-    rsx! {
-        Section { class: "settings-release-section", aria_label: "Startup",
-            h2 { "Startup" }
-            div { class: "settings-card",
-                label { class: "settings-media-row", span { "Startup machine" }
-                    Select { aria_label: "Startup machine", disabled: busy,
-                        value: match &selected { StartupMachine::PlatformDefault => String::new(), StartupMachine::Pinned(id) => id.clone() },
-                        onchange: move |event: FormEvent| if let Some(d) = device {
-                            let id = event.value();
-                            let next = if id.is_empty() { GeneralPreferences::default() } else { GeneralPreferences { startup_machine: StartupMachine::Pinned(id) } };
-                            d.change(app, d.value.peek().revision, Change::General(next));
-                        },
-                        option { value: "", selected: selected == StartupMachine::PlatformDefault, "Platform default" }
-                        if let StartupMachine::Pinned(id) = &selected {
-                            if !rows.iter().any(|(key, _)| key == id) { option { value: id.clone(), selected: true, disabled: true, "Saved machine (unavailable)" } }
-                        }
-                        for (id, label) in rows {
-                            option { value: id.clone(), selected: selected == StartupMachine::Pinned(id), "{label}" }
-                        }
-                    }
-                }
-            }
-            if let Some(device) = device {
-                DeviceSaveFeedback { app, device, setting: DeviceSetting::StartupMachine, compact: true }
-            }
+
+    #[test]
+    fn phone_general_follows_the_mock() {
+        let mut dom = VirtualDom::new(phone_scene);
+        dom.rebuild_in_place();
+        let html = dioxus::ssr::render(&dom);
+        let order = [
+            ">Machines</h2>",
+            ">Startup</h2>",
+            "Open with",
+            "New chats start with",
+            ">Chat</h2>",
+            "Paste files as attachments",
+            "Response stats",
+            ">Sounds</h2>",
+            "Sound when a chat ends",
+            ">Confirmations</h2>",
+            "Ask before deleting a chat",
+            "Off deletes right away",
+        ];
+        let at: Vec<_> = order
+            .iter()
+            .map(|label| {
+                html.find(label)
+                    .unwrap_or_else(|| panic!("{label}: {html}"))
+            })
+            .collect();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{html}");
+        // Access is a value row naming its choice, not a native select.
+        assert!(
+            html.contains("Workspace write") && !html.contains("<select"),
+            "{html}"
+        );
+        for gone in [
+            "More settings",
+            "Developer mode",
+            "Platform default",
+            "Startup machine",
+            "Send with",
+            "›",
+        ] {
+            assert!(!html.contains(gone), "{gone}: {html}");
         }
     }
 }

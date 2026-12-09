@@ -31,7 +31,7 @@ pub struct StorageUsageView {
     pub retention: RetentionPolicy,
     pub preservation: Vec<String>,
 }
-/// Retention applies only to derived provider usage snapshots. No automatic
+/// Cleanup retention applies to provider usage snapshots and stored response events. No automatic
 /// transcript, Saved, draft or blob expiration is enabled by this policy.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +58,8 @@ pub struct CleanupPreview {
     pub retention_revision: i64,
     pub expires_at: i64,
     pub candidate_rows: u16,
+    pub usage_snapshot_rows: u16,
+    pub response_event_rows: u16,
     pub candidate_bytes: u64,
     pub more_available: bool,
     pub preservation: Vec<String>,
@@ -162,6 +164,7 @@ pub struct ImportPreview {
     pub messages: u16,
     pub collisions: Vec<ImportCollision>,
     pub can_apply: bool,
+    pub blocked_reason: Option<String>,
     pub preservation: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -197,6 +200,9 @@ pub struct ImportCollision {
     pub key: ImportItemKey,
     pub name: String,
     pub copy_name: String,
+    /// Replace is offered: an agent profile that matches exactly one existing
+    /// agent, which no other imported item touches.
+    pub can_replace: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -204,6 +210,9 @@ pub struct ImportCollision {
 pub enum ImportChoice {
     Skip,
     KeepBoth,
+    /// Swap the existing agent for the imported one, keeping the existing id.
+    /// Only where the collision says `can_replace`.
+    Replace,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

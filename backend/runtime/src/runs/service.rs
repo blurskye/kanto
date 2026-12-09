@@ -28,7 +28,8 @@ pub(crate) async fn load_execution(
         .map(|(status, raw, parent, root, depth)| {
             Ok((
                 lifecycle::parse_status(&status)?,
-                AdmittedRunRequest::decode_stored_snapshot(&raw)?,
+                AdmittedRunRequest::decode_stored_snapshot(&raw)
+                    .map_err(|_| anyhow::anyhow!("Stored run request is unreadable."))?,
                 parent,
                 root,
                 depth,
@@ -41,37 +42,15 @@ pub async fn latest_active(
     database: &Database,
     chat_id: i64,
 ) -> anyhow::Result<Option<ActiveAgentRun>> {
-    let mut active = repo::latest_active_agent_run(database, chat_id)
-        .await?
-        .map(
-            |(
-                run_id,
-                chat_id,
-                status,
-                snapshot_sequence,
-                transcript_message_id,
-                replay_after,
-                mode,
-            )|
-             -> anyhow::Result<ActiveAgentRun> {
-                Ok(ActiveAgentRun {
-                    run_id,
-                    chat_id,
-                    status: lifecycle::parse_status(&status)?,
-                    mode: serde_json::from_value(serde_json::Value::String(mode))?,
-                    snapshot_sequence,
-                    transcript_message_id,
-                    replay_after,
-                    pending_questions: Vec::new(),
-                })
-            },
-        )
-        .transpose()?;
-    if let Some(active) = &mut active {
-        active.pending_questions =
-            repo::questions::pending_in(&mut database.transaction().await?, &active.run_id).await?;
-    }
-    Ok(active)
+    let mut tx = database.transaction().await?;
+    let Some((run_id, status)) = repo::inspection::latest_active_run_in(&mut tx, chat_id).await?
+    else {
+        return Ok(None);
+    };
+    let status = lifecycle::parse_status(&status)?;
+    Ok(Some(
+        super::observation::snapshot_in(&mut tx, &run_id, status).await?,
+    ))
 }
 
 pub async fn inspect(
@@ -91,9 +70,11 @@ pub async fn inspect(
                  depth,
                  attempt,
                  last_sequence,
+                 settled_through,
                  latest_continuation_run_id,
                  bot_id,
                  stop,
+                 can_resume,
                  resume_at_reset,
                  resumed_at,
                  resumed_account_label,
@@ -120,16 +101,18 @@ pub async fn inspect(
                     depth,
                     attempt,
                     last_sequence,
+                    settled_through,
                     latest_continuation_run_id,
                     usage_limit: stop
                         .as_deref()
                         .map(|raw| {
                             repo::resume::state(
                                 raw,
+                                can_resume,
                                 resume_at_reset,
                                 resumed_at,
                                 resumed_account_label,
-                                &resumed_trigger,
+                                resumed_trigger.as_deref(),
                             )
                         })
                         .transpose()?,
@@ -241,8 +224,10 @@ pub(crate) fn incomplete_snapshot_reason(request: &AdmittedRunRequest) -> Option
     if request.access_scope.is_none() {
         return Some(crate::policy::access::UNKNOWN_SCOPE);
     }
-    if request.workflow.is_some() {
-        return request.instructions.is_none().then_some(INCOMPLETE);
+    if let Some(workflow) = &request.workflow {
+        return workflow
+            .invalid_reason()
+            .or_else(|| request.instructions.is_none().then_some(INCOMPLETE));
     }
     if request.instructions.is_none()
         || request.catalog_revision.is_none()
@@ -281,14 +266,16 @@ pub(crate) async fn current_authority_denial(
     if request.connector_delegation.is_some() {
         // A sealed sender grant is not a login principal. Branch before any
         // owner Principal construction; ordinary checks below remain unchanged.
-        return crate::policy::connector_delegation::current_authority_denial(
-            database, run_id, request,
+        return Box::pin(
+            crate::policy::connector_delegation::current_authority_denial(
+                database, run_id, request,
+            ),
         )
         .await;
     }
     // Retain the original denial before inspecting current resources for an
     // actionable diagnostic. Even a fresh equal grant cannot erase it.
-    let original_denial = original_authority::denial(database, run_id, request).await?;
+    let original_denial = Box::pin(original_authority::denial(database, run_id, request)).await?;
     if original_denial.is_some()
         && !matches!(
             crate::runs::lifecycle::status(database, run_id).await?,

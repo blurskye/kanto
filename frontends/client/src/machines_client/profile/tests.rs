@@ -85,6 +85,14 @@ impl MachinesConnection for Machine {
     async fn create_pairing_offer(&self) -> Result<PairingOffer, ClientError> {
         unreachable!()
     }
+    async fn create_setup_pairing_code(
+        &self,
+    ) -> Result<kanto_contracts::machines::SetupPairingCode, ClientError> {
+        unreachable!()
+    }
+    async fn redeem_setup_pairing_code(&self, _: &str) -> Result<PairingOffer, ClientError> {
+        unreachable!()
+    }
     async fn paired_devices(&self) -> Result<Vec<PairedDevice>, ClientError> {
         unreachable!()
     }
@@ -93,18 +101,29 @@ impl MachinesConnection for Machine {
     }
 }
 
+fn save_at(path: &Path, name: String, pending: Vec<String>) -> anyhow::Result<DeviceProfile> {
+    let current = read_metadata(path)?;
+    edit_at(path, current.as_ref(), Some(name), None, pending)
+}
+
 #[test]
 fn local_profile_is_atomic_bounded_and_preserves_pairing() {
     let files = Files::new();
     let path = files.profile();
     assert!(read(&path).unwrap().is_none());
-    for name in [String::new(), " ".into(), "\nPhone".into(), "x".repeat(65)] {
+    for name in [
+        String::new(),
+        " ".into(),
+        "My\nphone".into(),
+        "x".repeat(65),
+    ] {
         assert!(save_at(&path, name.clone(), peers()).is_err());
         assert!(pairing_name(&path, name, false).is_err());
         assert!(!path.exists());
     }
-    let profile = save_at(&path, "My phone".into(), peers()).unwrap();
-    assert_eq!(read(&path).unwrap(), Some(profile));
+    let profile = save_at(&path, "\n My phone\t ".into(), peers()).unwrap();
+    assert_eq!(profile.name, "My phone");
+    assert_eq!(read(&path).unwrap(), Some(profile.clone()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -113,6 +132,10 @@ fn local_profile_is_atomic_bounded_and_preserves_pairing() {
             0o600
         );
     }
+    let mut padded = profile.clone();
+    padded.name = format!("\n{}My phone\t", " ".repeat(64));
+    std::fs::write(&path, serde_json::to_vec(&padded).unwrap()).unwrap();
+    assert_eq!(read(&path).unwrap(), Some(profile));
     std::fs::write(&path, vec![b' '; 65537]).unwrap();
     assert!(read(&path).is_err());
     assert!(save_at(&path, "Replacement".into(), peers()).is_err());
@@ -149,7 +172,7 @@ fn every_new_pairing_uses_the_persisted_name_not_form_or_server_labels() {
         "must preserve old pairings' name through migration"
     );
     assert_eq!(
-        pairing_name(&path, "My phone".into(), false).unwrap(),
+        pairing_name(&path, "\n My phone\t ".into(), false).unwrap(),
         "My phone"
     );
     assert_eq!(
@@ -229,7 +252,7 @@ async fn late_acknowledgement_cannot_clear_newer_delivery_even_for_aba_names() {
 fn existing_user_profile_keeps_its_name_and_pending_work() {
     let files = Files::new();
     let path = files.profile();
-    std::fs::write(
+    write_private(
         &path,
         br#"{"name":"Existing user choice","pending":["offline"]}"#,
     )
@@ -281,8 +304,8 @@ async fn avatar_profiles_survive_pre_ui_restart_rename_pairing_and_name_acknowle
             pairing_name(&path, "Stale form".into(), true).unwrap(),
             "Phone"
         );
-        paired_at(&path, "pc-c").unwrap();
-        paired_at(&path, "pc-c").unwrap();
+        mark_pending(&path, &saved, "pc-c").unwrap();
+        mark_pending(&path, &saved, "pc-c").unwrap();
         let paired = read(&path).unwrap().unwrap();
         assert_eq!(paired.pending, vec!["pc-a", "pc-b", "pc-c"]);
         assert_eq!(paired.avatar, saved.avatar);
@@ -432,7 +455,8 @@ async fn avatar_and_new_pairing_during_name_ack_merge_with_a_newer_rename() {
             vec![],
         )
         .unwrap();
-        paired_at(&target, "newly-paired").unwrap();
+        let current = read_metadata(&target).unwrap().unwrap();
+        mark_pending(&target, &current, "newly-paired").unwrap();
         save_at(&target, "Newest phone".into(), vec!["pc-d".into()]).unwrap();
     }));
     synchronize(&path, &sent, "pc-a", &machine).await.unwrap();
@@ -506,20 +530,18 @@ fn name_and_image_edits_from_two_processes_both_survive() {
 }
 
 #[test]
-fn pairing_and_acknowledgement_also_wait_for_other_processes() {
+fn background_name_updates_retry_after_other_processes_release_the_lock() {
     let files = Files::new();
     let path = files.profile();
     let sent = save_at(&path, "Phone".into(), peers()).unwrap();
-    mutate_beside_another_process(
-        &path,
-        || paired_at(&path, "pc-c").unwrap(),
-        || save_image_elsewhere(&path),
-    );
-    mutate_beside_another_process(
-        &path,
-        || acknowledge(&path, &sent, "pc-a").unwrap(),
-        || save_image_elsewhere(&path),
-    );
+    let held = lock(&path).unwrap();
+    assert!(mark_pending(&path, &sent, "pc-c").is_err());
+    assert!(acknowledge(&path, &sent, "pc-a").is_err());
+    save_image_elsewhere(&path);
+    drop(held);
+
+    mark_pending(&path, &sent, "pc-c").unwrap();
+    acknowledge(&path, &sent, "pc-a").unwrap();
     let saved = read(&path).unwrap().unwrap();
     assert_eq!(saved.pending, vec!["pc-b", "pc-c"]);
     assert_eq!(saved.avatar.as_deref(), Some(photo()));
@@ -530,11 +552,11 @@ fn first_profile_made_by_another_process_is_never_replaced() {
     // Nothing existed when this process looked: the other process's profile wins.
     let files = Files::new();
     let path = files.profile();
-    let adopted = mutate_beside_another_process(
-        &path,
-        || adopt(&path, "Server".into(), peers()).unwrap(),
-        || save_image_elsewhere(&path),
-    );
+    let held = lock(&path).unwrap();
+    assert!(adopt(&path, "Server".into(), peers()).is_err());
+    save_image_elsewhere(&path);
+    drop(held);
+    let adopted = adopt(&path, "Server".into(), peers()).unwrap();
     assert_eq!(adopted.name, "Phone");
     assert_eq!(adopted.avatar.as_deref(), Some(photo()));
     assert_eq!(read(&path).unwrap(), Some(adopted));
@@ -606,8 +628,18 @@ fn invalid_persisted_or_submitted_images_never_replace_or_truncate_the_profile()
                 "invalid pixels may not replace the saved display-name fallback"
             );
         }
-        assert!(save_at(&path, "Replacement".into(), peers()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), corrupt_bytes);
+        if corrupt_bytes.len() <= 65536 {
+            assert_eq!(
+                pairing_name(&path, "Stale form".into(), true).unwrap(),
+                "Local name"
+            );
+            let renamed = save_at(&path, "Replacement".into(), peers()).unwrap();
+            assert_eq!(renamed.avatar, corrupt.avatar);
+            assert!(read(&path).is_err());
+        } else {
+            assert!(save_at(&path, "Replacement".into(), peers()).is_err());
+        }
         std::fs::write(&path, &before).unwrap();
     }
 }
@@ -690,7 +722,8 @@ fn avatar_atomic_replacement_retains_private_permissions() {
     let files = Files::new();
     let path = files.profile();
     let original = save_at(&path, "Phone".into(), peers()).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    // Private files may be read-only. Replacement still publishes a new 0600 inode.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
     edit_at(
         &path,
         Some(&original),

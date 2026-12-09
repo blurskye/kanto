@@ -26,6 +26,7 @@ async fn task_new_work_rejects_original_owner_aba_and_none_without_partial_accep
     let hash = crate::tasks::intent_hash(&input).unwrap();
     let mut new = input.clone();
     new.operation_id = "task-after-aba".into();
+    let new_hash = crate::tasks::intent_hash(&new).unwrap();
     let prepared = admission::prepare_agent_chat(
         context.database,
         &context.data_dir,
@@ -54,6 +55,7 @@ async fn task_new_work_rejects_original_owner_aba_and_none_without_partial_accep
         &context,
         f.caller.principal(),
         &new,
+        &new_hash,
         prepared.request.clone()
     )
     .await
@@ -63,6 +65,7 @@ async fn task_new_work_rejects_original_owner_aba_and_none_without_partial_accep
             &f.resources.run_context(),
             f.caller.principal(),
             &new,
+            &new_hash,
             prepared.request
         )
         .await
@@ -75,7 +78,6 @@ async fn task_new_work_rejects_original_owner_aba_and_none_without_partial_accep
             .unwrap()
             .is_none()
     );
-    assert_eq!(crate::tasks::intent_hash(&input).unwrap(), hash);
     let fresh = f.fresh().await;
     let observer = f
         .resources
@@ -86,6 +88,16 @@ async fn task_new_work_rejects_original_owner_aba_and_none_without_partial_accep
             .await
             .unwrap(),
         accepted
+    );
+    assert_eq!(
+        queries::tasks::find_submission(
+            context.database,
+            fresh.principal().user_id(),
+            &input.operation_id,
+        )
+        .await
+        .unwrap(),
+        Some((accepted.task_id, hash))
     );
     let observed = crate::tasks::inspect(context.database, fresh.principal(), accepted.task_id)
         .await
@@ -109,7 +121,6 @@ async fn original_task_caller_revoked_while_writer_waits_cannot_borrow_new_login
     let f = fixture().await;
     f.positive().await;
     let database = f.resources.store.database.clone();
-    let original = f.caller.clone();
     let input = task("task-writer-original");
     let prepared = {
         let context = f.context();
@@ -119,7 +130,7 @@ async fn original_task_caller_revoked_while_writer_waits_cannot_borrow_new_login
             &context.credential_store,
             &context.credentials,
             &context.handles,
-            original.principal(),
+            f.caller.principal(),
             input.request.clone(),
             admission::AdmissionScope::Independent,
         )
@@ -127,30 +138,55 @@ async fn original_task_caller_revoked_while_writer_waits_cannot_borrow_new_login
         .unwrap()
         .request
     };
+    let path = f.resources.store.sqlite_file().unwrap();
+    let url = format!("sqlite://{}", path.display());
+    let bound = std::time::Duration::from_secs(10);
+    let (waiting_db, waiting) = crate::storage::db::test_support::writer_waiter(
+        &url,
+        sqlx::sqlite::SqliteJournalMode::Wal,
+        bound,
+    )
+    .await;
+    let mut resources = f.resources.clone();
+    resources.store.database = waiting_db;
+    let original = crate::identity::caller::AuthenticatedCaller::from_session(
+        resources.clone(),
+        f.token.clone(),
+    )
+    .await
+    .unwrap();
     let before = f.resources.store.list_chats().await.unwrap();
     let mut writer = database.write_transaction().await.unwrap();
-    let resources = f.resources.clone();
     let requested = input.clone();
-    let (started, waiting) = tokio::sync::oneshot::channel();
     let blocked = tokio::spawn(async move {
         let context = resources
             .run_context()
             .with_authenticated_admission(original.clone());
-        let _ = started.send(());
-        crate::tasks::admit(&context, original.principal(), &requested, prepared).await
+        let hash = crate::tasks::intent_hash(&requested).unwrap();
+        crate::tasks::admit(&context, original.principal(), &requested, &hash, prepared).await
     });
-    waiting.await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    tokio::time::timeout(bound, waiting)
+        .await
+        .expect("task admission did not reach SQLite's writer wait")
+        .unwrap();
     queries::runs::original_authority::fixture_revoke_session_in(&mut writer, &f.token).await;
     writer.commit().await.unwrap();
-    let fresh = f.fresh().await;
-    fresh.verify().await.unwrap();
+    f.fresh().await.verify().await.unwrap();
+    let error = tokio::time::timeout(bound, blocked)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Task caller changed while waiting to save."
+    );
     assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(10), blocked)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err()
+        matches!(
+            error.downcast_ref::<crate::identity::caller::CallerRevoked>(),
+            Some(_)
+        ),
+        "expected the in-transaction session lookup to refuse: {error:#}"
     );
     assert_eq!(
         f.resources.store.list_chats().await.unwrap(),

@@ -13,18 +13,19 @@ use kanto_contracts::runs::{
     access::AccessScope, AgentChatIntent, AgentRunMode, RunLifecycleState,
 };
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-#[path = "../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
+use crate::accepted_fixture;
 #[path = "../admission/delegated_connectors/tests/positive_fixture.rs"]
 mod original_fixture;
 
 const MODEL: &str = "fixture-model";
+const MEMORY_MODEL: &str = "fixture-memory-model";
 const ACCOUNT: &str = "background-account";
 const ROOT_TASK: &str = "ROOT-TASK";
 const CHILD_TASK: &str = "CHILD-TASK";
@@ -68,6 +69,8 @@ struct Script {
     worker_gate: watch::Sender<bool>,
     root_gate: watch::Sender<bool>,
     requests: Mutex<Vec<Value>>,
+    requests_changed: watch::Sender<()>,
+    allow_disconnect: AtomicBool,
     controls: Mutex<Option<worker_control_tests::Scenario>>,
     /// A free-form model for tests of the tool surface.
     surface: Mutex<Option<tool_surface_tests::Model>>,
@@ -123,19 +126,40 @@ impl Script {
             return call(
                 "question-call",
                 "ask_user",
-                json!({"questions":[{"question":"Question","multi_select":true,"allow_other":false,"options":[{"label":"A"},{"label":"B"},{"label":"A, B"}]}]}),
+                json!({"questions":[{"question":"Question","multi_select":true,"options":[{"label":"A"},{"label":"B"},{"label":"A, B"}]}]}),
             );
         }
-        if users.contains(&"ASK-USER-TEST") {
+        for (prompt, handoff) in [
+            ("HANDOFF-BROWSER", "browser"),
+            ("HANDOFF-DESKTOP", "desktop"),
+        ] {
+            if users.contains(&prompt) {
+                if results.contains(&"handoff-call") {
+                    return text("HANDOFF-DONE");
+                }
+                return call(
+                    "handoff-call",
+                    "ask_user",
+                    json!({"handoff":handoff,"questions":[{"question":"Done?","options":[{"label":"Done"},{"label":"Can't continue"}]}]}),
+                );
+            }
+        }
+        let secret_answer = users.contains(&"ASK-USER-SECRET-TEST");
+        if secret_answer || users.contains(&"ASK-USER-TEST") {
             assert!(input["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|t| t["function"]["name"] == "ask_user"));
             if results.contains(&"question-call") {
-                assert!(messages.iter().any(
-                    |m| m["role"] == "tool" && m["content"] == "\"Which color?\" = [\"Green\"]"
-                ));
+                let expected = if secret_answer {
+                    "\"Which color?\" = [\"[secret ANSWER_SECRET]\"]"
+                } else {
+                    "\"Which color?\" = [\"Green\"]"
+                };
+                assert!(messages
+                    .iter()
+                    .any(|m| m["role"] == "tool" && m["content"] == expected));
                 return text("ANSWER-RECEIVED");
             }
             return call(
@@ -201,18 +225,56 @@ fn call(id: &str, name: &str, arguments: Value) -> String {
     format!("data: {call}\n\ndata: {finish}\n\ndata: [DONE]\n\n")
 }
 
-async fn serve(listener: tokio::net::TcpListener, script: Arc<Script>) {
-    while let Ok((socket, _)) = listener.accept().await {
-        tokio::spawn(connection(socket, Arc::clone(&script)));
+async fn serve(
+    listener: tokio::net::TcpListener,
+    script: Arc<Script>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            Some(result) = connections.join_next() => result.expect("provider connection task"),
+            _ = stop.wait_for(|stop| *stop) => break,
+            accepted = listener.accept() => {
+                let (socket, _) = accepted.expect("accept fixture provider connection");
+                connections.spawn(connection(socket, Arc::clone(&script)));
+            }
+        }
+    }
+    drop(listener);
+    while let Some(result) = connections.join_next().await {
+        result.expect("provider connection task");
     }
 }
 
-async fn connection(mut socket: TcpStream, script: Arc<Script>) {
+async fn connection(socket: TcpStream, script: Arc<Script>) {
+    if let Err(error) = respond(socket, &script).await {
+        assert!(
+            script.allow_disconnect.load(Ordering::Relaxed)
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ),
+            "fixture provider connection: {error}"
+        );
+    }
+}
+
+async fn respond(mut socket: TcpStream, script: &Script) -> std::io::Result<()> {
     let mut bytes = Vec::new();
     let mut chunk = [0_u8; 4096];
     let end = loop {
-        let read = socket.read(&mut chunk).await.unwrap();
-        assert!(read > 0);
+        let read = socket.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "provider client disconnected before sending headers",
+            ));
+        }
         bytes.extend_from_slice(&chunk[..read]);
         if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
             break end + 4;
@@ -228,35 +290,55 @@ async fn connection(mut socket: TcpStream, script: Arc<Script>) {
         })
         .unwrap_or(0);
     while bytes.len() < end + length {
-        let read = socket.read(&mut chunk).await.unwrap();
-        assert!(read > 0);
+        let read = socket.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "provider client disconnected before sending body",
+            ));
+        }
         bytes.extend_from_slice(&chunk[..read]);
     }
     let (kind, body) = if head.starts_with("GET /models ") {
         (
             "application/json",
-            json!({"data":[original_fixture::descriptor(MODEL)]}).to_string(),
+            json!({"data":[
+                original_fixture::descriptor(MODEL),
+                original_fixture::descriptor(MEMORY_MODEL),
+            ]})
+            .to_string(),
         )
     } else {
         let input: Value = serde_json::from_slice(&bytes[end..end + length]).unwrap();
         script.requests.lock().unwrap().push(input.clone());
+        script.requests_changed.send_replace(());
         ("text/event-stream", script.answer(&input).await)
     };
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
-    // A cancelled worker has already hung up; that is the point of the probe.
-    let _ = socket.write_all(response.as_bytes()).await;
-    let _ = socket.shutdown().await;
+    socket.write_all(response.as_bytes()).await?;
+    socket.shutdown().await
+}
+
+struct Peer {
+    stop: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 struct Harness {
-    fixture: Fixture,
+    server: Peer,
     resources: RuntimeResources,
     caller: AuthenticatedCaller,
     script: Arc<Script>,
-    server: tokio::task::JoinHandle<()>,
+    fixture: Fixture,
 }
 
 impl Harness {
@@ -273,7 +355,8 @@ impl Harness {
             crate::configuration::service::load(&fixture.database, caller.principal())
                 .await
                 .unwrap();
-        configuration.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
+        configuration.preferences.model_rules.all.codemode =
+            Some(kanto_contracts::configuration::Codemode::Off);
         crate::configuration::service::save_verified(&resources, &caller, configuration)
             .await
             .unwrap();
@@ -285,11 +368,17 @@ impl Harness {
             worker_gate: watch::channel(!hold_worker).0,
             root_gate: watch::channel(false).0,
             requests: Mutex::new(Vec::new()),
+            requests_changed: watch::channel(()).0,
+            allow_disconnect: AtomicBool::new(false),
             controls: Mutex::new(None),
             surface: Mutex::new(None),
             goal: Mutex::new(None),
         });
-        let server = tokio::spawn(serve(listener, Arc::clone(&script)));
+        let (stop, receiver) = watch::channel(false);
+        let server = Peer {
+            stop,
+            task: tokio::spawn(serve(listener, Arc::clone(&script), receiver)),
+        };
         crate::providers::accounts::service::connect_account(
             &fixture.database,
             &resources.credentials,
@@ -313,21 +402,23 @@ impl Harness {
         .unwrap();
         if capacity > 1 {
             let now = i64::try_from(crate::storage::unix_timestamp().unwrap()).unwrap();
-            crate::providers::pools::publish_capacity(
+            crate::providers::pools::seed_capacity(
                 &fixture.database,
-                "owner",
-                "custom",
                 ACCOUNT,
                 crate::providers::pools::CapacityFacts {
                     key: String::new(),
                     revision: 0,
                     max_concurrent: capacity,
                     quota_blocked: None,
+                    quota_observed_at: None,
                     comparison_group: None,
                     remaining_ppm: None,
                     next_reset_at: None,
+                    recovery_at: None,
+                    quota_account: None,
+                    quota_revision: None,
                     cooldown_until: None,
-                    observed_at: now,
+                    observed_at: now as f64,
                     valid_until: now + 3600,
                 },
                 None,
@@ -416,9 +507,11 @@ impl Harness {
     /// Two dispatchers racing over the same durable rows.
     async fn dispatch_twice(&self) {
         let (first, second) = (self.resources.run_context(), self.resources.run_context());
+        let (mut first_after, mut second_after) = (0, 0);
+        let (mut first_cursor, mut second_cursor) = (0, 0);
         let (a, b) = tokio::join!(
-            crate::tasks::dispatch::tick(&first, 0),
-            crate::tasks::dispatch::tick(&second, 0)
+            crate::tasks::dispatch::tick(&first, 0, 0, &mut first_after, &mut first_cursor),
+            crate::tasks::dispatch::tick(&second, 0, 0, &mut second_after, &mut second_cursor)
         );
         a.unwrap();
         b.unwrap();
@@ -480,11 +573,12 @@ impl Harness {
                     .iter()
                     .map(|message| {
                         let content = message["content"].as_str().unwrap_or("").replace('\n', " ");
-                        format!(
-                            "{}:{}",
-                            message["role"].as_str().unwrap_or("?"),
-                            content.chars().take(48).collect::<String>()
-                        )
+                        let role = message["role"].as_str().unwrap_or("?");
+                        let content = content.chars().take(48).collect::<String>();
+                        match message["tool_call_id"].as_str() {
+                            Some(call) => format!("{role}[{call}]:{content}"),
+                            None => format!("{role}:{content}"),
+                        }
                     })
                     .collect()
             })
@@ -492,16 +586,26 @@ impl Harness {
         format!("runs={runs:#?}\nreports={reports:#?}\nrequests={requests:#?}")
     }
 
-    async fn close(self) {
+    async fn close(mut self) {
         self.script.worker_gate.send_replace(true);
         self.script.root_gate.send_replace(true);
-        let _ = self
+        let shutdown = self
             .resources
             .shutdown_owned_work(Duration::from_secs(3))
             .await;
-        self.server.abort();
-        let _ = self.server.await;
-        let _ = std::fs::remove_dir_all(&self.fixture.root);
+        if !shutdown.clean() {
+            self.fixture.directory().preserve();
+        }
+        self.server.stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(5), &mut self.server.task)
+            .await
+            .expect("fixture provider did not drain")
+            .expect("fixture provider failed");
+        assert!(
+            shutdown.clean(),
+            "fixture shutdown was not clean: {shutdown:?}"
+        );
+        self.database().sqlite_pool().unwrap().close().await;
     }
 }
 
@@ -728,6 +832,10 @@ async fn a_busy_root_reads_the_report_at_its_next_boundary_exactly_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_aborted_background_worker_reports_once_while_its_parent_is_running() {
     let harness = Harness::start(true, 2, true).await;
+    harness
+        .script
+        .allow_disconnect
+        .store(true, Ordering::Relaxed);
     harness.start_root().await;
     harness.worker_reached_the_provider().await;
     let worker = harness.worker().await;
@@ -764,6 +872,10 @@ async fn an_aborted_background_worker_reports_once_while_its_parent_is_running()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_the_finished_root_stops_its_background_worker_without_waking_it() {
     let harness = Harness::start(false, 2, true).await;
+    harness
+        .script
+        .allow_disconnect
+        .store(true, Ordering::Relaxed);
     harness.start_root().await;
     original_fixture::terminal(harness.database(), ROOT).await;
     harness.worker_reached_the_provider().await;

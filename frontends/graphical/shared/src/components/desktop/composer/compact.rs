@@ -62,16 +62,15 @@ pub(super) fn Trigger(mut controls: Compact, app: Signal<AppState>) -> Element {
 pub(super) fn Access(mut controls: Compact, app: Signal<AppState>) -> Element {
     let store = try_use_context::<crate::features::conversations::composer::access::Store>();
     let snapshot = app.read();
-    let Some(store) = store.filter(|store| store.ready(&snapshot)) else {
+    let Some(label) = store.and_then(|store| store.trigger_label(&snapshot)) else {
         return VNode::empty();
     };
-    let label = crate::features::conversations::composer::access::label(store.view(&snapshot).0);
     rsx! {
         Button { r#type: "button",
             class: "inline-flex min-h-[max(44px,calc(44px/var(--ui-scale,1)))] min-w-0 items-center gap-1 rounded-md border-0 bg-transparent px-1.5 text-xs text-kanto-secondary hover:bg-kanto-hover focus-visible:outline-2 focus-visible:outline-kanto-accent",
             aria_label: format!("Access: {label}"), aria_haspopup: "dialog", disabled: snapshot.chat.loading_chat,
             onclick: move |_| controls.show(app, DrawerPage::Access),
-            span { "Access:" } span { class: "min-w-0 truncate", "{label}" }
+            span { class: "min-w-0 truncate", "{label}" }
             crate::components::shared::icons::IconChevronDown {}
         }
     }

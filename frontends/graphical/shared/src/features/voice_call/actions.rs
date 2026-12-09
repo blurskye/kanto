@@ -79,7 +79,7 @@ pub(super) fn start(app: Signal<AppState>, mut voice: VoiceCall) {
     let source = run_view::capture(app);
     let endpoint = match source.endpoint() {
         Ok(endpoint) => endpoint.clone(),
-        Err(error) => return set_error(voice, &describe(&error)),
+        Err(error) => return set_error(voice, &error.to_string()),
     };
     let request = match start_request(app, source.chat_id) {
         Ok(request) => request,
@@ -142,11 +142,16 @@ fn request_call(voice: VoiceCall, call: Call, phase: Phase) {
                 Ok(result) => Ok(result),
                 Err(_) => call.endpoint.call_view(call.id.clone()).await,
             },
-            Phase::Ending => call
-                .endpoint
-                .end_call(call.id.clone())
-                .await
-                .map(CallStart::Accepted),
+            Phase::Ending => match call.endpoint.end_call(call.id.clone()).await {
+                Ok(view) => Ok(CallStart::Accepted(view)),
+                Err(error) => match call.endpoint.call_view(call.id.clone()).await {
+                    Ok(status @ CallStart::Refused { .. }) => Ok(status),
+                    Ok(CallStart::Accepted(view)) if view.state == CallState::Ended => {
+                        Ok(CallStart::Accepted(view))
+                    }
+                    _ => Err(error),
+                },
+            },
             _ => call.endpoint.call_view(call.id.clone()).await,
         };
         match result {
@@ -178,11 +183,7 @@ fn adopt(voice: VoiceCall, mut call: Call, view: CallView) {
         };
     }
     if call.source.chat_id > 0 && call.source.chat_id != view.chat_id {
-        return unresolved(
-            voice,
-            &call.id,
-            "The call opened in a different chat. Try again.",
-        );
+        return unresolved(voice, &call.id, "The call opened in a different chat.");
     }
     if call.source.chat_id == 0 {
         let source = if call.source.current() && in_place(&call) {
@@ -247,7 +248,7 @@ pub(super) fn settle_if_left(voice: VoiceCall) {
     }
 }
 
-pub(super) fn press(voice: VoiceCall) {
+pub(super) fn press(voice: VoiceCall, pointer: Option<i32>) {
     let Some(call) = snapshot(voice, |phase| matches!(phase, Phase::Live)) else {
         return;
     };
@@ -257,12 +258,13 @@ pub(super) fn press(voice: VoiceCall) {
     };
     let release = Arc::new(AtomicBool::new(false));
     let turn = update(voice, &call.id, |state| {
-        if !matches!(state.turn, Turn::Quiet) {
+        if !state.open || !matches!(state.turn, Turn::Quiet) {
             return None;
         }
         state.last_turn += 1;
         state.turn = Turn::Holding {
             turn: state.last_turn,
+            pointer,
             release: release.clone(),
         };
         state.cursor.interrupt();
@@ -297,39 +299,68 @@ pub(super) fn press(voice: VoiceCall) {
             media_audio::capture_turn(lease, call.devices.capture.clone(), limit, release).await
         }
         .await;
-        if !current(voice, &call.id)
-            || !matches!(voice.state.peek().turn, Turn::Holding { turn: held, .. } if held == turn)
-        {
-            return;
-        }
-        if !live(voice, &call.id) {
-            update(voice, &call.id, |state| state.turn = Turn::Quiet);
-            release_held(call, turn);
-            return;
-        }
-        match result {
-            Ok(clip) if !clip.is_empty() => send(voice, call, turn, Rc::new(clip)).await,
-            result => {
-                update(voice, &call.id, |state| {
-                    state.turn = Turn::Quiet;
-                    if result.is_err() {
-                        state.error = Some("The microphone stopped. Nothing was sent.".into());
-                    }
-                });
-                release_held(call, turn);
-            }
-        }
+        complete_capture(voice, call, turn, result).await;
     });
 }
 
-pub(super) fn release(voice: VoiceCall) {
-    if let Turn::Holding { release, .. } = &voice.state.peek().turn {
-        release.store(true, Ordering::Release);
+pub(super) async fn complete_capture(
+    voice: VoiceCall,
+    call: Call,
+    turn: u32,
+    result: Result<Vec<u8>, ClientError>,
+) {
+    if !current(voice, &call.id) || !voice.state.peek().turn.is_holding(turn) {
+        return;
+    }
+    if !live(voice, &call.id) {
+        update(voice, &call.id, |state| state.turn = Turn::Quiet);
+        release_held(call, turn);
+        return;
+    }
+    match result {
+        Ok(clip) if !clip.is_empty() => send(voice, call, turn, Rc::new(clip)).await,
+        result => {
+            update(voice, &call.id, |state| {
+                state.turn = Turn::Quiet;
+                if result.is_err() {
+                    state.error = Some("The microphone stopped. Nothing was sent.".into());
+                }
+            });
+            release_held(call, turn);
+        }
     }
 }
-pub(super) fn cancel_hold(voice: VoiceCall) {
-    if matches!(voice.state.peek().turn, Turn::Holding { .. }) {
-        media_interaction::interrupt(voice.media);
+
+pub(super) fn release(voice: VoiceCall, pointer: Option<i32>) {
+    if let Turn::Holding {
+        pointer: held,
+        release,
+        ..
+    } = &voice.state.peek().turn
+    {
+        if *held == pointer {
+            release.store(true, Ordering::Release);
+        }
+    }
+}
+pub(super) fn cancel_pointer(voice: VoiceCall, pointer: i32) {
+    if matches!(voice.state.peek().turn, Turn::Holding { pointer: Some(held), .. } if held == pointer)
+    {
+        cancel_hold(voice);
+    }
+}
+pub(super) fn cancel_hold(mut voice: VoiceCall) {
+    let (call, turn) = {
+        let mut state = voice.state.write();
+        let Turn::Holding { turn, .. } = state.turn else {
+            return;
+        };
+        state.turn = Turn::Quiet;
+        (state.call.clone(), turn)
+    };
+    media_interaction::interrupt(voice.media);
+    if let Some(call) = call {
+        release_held(call, turn);
     }
 }
 pub(super) fn resend(voice: VoiceCall) {
@@ -339,9 +370,13 @@ pub(super) fn resend(voice: VoiceCall) {
     let Turn::Unconfirmed { turn, clip } = voice.state.peek().turn.clone() else {
         return;
     };
-    // Mark busy before spawning so a second click cannot send concurrently.
-    update(voice, &call.id, |state| state.turn = Turn::Sending { turn });
-    call.source.clone().spawn(send(voice, call, turn, clip));
+    call.source.clone().spawn(async move {
+        if live(voice, &call.id)
+            && matches!(voice.state.peek().turn, Turn::Unconfirmed { turn: held, .. } if held == turn)
+        {
+            send(voice, call, turn, clip).await;
+        }
+    });
 }
 pub(super) fn discard(voice: VoiceCall) {
     let Some(call) = snapshot(voice, |phase| matches!(phase, Phase::Live)) else {
@@ -507,7 +542,7 @@ async fn play(voice: VoiceCall, call: &Call, response: &str, sequence: u64, pcm1
                     output
                 }
                 Err(error) => {
-                    fail_playback(voice, &call.id, &describe(&error));
+                    fail_playback(voice, &call.id, &describe_output(&error));
                     return;
                 }
             }
@@ -674,17 +709,18 @@ pub(crate) fn revoke_physical(mut voice: VoiceCall) {
         media_interaction::interrupt(voice.media);
     }
 }
-pub(crate) fn open_from_drawer(app: Signal<AppState>) {
+/// Starts a call in this chat: the composer's call button, or the phone drawer's Call.
+pub(crate) fn start_call(app: Signal<AppState>) {
     if let Some(voice) = try_consume_context::<VoiceCall>() {
         open(app, voice);
     }
 }
-fn describe(error: &ClientError) -> String {
+fn describe_output(error: &ClientError) -> String {
     match error {
-        ClientError::InvalidRequest => {
-            "Audio is busy or the app is in the background. Try again.".into()
-        }
+        ClientError::InvalidRequest => "Audio is busy or the app is in the background.".into(),
         ClientError::Incompatible => media_audio::support_reason().into(),
+        #[cfg(target_arch = "wasm32")]
+        ClientError::Forbidden => media_audio::support_reason().into(),
         other => other.to_string(),
     }
 }

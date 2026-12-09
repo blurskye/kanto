@@ -4,26 +4,71 @@ use crate::{
     configuration::network::HttpDispatchGuard,
     credentials::CredentialCustody,
     identity::Principal,
-    machines::DeviceAuthority,
+    machines::{DeviceAuthority, MachineAccessError},
     resources::{Admission, RuntimeResources},
-    storage::db::queries::{credentials::named::http_identity as queries, machines},
+    storage::db::queries::{
+        credentials::named::{http_identity as queries, Denied},
+        machines,
+        runs::original_authority,
+    },
 };
 use std::{future::Future, pin::Pin};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+/// The original caller's session, device or owner authority no longer matches.
+#[derive(Debug)]
+pub struct CallerRevoked;
+
+impl std::fmt::Display for CallerRevoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The original sign-in or paired device is no longer authorized.")
+    }
+}
+
+impl std::error::Error for CallerRevoked {}
+
+#[derive(Debug)]
+pub enum CallerRefusal {
+    Invalid,
+    Stopping,
+}
+
+impl std::fmt::Display for CallerRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "Caller is no longer authenticated.",
+            Self::Stopping => "Runtime is stopping.",
+        })
+    }
+}
+
+impl std::error::Error for CallerRefusal {}
+
+impl CallerRefusal {
+    pub fn is_invalid(error: &anyhow::Error) -> bool {
+        matches!(error.downcast_ref::<Self>(), Some(Self::Invalid))
+            || error.is::<CallerRevoked>()
+            || matches!(
+                error.downcast_ref::<MachineAccessError>(),
+                Some(MachineAccessError::DeviceProofRefused(_))
+            )
+            || matches!(error.downcast_ref::<Denied>(), Some(Denied::Authority))
+    }
+}
+
 #[derive(Clone)]
 pub struct AuthenticatedCaller {
     resources: RuntimeResources,
     principal: Principal,
     authority: Authority,
-    epochs: queries::NetworkAuthorityEpochs,
+    owner_epoch: i64,
 }
 #[derive(Clone)]
 enum Authority {
     Session {
-        token: String,
+        hash: String,
         epoch: i64,
     },
     Device {
@@ -62,33 +107,35 @@ impl OriginalAuthorityCapture {
         &self.origin
     }
 }
+fn revocation_error(error: anyhow::Error) -> anyhow::Error {
+    if matches!(error.downcast_ref::<Denied>(), Some(Denied::Authority)) {
+        CallerRevoked.into()
+    } else {
+        error
+    }
+}
+
 impl AuthenticatedCaller {
     pub async fn from_session(resources: RuntimeResources, token: String) -> anyhow::Result<Self> {
-        let now = i64::try_from(crate::storage::unix_timestamp()?)?;
-        let principal = resources
-            .store
-            .identity()
-            .authenticate(&token, now)
-            .await?
-            .filter(Principal::is_admin)
-            .ok_or_else(|| anyhow::anyhow!("Session is not authenticated."))?;
+        anyhow::ensure!(super::valid_session_token(&token), CallerRefusal::Invalid);
+        let hash = super::token_hash(&token);
         let mut tx = resources.store.database.transaction().await?;
-        let epoch = queries::session_epoch(
-            &mut tx,
-            principal.user_id(),
-            &crate::identity::token_hash(&token),
-            now,
-        )
-        .await?;
-        let epochs = queries::authority_epochs(&mut tx, principal.user_id(), None, None).await?;
+        let now = i64::try_from(crate::storage::unix_timestamp()?)?;
+        let (user, owner_epoch, epoch) = queries::caller_session(&mut tx, &hash, now)
+            .await?
+            .ok_or(CallerRefusal::Invalid)?;
         drop(tx);
+        anyhow::ensure!(
+            !resources.handles.lifecycle.is_stopping(),
+            CallerRefusal::Stopping
+        );
         let caller = Self {
             resources,
-            principal,
-            authority: Authority::Session { token, epoch },
-            epochs,
+            principal: Principal::verified(user, "admin".into()),
+            authority: Authority::Session { hash, epoch },
+            owner_epoch,
         };
-        caller.verify().await?;
+        caller.check_resources()?;
         Ok(caller)
     }
     pub async fn from_device(
@@ -97,27 +144,29 @@ impl AuthenticatedCaller {
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             authority.connector_grant_runtime_matches(&resources.store.database),
-            "Paired-device proof belongs to another installed runtime."
+            CallerRefusal::Invalid
         );
-        authority.revalidate().await?;
         let principal = authority.principal().clone();
-        anyhow::ensure!(
-            principal.is_admin(),
-            "Request requires current administrator authority."
-        );
+        anyhow::ensure!(principal.is_admin(), CallerRefusal::Invalid);
         let mut tx = resources.store.database.transaction().await?;
-        let epochs = queries::authority_epochs(&mut tx, principal.user_id(), None, None).await?;
+        let owner_epoch = original_authority::owner_epoch_in(&mut tx, principal.user_id())
+            .await?
+            .ok_or(CallerRefusal::Invalid)?;
         let (device, endpoint, hash) = authority.connector_grant_origin();
         let epoch =
             machines::device_epoch(&mut tx, principal.user_id(), &device, &endpoint, &hash).await?;
         drop(tx);
+        anyhow::ensure!(
+            !resources.handles.lifecycle.is_stopping(),
+            CallerRefusal::Stopping
+        );
         let caller = Self {
             resources,
             principal,
             authority: Authority::Device { authority, epoch },
-            epochs,
+            owner_epoch,
         };
-        caller.verify().await?;
+        caller.check_resources()?;
         Ok(caller)
     }
     /// Stable opaque origin binding for an accepted call. Capture contains
@@ -150,17 +199,11 @@ impl AuthenticatedCaller {
     /// Compare sealed ingress origin without exposing a token/device secret.
     pub(crate) fn same_origin(&self, other: &Self) -> bool {
         self.principal == other.principal
-            && self.epochs == other.epochs
+            && self.owner_epoch == other.owner_epoch
             && match (&self.authority, &other.authority) {
                 (
-                    Authority::Session {
-                        token: a,
-                        epoch: ae,
-                    },
-                    Authority::Session {
-                        token: b,
-                        epoch: be,
-                    },
+                    Authority::Session { hash: a, epoch: ae },
+                    Authority::Session { hash: b, epoch: be },
                 ) => a == b && ae == be,
                 (
                     Authority::Device {
@@ -178,6 +221,10 @@ impl AuthenticatedCaller {
     pub fn principal(&self) -> &Principal {
         &self.principal
     }
+
+    pub(crate) fn is_paired_device(&self) -> bool {
+        matches!(&self.authority, Authority::Device { .. })
+    }
     pub(crate) fn resources(&self) -> &RuntimeResources {
         &self.resources
     }
@@ -187,29 +234,25 @@ impl AuthenticatedCaller {
     pub async fn verify(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.resources.handles.lifecycle.is_stopping(),
-            "Runtime is stopping."
-        );
-        let now = i64::try_from(crate::storage::unix_timestamp()?)?;
-        let current = match &self.authority {
-            Authority::Session { token, .. } => self
-                .resources
-                .store
-                .identity()
-                .authenticate(token, now)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("Session was revoked or expired."))?,
-            Authority::Device { authority, .. } => {
-                authority.revalidate().await?;
-                authority.principal().clone()
-            }
-        };
-        anyhow::ensure!(
-            current == self.principal && current.is_admin(),
-            "Caller authority changed."
+            CallerRefusal::Stopping
         );
         let mut tx = self.resources.store.database.transaction().await?;
         self.verify_in_transaction(&mut tx).await
     }
+    /// Order closing admission against session/device revocation using the
+    /// same SQLite writer reservation. No database rows need to change.
+    pub async fn request_runtime_stop(&self) -> anyhow::Result<()> {
+        let mut tx = tokio::time::timeout(
+            kanto_contracts::daemon::SHUTDOWN_WRITER_TIMEOUT,
+            self.resources.store.database.write_transaction(),
+        )
+        .await??;
+        self.verify_in_transaction(&mut tx).await?;
+        self.resources.handles.lifecycle.request_stop();
+        drop(tx);
+        Ok(())
+    }
+
     /// A local metadata writer checks original authority in the SAME transaction
     /// as its conditional mutation. No provider/device network request occurs here.
     pub(crate) async fn verify_in_transaction(
@@ -218,12 +261,12 @@ impl AuthenticatedCaller {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.resources.handles.lifecycle.is_stopping(),
-            "Runtime is stopping."
+            CallerRefusal::Stopping
         );
         self.verify_retained_observation_in_transaction(tx).await?;
         anyhow::ensure!(
             !self.resources.handles.lifecycle.is_stopping(),
-            "Runtime is stopping."
+            CallerRefusal::Stopping
         );
         Ok(())
     }
@@ -237,37 +280,31 @@ impl AuthenticatedCaller {
         &self,
         tx: &mut crate::storage::db::Transaction<'_>,
     ) -> anyhow::Result<()> {
-        self.require_resources(
-            &self.resources.store.database,
-            self.principal.user_id(),
-            &self.resources.credentials,
-        )?;
-        anyhow::ensure!(
-            queries::authority_epochs(tx, self.principal.user_id(), None, None).await?
-                == self.epochs,
-            "Captured caller authority changed."
-        );
+        self.check_resources()?;
         match &self.authority {
-            Authority::Session { token, epoch } => {
+            Authority::Session { hash, epoch } => {
+                let now = i64::try_from(crate::storage::unix_timestamp()?)?;
+                let current = queries::caller_session(tx, hash, now).await?;
                 anyhow::ensure!(
-                    queries::session_epoch(
-                        tx,
-                        self.principal.user_id(),
-                        &crate::identity::token_hash(token),
-                        i64::try_from(crate::storage::unix_timestamp()?)?
-                    )
-                    .await?
-                        == *epoch,
-                    "Captured session changed."
+                    current.is_some_and(|(user, owner, session)| {
+                        user == self.principal.user_id()
+                            && owner == self.owner_epoch
+                            && session == *epoch
+                    }),
+                    CallerRevoked
                 );
             }
             Authority::Device { authority, epoch } => {
+                let principal = self.principal.user_id();
                 let (device, endpoint, hash) = authority.connector_grant_origin();
                 anyhow::ensure!(
-                    machines::device_epoch(tx, self.principal.user_id(), &device, &endpoint, &hash)
-                        .await?
-                        == *epoch,
-                    "Captured paired device changed."
+                    original_authority::owner_epoch_in(tx, principal).await?
+                        == Some(self.owner_epoch)
+                        && machines::device_epoch(tx, principal, &device, &endpoint, &hash)
+                            .await
+                            .map_err(revocation_error)?
+                            == *epoch,
+                    CallerRevoked
                 );
             }
         }
@@ -315,6 +352,14 @@ impl AuthenticatedCaller {
                 &resources.store.provider_operations,
             )
     }
+    fn check_resources(&self) -> anyhow::Result<()> {
+        self.require_resources(
+            &self.resources.store.database,
+            self.principal.user_id(),
+            &self.resources.credentials,
+        )
+    }
+
     pub(crate) fn require_resources(
         &self,
         database: &crate::storage::db::Database,
@@ -341,7 +386,8 @@ impl AuthenticatedCaller {
                     &self.resources.handles.provider_operations,
                     custody.operations()
                 ),
-            "Request and captured runtime resources do not match."
+            anyhow::Error::new(Denied::Authority)
+                .context("Request and captured runtime resources do not match.")
         );
         Ok(())
     }
@@ -388,15 +434,9 @@ impl AuthenticatedCaller {
         tx: &mut crate::storage::db::Transaction<'_>,
     ) -> anyhow::Result<OriginalAuthorityCapture> {
         self.verify_in_transaction(tx).await?;
-        let owner_epoch = crate::storage::db::queries::runs::original_authority::owner_epoch_in(
-            tx,
-            self.principal.user_id(),
-        )
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Original run principal is unavailable."))?;
         let origin = match &self.authority {
-            Authority::Session { token, epoch } => OriginalAuthorityOrigin::Session {
-                hash: crate::identity::token_hash(token),
+            Authority::Session { hash, epoch } => OriginalAuthorityOrigin::Session {
+                hash: hash.clone(),
                 epoch: *epoch,
             },
             Authority::Device { authority, epoch } => {
@@ -411,7 +451,7 @@ impl AuthenticatedCaller {
         };
         Ok(OriginalAuthorityCapture {
             principal: self.principal.user_id().to_owned(),
-            owner_epoch,
+            owner_epoch: self.owner_epoch,
             origin,
         })
     }
@@ -447,26 +487,21 @@ mod tests {
             )
             .await
             .unwrap();
-        let principal = store
-            .identity()
-            .authenticate(
-                &session.token,
-                i64::try_from(crate::storage::unix_timestamp().unwrap()).unwrap(),
-            )
+        let owner = AuthenticatedCaller::from_session(resources.clone(), session.token)
             .await
-            .unwrap()
             .unwrap();
         let machines = store.machines();
+        let now = i64::try_from(crate::storage::unix_timestamp().unwrap()).unwrap();
         let invite = "invite_AAAAAAAAAAAAAAAAAAAAAA";
         let device = "dev_AAAAAAAAAAAAAAAAAAAAAA";
         let endpoint = "a".repeat(64);
         machines
             .create_pairing_invitation(
-                &principal,
+                &owner,
                 invite,
                 &crate::machines::secret_hash(&[1; 32]),
-                100,
-                10,
+                now + 900,
+                now,
             )
             .await
             .unwrap();
@@ -478,12 +513,12 @@ mod tests {
                 device,
                 "Fixture phone",
                 &[3; 32],
-                11,
+                now,
             )
             .await
             .unwrap();
         let authority = machines
-            .authenticate_device_authority(&endpoint, device, &[3; 32], 12)
+            .authenticate_device_authority(&endpoint, device, &[3; 32], now)
             .await
             .unwrap();
         let caller = AuthenticatedCaller::from_device(resources.clone(), authority.clone())

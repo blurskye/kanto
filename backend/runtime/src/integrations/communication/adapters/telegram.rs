@@ -128,7 +128,22 @@ pub(crate) async fn send(
     )
     .await
 }
-pub(crate) fn parse(update: &Value, metadata: &Metadata) -> Option<VerifiedMessage> {
+pub(crate) struct Update {
+    id: i64,
+    pub(crate) message: Option<VerifiedMessage>,
+}
+
+pub(crate) fn parse(update: &Value, metadata: &Metadata) -> Option<Update> {
+    let id = update["update_id"]
+        .as_i64()
+        .filter(|id| *id >= 0 && *id < i64::MAX)?;
+    Some(Update {
+        id,
+        message: parse_message(update, id, metadata),
+    })
+}
+
+fn parse_message(update: &Value, id: i64, metadata: &Metadata) -> Option<VerifiedMessage> {
     let message = update.get("message")?; // edited/channel posts are not fresh work.
     let from = message.get("from")?;
     if from["is_bot"] == true {
@@ -170,15 +185,17 @@ pub(crate) fn parse(update: &Value, metadata: &Metadata) -> Option<VerifiedMessa
                             .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(username)))
             })
         });
+    let thread_id = match message.get("message_thread_id") {
+        Some(value) => Some(value.as_i64()?.to_string()),
+        None => None,
+    };
     Some(VerifiedMessage {
-        event_id: update["update_id"].as_i64()?.to_string(),
+        event_id: id.to_string(),
         sender_id: sender,
         destination: ExternalDestination {
             source_id: chat.clone(),
             conversation_id: chat,
-            thread_id: message["message_thread_id"]
-                .as_i64()
-                .map(|id| id.to_string()),
+            thread_id,
             direct: message["chat"]["type"] == "private",
         },
         text,
@@ -190,6 +207,7 @@ pub(crate) async fn listen(
     http: &ConnectorTransport,
     record: &db::ConnectionRecord,
     binding: i64,
+    listener: &super::super::network::CurrentConnector,
     credentials: &Credentials,
     metadata: &Metadata,
     mut stop: tokio::sync::watch::Receiver<bool>,
@@ -203,11 +221,18 @@ pub(crate) async fn listen(
             _ = stop.changed() => return Ok(()),
             response = request(http, credentials, "getUpdates").timeout(std::time::Duration::from_secs(35)).json(&json!({"offset":offset,"limit":50,"timeout":25,"allowed_updates":["message"]})).send() => response.map_err(|_| anyhow::anyhow!("Telegram polling failed."))?,
         };
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(CheckError::RetryAfter(rate_limited_response(response).await).into());
+        }
         anyhow::ensure!(
             response.status().is_success(),
             "Telegram polling rejected; another listener/webhook or credentials may conflict."
         );
+        let retry_after = retry_after_header(&response);
         let value = json_response(response).await?;
+        if rate_limited_envelope(&value) {
+            return Err(CheckError::RetryAfter(retry_delay(retry_after, &value)).into());
+        }
         anyhow::ensure!(value["ok"] == true, "Telegram polling was rejected.");
         if !verified {
             db::listener_status(
@@ -228,20 +253,25 @@ pub(crate) async fn listen(
             updates.len() <= 50,
             "Telegram update batch exceeds its limit."
         );
-        for update in updates {
-            let event = update["update_id"]
-                .as_i64()
-                .filter(|id| *id >= 0 && *id < i64::MAX)
-                .ok_or_else(|| anyhow::anyhow!("Telegram update ID is invalid."))?;
-            if event < offset {
+        let mut parsed: Vec<_> = updates
+            .iter()
+            .filter_map(|update| parse(update, metadata))
+            .filter(|update| update.id >= offset)
+            .collect();
+        anyhow::ensure!(
+            updates.is_empty() || !parsed.is_empty(),
+            "Telegram update batch has no IDs at or after the current offset."
+        );
+        parsed.sort_by_key(|update| update.id);
+        for update in parsed {
+            if update.id < offset {
                 continue;
             }
-            let next = event + 1;
+            let next = update.id + 1;
             runtime
                 .receive(
-                    record,
-                    binding,
-                    parse(update, metadata),
+                    listener,
+                    update.message,
                     &json!({"offset":next}).to_string(),
                 )
                 .await?;

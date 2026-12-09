@@ -93,7 +93,7 @@ impl ConnectionMethod {
     pub const fn credential(&self) -> CredentialKind {
         match self.auth {
             AuthType::OAuth { .. } => CredentialKind::OAuth,
-            AuthType::ApiKey { .. } | AuthType::AwsCredentials => CredentialKind::ApiKey,
+            AuthType::ApiKey { .. } => CredentialKind::ApiKey,
         }
     }
 
@@ -188,7 +188,6 @@ pub enum AuthType {
         provider: &'static str,
         flows: OAuthFlowSupport,
     },
-    AwsCredentials,
 }
 impl AuthType {
     pub const fn supports_oauth_flow(self, flow: OAuthFlow) -> bool {
@@ -267,20 +266,33 @@ impl Model {
             .metadata
             .pointer("/models_dev/cost")
             .or_else(|| self.metadata.get("cost"));
+        let rate = |field: &str| {
+            cost.and_then(|cost| cost.get(field))
+                .and_then(Value::as_f64)
+                .filter(|rate| rate.is_finite() && *rate >= 0.0)
+        };
         ModelPricing {
-            input: cost
-                .and_then(|cost| cost.get("input"))
-                .and_then(Value::as_f64),
-            output: cost
-                .and_then(|cost| cost.get("output"))
-                .and_then(Value::as_f64),
-            cache_read: cost
-                .and_then(|cost| cost.get("cache_read"))
-                .and_then(Value::as_f64),
-            cache_write: cost
-                .and_then(|cost| cost.get("cache_write"))
-                .and_then(Value::as_f64),
+            input: rate("input"),
+            output: rate("output"),
+            cache_read: rate("cache_read"),
+            cache_write: rate("cache_write"),
         }
+    }
+
+    /// The family the provider inventory names for this model (models.dev's
+    /// `family`, else the listing's own), so one model groups across accounts.
+    #[must_use]
+    pub fn family(&self) -> Option<String> {
+        ["/models_dev/family", "/family"]
+            .iter()
+            .find_map(|pointer| {
+                self.metadata
+                    .pointer(pointer)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|family| !family.is_empty() && family.len() <= 128)
+                    .map(str::to_owned)
+            })
     }
 
     #[must_use]
@@ -295,6 +307,29 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn family_comes_from_the_inventory_never_the_id() {
+        let mut model = Model {
+            name: "Claude Opus 5.5".into(),
+            id: "claude-opus-5-5".into(),
+            endpoint: String::new(),
+            protocol: ModelProtocol::AnthropicMessages,
+            thinking_variants: Vec::new(),
+            supports_forced_tool_choice: true,
+            operations: conversation_operations(),
+            capabilities: ModelCapabilities::default(),
+            metadata: serde_json::json!({}),
+        };
+        assert_eq!(model.family(), None);
+        model.metadata = serde_json::json!({"family": " claude-opus "});
+        assert_eq!(model.family().as_deref(), Some("claude-opus"));
+        model.metadata =
+            serde_json::json!({"family": "  ", "models_dev": {"family": "claude-opus"}});
+        assert_eq!(model.family().as_deref(), Some("claude-opus"));
+        model.metadata = serde_json::json!({"family": "own", "models_dev": {"family": "dev"}});
+        assert_eq!(model.family().as_deref(), Some("dev"));
+    }
 
     #[test]
     fn missing_model_capability_serializes_explicitly() {
@@ -368,8 +403,6 @@ mod tests {
         };
         assert!(!device.supports_oauth_flow(OAuthFlow::Browser));
         assert_eq!(device.oauth_flows(), vec![OAuthFlow::DeviceCode]);
-        assert!(!AuthType::AwsCredentials.supports_oauth_flow(OAuthFlow::Browser));
-        assert!(AuthType::AwsCredentials.oauth_flows().is_empty());
     }
 }
 

@@ -4,14 +4,6 @@
 use super::*;
 
 pub(super) fn provide_row_context(app: Signal<AppState>) {
-    #[cfg(all(
-        target_os = "linux",
-        any(feature = "webview", feature = "device-store"),
-        not(feature = "server")
-    ))]
-    crate::platform::device_preferences::fixtures::provide();
-    #[cfg(all(feature = "webview", not(feature = "server")))]
-    crate::features::appearance::provide_test();
     super::provide(app);
     super::use_transcript_scroll(
         "disposable-transcript-row".into(),

@@ -42,14 +42,112 @@ fn RetainedInput() -> Element {
 
 #[test]
 fn editor_tabs_support_arrow_home_end_and_one_keyboard_stop() {
-    fn tabs(selected: String) -> Element {
-        rsx! { SettingsModal { title: "Secret", open: true, on_close: move |_| {},
-            tabs: Some(rsx! { SettingsEditorTabs {
-                labels: vec!["Details".into(), "Activity".into()], selected,
-                onchange: move |_| {}
-            } }),
+    // The event converter is shared by all VDOMs in a process.
+    const CHILD: &str = "KANTO_EDITOR_TAB_EVENT_FIXTURE";
+    if std::env::var_os(CHILD).is_none() {
+        let test = concat!(
+            module_path!(),
+            "::editor_tabs_support_arrow_home_end_and_one_keyboard_stop"
+        );
+        let (_, test) = test.split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "editor tab fixture failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    use dioxus::core::{ElementId, Mutation};
+    use dioxus::html::{
+        MountedData, MountedResult, PlatformEventData, RenderedElementBacking,
+        SerializedKeyboardData,
+    };
+    use std::{any::Any, cell::Cell, future::Future, pin::Pin};
+
+    #[derive(Clone)]
+    struct Mounted(usize, Rc<Cell<Option<usize>>>);
+    impl RenderedElementBacking for Mounted {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn set_focus(&self, enabled: bool) -> Pin<Box<dyn Future<Output = MountedResult<()>>>> {
+            self.1.set(enabled.then_some(self.0));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct TabEvents;
+    macro_rules! converter {
+        (enum Event { $(
+            #[convert = $convert:ident]
+            #[events = [$($events:tt)*]]
+            $(#[raw = [$($raw:tt)*]])?
+            $group:ident($data:ident),
+        )* }) => {
+            impl dioxus::html::HtmlEventConverter for TabEvents {
+                $(fn $convert(&self, event: &PlatformEventData) -> dioxus::html::$data {
+                    converter!(@data $convert, event)
+                })*
+            }
+        };
+        (@data convert_mounted_data, $event:ident) => {
+            MountedData::new($event.downcast::<Mounted>().unwrap().clone())
+        };
+        (@data convert_keyboard_data, $event:ident) => {
+            KeyboardData::new($event.downcast::<SerializedKeyboardData>().unwrap().clone())
+        };
+        (@data $other:ident, $event:ident) => {{
+            let _ = $event;
+            panic!("unexpected fixture event: {}", stringify!($other))
+        }};
+    }
+    dioxus::html::with_html_event_groups!(converter);
+
+    fn scene() -> Element {
+        let mut selected = use_signal(|| "Details".to_owned());
+        rsx! {
+            SettingsEditorTabs {
+                labels: vec!["Details".into(), "Activity".into()],
+                selected: selected(),
+                onchange: move |label| selected.set(label)
+            }
             "Retained editor"
-        } }
+        }
+    }
+
+    fn dispatch(dom: &VirtualDom, id: ElementId, name: &str, data: impl Any) {
+        dom.runtime().handle_event(
+            name,
+            Event::new(
+                Rc::new(PlatformEventData::new(Box::new(data))) as Rc<dyn Any>,
+                name != "mounted",
+            ),
+            id,
+        );
+    }
+
+    dioxus::html::set_event_converter(Box::new(TabEvents));
+    let focus = Rc::new(Cell::new(None));
+    let mut dom = VirtualDom::new(scene);
+    let initial = dom.rebuild_to_vec();
+    let ids: Vec<_> = initial
+        .edits
+        .iter()
+        .filter_map(|edit| match edit {
+            Mutation::NewEventListener { name, id } if name == "keydown" => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    for (i, &id) in ids.iter().enumerate() {
+        dispatch(&dom, id, "mounted", Mounted(i, focus.clone()));
     }
     let labels = ["Details", "Activity"];
     for (index, key, expected) in [
@@ -58,11 +156,32 @@ fn editor_tabs_support_arrow_home_end_and_one_keyboard_stop() {
         (0, Key::End, 1),
         (1, Key::ArrowRight, 0),
     ] {
-        let next = editor_tab_index(index, labels.len(), &key).unwrap();
-        assert_eq!(next, expected);
-        let mut dom = VirtualDom::new_with_props(tabs, labels[next].to_owned());
-        dom.rebuild_in_place();
+        dispatch(
+            &dom,
+            ids[index],
+            "keydown",
+            SerializedKeyboardData::new(
+                key,
+                Code::KeyJ,
+                Location::Standard,
+                false,
+                Modifiers::empty(),
+                false,
+            ),
+        );
+        for _ in 0..16 {
+            dom.render_immediate_to_vec();
+        }
+        assert_eq!(focus.get(), Some(expected));
         let html = dioxus::ssr::render(&dom);
+        let active = html
+            .split("<button")
+            .find(|tag| tag.contains("aria-selected=\"true\""))
+            .expect("selected tab");
+        assert!(
+            active.contains("tabindex=\"0\"") && active.contains(labels[expected]),
+            "{html}"
+        );
         assert_eq!(html.matches("tabindex=\"0\"").count(), 1);
         assert_eq!(html.matches("aria-selected=\"true\"").count(), 1);
         assert!(html.contains("Retained editor"));

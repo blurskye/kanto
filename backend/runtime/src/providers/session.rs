@@ -4,20 +4,19 @@ pub(crate) mod tools;
 
 use crate::providers::{Model, ModelProtocol, ProviderAdapter, ProviderFuture};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
 
-/// Only UUID-named private session directories belong to this owner.
-pub(crate) async fn remove_private_data(
-    data_dir: &std::path::Path,
-    session: &str,
-) -> anyhow::Result<()> {
-    let id = uuid::Uuid::parse_str(session)?;
-    anyhow::ensure!(
-        id.to_string() == session,
-        "Invalid provider session directory."
-    );
-    match tokio::fs::remove_dir_all(data_dir.join("provider-session-data").join(session)).await {
+/// Only canonical UUID-named private session directories belong to this owner.
+pub(crate) fn private_data_id(name: &str) -> Option<uuid::Uuid> {
+    let id = uuid::Uuid::parse_str(name).ok()?;
+    (id.to_string() == name).then_some(id)
+}
+
+pub(crate) async fn remove_private_data(data_dir: &Path, id: uuid::Uuid) -> anyhow::Result<()> {
+    let path = data_dir.join("provider-session-data").join(id.to_string());
+    match tokio::fs::remove_dir_all(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
@@ -27,18 +26,26 @@ pub(crate) async fn remove_private_data(
 /// Called before execution starts, so no new session can race orphan discovery.
 pub async fn remove_orphan_data(
     database: &crate::storage::db::Database,
-    data_dir: &std::path::Path,
+    data_dir: &Path,
 ) -> anyhow::Result<()> {
-    let live = crate::storage::db::queries::runs::provider_sessions::all_sessions(database).await?;
     let mut dirs = match tokio::fs::read_dir(data_dir.join("provider-session-data")).await {
         Ok(dirs) => dirs,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    let live = crate::storage::db::queries::runs::provider_sessions::all_sessions(database)
+        .await?
+        .into_iter()
+        .collect::<HashSet<_>>();
     while let Some(dir) = dirs.next_entry().await? {
-        let name = dir.file_name().to_string_lossy().into_owned();
-        if uuid::Uuid::parse_str(&name).is_ok() && !live.contains(&name) {
-            remove_private_data(data_dir, &name).await?;
+        let name = dir.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(id) = private_data_id(name) {
+            if !live.contains(name) && dir.file_type().await?.is_dir() {
+                remove_private_data(data_dir, id).await?;
+            }
         }
     }
     Ok(())
@@ -78,8 +85,18 @@ pub struct SessionOpen {
 
 pub struct OpenedSession {
     pub control: SessionControl,
-    pub events: mpsc::Receiver<anyhow::Result<SessionEvent>>,
+    pub(crate) events: mpsc::Receiver<(
+        anyhow::Result<SessionEvent>,
+        tokio::sync::OwnedSemaphorePermit,
+    )>,
 }
+
+impl OpenedSession {
+    pub async fn next_event(&mut self) -> Option<anyhow::Result<SessionEvent>> {
+        self.events.recv().await.map(|(event, _)| event)
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionControl(pub(crate) mpsc::Sender<Command>);
 pub(crate) enum Command {

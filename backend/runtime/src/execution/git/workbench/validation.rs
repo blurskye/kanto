@@ -53,7 +53,8 @@ pub(super) fn valid_ref(name: &str) -> Result<()> {
 /// The full local branch reference that a switch or a new worktree names.
 pub(super) fn branch_ref(name: &str) -> Result<String> {
     ensure!(
-        !name.starts_with('-') && name != "@",
+        // Git's branch-name checks are stricter than the full ref grammar.
+        !name.starts_with('-') && !matches!(name, "@" | "HEAD"),
         "Invalid or reserved reference name."
     );
     let reference = format!("refs/heads/{name}");
@@ -63,9 +64,4 @@ pub(super) fn branch_ref(name: &str) -> Result<String> {
 /// Where a new chat worktree goes; one folder per branch.
 pub(super) fn worktree_path(branch: &str) -> String {
     format!(".kanto/worktrees/{}", branch.replace('/', "-"))
-}
-/// Plumbing does not need arbitrary repository configuration. Unknown executable /
-/// include / alternate / promisor / worktree settings fail closed, not merely UI warnings.
-pub(super) fn validate_config(config: &str) -> Result<()> {
-    context::validate_standalone_config(config)
 }

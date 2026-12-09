@@ -1,18 +1,22 @@
-//! Canonical private composer text. No settings, uploads, recovery copies or
-//! editor/process effects. Closing a stream has no effect on accepted work.
+//! Canonical private composer text. No settings, uploads or editor/process
+//! effects. A save that loses to a newer draft keeps its text as a recovered
+//! draft. Closing a stream has no effect on accepted work.
 use crate::{
-    identity::Principal,
+    identity::{caller::AuthenticatedCaller, Principal},
     storage::db::{queries::conversations::drafts as queries, Database},
 };
 use anyhow::Result;
 use kanto_contracts::conversations::drafts::{
-    ComposerDraft, SaveComposerDraft, MAX_COMPOSER_DRAFT_BYTES,
+    ComposerDraft, RecoveredDraft, RecoveredDraftPage, SaveComposerDraft, MAX_COMPOSER_DRAFT_BYTES,
+    RECOVERED_DRAFT_PAGE,
 };
 use std::{fmt, future::Future, time::Duration};
 use tokio::time::Instant;
 
 const MAX_DRAFT_SLOTS: i64 = 1024;
 const MAX_DRAFT_BYTES: i64 = 8 * 1024 * 1024;
+/// Recovered drafts kept per principal; at most 8 MiB of text.
+pub const MAX_RECOVERED_DRAFTS: i64 = 32;
 pub const STREAM_LIFETIME: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -81,22 +85,21 @@ where
     Ok(snapshot)
 }
 
-pub async fn save<G, F>(
-    db: &Database,
-    principal: &Principal,
+pub async fn save(
+    caller: &AuthenticatedCaller,
     request: SaveComposerDraft,
-    guard: &G,
-) -> Result<ComposerDraft>
-where
-    G: Fn() -> F,
-    F: Future<Output = Result<()>>,
-{
+) -> Result<ComposerDraft> {
+    let db = &caller.resources().store.database;
+    let principal = caller.principal();
     validate(request.chat_id, request.expected_revision, &request.text)?;
     // Reserve SQLite's writer before authority/comparison reads. Revocation,
     // deletion and other writers that committed while waiting are seen here;
     // no deferred read-to-write upgrade or destructive blind overwrite.
     let mut tx = db.write_transaction().await?;
-    verify(guard).await?;
+    caller
+        .verify_in_transaction(&mut tx)
+        .await
+        .map_err(|_| DraftFailure::Unauthorized)?;
     let current = queries::authorized_snapshot(&mut tx, principal.user_id(), request.chat_id)
         .await?
         .ok_or(DraftFailure::Unavailable)?;
@@ -105,8 +108,21 @@ where
         return Ok(current);
     }
     if request.expected_revision != current.revision {
-        // The client retains its unsaved text and resolves against a fresh
-        // snapshot. Do not archive losing copies with no recovery interface.
+        // The client keeps its unsaved text and resolves against a fresh
+        // snapshot. The losing text is also kept as a recovered draft, unless it
+        // is a clear or the same text the draft already holds.
+        if !request.text.is_empty() && request.text != current.text {
+            queries::keep_losing_text(
+                &mut tx,
+                principal.user_id(),
+                &current,
+                request.expected_revision,
+                &request.text,
+                crate::storage::unix_timestamp()?.try_into()?,
+                MAX_RECOVERED_DRAFTS,
+            )
+            .await?;
+        }
         tx.commit().await?;
         return Err(DraftFailure::Conflict.into());
     }
@@ -129,6 +145,70 @@ where
         revision: current.revision + 1,
         text: request.text,
     })
+}
+
+/// The caller's recovered drafts, newest first, starting below `before`.
+pub async fn recovered(
+    caller: &AuthenticatedCaller,
+    before: Option<i64>,
+) -> Result<RecoveredDraftPage> {
+    if before.is_some_and(|id| id <= 0) {
+        return Err(DraftFailure::Invalid.into());
+    }
+    let mut tx = caller.resources().store.database.transaction().await?;
+    caller
+        .verify_in_transaction(&mut tx)
+        .await
+        .map_err(|_| DraftFailure::Unauthorized)?;
+    let limit = RECOVERED_DRAFT_PAGE as i64;
+    let (mut rows, total) =
+        queries::recovered_page(&mut tx, caller.principal().user_id(), before, limit + 1).await?;
+    tx.commit().await?;
+    let more = rows.len() > RECOVERED_DRAFT_PAGE;
+    rows.truncate(RECOVERED_DRAFT_PAGE);
+    let drafts: Vec<RecoveredDraft> = rows
+        .into_iter()
+        .map(|row| RecoveredDraft {
+            unconfirmed_text: row.sent_text.filter(|sent| *sent != row.text),
+            id: row.id,
+            chat_id: row.chat_id,
+            chat_title: row.chat_title,
+            project_id: row.project_id,
+            text: row.text,
+            saved_at: row.saved_at,
+            provider_id: row.provider_id,
+            model_id: row.model_id,
+            interrupted: row.interrupted,
+        })
+        .collect();
+    Ok(RecoveredDraftPage {
+        next: drafts.last().filter(|_| more).map(|draft| draft.id),
+        drafts,
+        total: total.try_into()?,
+    })
+}
+
+/// Drop one recovered draft. Restoring is the client putting its text into an
+/// empty New chat and then discarding it here.
+pub async fn discard_recovered(caller: &AuthenticatedCaller, id: i64) -> Result<()> {
+    if id <= 0 {
+        return Err(DraftFailure::Invalid.into());
+    }
+    let mut tx = caller
+        .resources()
+        .store
+        .database
+        .write_transaction()
+        .await?;
+    caller
+        .verify_in_transaction(&mut tx)
+        .await
+        .map_err(|_| DraftFailure::Unauthorized)?;
+    if !queries::discard_recovered(&mut tx, caller.principal().user_id(), id).await? {
+        return Err(DraftFailure::Unavailable.into());
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -208,38 +288,38 @@ impl<G> DraftSubscription<G> {
             if !self.initial {
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
-            if verify(&self.guard).await.is_err() {
-                return None;
-            }
-            let mut tx = self.db.transaction().await.ok()?;
-            let revision =
-                queries::authorized_revision(&mut tx, self.principal.user_id(), self.chat)
-                    .await
-                    .ok()??;
-            let snapshot = if self.initial || revision > self.cursor {
-                Some(
-                    queries::authorized_snapshot(&mut tx, self.principal.user_id(), self.chat)
-                        .await
-                        .ok()??,
-                )
-            } else {
-                None
-            };
-            tx.commit().await.ok()?;
-            if verify(&self.guard).await.is_err() {
-                return None;
-            }
-            if let Some(snapshot) = snapshot {
-                self.initial = false;
-                self.cursor = snapshot.revision;
+            if let Some(snapshot) = self.poll_snapshot().await.ok()? {
                 return Some(snapshot);
             }
-            // Canonical revisions cannot regress without storage replacement.
-            // Never reinterpret that as empty/clean; terminate and resnapshot.
-            if revision < self.cursor {
-                return None;
-            }
         }
+    }
+
+    async fn poll_snapshot<F>(&mut self) -> Result<Option<ComposerDraft>>
+    where
+        G: Fn() -> F,
+        F: Future<Output = Result<()>>,
+    {
+        verify(&self.guard).await?;
+        let mut tx = self.db.transaction().await?;
+        let revision = queries::authorized_revision(&mut tx, self.principal.user_id(), self.chat)
+            .await?
+            .ok_or(DraftFailure::Unavailable)?;
+        if !self.initial && revision <= self.cursor {
+            tx.commit().await?;
+            // A regressed revision means storage was replaced; reconnect.
+            if revision < self.cursor {
+                return Err(DraftFailure::Unavailable.into());
+            }
+            return Ok(None);
+        }
+        let snapshot = queries::authorized_snapshot(&mut tx, self.principal.user_id(), self.chat)
+            .await?
+            .ok_or(DraftFailure::Unavailable)?;
+        tx.commit().await?;
+        verify(&self.guard).await?;
+        self.initial = false;
+        self.cursor = snapshot.revision;
+        Ok(Some(snapshot))
     }
 }
 

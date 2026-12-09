@@ -30,7 +30,7 @@ impl<T: Transport> ProjectFilesConnection for ServiceConnection<T> {
         Ok(result)
     }
 }
-pub fn validate_listing(
+fn validate_listing(
     listing: &DirectoryListing,
     request: &ListDirectory,
 ) -> Result<(), ClientError> {

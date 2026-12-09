@@ -1,6 +1,7 @@
 use kanto_contracts::tools::{ToolPresentation, ToolPresentationKind};
 use kanto_frontend_shared::conversations::run_projection::{ToolCall, ToolStatus};
 use kanto_frontend_shared::presentation::diffs::{line_diff, LineOp};
+use kanto_frontend_shared::presentation::tools::decode_presentation;
 use serde_json::Value;
 
 const MAX_DIFF_PREVIEW_BYTES: usize = 24_000;
@@ -69,13 +70,18 @@ pub(crate) struct ToolDisplay {
 
 impl ToolDisplay {
     pub(crate) fn projected(tool: &ToolCall) -> Self {
-        let mut presentation = parse_presentation(tool.presentation_json.as_deref());
+        let parsed = tool
+            .presentation_json
+            .as_deref()
+            .and_then(|raw| decode_presentation(raw).ok());
+        let presentation_known = parsed.is_some();
+        let mut presentation = parsed.unwrap_or_default();
         presentation.title = tool.title.clone();
         presentation.target = tool.target.clone();
         Self {
             call_id: tool.id.clone(),
             name: tool.name.clone(),
-            presentation_known: presentation_held(tool.presentation_json.as_deref()),
+            presentation_known,
             arguments_json: if tool.arguments_json.is_empty() {
                 pretty_arguments(&presentation.arguments)
             } else {
@@ -108,7 +114,6 @@ impl ToolDisplay {
                 String::new()
             },
             details: self.output.clone(),
-            success: self.state == ToolState::Succeeded,
             status: match self.state {
                 ToolState::Running => ToolStatus::Running,
                 ToolState::Unknown => ToolStatus::Unknown,
@@ -127,8 +132,11 @@ impl ToolDisplay {
         target: Option<String>,
         presentation_json: Option<String>,
     ) -> Self {
-        let presentation_known = presentation_held(presentation_json.as_deref());
-        let mut presentation = parse_presentation(presentation_json.as_deref());
+        let parsed = presentation_json
+            .as_deref()
+            .and_then(|raw| decode_presentation(raw).ok());
+        let presentation_known = parsed.is_some();
+        let mut presentation = parsed.unwrap_or_default();
         if target.is_some() {
             presentation.target = target;
         }
@@ -155,12 +163,7 @@ impl ToolDisplay {
         output: String,
         ok: bool,
     ) -> Self {
-        let mut tool = Self::started(
-            call_id,
-            name.clone(),
-            target.clone(),
-            presentation_json.clone(),
-        );
+        let mut tool = Self::started(call_id, String::new(), None, None);
         tool.finish(name, target, presentation_json, output, ok, None);
         tool
     }
@@ -175,12 +178,7 @@ impl ToolDisplay {
         output: String,
         ok: Option<bool>,
     ) -> Self {
-        let mut tool = Self::started(
-            call_id,
-            name.clone(),
-            target.clone(),
-            presentation_json.clone(),
-        );
+        let mut tool = Self::started(call_id, String::new(), None, None);
         tool.finish_observed(name, target, presentation_json, output, ok, None, None);
         tool
     }
@@ -218,10 +216,10 @@ impl ToolDisplay {
         duration_ms: Option<u64>,
     ) {
         self.name = name;
-        let parsed = parse_presentation(presentation_json.as_deref());
-        if presentation_json.is_some() {
-            self.presentation = parsed;
-            self.presentation_known = presentation_held(presentation_json.as_deref());
+        if let Some(raw) = presentation_json.as_deref() {
+            let parsed = decode_presentation(raw).ok();
+            self.presentation_known = parsed.is_some();
+            self.presentation = parsed.unwrap_or_default();
         }
         if target.is_some() {
             self.presentation.target = target;
@@ -279,7 +277,7 @@ impl ToolDisplay {
     }
 
     pub(crate) fn apply_presentation(&mut self, raw: &str) -> anyhow::Result<()> {
-        let presentation: ToolPresentation = serde_json::from_str(raw)?;
+        let presentation = decode_presentation(raw)?;
         if !self.arguments_streamed {
             self.arguments_json = pretty_arguments(&presentation.arguments);
         }
@@ -415,16 +413,6 @@ impl ToolDisplay {
     }
 }
 
-fn parse_presentation(raw: Option<&str>) -> ToolPresentation {
-    raw.and_then(|value| serde_json::from_str(value).ok())
-        .unwrap_or_default()
-}
-
-/// Whether a presentation is present and readable. A missing or deferred one is not held.
-fn presentation_held(raw: Option<&str>) -> bool {
-    raw.is_some_and(|value| serde_json::from_str::<ToolPresentation>(value).is_ok())
-}
-
 fn pretty_arguments(value: &Value) -> String {
     if value.is_null() || value.as_object().is_some_and(serde_json::Map::is_empty) {
         String::new()
@@ -456,8 +444,10 @@ pub(crate) fn display_text(value: &str) -> String {
 pub(crate) fn unified_diff(before: &str, after: &str, expanded: bool) -> Vec<String> {
     if before.len().saturating_add(after.len()) > MAX_DIFF_PREVIEW_BYTES {
         return vec![format!(
-            "Diff not shown in the terminal: {} KB before and after. The saved file is unchanged.",
-            before.len().saturating_add(after.len()).div_ceil(1024)
+            "Diff not shown in the terminal: {} before and after. The saved file is unchanged.",
+            kanto_frontend_shared::presentation::saved_files::size_label(
+                before.len().saturating_add(after.len()) as u64,
+            )
         )];
     }
     let newline_changed = before.ends_with('\n') != after.ends_with('\n');

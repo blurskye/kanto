@@ -1,6 +1,6 @@
 //! Saved per-operation media intent. Does not rewrite chat/agents/memory/defaults.
 use crate::{
-    identity::Principal,
+    identity::{caller::AuthenticatedCaller, Principal},
     storage::db::{queries::media_settings as queries, Database},
 };
 use kanto_contracts::{media_settings::*, providers::pools::ModelSelection};
@@ -47,40 +47,76 @@ pub async fn load(
         .await
         .map_err(|_| Failure::Unavailable)
 }
+pub(crate) async fn audio_upload_allowed(
+    database: &Database,
+    principal: &str,
+) -> anyhow::Result<bool> {
+    let mut tx = database.transaction().await?;
+    queries::authorize(&mut tx, principal, None).await?;
+    let privacy = queries::load(&mut tx, principal).await?.settings.privacy;
+    Ok(privacy.allow_microphone && privacy.allow_provider_upload)
+}
+
 pub(crate) async fn require_audio_upload(
     database: &Database,
     principal: &str,
 ) -> anyhow::Result<()> {
     let mut tx = database.transaction().await?;
-    queries::authorize(&mut tx, principal, None).await?;
-    let settings = queries::load(&mut tx, principal).await?.settings;
+    require_audio_upload_in(&mut tx, principal).await
+}
+
+pub(crate) async fn require_audio_upload_in(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    principal: &str,
+) -> anyhow::Result<()> {
+    queries::authorize(tx, principal, None).await?;
+    let settings = queries::load(tx, principal).await?.settings;
     anyhow::ensure!(settings.privacy.allow_microphone && settings.privacy.allow_provider_upload,
         "Enable microphone capture and provider audio upload in Media settings before sending voice.");
     Ok(())
 }
 
 pub async fn save(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     request: SaveMediaSettings,
 ) -> Result<MediaSettingsView, Failure> {
     if request.expected_revision < 0 || request.expected_revision == i64::MAX {
         return Err(Failure::Invalid);
     }
     validate(&request.settings)?;
+    let database = &caller.resources().store.database;
+    let principal = caller.principal();
     // A saved unavailable selection is retained intent, not fabricated support.
     // Runtime operation admission rechecks actual adapter/account/capability.
-    let mut tx = database
+    let principal = caller.principal();
+    let mut tx = caller
+        .resources()
+        .store
+        .database
         .write_transaction()
         .await
         .map_err(|_| Failure::Unavailable)?;
+    caller
+        .verify_in_transaction(&mut tx)
+        .await
+        .map_err(|_| Failure::Forbidden)?;
     queries::authorize(&mut tx, principal.user_id(), None)
+        .await
+        .map_err(|_| Failure::Forbidden)?;
+    caller
+        .verify_in_transaction(&mut tx)
         .await
         .map_err(|_| Failure::Forbidden)?;
     let view = queries::save(&mut tx, principal.user_id(), &request)
         .await
         .map_err(|_| Failure::Unavailable)?
         .ok_or(Failure::Conflict)?;
+    tx.publish(
+        principal.user_id(),
+        kanto_contracts::events::AppEvent::DataChanged {
+            domain: kanto_contracts::events::ChangeDomain::Configuration,
+        },
+    );
     tx.commit().await.map_err(|_| Failure::Unavailable)?;
     Ok(view)
 }
@@ -94,14 +130,10 @@ pub fn validate(settings: &MediaSettings) -> Result<(), Failure> {
     validate_video(&settings.video)?;
     validate_transcription(&settings.transcription)?;
     validate_speech(&settings.speech)?;
-    if ![
-        "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar",
-    ]
-    .contains(&settings.realtime.voice.as_str())
-    {
+    if !CALL_VOICES.contains(&settings.realtime.voice.as_str()) {
         return Err(Failure::Invalid);
     }
-    if !(1..=300).contains(&settings.privacy.capture_limit_seconds) {
+    if !CAPTURE_LIMIT_SECONDS.contains(&settings.privacy.capture_limit_seconds) {
         return Err(Failure::Invalid);
     }
     Ok(())
@@ -127,10 +159,10 @@ fn validate_selection(selection: &ModelSelection) -> Result<(), Failure> {
     }
 }
 pub fn validate_image(options: &ImageOptions) -> Result<(), Failure> {
-    if !["auto", "1024x1024", "1536x1024", "1024x1536"].contains(&options.size.as_str())
-        || !["auto", "low", "medium", "high"].contains(&options.quality.as_str())
-        || !["png", "jpeg", "webp"].contains(&options.format.as_str())
-        || !["auto", "opaque", "transparent"].contains(&options.background.as_str())
+    if !IMAGE_SIZES.contains(&options.size.as_str())
+        || !IMAGE_QUALITIES.contains(&options.quality.as_str())
+        || !IMAGE_FORMATS.contains(&options.format.as_str())
+        || !IMAGE_BACKGROUNDS.contains(&options.background.as_str())
         || options.background == "transparent" && options.format == "jpeg"
     {
         return Err(Failure::Invalid);
@@ -139,10 +171,10 @@ pub fn validate_image(options: &ImageOptions) -> Result<(), Failure> {
 }
 pub fn validate_video(options: &VideoOptions) -> Result<(), Failure> {
     // Automatic is valid here. Each model decides whether it takes a fixed length.
-    if !["1280x720", "720x1280"].contains(&options.size.as_str())
+    if !VIDEO_SIZES.contains(&options.size.as_str())
         || options
             .seconds
-            .is_some_and(|seconds| ![4, 6, 8].contains(&seconds))
+            .is_some_and(|seconds| !VIDEO_SECONDS.contains(&seconds))
     {
         return Err(Failure::Invalid);
     }
@@ -169,9 +201,9 @@ pub(crate) fn validate_transcription_model(
 }
 
 pub fn validate_speech(options: &SpeechOptions) -> Result<(), Failure> {
-    if !["alloy", "echo", "fable", "onyx", "nova", "shimmer"].contains(&options.voice.as_str())
-        || !["wav", "mp3", "opus", "aac", "flac", "pcm"].contains(&options.format.as_str())
-        || !(25..=400).contains(&options.speed_percent)
+    if !SPEECH_VOICES.contains(&options.voice.as_str())
+        || !SPEECH_FORMATS.contains(&options.format.as_str())
+        || !SPEECH_SPEED_PERCENT.contains(&options.speed_percent)
     {
         return Err(Failure::Invalid);
     }

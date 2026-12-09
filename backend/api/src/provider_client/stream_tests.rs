@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
 type Calls = Arc<Mutex<Vec<Value>>>;
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 // Shared state for the loopback provider fixture. `held_drops` reports the
 // moment the peer releases the `HELD_AFTER_DELTA` body so the disconnect
@@ -20,17 +21,17 @@ type Calls = Arc<Mutex<Vec<Value>>>;
 #[derive(Clone)]
 struct FixtureState {
     calls: Calls,
+    started: Arc<tokio::sync::Notify>,
     held_drops: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
-// SSE body that delivers exactly one delta and then holds the connection
-// open until the client drops it. The drop guard reports that release.
-struct HeldSse {
+// Delivers one chunk and holds the response open until the client drops it.
+struct HeldBody {
     first: Option<String>,
     dropped: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
-impl futures_util::Stream for HeldSse {
+impl futures_util::Stream for HeldBody {
     type Item = Result<String, std::convert::Infallible>;
 
     fn poll_next(
@@ -44,7 +45,7 @@ impl futures_util::Stream for HeldSse {
     }
 }
 
-impl Drop for HeldSse {
+impl Drop for HeldBody {
     fn drop(&mut self) {
         let _ = self.dropped.send(());
     }
@@ -71,6 +72,7 @@ fn chunk(delta: Value, finish_reason: Option<&str>) -> String {
 
 async fn infer(State(state): State<FixtureState>, Json(body): Json<Value>) -> Response {
     state.calls.lock().unwrap().push(body.clone());
+    state.started.notify_one();
     let prompt = body["messages"]
         .as_array()
         .and_then(|messages| {
@@ -83,7 +85,7 @@ async fn infer(State(state): State<FixtureState>, Json(body): Json<Value>) -> Re
         })
         .unwrap_or_default();
     if prompt == "HELD_AFTER_DELTA" {
-        let body = axum::body::Body::from_stream(HeldSse {
+        let body = axum::body::Body::from_stream(HeldBody {
             first: Some(chunk(json!({"content":"held partial"}), None)),
             dropped: state.held_drops.clone(),
         });
@@ -93,11 +95,19 @@ async fn infer(State(state): State<FixtureState>, Json(body): Json<Value>) -> Re
         )
             .into_response();
     }
-    if prompt == "JSON_OK" {
-        return Json(json!({
-            "choices":[{"index":0,"message":{"role":"assistant","content":"complete answer"},"finish_reason":"stop"}]
-        }))
-        .into_response();
+    if matches!(prompt, "JSON_OK" | "HELD_JSON") {
+        let reply = json!({
+            "choices":[{"index":0,"message":{"role":"assistant","content":"complete answer"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":12,"completion_tokens":3}
+        });
+        if prompt == "HELD_JSON" {
+            let body = axum::body::Body::from_stream(HeldBody {
+                first: Some(reply.to_string()),
+                dropped: state.held_drops.clone(),
+            });
+            return ([("content-type", "application/json")], body).into_response();
+        }
+        return Json(reply).into_response();
     }
     let stream = match prompt {
         // Partial text / function call, then EOF with no upstream terminal.
@@ -129,11 +139,21 @@ async fn infer(State(state): State<FixtureState>, Json(body): Json<Value>) -> Re
             chunk(json!({"content":"unknown"}), None),
             chunk(json!({}), Some("unrecognized_future_state"))
         ),
-        "NORMAL_STOP" => format!(
-            "{}{}data: [DONE]\n\n",
-            chunk(json!({"content":"complete answer"}), None),
-            chunk(json!({}), Some("stop"))
-        ),
+        "NORMAL_STOP" | "SETTLEMENT_STOP" => {
+            let usage = if prompt == "SETTLEMENT_STOP" {
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}})
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "{}{}{usage}data: [DONE]\n\n",
+                chunk(json!({"content":"complete answer"}), None),
+                chunk(json!({}), Some("stop")),
+            )
+        }
         "NORMAL_TOOL" => format!(
             "{}{}data: [DONE]\n\n",
             chunk(
@@ -168,8 +188,7 @@ async fn collect_events(prompt: &str) -> Vec<ChatStreamEvent> {
     let mut stream = stream_chat(
         fixture.resources.clone(),
         fixture.principal.clone(),
-        uuid::Uuid::new_v4().to_string(),
-        120,
+        IntentBounds::new(&uuid::Uuid::new_v4().to_string(), 120).unwrap(),
         request,
     )
     .await
@@ -178,7 +197,7 @@ async fn collect_events(prompt: &str) -> Vec<ChatStreamEvent> {
     while let Some(event) = stream.next().await {
         collected.push(event.unwrap());
     }
-    fixture.cleanup();
+    fixture.cleanup().await;
     collected
 }
 
@@ -290,10 +309,7 @@ async fn direct_provider_stream_only_frames_an_observed_terminal() {
 
     for (prompt, reason) in [
         ("LENGTH_CUTOFF", FinishReason::Length),
-        (
-            "UNKNOWN_FINISH",
-            FinishReason::Other("unrecognized_future_state".into()),
-        ),
+        ("UNKNOWN_FINISH", FinishReason::Unknown),
         ("NORMAL_STOP", FinishReason::Stop),
         ("NORMAL_TOOL", FinishReason::ToolCalls),
     ] {
@@ -476,16 +492,89 @@ async fn reply_recording_failure_releases_account_capacity() {
     )
     .await
     .is_ok());
-    fixture
-        .resources
-        .handles
-        .lifecycle
-        .shutdown(std::time::Duration::from_secs(2))
-        .await;
-    fixture.provider.abort();
-    let _ = fixture.provider.await;
-    drop(fixture.resources);
-    std::fs::remove_dir_all(fixture.root).unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn stream_settlement_failure_reports_save_error_without_done() {
+    let fixture = HeldEndpoint::start().await;
+    let pool = fixture.resources.store.database.sqlite_pool().unwrap();
+    let operation = "settlement-fails";
+    sqlx::query(
+        "create trigger reject_direct_settlement
+         before update of settled_at on accepted_single_provider_operations
+         when old.operation_id = 'settlement-fails' and new.settled_at is not null
+         begin select raise(abort, 'fixture settlement rejected'); end",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let mut request = fixture.request();
+    request.messages = vec![ChatMessage::text(ChatRole::User, "SETTLEMENT_STOP")];
+    let mut stream = endpoint_scope(
+        &fixture.resources,
+        &fixture.principal,
+        stream_provider_chat(request, operation.into(), 120),
+    )
+    .await
+    .unwrap();
+    let events = tokio::time::timeout(SHUTDOWN_GRACE, async {
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.unwrap());
+        }
+        events
+    })
+    .await
+    .expect("the stream must close after the save error");
+    assert!(!events.contains(&ChatStreamEvent::Done), "{events:?}");
+    assert!(
+        events.contains(&ChatStreamEvent::Finish {
+            reason: FinishReason::Stop
+        }),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last(),
+        Some(&ChatStreamEvent::Error {
+            message: "Couldn't save the provider's reply.".into(),
+            retryable: false,
+        }),
+        "{events:?}"
+    );
+
+    let recorded: Vec<String> = sqlx::query_scalar(
+        "select event_json from single_provider_received_events
+         where operation_id = $1 order by sequence",
+    )
+    .bind(operation)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let recorded: Vec<ChatStreamEvent> = recorded
+        .iter()
+        .map(|event| serde_json::from_str(event).unwrap())
+        .collect();
+    assert_eq!(
+        recorded,
+        [ChatStreamEvent::Usage {
+            input_tokens: Some(12),
+            output_tokens: Some(3),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+        }],
+        "settlement failure keeps usage evidence without persisting reply frames"
+    );
+    let settled: Option<i64> = sqlx::query_scalar(
+        "select settled_at from accepted_single_provider_operations where operation_id = $1",
+    )
+    .bind(operation)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(settled.is_none());
+    fixture.cleanup().await;
 }
 
 struct HeldEndpoint {
@@ -493,14 +582,44 @@ struct HeldEndpoint {
     principal: kanto_runtime::identity::caller::AuthenticatedCaller,
     token: String,
     calls: Calls,
+    started: Arc<tokio::sync::Notify>,
     held_drops: tokio::sync::mpsc::UnboundedReceiver<()>,
     provider: tokio::task::JoinHandle<()>,
-    root: std::path::PathBuf,
+    root: Option<crate::test_directory::TestDirectory>,
+}
+
+impl Drop for HeldEndpoint {
+    fn drop(&mut self) {
+        let Some(root) = self.root.take() else {
+            return;
+        };
+        let lifecycle = &self.resources.handles.lifecycle;
+        lifecycle.request_stop();
+        self.provider.abort();
+        let owners = Arc::downgrade(lifecycle);
+        let pool = self.resources.store.database.sqlite_pool().unwrap().clone();
+        // The test executor can shut down during unwind. Keep the directory
+        // outside it until the caller, connections and runtime tasks release it.
+        let _cleanup = std::thread::spawn(move || {
+            while owners.strong_count() != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                runtime.block_on(pool.close());
+            }
+            drop(pool);
+            drop(root);
+        });
+    }
 }
 
 impl HeldEndpoint {
     async fn start() -> Self {
         let calls: Calls = Default::default();
+        let started = Arc::new(tokio::sync::Notify::new());
         let (held_drops, held_drop_rx) = tokio::sync::mpsc::unbounded_channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -509,15 +628,10 @@ impl HeldEndpoint {
             .route("/chat/completions", post(infer))
             .with_state(FixtureState {
                 calls: calls.clone(),
+                started: started.clone(),
                 held_drops,
             });
-        let provider = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-
-        let root = std::env::temp_dir().join(format!(
-            "kanto-stream-endpoint-{:032x}",
-            rand::random::<u128>()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::test_directory::TestDirectory::new("kanto-stream-endpoint");
         let store = kanto_runtime::storage::installed::DurableStore::connect_at(
             &format!("sqlite://{}", root.join("fixture.sqlite3").display()),
             &root,
@@ -535,7 +649,8 @@ impl HeldEndpoint {
             .await
             .unwrap();
         let credential_store =
-            kanto_runtime::credentials::store::CredentialStore::open_in(&root).unwrap();
+            kanto_runtime::credentials::store::CredentialStore::open_in(root.to_path_buf())
+                .unwrap();
         let resources =
             kanto_runtime::resources::RuntimeResources::from_store_and_credential_store(
                 store.clone(),
@@ -551,9 +666,19 @@ impl HeldEndpoint {
         )
         .await
         .unwrap();
+        let fixture = Self {
+            resources,
+            principal,
+            token: session.token,
+            calls,
+            started,
+            held_drops: held_drop_rx,
+            provider: tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+            root: Some(root),
+        };
         kanto_runtime::providers::accounts::service::connect_account(
             &store.database,
-            &resources.credentials,
+            &fixture.resources.credentials,
             "owner",
             &kanto_contracts::providers::accounts::ConnectProviderAccountRequest {
                 region: String::new(),
@@ -571,24 +696,16 @@ impl HeldEndpoint {
                 })
                 .to_string(),
             },
-            &principal,
+            &fixture.principal,
         )
         .await
         .unwrap();
-        Self {
-            resources,
-            principal,
-            token: session.token,
-            calls,
-            held_drops: held_drop_rx,
-            provider,
-            root,
-        }
+        fixture
     }
 
     fn request(&self) -> ChatRequest {
         ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: None,
             realtime_call: None,
             realtime_text_only: false,
@@ -635,9 +752,27 @@ impl HeldEndpoint {
         stream
     }
 
-    fn cleanup(self) {
+    async fn wait_for_provider(&self) {
+        tokio::time::timeout(SHUTDOWN_GRACE, self.started.notified())
+            .await
+            .expect("the held request must reach the provider before shutdown");
+    }
+
+    async fn cleanup(mut self) {
+        let report = self.resources.shutdown_owned_work(SHUTDOWN_GRACE).await;
         self.provider.abort();
-        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = (&mut self.provider).await;
+        assert!(report.clean(), "fixture work must settle: {report:?}");
+        self.resources
+            .store
+            .database
+            .sqlite_pool()
+            .unwrap()
+            .close()
+            .await;
+        let root = self.root.take();
+        drop(self);
+        drop(root);
     }
 }
 
@@ -782,7 +917,8 @@ async fn original_session_revocation_and_new_login_never_replay_a_received_unkno
         .shutdown_owned_work(std::time::Duration::from_secs(3))
         .await
         .clean());
-    fixture.cleanup();
+    drop(current);
+    fixture.cleanup().await;
 }
 
 // The public endpoint is the subscriber boundary: when the subscriber drops
@@ -806,7 +942,7 @@ async fn endpoint_subscriber_drop_releases_held_upstream_body() {
         1,
         "subscriber cancellation must not send a retry provider request"
     );
-    fixture.cleanup();
+    fixture.cleanup().await;
 }
 
 // The registered provider task observes runtime stop: a held direct provider
@@ -874,7 +1010,7 @@ async fn endpoint_held_stream_stops_with_runtime_and_rejects_post_stop_before_pr
         1,
         "post-stop rejection or a retry must not reach the provider"
     );
-    fixture.cleanup();
+    fixture.cleanup().await;
 }
 
 // The non-stream route rejects at the same gate before any provider request
@@ -902,7 +1038,60 @@ async fn send_provider_chat_rejects_post_stop_before_provider() {
         0,
         "a post-stop non-stream request must not reach the provider"
     );
-    fixture.cleanup();
+    fixture.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn original_session_revocation_cancels_held_nonstream_reply() {
+    let mut fixture = HeldEndpoint::start().await;
+    let operation = "revoked-nonstream";
+    let mut request = fixture.request();
+    request.messages = vec![ChatMessage::text(ChatRole::User, "HELD_JSON")];
+    let resources = fixture.resources.clone();
+    let original = fixture.principal.clone();
+    let pending = tokio::spawn(async move {
+        endpoint_scope(
+            &resources,
+            &original,
+            send_provider_chat(request, operation.into(), 120),
+        )
+        .await
+    });
+    fixture.wait_for_provider().await;
+
+    // Keep another session for this owner live when the original loses access.
+    let identity = fixture.resources.store.identity();
+    let session = identity
+        .issue_session(
+            "owner",
+            kanto_runtime::storage::unix_timestamp().unwrap() as i64,
+        )
+        .await
+        .unwrap();
+    let current = kanto_runtime::identity::caller::AuthenticatedCaller::from_session(
+        fixture.resources.clone(),
+        session.token,
+    )
+    .await
+    .unwrap();
+    identity.revoke_session(&fixture.token).await.unwrap();
+    assert_eq!(current.principal(), fixture.principal.principal());
+    current.verify().await.unwrap();
+
+    let result = tokio::time::timeout(SHUTDOWN_GRACE, pending)
+        .await
+        .expect("revocation must cancel the request without waiting for the held reply")
+        .expect("the original endpoint task must not panic");
+    assert!(result.is_err(), "the revoked caller received a reply");
+    tokio::time::timeout(SHUTDOWN_GRACE, fixture.held_drops.recv())
+        .await
+        .expect("revocation must release the provider body")
+        .expect("the held body must report its drop");
+    assert!(!fixture.resources.handles.lifecycle.is_stopping());
+    assert_unknown_operation(&fixture, operation).await;
+    assert_eq!(fixture.calls.lock().unwrap().len(), 1);
+    drop(current);
+    fixture.cleanup().await;
 }
 
 // The public non-stream endpoint awaits one real runtime-owned provider
@@ -925,14 +1114,7 @@ async fn endpoint_nonstream_request_is_owned_and_bounded_by_runtime_stop() {
         .await
     });
 
-    let call_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while fixture.calls.lock().unwrap().is_empty() {
-        assert!(
-            tokio::time::Instant::now() < call_deadline,
-            "the held non-stream request never reached the provider"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    fixture.wait_for_provider().await;
 
     let replay = endpoint_scope(
         &fixture.resources,
@@ -949,7 +1131,7 @@ async fn endpoint_nonstream_request_is_owned_and_bounded_by_runtime_stop() {
         .resources
         .handles
         .lifecycle
-        .shutdown(std::time::Duration::from_millis(200))
+        .shutdown(SHUTDOWN_GRACE)
         .await;
     assert!(
         report.admission_quiesced,
@@ -1000,7 +1182,7 @@ async fn endpoint_nonstream_request_is_owned_and_bounded_by_runtime_stop() {
         "no new provider call may be admitted after the stop"
     );
     assert_unknown_operation(&fixture, "stopping-send").await;
-    fixture.cleanup();
+    fixture.cleanup().await;
 }
 
 // The compatibility route runs on the real authenticated host router and a
@@ -1022,15 +1204,27 @@ async fn compat_held_nonstream_request_is_owned_across_http_shutdown() {
 
     let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = provider.local_addr().unwrap();
-    let (security, origin) =
-        crate::host::http_security(&fixture.resources.store, &fixture.root, addr, None, None)
-            .unwrap();
+    let (security, origin) = crate::host::http_security(
+        &fixture.resources.store,
+        fixture.root.as_deref().unwrap(),
+        addr,
+        None,
+        None,
+    )
+    .unwrap();
     let app = crate::host::router(
         crate::host::headless_frontend(),
         fixture.resources.clone(),
         security,
     );
-    let serve = tokio::spawn(async move { axum::serve(provider, app).await });
+    let (stop_http, stopped_http) = tokio::sync::oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        axum::serve(provider, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped_http.await;
+            })
+            .await
+    });
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -1058,20 +1252,13 @@ async fn compat_held_nonstream_request_is_owned_across_http_shutdown() {
         })
     };
 
-    let call_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while fixture.calls.lock().unwrap().is_empty() {
-        assert!(
-            tokio::time::Instant::now() < call_deadline,
-            "the authenticated compat request never reached the provider"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    fixture.wait_for_provider().await;
 
     let report = fixture
         .resources
         .handles
         .lifecycle
-        .shutdown(std::time::Duration::from_millis(200))
+        .shutdown(SHUTDOWN_GRACE)
         .await;
     assert!(
         report.admission_quiesced,
@@ -1100,6 +1287,7 @@ async fn compat_held_nonstream_request_is_owned_across_http_shutdown() {
         .expect("the compat task must not panic")
         .expect("the compat call must receive an HTTP response");
     assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
+    drop(response);
     assert!(
         report.clean(),
         "confirmed local join does not complete unknown external work: {report:?}"
@@ -1151,7 +1339,13 @@ async fn compat_held_nonstream_request_is_owned_across_http_shutdown() {
     assert_eq!(response.text, "complete answer");
     assert_eq!(isolated.calls.lock().unwrap().len(), 1);
 
-    serve.abort();
-    fixture.cleanup();
-    isolated.cleanup();
+    drop(client);
+    drop(stop_http);
+    tokio::time::timeout(SHUTDOWN_GRACE, serve)
+        .await
+        .expect("compat connections must close")
+        .expect("the compat server task must not panic")
+        .expect("the compat server must stop cleanly");
+    fixture.cleanup().await;
+    isolated.cleanup().await;
 }

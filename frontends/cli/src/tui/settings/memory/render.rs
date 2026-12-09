@@ -16,22 +16,15 @@ pub(in crate::tui) fn draw(
     let mut rows = SettingsRows::default();
     let paint = theme::style(no_color, theme::TEXT, theme::INPUT);
     match owner.screen {
-        Screen::File if owner.file.is_some() => {
-            rows.heading("Memory file");
-            rows.action_notice(&owner.status);
-            draw_editor(
-                frame,
-                area,
-                footer,
-                rows,
-                &owner.file_editor,
-                owner.file.as_ref().and_then(|f| f.incoming.as_deref()),
-                owner.pending.is_none(),
-                no_color,
-            );
-        }
         Screen::Record if owner.edit.is_some() => {
             let edit = owner.edit.as_ref().unwrap();
+            owner
+                .editor_columns
+                .set(SettingsRows::multiline_columns(area.width));
+            let show_status = |rows: &mut SettingsRows<'_>| {
+                rows.action_notice(owner.read_error);
+                rows.action_notice(&owner.status);
+            };
             rows.heading("Edit memory");
             rows.text("");
             rows.field(
@@ -41,7 +34,7 @@ pub(in crate::tui) fn draw(
                 edit.title.text() != edit.base.title,
             );
             if edit.selected == 0 {
-                rows.action_notice(&owner.status);
+                show_status(&mut rows);
             }
             rows.text("");
             rows.field(
@@ -51,7 +44,7 @@ pub(in crate::tui) fn draw(
                 edit.folder.text() != edit.base.folder,
             );
             if edit.selected == 1 {
-                rows.action_notice(&owner.status);
+                show_status(&mut rows);
             }
             rows.text("");
             rows.row(
@@ -62,7 +55,7 @@ pub(in crate::tui) fn draw(
                 edit.kind != edit.base.kind,
             );
             if edit.selected == 2 {
-                rows.action_notice(&owner.status);
+                show_status(&mut rows);
             }
             rows.text("");
             rows.field(
@@ -72,13 +65,24 @@ pub(in crate::tui) fn draw(
                 edit.when.text() != edit.base.when.as_deref().unwrap_or_default(),
             );
             if edit.selected == 3 {
-                rows.action_notice(&owner.status);
+                show_status(&mut rows);
             }
             rows.text("");
+            let text_rows = if edit.selected == 4 && !owner.read_error.is_empty() {
+                rows.action_notice(owner.read_error);
+                // Leave room for the refresh error above the editor at any caret position.
+                usize::from(
+                    area.height
+                        .saturating_sub(2 + u16::from(!owner.status.is_empty())),
+                )
+            } else {
+                6
+            };
             rows.multiline_field(
                 "Text",
                 &edit.content,
                 area.width,
+                text_rows,
                 edit.selected == 4,
                 edit.content.text() != edit.base.content,
             );
@@ -104,14 +108,6 @@ pub(in crate::tui) fn draw(
             );
         }
         _ => {
-            let file_summary = owner
-                .file
-                .as_ref()
-                .map(|file| match file.text.lines().count() {
-                    0 => "Empty".to_owned(),
-                    1 => "1 line".to_owned(),
-                    n => format!("{n} lines"),
-                });
             let model = owner.agent_model_label();
             let details: Vec<_> = owner
                 .records
@@ -125,6 +121,9 @@ pub(in crate::tui) fn draw(
                 })
                 .collect();
             let selection = owner.rows();
+            if selection.is_empty() {
+                rows.action_notice(owner.read_error);
+            }
             for (i, row) in selection.iter().copied().enumerate() {
                 let selected = i == owner.selected;
                 match row {
@@ -148,30 +147,18 @@ pub(in crate::tui) fn draw(
                             .as_ref()
                             .is_some_and(|s| s.settings.agent_model != owner.agent_model),
                     ),
-                    Row::Budget => rows.field(
-                        "Memory size (tokens)",
-                        &owner.budget,
-                        selected,
-                        owner.saved.as_ref().is_some_and(|s| {
-                            Some(s.settings.context_budget_tokens)
-                                != budget_tokens(owner.budget.text())
-                        }),
-                    ),
-                    Row::File => rows.row(
-                        "Memory file",
-                        None,
-                        Span::raw(
-                            file_summary
-                                .as_deref()
-                                .map_or_else(String::new, |text| format!("{text}  ›")),
-                        ),
-                        selected,
-                        owner.file_unsaved(),
-                    ),
                     Row::Search => {
                         rows.heading("Saved memories");
                         rows.text("");
                         rows.field("Search memories", &owner.query, selected, false);
+                        if owner.records_loaded && owner.query.text() != owner.shown_query {
+                            let shown = if owner.shown_query.is_empty() {
+                                "Showing all memories.".into()
+                            } else {
+                                format!("Showing results for: {}", owner.shown_query)
+                            };
+                            rows.notice(&shown);
+                        }
                         if owner.records_loaded && owner.records.is_empty() {
                             rows.notice(if owner.shown_query.is_empty() {
                                 "No saved memories yet."
@@ -208,6 +195,7 @@ pub(in crate::tui) fn draw(
                     Row::More => rows.row("More memories", None, Span::raw("›"), selected, false),
                 }
                 if selected && owner.confirm_delete.is_none() {
+                    rows.action_notice(owner.read_error);
                     rows.action_notice(&owner.status);
                 }
                 rows.text("");
@@ -217,11 +205,15 @@ pub(in crate::tui) fn draw(
                 rows.text("");
                 rows.notice("No saved memories yet.");
             }
-            let mut hints = vec![("↑↓ move", 0)];
+            let mut hints = vec![];
+            if !selection.is_empty() {
+                hints.push(("↑↓ move", 0));
+            }
+            hints.push(("F5 refresh", 1));
             match owner.row() {
                 Some(Row::Mode) => hints.extend([("Space toggle", 0), ("←→ change", 1)]),
                 Some(Row::AgentModel) => hints.push(("←→ change", 0)),
-                Some(Row::File | Row::Draft) => hints.push(("Enter edit", 0)),
+                Some(Row::Draft) => hints.push(("Enter edit", 0)),
                 Some(Row::Search) => hints.push(("Enter search", 0)),
                 Some(Row::Memory(_)) => {
                     hints.extend([("e edit", 0), ("p pin", 2), ("d delete", 1)])
@@ -270,31 +262,4 @@ pub(in crate::tui) fn draw(
             }
         }
     }
-}
-
-fn draw_editor(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    footer: Rect,
-    mut rows: SettingsRows<'_>,
-    editor: &Editor,
-    incoming: Option<&str>,
-    active: bool,
-    no_color: bool,
-) {
-    let width = area.width.saturating_sub(4).clamp(1, TEXT_COLUMNS);
-    let view = editor.viewport(width, 6);
-    if let Some(incoming) = incoming {
-        rows.heading("Saved text");
-        for line in incoming.lines().take(6) {
-            rows.text(line);
-        }
-    }
-    rows.editor_lines(&view, active && incoming.is_none());
-    let keys: &[(&str, u8)] = if incoming.is_some() {
-        &[("y use saved text", 0), ("n keep my text", 0)]
-    } else {
-        &[("Ctrl+S save", 0), ("Esc back", 0)]
-    };
-    rows.draw(frame, area, footer, keys, true, no_color);
 }

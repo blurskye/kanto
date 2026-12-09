@@ -160,18 +160,22 @@ pub(crate) async fn require_dispatch_in(
     run: &str,
     model_work: bool,
 ) -> Result<()> {
-    accepted_work_limits_in(tx, run).await?; // Refuse unsupported Connector owners.
-    ensure!(still_eligible_in(tx, run, false, crate::storage::unix_timestamp()? as i64).await?,
-        "Accepted shared tool/deadline limits expired or authority changed; no new worker admitted.");
-    if !model_work {
-        return Ok(());
-    }
-    let (owner, budget_run) = ledger(tx, run).await?.expect("accepted owner");
+    let (owner, budget_run) = ledger(tx, run)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Accepted shared work limits are unavailable."))?;
     let sql = match owner {
         Ledger::Task => "select exists(select 1 from task_executions where run_id=$1 and model_used<model_limit and limit_reason is null)",
         Ledger::Chat => "select exists(select 1 from accepted_settings_chat_effect_budgets where run_id=$1 and model_used<model_limit)",
-        Ledger::Connector => unreachable!("connector rejected above"),
+        Ledger::Connector => anyhow::bail!("Connector sender-scoped worker execution is unavailable; no worker authority was acquired."),
     };
+    let now = crate::storage::unix_timestamp()? as i64;
+    ensure!(
+        ledger_eligible_in(tx, run, false, now, owner, &budget_run).await?,
+        "Accepted shared tool/deadline limits expired or authority changed; no new worker admitted."
+    );
+    if !model_work {
+        return Ok(());
+    }
     let room: bool = sqlx::query_scalar(sql)
         .bind(budget_run)
         .fetch_one(&mut **tx.transaction_mut())
@@ -242,6 +246,12 @@ pub(crate) async fn model_budget_current(database: &Database, run: &str, now: i6
         .await?)
 }
 
+/// Debit a model call in the same writer as its usage admission.
+pub(crate) async fn reserve_model_effect_in(tx: &mut Transaction<'_>, run: &str) -> Result<bool> {
+    let until = i64::try_from(crate::storage::unix_timestamp()?)?.saturating_add(1);
+    Ok(debit(tx, run, true, false, until).await? == Some(true))
+}
+
 /// Parent tasks::limits uses BEFORE its old unbounded-chat branch. Connector
 /// sealed grant revalidation remains mandatory; counters never grant effects.
 pub(crate) async fn reserve_shared_effect(
@@ -251,12 +261,23 @@ pub(crate) async fn reserve_shared_effect(
     record_reason: bool,
 ) -> Result<Option<bool>> {
     let mut tx = database.write_transaction().await?;
+    let value = reserve_shared_effect_in(&mut tx, run, model, record_reason).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub(crate) async fn reserve_shared_effect_in(
+    tx: &mut Transaction<'_>,
+    run: &str,
+    model: bool,
+    record_reason: bool,
+) -> Result<Option<bool>> {
     let now = crate::storage::unix_timestamp()? as i64 + 1;
-    let value = debit(&mut tx, run, model, false, now).await?;
+    let value = debit(tx, run, model, false, now).await?;
     if record_reason && value == Some(false) {
-        if let Some((Ledger::Task, budget_run)) = ledger(&mut tx, run).await? {
+        if let Some((Ledger::Task, budget_run)) = ledger(tx, run).await? {
             let adjusted = now.saturating_sub(
-                super::super::runs::questions::waiting_seconds_in(&mut tx, &budget_run).await?,
+                super::super::runs::questions::waiting_seconds_in(tx, &budget_run).await?,
             );
             let sql = if model {
                 "update task_executions set limit_reason=coalesce(limit_reason,case when deadline<$2 then 'Elapsed-time limit reached' else 'Model-attempt limit reached' end) where run_id=$1 and (deadline<$2 or model_used>=model_limit)"
@@ -270,7 +291,6 @@ pub(crate) async fn reserve_shared_effect(
                 .await?;
         }
     }
-    tx.commit().await?;
     Ok(value)
 }
 pub(crate) async fn reserve(
@@ -332,9 +352,20 @@ pub(crate) async fn still_eligible_in(
     let Some((owner, budget_run)) = ledger(tx, run).await? else {
         return Ok(false);
     };
+    ledger_eligible_in(tx, run, terminal, now, owner, &budget_run).await
+}
+
+async fn ledger_eligible_in(
+    tx: &mut Transaction<'_>,
+    run: &str,
+    terminal: bool,
+    now: i64,
+    owner: Ledger,
+    budget_run: &str,
+) -> Result<bool> {
     let now = now
-        .saturating_sub(super::super::runs::questions::waiting_seconds_in(tx, &budget_run).await?);
-    let sql=match owner {
+        .saturating_sub(super::super::runs::questions::waiting_seconds_in(tx, budget_run).await?);
+    let sql = match owner {
         Ledger::Task=>"select exists(select 1 from task_executions t join agent_runs budget on budget.id=t.run_id join agent_runs r on r.id=$1 join agent_runs root on root.id=coalesce(r.root_run_id,r.id) join users u on u.id=t.principal_id where t.run_id=$4 and t.tool_used<=t.tool_limit and t.deadline>$2 and t.limit_reason is null and u.enabled=true and u.role='admin' and r.cancel_requested_at is null and root.cancel_requested_at is null and budget.cancel_requested_at is null and (r.lifecycle_status='running' or ($3=1 and r.lifecycle_status in ('completed','failed'))) and ((root.lifecycle_status in ('queued','running') or (r.id<>root.id and root.lifecycle_status='completed')) or ($3=1 and root.lifecycle_status in ('completed','failed'))))",
         Ledger::Connector=>"select exists(select 1 from connector_work_admissions t join agent_runs r on r.id=t.run_id join users u on u.id=json_extract(t.authority,'$.owner_id') where r.id=$1 and t.run_id=$4 and t.tool_used<=t.tool_limit and t.deadline>$2 and u.enabled=true and u.role='admin' and r.cancel_requested_at is null and (r.lifecycle_status='running' or ($3=1 and r.lifecycle_status in ('completed','failed'))))",
         Ledger::Chat=>"select exists(select 1 from accepted_settings_chat_effect_budgets t join agent_runs budget on budget.id=t.run_id join agent_runs r on r.id=$1 join agent_runs root on root.id=coalesce(r.root_run_id,r.id) join users u on u.id=t.principal_id where t.run_id=$4 and t.tool_used<=t.tool_limit and t.deadline>$2 and u.enabled=true and u.role='admin' and r.cancel_requested_at is null and root.cancel_requested_at is null and budget.cancel_requested_at is null and (r.lifecycle_status='running' or ($3=1 and r.lifecycle_status in ('completed','failed'))) and ((root.lifecycle_status in ('queued','running') or (r.id<>root.id and root.lifecycle_status='completed')) or ($3=1 and root.lifecycle_status in ('completed','failed'))))",
@@ -343,7 +374,7 @@ pub(crate) async fn still_eligible_in(
         .bind(run)
         .bind(now)
         .bind(terminal)
-        .bind(&budget_run)
+        .bind(budget_run)
         .fetch_one(&mut **tx.transaction_mut())
         .await?)
 }

@@ -7,7 +7,6 @@ struct Mention {
     range: Range<usize>,
     query: String,
     lines: Option<LineRange>,
-    ranged: bool,
 }
 
 fn mention_at(text: &str, caret: usize) -> Option<Mention> {
@@ -19,23 +18,26 @@ fn mention_at(text: &str, caret: usize) -> Option<Mention> {
     if word.contains('@') {
         return None;
     }
-    let (query, suffix) = word.split_once('#').unwrap_or((word, ""));
-    let line = |value: &str| -> Option<u32> {
-        let digits = value.strip_prefix('L').unwrap_or(value);
-        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        digits.parse().ok()
+    let (query, lines) = if let Some((query, suffix)) = word.split_once('#') {
+        let line = |value: &str| -> Option<u32> {
+            let digits = value.strip_prefix('L').unwrap_or(value);
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse().ok().filter(|&line| line > 0)
+        };
+        let (first, last) = suffix.split_once('-').unwrap_or((suffix, suffix));
+        let lines = line(first)
+            .zip(line(last))
+            .filter(|(first, last)| first <= last)?;
+        (query, Some(lines))
+    } else {
+        (word, None)
     };
-    let (first, last) = suffix.split_once('-').unwrap_or((suffix, suffix));
-    let lines = line(first)
-        .zip(line(last))
-        .filter(|(first, last)| first <= last);
     Some(Mention {
         range: start..caret,
         query: query.to_lowercase(),
         lines,
-        ranged: word.contains('#'),
     })
 }
 
@@ -112,7 +114,11 @@ impl Draft {
 
     fn paste(&mut self, selection: Range<usize>, text: &str) -> Option<(Range<usize>, String)> {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        if !chips::is_large_paste(&text) {
+        let copies: Vec<_> = chips::spans(&text, &self.known)
+            .into_iter()
+            .map(|(range, chip)| (range, chip.kind.clone()))
+            .collect();
+        if copies.is_empty() && !chips::is_large_paste(&text) {
             return None;
         }
         let selection = if selection.is_empty() {
@@ -120,7 +126,18 @@ impl Draft {
         } else {
             self.deletion(selection.clone(), false).unwrap_or(selection)
         };
-        Some(self.insert(selection, ChipKind::Paste { text }))
+        if copies.is_empty() {
+            return Some(self.insert(selection, ChipKind::Paste { text }));
+        }
+        // The clipboard can contain tokens from this same editor. Give each
+        // pasted chip its own token so edits and notes do not affect the source.
+        let mut text = text;
+        for (range, kind) in copies.into_iter().rev() {
+            let copy = Chip::new(kind, &self.known);
+            text.replace_range(range, copy.token());
+            self.known.push(copy);
+        }
+        Some((selection, text))
     }
 
     fn peek_edit(&self, token: &str, expand: bool) -> Option<(Range<usize>, String)> {
@@ -195,7 +212,9 @@ pub(super) mod browser {
                 composer::slash::CompletionList,
                 state::{ChatState, MessageRole},
             },
+            draft::Edit,
             run_view::Source,
+            session::OwnerIdentity,
         },
         models::AppState,
     };
@@ -260,6 +279,12 @@ pub(super) mod browser {
         phone: bool,
     }
 
+    // Keep one bounded listing per editor. A short expiry lets new files appear
+    // without fetching the whole tree for each mention.
+    const PATHS_MAX_AGE_MS: f64 = 30_000.0;
+    type PathsKey = (String, Option<OwnerIdentity>, Edit);
+    type CachedPaths = Rc<RefCell<Option<(PathsKey, f64, Rc<Vec<String>>)>>>;
+
     pub(in super::super) fn use_menu(
         field: String,
         enabled: bool,
@@ -272,30 +297,56 @@ pub(super) mod browser {
         let index = use_signal(|| 0);
         let dismissed = use_signal(|| false);
         let mention = current();
-        let directory = source.project_directory_id().map(str::to_owned);
+        let key = source.project_directory_id().map(|directory| {
+            (
+                directory.to_owned(),
+                source.identity().cloned(),
+                state.chat_sessions.authority.clone(),
+            )
+        });
+        let cache: CachedPaths = use_hook(CachedPaths::default);
+        let loading_key = key.clone();
         let searching = enabled && !phone && mention.is_some() && !dismissed();
-        let paths = use_resource(use_reactive!(|(searching, directory)| {
+        let paths = use_resource(use_reactive!(|(searching, loading_key)| {
             let source = source.clone();
+            let cache = cache.clone();
             async move {
-                if !searching {
+                if !searching || !source.file_current() {
                     return None;
                 }
-                let directory = directory?;
-                let paths = project_paths(&source, &directory).await;
-                source.file_current().then_some((directory, paths))
+                let key = loading_key?;
+                let cached = cache
+                    .borrow()
+                    .as_ref()
+                    .filter(|(known, at, _)| {
+                        known == &key && js_sys::Date::now() - at < PATHS_MAX_AGE_MS
+                    })
+                    .map(|(_, _, paths)| paths.clone());
+                if let Some(paths) = cached {
+                    return Some((key, paths));
+                }
+                let (paths, complete) = project_paths(&source, &key.0).await;
+                if !source.file_current() {
+                    return None;
+                }
+                let paths = Rc::new(paths);
+                if complete {
+                    *cache.borrow_mut() = Some((key.clone(), js_sys::Date::now(), paths.clone()));
+                }
+                Some((key, paths))
             }
         }));
         let paths = paths.read();
         let files = paths
             .as_ref()
             .and_then(Option::as_ref)
-            .filter(|(project, _)| state.projects.selected_id.as_ref() == Some(project))
+            .filter(|(project, _)| key.as_ref() == Some(project))
             .map(|(_, paths)| paths.as_slice())
             .unwrap_or_default();
         let mut rows = Vec::new();
         if let Some(mention) = mention.filter(|_| searching) {
             let mut rest = Vec::new();
-            if !mention.ranged && state.preferences.subagents_enabled {
+            if mention.lines.is_none() && state.preferences.subagents_enabled {
                 for agent in state
                     .agents
                     .items
@@ -357,9 +408,10 @@ pub(super) mod browser {
         }
     }
 
-    async fn project_paths(source: &Source, project: &str) -> Vec<String> {
+    async fn project_paths(source: &Source, project: &str) -> (Vec<String>, bool) {
         let mut pending = VecDeque::from([String::new()]);
         let mut files = Vec::new();
+        let mut complete = true;
         let mut remaining = MAX_SCAN_ENTRIES;
         'walk: while let Some(path) = pending.pop_front() {
             let target = DirectoryTarget {
@@ -382,6 +434,7 @@ pub(super) mod browser {
                     })
                     .await
                 else {
+                    complete = false;
                     break;
                 };
                 for entry in page.entries {
@@ -408,7 +461,7 @@ pub(super) mod browser {
             }
         }
         files.sort();
-        files
+        (files, complete)
     }
 
     impl Menu {
@@ -531,7 +584,8 @@ pub(super) mod browser {
         }
 
         pub(in super::super) fn paste(&mut self, event: &web_sys::ClipboardEvent) {
-            if !self.enabled || self.raw_paste.replace(false) {
+            let raw = self.raw_paste.replace(false);
+            if !self.enabled {
                 return;
             }
             let Some(field) = self.textarea() else { return };
@@ -547,12 +601,17 @@ pub(super) mod browser {
             let Ok(text) = clipboard.get_data("text/plain") else {
                 return;
             };
-            let edit = self.draft.borrow_mut().paste(selection, &text);
+            let known = self.draft.borrow().known.len();
+            let edit = if raw && chips::spans(&text, &self.draft.borrow().known).is_empty() {
+                None
+            } else {
+                self.draft.borrow_mut().paste(selection, &text)
+            };
             if let Some((range, token)) = edit {
                 if self.replace(&field, range, &token) {
                     event.prevent_default();
                 } else {
-                    self.draft.borrow_mut().known.pop();
+                    self.draft.borrow_mut().known.truncate(known);
                 }
             }
         }
@@ -740,7 +799,6 @@ pub(super) mod browser {
                                         onclick: { let kind = kind.clone(); move |_| if may_pick() { pick.pick(kind.clone()); } },
                                         match &kind {
                                             ChipKind::Agent { name } => rsx! {
-                                                Face { kind: kind.clone(), size: 14 }
                                                 span { class: "mention-name", "{name}" }
                                                 span { class: "mention-dir", "Subagent" }
                                             },
@@ -908,7 +966,9 @@ pub(super) mod browser {
                             rsx! {
                                 span { aria_hidden: "true", "{plain}" }
                                 mark { class: "composer-chip",
-                                    span { class: "composer-chip-face", Face { kind: chip.kind.clone(), size: 12 } }
+                                    if !matches!(chip.kind, ChipKind::Agent { .. }) {
+                                        span { class: "composer-chip-face", Face { kind: chip.kind.clone(), size: 12 } }
+                                    }
                                     span { aria_hidden: "true", "{token}" }
                                     if previewable && self.enabled {
                                         button {
@@ -954,24 +1014,8 @@ pub(super) mod browser {
     }
 
     #[component]
+    /// A chip's icon. Agents have none: an agent chip is its name only.
     fn Face(kind: ChipKind, size: u8) -> Element {
-        if let ChipKind::Agent { name } = &kind {
-            let hues = [
-                "#6aa5ff", "#5fd0a4", "#e0a458", "#b994f7", "#d98ad6", "#58c4dc", "#c7c76a",
-            ];
-            let hash = name
-                .chars()
-                .fold(7usize, |hash, ch| (hash * 31 + ch as usize) % hues.len());
-            let hue = hues[hash];
-            let initial = name
-                .trim()
-                .chars()
-                .next()
-                .unwrap_or('?')
-                .to_uppercase()
-                .to_string();
-            return rsx! { span { class: "mention-avatar", style: "--hue:{hue};--face-size:{size}px", aria_hidden: "true", "{initial}" } };
-        }
         rsx! {
             svg { class: "mention-file", width: "{size}", height: "{size}", view_box: "0 0 24 24", "aria-hidden": "true",
                 path { d: match kind {

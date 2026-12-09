@@ -22,7 +22,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "A lightweight, in-process vector search engine designed for embedded devices, autonomous systems, and mobile agents."
-homepage = "https://qdrant.tech/edge/"
 readme = "README.md"
 keywords = [
     "vector-search",

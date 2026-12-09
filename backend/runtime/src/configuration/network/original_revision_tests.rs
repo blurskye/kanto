@@ -33,12 +33,11 @@ async fn original_captured_egress_refuses_saved_policy_replacement_and_aba_witho
     };
     let saved = owner
         .save(
-            caller.principal(),
+            &caller,
             SaveNetworkSettingsRequest {
                 expected_revision: 0,
                 configuration: direct.clone(),
             },
-            now,
         )
         .await
         .unwrap();
@@ -58,12 +57,11 @@ async fn original_captured_egress_refuses_saved_policy_replacement_and_aba_witho
     );
     let changed = owner
         .save(
-            caller.principal(),
+            &caller,
             SaveNetworkSettingsRequest {
                 expected_revision: 1,
                 configuration: NetworkConfiguration::default(),
             },
-            now,
         )
         .await
         .unwrap();
@@ -74,12 +72,11 @@ async fn original_captured_egress_refuses_saved_policy_replacement_and_aba_witho
     ));
     let restored = owner
         .save(
-            caller.principal(),
+            &caller,
             SaveNetworkSettingsRequest {
                 expected_revision: 2,
                 configuration: direct,
             },
-            now,
         )
         .await
         .unwrap();

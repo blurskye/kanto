@@ -1,6 +1,9 @@
 //! Genuine configuration ingress and original-caller custody.
 //! No inference, synthetic role, unchecked publication or alternative store.
-use crate::configuration::{save_configuration, Configuration};
+use crate::{
+    configuration::{save_configuration, Configuration},
+    test_directory::TestDirectory,
+};
 use dioxus::server::axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -14,28 +17,21 @@ use kanto_runtime::{
 };
 use serde_json::json;
 use std::{
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tower::ServiceExt;
 
 struct Fixture {
-    root: PathBuf,
     resources: RuntimeResources,
     caller: AuthenticatedCaller,
     token: String,
     security: crate::auth::http::HttpState,
+    _root: TestDirectory,
 }
 impl Fixture {
     async fn new() -> Self {
-        use std::os::unix::fs::DirBuilderExt;
-        let root =
-            std::env::temp_dir().join(format!("kanto-settings-ingress-{}", uuid::Uuid::new_v4()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
+        let root = TestDirectory::new("kanto-settings-ingress");
         let store = DurableStore::connect_at(
             &format!("sqlite://{}", root.join("fixture.sqlite3").display()),
             &root,
@@ -63,13 +59,14 @@ impl Fixture {
             .await
             .unwrap();
         let security =
-            crate::auth::http::HttpState::new(&store, root.clone(), "https://kanto.test").unwrap();
+            crate::auth::http::HttpState::new(&store, root.to_path_buf(), "https://kanto.test")
+                .unwrap();
         Self {
-            root,
             resources,
             caller,
             token,
             security,
+            _root: root,
         }
     }
     fn app(&self) -> Router {
@@ -135,9 +132,6 @@ impl Fixture {
             .shutdown_owned_work(Duration::from_secs(3))
             .await;
         assert!(report.clean());
-        drop(self.caller);
-        drop(self.resources);
-        std::fs::remove_dir_all(self.root).unwrap();
     }
 }
 #[tokio::test]
@@ -205,15 +199,16 @@ async fn registered_cookie_and_bearer_save_preserve_exact_text_disabled_roles_pi
 ) {
     let f = Fixture::new().await;
     let memory = f.memory().await;
-    assert!(!memory.settings.mode.enabled());
+    assert!(!memory.settings.layers.agent);
     let initial = f.value().await;
     assert!(initial.preferences.chat_budget.is_none());
     let mut proposal = initial.clone();
-    proposal.preferences.custom_instructions = "  日本 e\u{301}\r\n\r\nlast\n".into();
+    proposal.set_primary_agent_prompt_text("  日本 e\u{301}\r\n\r\nlast\n".into());
     proposal.preferences.subagents_enabled = false;
     let agent = &mut proposal.agents[0];
     agent.is_main_agent = false;
     agent.is_subagent = false;
+    agent.description = "  Description for this disabled role  ".into();
     agent.prompt = " disabled role 雪\r\n\n".into();
     agent.provider = "unavailable-direct-provider".into();
     agent.model = "exact/model-雪".into();
@@ -239,8 +234,8 @@ async fn registered_cookie_and_bearer_save_preserve_exact_text_disabled_roles_pi
     proposal.revision += 1;
     assert_eq!(saved, proposal);
     assert_eq!(
-        saved.preferences.custom_instructions.as_bytes(),
-        retained.preferences.custom_instructions.as_bytes()
+        saved.primary_agent_prompt_text().as_bytes(),
+        retained.primary_agent_prompt_text().as_bytes()
     );
     assert_eq!(
         saved.agents[0].prompt.as_bytes(),
@@ -271,9 +266,8 @@ async fn registered_cookie_and_bearer_save_preserve_exact_text_disabled_roles_pi
         StatusCode::BAD_REQUEST
     );
     assert_eq!(f.row().await, row);
-    // Older clients omit the name; only that established compatibility merge is permitted.
+    // An unrelated edit submits the full snapshot, including its current label.
     let mut unrelated = saved.clone();
-    unrelated.machine_name = None;
     unrelated.preferences.display_name = "Other profile label".into();
     let updated = decoded(
         app.oneshot(f.request(&unrelated, false, &f.token))
@@ -282,7 +276,6 @@ async fn registered_cookie_and_bearer_save_preserve_exact_text_disabled_roles_pi
     )
     .await;
     unrelated.revision += 1;
-    unrelated.machine_name = saved.machine_name;
     assert_eq!(updated, unrelated);
     assert!(updated.preferences.chat_budget.is_none());
     assert_eq!(f.memory().await, memory);
@@ -293,7 +286,7 @@ async fn registered_cookie_and_bearer_save_preserve_exact_text_disabled_roles_pi
 async fn registered_cookie_configuration_rejects_runtime_and_session_a_b_a_before_cas() {
     let f = Fixture::new().await;
     let mut value = f.value().await;
-    value.preferences.custom_instructions = " original cookie publication 雪\r\n".into();
+    value.set_primary_agent_prompt_text(" original cookie publication 雪\r\n".into());
     let saved = decoded(
         f.app()
             .oneshot(f.request(&value, true, &f.token))
@@ -403,7 +396,7 @@ async fn captured_cookie_save_rechecks_original_session_under_writer_contention_
     let f = Fixture::new().await;
     let original = f.row().await;
     let mut retained = f.value().await;
-    retained.preferences.custom_instructions = " retained draft 日本\r\n\n".into();
+    retained.set_primary_agent_prompt_text(" retained draft 日本\r\n\n".into());
     let payload = retained.clone();
     let (captured, reached) = tokio::sync::oneshot::channel::<AuthenticatedCaller>();
     let captured = Arc::new(Mutex::new(Some(captured)));
@@ -508,11 +501,11 @@ async fn paired_configuration_route_uses_actual_device_authority_and_original_ep
     let f = Fixture::new().await;
     let endpoint = SecretKey::from_bytes(&[4; 32]).public();
     let invite = "invite_CONFIGAAAAAAAAAAAA";
-    let device = "device_CONFIGAAAAAAAAAAAA";
+    let device = "dev_CONFIGAAAAAAAAAAAAAA";
     let machines = f.resources.store.machines();
     machines
         .create_pairing_invitation(
-            f.caller.principal(),
+            &f.caller,
             invite,
             &kanto_runtime::machines::secret_hash(&[1; 32]),
             now() + 60,
@@ -560,7 +553,8 @@ async fn paired_configuration_route_uses_actual_device_authority_and_original_ep
         body: json!({"configuration":value}).to_string().into_bytes(),
     };
     let mut proposal = f.value().await;
-    proposal.preferences.custom_instructions = " paired 日本\r\n\n".into();
+    proposal.agents[0].description = "Helper description saved by a paired device".into();
+    proposal.set_primary_agent_prompt_text(" paired 日本\r\n\n".into());
     let mut response = rpc.handle(endpoint, call(&proposal)).await;
     assert_eq!(response.head.status, 200);
     let mut bytes = Vec::new();
@@ -615,18 +609,101 @@ async fn paired_configuration_route_uses_actual_device_authority_and_original_ep
     assert_eq!(independent, expected);
     assert_eq!(f.value().await, independent);
     assert!(paired_caller.verify().await.is_err());
-    assert!(machines
-        .revoke_device(f.caller.principal(), device, now())
-        .await
-        .unwrap());
+    assert!(machines.revoke_device(&f.caller, device).await.unwrap());
     let row = f.row().await;
     assert_eq!(
         rpc.handle(endpoint, call(&f.value().await))
             .await
             .head
             .status,
-        403
+        401
     );
     assert_eq!(f.row().await, row);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn prompt_routes_use_one_revision_and_keep_owner_text_out_of_the_library() {
+    use kanto_contracts::prompts::{LibraryView, PromptKind, StackOwner, StackView};
+    let f = Fixture::new().await;
+    let owner = StackOwner::Agent(f.value().await.agents[0].id.clone());
+    let call = |endpoint: &str, body: serde_json::Value, authenticated: bool| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/app/prompts/{endpoint}"))
+            .header("host", "kanto.test")
+            .header("content-type", "application/json");
+        if authenticated {
+            req = req.header("authorization", format!("Bearer {}", f.token));
+        }
+        f.app()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+    };
+    let list = call("list", json!({}), true).await.unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let library: LibraryView =
+        serde_json::from_slice(&to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert!(library
+        .prompts
+        .iter()
+        .any(|prompt| prompt.id == "kanto-compaction"));
+    assert!(!library
+        .prompts
+        .iter()
+        .any(|prompt| matches!(prompt.id.as_str(), "kanto-system" | "kanto-reminder")));
+    assert_eq!(
+        call("list", json!({}), false).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let response = call("stack/read", json!({ "owner":owner }), true)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let original: StackView =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(original.revision, library.revision);
+    assert_eq!(original.stack.remind_every, 0);
+    let mut stack = original.stack.clone();
+    stack.remind_every = 5;
+    stack.blocks.push(kanto_contracts::prompts::PromptBlock {
+        id: "private".into(),
+        on: true,
+        part: PromptKind::Reminder,
+        content: kanto_contracts::prompts::BlockContent::Text {
+            name: "Private".into(),
+            body: "owner-local-only".into(),
+            from: None,
+        },
+    });
+    let save = json!({ "request":{ "expected_revision":original.revision, "owner":owner, "stack":stack } });
+    let saved = call("stack/save", save.clone(), true).await.unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved: StackView =
+        serde_json::from_slice(&to_bytes(saved.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(saved.revision, original.revision + 1);
+    assert_eq!(saved.stack, stack);
+    let preview = call("stack/preview", json!({ "owner":owner }), true)
+        .await
+        .unwrap();
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview: kanto_contracts::prompts::AssembledPromptStack =
+        serde_json::from_slice(&to_bytes(preview.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(preview.remind_every, 5);
+    assert!(preview.reminder.contains("owner-local-only"));
+    assert!(!preview.system.contains("owner-local-only"));
+    let conflict = call("stack/save", save, true).await.unwrap();
+    let body = to_bytes(conflict.into_body(), 1024 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("conflict with newer settings"));
+    let list = call("list", json!({}), true).await.unwrap();
+    let library: LibraryView =
+        serde_json::from_slice(&to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(library.revision, saved.revision);
+    assert_eq!(library.prompts, f.value().await.preferences.prompts.library);
+    assert!(!library
+        .prompts
+        .iter()
+        .any(|prompt| prompt.body == "owner-local-only"));
     f.close().await;
 }

@@ -169,6 +169,10 @@ impl Buffer {
     pub fn len(&self) -> usize {
         self.current.text.len()
     }
+    /// Whether the current buffer has no text.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     pub fn boundary(&self, byte: usize) -> bool {
         self.current.text.boundary(byte)
     }
@@ -183,6 +187,29 @@ impl Buffer {
     }
     pub fn slice(&self, range: Range<usize>) -> String {
         self.current.text.slice(range)
+    }
+    /// The grapheme starting at a validated grapheme boundary, and its end.
+    pub fn grapheme_at(&self, byte: usize) -> (std::borrow::Cow<'_, str>, usize) {
+        let text = &self.current.text;
+        let end = text.next(byte);
+        (text.window(byte..end), end)
+    }
+    /// Map graphemes in either direction from a grapheme boundary, with their byte starts.
+    pub fn graphemes_from<'a, T: 'a>(
+        &'a self,
+        byte: usize,
+        reverse: bool,
+        map: impl FnMut(&str) -> T + 'a,
+    ) -> impl Iterator<Item = (usize, T)> + 'a {
+        self.current.text.graphemes_from(byte, reverse, map)
+    }
+    /// The grapheme boundary strictly before a valid byte offset, or zero.
+    pub fn previous_grapheme_boundary(&self, byte: usize) -> usize {
+        self.current.text.previous(byte)
+    }
+    /// Snap a valid scalar offset to the start of its grapheme.
+    pub fn grapheme_floor(&self, byte: usize) -> usize {
+        self.current.text.grapheme_floor(byte)
     }
     pub fn position(&self, byte: usize) -> (usize, usize) {
         self.current.text.position(byte)
@@ -231,6 +258,35 @@ impl Buffer {
         self.ready(expected)?;
         self.replace(expected, self.current.selections.clone(), text)
     }
+    /// Replace one ordered byte range without first changing the current selection.
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str) -> Result<(), BufferError> {
+        if range.start > range.end {
+            return Err(BufferError::InvalidSelection);
+        }
+        self.replace(
+            self.revision,
+            vec![Selection {
+                anchor: range.start,
+                head: range.end,
+            }],
+            text,
+        )
+    }
+
+    /// Cut the primary selection, returning exactly the graphemes removed.
+    pub fn cut_primary(&mut self) -> Result<Option<String>, BufferError> {
+        self.ready(self.revision)?;
+        let range = self.current.selections[0].range();
+        if range.is_empty() {
+            return Ok(None);
+        }
+        let text = &self.current.text;
+        let range = text.grapheme_floor(range.start)..text.grapheme_ceil(range.end);
+        let cut = self.slice(range.clone());
+        self.replace_range(range, "")?;
+        Ok(Some(cut))
+    }
+
     fn replace(
         &mut self,
         expected: u64,
@@ -270,9 +326,9 @@ impl Buffer {
             shift += text.len() as isize - range.len() as isize;
         }
         if !unchanged {
-            for (_, range) in ordered.into_iter().rev() {
-                self.current.text.replace(range, text);
-            }
+            self.current
+                .text
+                .replace_ranges(ordered.into_iter().map(|(_, range)| range), text);
             self.current.content_id = self.next_content_id;
             self.next_content_id += 1;
         }
@@ -558,6 +614,12 @@ impl Buffer {
             .revision
             .checked_add(1)
             .expect("editor revision exhausted");
+        let top = self.view.top_line.min(self.line_count() - 1);
+        if top != self.view.top_line {
+            self.view.top_line = top;
+            self.view.top_fraction = 0.0;
+        }
+        self.reveal_primary();
         Ok(())
     }
     /// Explicitly adopt an inspected disk checkpoint without changing text or Undo.

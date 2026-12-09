@@ -1,5 +1,5 @@
 //! Reads the daemon-supplied runtime resources attached to the current API request.
-//! `current`, `store`, `credential_store`, `credentials`, `data_dir` and `workspace_root`
+//! `current`, `store`, `credential_store`, `credentials` and `data_dir`
 //! expose those existing handles and fail when the required request context is absent.
 //! It does not open storage or create an executor; daemon startup owns resource
 //! creation, and background work must capture its handles before detaching.
@@ -61,16 +61,6 @@ pub fn credentials() -> anyhow::Result<kanto_runtime::credentials::CredentialCus
 
 pub fn data_dir() -> anyhow::Result<PathBuf> {
     current().map(|resources| resources.data_dir)
-}
-
-// The installed runtime's explicit workspace root. Fails closed when the
-// composition root did not supply one instead of guessing checkout/home/cwd.
-pub fn workspace_root() -> anyhow::Result<PathBuf> {
-    current()?.workspace_root.ok_or_else(|| {
-        anyhow::anyhow!(
-            "No authorized workspace root is configured for this installation; set workspace.root (KANTO_WORKSPACE_ROOT) to the project directory."
-        )
-    })
 }
 
 #[cfg(all(test, feature = "server"))]

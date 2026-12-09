@@ -80,7 +80,7 @@ pub(super) async fn execute(
         "temperature": 0.1,
         "top_p": 0.95
     });
-    let response = client
+    let request = client
         .post(format!("{}/responses", super::API_BASE))
         .headers(crate::providers::inference::headers_from_pairs(
             super::headers(&credential.access_token),
@@ -91,12 +91,12 @@ pub(super) async fn execute(
         .header("x-grok-session-id", context.chat_id.to_string())
         .header("x-grok-agent-id", "kanto-bot")
         .header("x-grok-model-override", WEB_SEARCH_MODEL)
-        .json(&body)
-        .send()
-        .await?;
+        .json(&body);
+    let response = client.send_tool(request).await?;
     let status = response.status();
     let bytes =
-        crate::providers::discovery::read_bounded_bytes(response, MAX_RESPONSE_BYTES).await?;
+        crate::providers::inference::network::read_bounded_bytes(response, MAX_RESPONSE_BYTES, None)
+            .await?;
     let raw: Value = serde_json::from_slice(&bytes).map_err(|error| {
         anyhow::anyhow!("Grok web search returned invalid JSON (HTTP {status}): {error}")
     })?;
@@ -133,7 +133,8 @@ pub(super) async fn execute(
         updated_credential: rotated
             .then(|| serde_json::to_string(&credential))
             .transpose()?,
-    })
+    }
+    .redact_credential(&credential.access_token))
 }
 
 fn format_response(raw: &Value) -> anyhow::Result<String> {

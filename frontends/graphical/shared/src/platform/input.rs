@@ -1,12 +1,5 @@
 //! Import browser input that predates hydration (typing or restored values).
-//! Native editors are initialized from Rust before accepting events; they have
-//! no pre-hydration DOM value to import. This is not a native input/focus adapter.
 use dioxus::prelude::*;
-#[cfg(any(
-    test,
-    all(target_os = "linux", feature = "webview", not(feature = "server"))
-))]
-pub(crate) mod editing;
 pub(crate) mod insertion;
 
 pub(crate) fn shortcut_platform() -> kanto_frontend_shared::commands::shortcuts::ShortcutPlatform {

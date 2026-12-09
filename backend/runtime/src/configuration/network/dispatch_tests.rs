@@ -48,15 +48,20 @@ async fn mcp_capture_refuses_actual_post_redirect_without_forwarding_bearer() {
     )
     .await
     .unwrap();
-    let principal = Principal::verified("owner".into(), "admin".into());
-    let root = std::env::temp_dir().join(format!("kanto-mcp-no-redirect-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
-    let custody =
-        CredentialCustody::open(&root, std::sync::Arc::new(tokio::sync::Mutex::new(()))).unwrap();
+    let root = crate::storage::db::test_support::TestDirectory::new();
+    let store = crate::storage::installed::DurableStore::from_test_database(
+        database.clone(),
+        root.to_path_buf(),
+    );
+    let resources = crate::resources::RuntimeResources::from_store(store, &root).unwrap();
+    let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+        .await
+        .unwrap();
+    let custody = resources.credentials.clone();
     let settings = NetworkSettings::new(database, custody);
     settings
         .save(
-            &principal,
+            &caller,
             SaveNetworkSettingsRequest {
                 expected_revision: 0,
                 configuration: NetworkConfiguration {
@@ -65,7 +70,6 @@ async fn mcp_capture_refuses_actual_post_redirect_without_forwarding_bearer() {
                     overrides: vec![],
                 },
             },
-            1,
         )
         .await
         .unwrap();
@@ -149,7 +153,6 @@ async fn mcp_capture_refuses_actual_post_redirect_without_forwarding_bearer() {
     drop(response);
     drop(captured);
     drop(settings);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -163,11 +166,16 @@ async fn saved_proxy_reaches_the_proxy_and_exact_bypass_reaches_the_destination(
     )
     .await
     .unwrap();
-    let principal = Principal::verified("owner".into(), "admin".into());
-    let root = std::env::temp_dir().join(format!("kanto-egress-dispatch-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
-    let custody =
-        CredentialCustody::open(&root, std::sync::Arc::new(tokio::sync::Mutex::new(()))).unwrap();
+    let root = crate::storage::db::test_support::TestDirectory::new();
+    let store = crate::storage::installed::DurableStore::from_test_database(
+        database.clone(),
+        root.to_path_buf(),
+    );
+    let resources = crate::resources::RuntimeResources::from_store(store, &root).unwrap();
+    let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+        .await
+        .unwrap();
+    let custody = resources.credentials.clone();
     let settings = NetworkSettings::new(database.clone(), custody);
     let (proxy, proxy_received) = endpoint().await;
     let configuration = NetworkConfiguration {
@@ -184,12 +192,11 @@ async fn saved_proxy_reaches_the_proxy_and_exact_bypass_reaches_the_destination(
     };
     settings
         .save(
-            &principal,
+            &caller,
             SaveNetworkSettingsRequest {
                 expected_revision: 0,
                 configuration,
             },
-            1,
         )
         .await
         .unwrap();
@@ -241,7 +248,7 @@ async fn saved_proxy_reaches_the_proxy_and_exact_bypass_reaches_the_destination(
     );
     settings
         .save(
-            &principal,
+            &caller,
             SaveNetworkSettingsRequest {
                 expected_revision: 1,
                 configuration: NetworkConfiguration {
@@ -250,7 +257,6 @@ async fn saved_proxy_reaches_the_proxy_and_exact_bypass_reaches_the_destination(
                     overrides: vec![],
                 },
             },
-            2,
         )
         .await
         .unwrap();
@@ -270,5 +276,4 @@ async fn saved_proxy_reaches_the_proxy_and_exact_bypass_reaches_the_destination(
     ));
     drop(captured);
     drop(settings);
-    std::fs::remove_dir_all(root).unwrap();
 }

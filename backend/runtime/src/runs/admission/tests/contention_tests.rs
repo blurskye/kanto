@@ -2,55 +2,11 @@
 //! Busy callbacks signal SQLite's real writer wait, not a scheduling sleep or
 //! an admission retry. Both DELETE (fresh installations) and WAL are covered.
 use super::*;
-use rusqlite::ffi;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use std::ffi::c_void;
-use std::str::FromStr;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use crate::storage::db::test_support::writer_waiter;
+use sqlx::sqlite::SqliteJournalMode;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
-
-struct BusyWait {
-    reached: Mutex<Option<oneshot::Sender<()>>>,
-    started: Mutex<Option<Instant>>,
-    bound: Duration,
-}
-
-// SQLx's locked handle excludes its worker during installation. SQLite owns
-// this Arc through a test-only function's destructor until connection close;
-// even a panicking/cancelled fixture cannot leave a dangling busy-handler arg.
-unsafe extern "C" fn busy_wait(arg: *mut c_void, prior: i32) -> i32 {
-    let wait = unsafe { &*arg.cast::<BusyWait>() };
-    if let Ok(mut reached) = wait.reached.lock() {
-        if let Some(reached) = reached.take() {
-            let _ = reached.send(());
-        }
-    }
-    let Ok(mut started) = wait.started.lock() else {
-        return 0;
-    };
-    if prior == 0 {
-        *started = Some(Instant::now());
-    }
-    if started.is_none_or(|started| started.elapsed() >= wait.bound) {
-        return 0;
-    }
-    drop(started);
-    std::thread::sleep(Duration::from_millis(1));
-    1
-}
-
-unsafe extern "C" fn observer_anchor(
-    context: *mut ffi::sqlite3_context,
-    _: i32,
-    _: *mut *mut ffi::sqlite3_value,
-) {
-    unsafe { ffi::sqlite3_result_null(context) };
-}
-
-unsafe extern "C" fn drop_observer(arg: *mut c_void) {
-    drop(unsafe { Arc::from_raw(arg.cast::<BusyWait>()) });
-}
 
 #[derive(Clone)]
 struct OriginalWriter {
@@ -99,12 +55,6 @@ impl FileFixture {
         .await
         .unwrap();
         migrate_admission_fixture(&database).await;
-        crate::storage::db::queries::projects::migrate_workspaces(&database)
-            .await
-            .unwrap();
-        crate::storage::db::queries::projects::migrate(&database)
-            .await
-            .unwrap();
         let resources = original_fixture::resources(&database, &root);
         let caller = original_fixture::caller(&resources, "owner").await;
         Self {
@@ -161,63 +111,6 @@ impl FileFixture {
     }
 }
 
-pub(in crate::runs::admission) async fn writer_waiter(
-    url: &str,
-    mode: SqliteJournalMode,
-    bound: Duration,
-) -> (Database, oneshot::Receiver<()>) {
-    let (reached, observed) = oneshot::channel();
-    let wait = Arc::new(BusyWait {
-        reached: Mutex::new(Some(reached)),
-        started: Mutex::new(None),
-        bound,
-    });
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .after_connect(move |conn, _| {
-            let wait = wait.clone();
-            Box::pin(async move {
-                let mut handle = conn.lock_handle().await?;
-                let raw = Arc::into_raw(wait).cast_mut().cast::<c_void>();
-                let rc = unsafe {
-                    ffi::sqlite3_create_function_v2(
-                        handle.as_raw_handle().as_ptr(),
-                        c"kanto_busy_observer".as_ptr(),
-                        0,
-                        ffi::SQLITE_UTF8,
-                        raw,
-                        Some(observer_anchor),
-                        None,
-                        None,
-                        Some(drop_observer),
-                    )
-                };
-                // SQLite invokes the destructor even on registration error.
-                assert_eq!(rc, ffi::SQLITE_OK);
-                assert_eq!(
-                    unsafe {
-                        ffi::sqlite3_busy_handler(
-                            handle.as_raw_handle().as_ptr(),
-                            Some(busy_wait),
-                            raw,
-                        )
-                    },
-                    ffi::SQLITE_OK
-                );
-                Ok(())
-            })
-        })
-        .connect_with(
-            SqliteConnectOptions::from_str(url)
-                .unwrap()
-                .foreign_keys(true)
-                .journal_mode(mode),
-        )
-        .await
-        .unwrap();
-    (Database::from_sqlite_pool(pool), observed)
-}
-
 impl Drop for FileFixture {
     fn drop(&mut self) {
         // Disposable fixtures only. Live connections may finish closing after
@@ -236,6 +129,8 @@ fn prepared(chat_id: i64, prompt: &str) -> PreparedChat {
     PreparedChat {
         request,
         project_record: None,
+        bot_members: None,
+        unbound_scratch: None,
     }
 }
 

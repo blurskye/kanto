@@ -1,4 +1,4 @@
-//! How a saved file reads in the Saved files list: its kind and its size.
+//! File kind and size labels for saved files and other file views.
 
 /// "Image" for image files, "File" for anything else.
 pub fn kind_label(content_type: &str) -> &'static str {

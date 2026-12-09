@@ -1,16 +1,46 @@
 //! Canonical conversation operations for ingress, admission and background
 //! owners. Conversation membership is canonical machine state: the ingestion
-//! boundary authenticates the caller (administrator or admitted run) before it
-//! calls these names, and no per-chat grant exists to re-check here. Atomic
-//! multi-table transitions stay in the query modules; callers pass one database.
+//! boundary authenticates the caller. User preference writes check the caller
+//! and chat ownership in the same writer as the change.
 
-use crate::storage::db::{queries, Database};
-use kanto_contracts::conversations::sessions::{
-    ChatRuntimeSelection, DefaultRuntimeSelection, StoredChatSummary, StoredMessage,
+use super::{ChatUnavailable, StoredMessage};
+use crate::{
+    identity::caller::AuthenticatedCaller,
+    storage::db::{queries, Database},
 };
+use kanto_contracts::conversations::sessions::{ChatRuntimeSelection, StoredChatSummary};
 
 pub async fn create_chat(database: &Database, title: &str) -> anyhow::Result<i64> {
     queries::conversations::create_chat(database, title).await
+}
+
+/// Create an ordinary chat and its optional lead bot in one authorized writer.
+pub async fn create_owned_chat(
+    caller: &AuthenticatedCaller,
+    title: &str,
+    bot_id: Option<&str>,
+) -> anyhow::Result<i64> {
+    let principal = caller.principal();
+    anyhow::ensure!(principal.is_admin(), "Chat creation is not authorized.");
+    if bot_id.is_some_and(|id| id.is_empty() || id.len() > 256) {
+        return Err(ChatUnavailable.into());
+    }
+    let mut tx = caller
+        .resources()
+        .store
+        .database
+        .write_transaction()
+        .await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    let chat = queries::conversations::insert_chat_in(&mut tx, title, None).await?;
+    if let Some(bot_id) = bot_id {
+        if !queries::bots::bind_in(&mut tx, principal.user_id(), chat, bot_id).await? {
+            return Err(ChatUnavailable.into());
+        }
+    }
+    queries::conversations::sidebar::publish_chat_change(&mut tx, chat).await?;
+    tx.commit().await?;
+    Ok(chat)
 }
 
 pub async fn create_chat_in_project(
@@ -32,15 +62,18 @@ pub async fn list_chats(database: &Database) -> anyhow::Result<Vec<StoredChatSum
     queries::conversations::list_chats(database).await
 }
 
-pub async fn list_chats_for(
+/// Read summary rows for chat IDs already authorized by the caller.
+pub async fn chat_summaries(
     database: &Database,
     principal: &crate::identity::Principal,
+    ids: &[i64],
 ) -> anyhow::Result<Vec<StoredChatSummary>> {
-    queries::conversations::sidebar::list_chats_for(database, Some(principal.user_id())).await
+    anyhow::ensure!(principal.is_admin(), "Chat browsing is not authorized");
+    queries::conversations::sidebar::summaries_for_ids(database, principal.user_id(), ids).await
 }
 
 /// Mark messages seen by the signed-in person, not by the current device.
-pub async fn mark_seen(
+pub async fn mark_read(
     caller: &crate::identity::caller::AuthenticatedCaller,
     chat_id: i64,
     through: i64,
@@ -118,11 +151,31 @@ pub async fn set_chat_project_id(
     tx.commit().await
 }
 
+/// Save a chat's next model and agent without changing its access preference.
 pub async fn save_chat_runtime(
-    database: &Database,
+    caller: &AuthenticatedCaller,
     selection: &ChatRuntimeSelection,
 ) -> anyhow::Result<()> {
-    queries::conversations::save_chat_runtime(database, selection).await
+    anyhow::ensure!(selection.chat_id > 0, ChatUnavailable);
+    let mut tx = caller
+        .resources()
+        .store
+        .database
+        .write_transaction()
+        .await?;
+    caller
+        .verify_in_transaction(&mut tx)
+        .await
+        .map_err(|_| ChatUnavailable)?;
+    queries::settings_context_memory::authorize(
+        &mut tx,
+        caller.principal().user_id(),
+        Some(selection.chat_id),
+    )
+    .await
+    .map_err(|_| ChatUnavailable)?;
+    queries::conversations::save_chat_runtime_in(&mut tx, selection).await?;
+    tx.commit().await
 }
 
 pub async fn load_chat_runtime(
@@ -130,10 +183,4 @@ pub async fn load_chat_runtime(
     chat_id: i64,
 ) -> anyhow::Result<Option<ChatRuntimeSelection>> {
     queries::conversations::load_chat_runtime(database, chat_id).await
-}
-
-pub async fn legacy_load_default_runtime(
-    database: &Database,
-) -> anyhow::Result<Option<DefaultRuntimeSelection>> {
-    queries::conversations::legacy_load_default_runtime(database).await
 }

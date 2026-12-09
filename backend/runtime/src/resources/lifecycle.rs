@@ -21,8 +21,11 @@ impl RuntimeLifecycle {
             completed_reported: AtomicUsize::new(0),
             shutdown_reported: AtomicBool::new(false),
             installation: Mutex::new(None),
-            physical: Mutex::new(None),
+            store_lease: Mutex::new(None),
+            command_vault: Default::default(),
             file_capacity: Arc::new(tokio::sync::Semaphore::new(16)),
+            #[cfg(target_os = "linux")]
+            containers: Default::default(),
             local_embedding: Default::default(),
             #[cfg(all(unix, any(test, feature = "test-support")))]
             file_probe: Mutex::new(None),
@@ -47,20 +50,25 @@ impl RuntimeLifecycle {
         *installation = Some(lease);
     }
 
-    /// Binds the one physical lease set owned by this runtime. The lifecycle is
-    /// cloned into every owned task context, so an unjoined effect keeps the
-    /// canonical database and custody locked after composition releases its
-    /// handles and authority.
-    pub(super) fn bind_physical(&self, leases: Arc<PhysicalResourceLeases>) {
-        let mut physical = match self.physical.lock() {
+    /// Keeps the canonical store locked for as long as an owned task holds this lifecycle.
+    pub(super) fn bind_store_lease(&self, lease: Arc<StoreLease>) {
+        let mut store_lease = match self.store_lease.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         assert!(
-            physical.is_none(),
-            "a runtime lifecycle owns exactly one physical lease set"
+            store_lease.is_none(),
+            "a runtime lifecycle owns exactly one store lease"
         );
-        *physical = Some(leases);
+        *store_lease = Some(lease);
+    }
+
+    pub(super) fn bind_command_vault(&self, database: crate::storage::db::Database) {
+        let _ = self.command_vault.set(database);
+    }
+
+    pub(crate) fn command_vault(&self) -> Option<&crate::storage::db::Database> {
+        self.command_vault.get()
     }
 
     /// Recover the real gate state even if a panic poisoned the lock.

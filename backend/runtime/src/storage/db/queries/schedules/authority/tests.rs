@@ -33,7 +33,6 @@ async fn accepted(database: &Database, with_capture: bool, destructive: bool) ->
             state: kanto_contracts::schedules::OccurrenceState::Admitting,
             reason: None,
             manual_key: None,
-            source_run: None,
         },
     )
     .await
@@ -45,15 +44,10 @@ async fn accepted(database: &Database, with_capture: bool, destructive: bool) ->
     // SAME writer accepts the exact owner/occurrence/run/intent and epoch capture.
     fixture::accepted_task_in(&mut tx, &occurrence, "run", 7, 9, false).await;
     sqlx::query("insert into agent_runs(id,chat_id,request_json,status,lifecycle_status,root_run_id) values('child',1,'{\"execution_principal\":\"owner\"}','running','running','run')").execute(&mut **tx.transaction_mut()).await.unwrap();
-    let capture = epochs(
-        &mut tx,
-        "owner",
-        row.definition.bot_id.as_deref(),
-        destructive,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let capture = epochs(&mut tx, "owner", row.definition.bot_id.as_deref())
+        .await
+        .unwrap()
+        .unwrap();
     if with_capture {
         freeze(
             &mut tx,
@@ -61,7 +55,6 @@ async fn accepted(database: &Database, with_capture: bool, destructive: bool) ->
             "run",
             "owner",
             row.definition.bot_id.as_deref(),
-            destructive,
             &capture,
         )
         .await
@@ -94,10 +87,17 @@ async fn owner_demotion_restore_and_bot_scope_aba_never_restore_effect_authority
         ("update bots set ask_first='[\"commands\"]' where id='bot'", "update bots set ask_first='[]' where id='bot'"),
         ("delete from bots where id='bot'", "insert into bots(id,principal_id,name,icon,agent_id,ask_first,created_at) values('bot','owner','Fixture bot','bot','fixture-agent','[]',0)"),
     ] {
-        let db = fixture::fixture().await; accepted(&db, true, true).await;
-        for run in ["run", "child"] { assert_eq!(current(&db, run).await.unwrap(), Some(true)); }
-        sqlx::query(invalidate).execute(db.pool()).await.unwrap(); sqlx::query(restore).execute(db.pool()).await.unwrap();
-        for run in ["run", "child"] { assert_eq!(current(&db, run).await.unwrap(), Some(false), "{invalidate}"); }
+        let db = fixture::fixture().await;
+        accepted(&db, true, true).await;
+        for run in ["run", "child"] {
+            assert_eq!(current(&db, run).await.unwrap(), Some(true));
+        }
+        sqlx::query(invalidate).execute(db.pool()).await.unwrap();
+        sqlx::query(restore).execute(db.pool()).await.unwrap();
+        for run in ["run", "child"] {
+            assert_eq!(current(&db, run).await.unwrap(), Some(false), "{invalidate}");
+        }
+        assert!(!q::report_no_change(&db, "run").await.unwrap(), "{invalidate}");
     }
 }
 #[tokio::test]
@@ -190,25 +190,23 @@ async fn stale_prepared_capture_fails_but_fresh_schedules_can_ask() {
         .unwrap();
     let mut tx = db.write_transaction().await.unwrap();
     assert_ne!(
-        epochs(&mut tx, "owner", Some("bot"), true)
+        epochs(&mut tx, "owner", Some("bot"))
             .await
             .unwrap()
             .unwrap()
             .bot,
         old.bot
     );
-    assert!(
-        freeze(&mut tx, "occ", "run", "owner", Some("bot"), true, &old)
-            .await
-            .is_err()
-    );
+    assert!(freeze(&mut tx, "occ", "run", "owner", Some("bot"), &old)
+        .await
+        .is_err());
     tx.rollback().await.unwrap();
     sqlx::query(r#"update bots set ask_first='["messages"]' where id='bot'"#)
         .execute(db.pool())
         .await
         .unwrap();
     let mut tx = db.transaction().await.unwrap();
-    assert!(epochs(&mut tx, "owner", Some("bot"), false)
+    assert!(epochs(&mut tx, "owner", Some("bot"))
         .await
         .unwrap()
         .is_some());

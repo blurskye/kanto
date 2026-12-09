@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 use kanto_client::connection::ClientError;
 use kanto_contracts::identity::SessionBinding;
 #[cfg(target_arch = "wasm32")]
-const SIGN_OUT_FAILURE: &str = "Couldn't sign out. Try again.";
+const SIGN_OUT_FAILURE: &str = "Couldn't sign out.";
 #[derive(Clone)]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) struct Identity {
@@ -60,7 +60,7 @@ fn submit(
             if logout {
                 SIGN_OUT_FAILURE
             } else {
-                "Couldn't sign in. Try again."
+                "Couldn't sign in."
             }
             .into(),
         )
@@ -175,7 +175,8 @@ pub(crate) fn initialize(
 #[component]
 pub(crate) fn SignOut() -> Element {
     let busy = use_signal(|| false);
-    let error = use_signal(|| None::<String>);
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
+    let notices = crate::features::notice::use_notices();
     let guard = crate::features::workspace::capture_retirement(try_consume_context::<
         Signal<crate::models::AppState>,
     >());
@@ -191,19 +192,18 @@ pub(crate) fn SignOut() -> Element {
                 {
                     // `Signal` is a Copy handle; rebind mutable here so the
                     // non-wasm build keeps these bindings immutable.
-                    let (mut busy, mut error) = (busy, error);
+                    let mut busy = busy;
                     let operation = submit(Request::Logout, guard);
-                    busy.set(true); error.set(None);
+                    busy.set(true);
                     spawn(async move {
                         if let Err(failure) = operation.await {
-                            error.set(Some(failure.message(|_| SIGN_OUT_FAILURE.into())));
+                            notices.show(failure.message(|_| SIGN_OUT_FAILURE.into()));
                         }
                         busy.set(false);
                     });
                 }
             }, crate::components::shared::icons::IconLogOut {} span { "Log out" } }
             if let Some(reason) = reason { span { class: "account-signout-reason", "{reason}" } }
-            if let Some(message) = error() { span { role: "alert", "{message}" } }
         }
     }
 }

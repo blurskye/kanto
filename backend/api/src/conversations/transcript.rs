@@ -2,7 +2,7 @@
 use dioxus::prelude::*;
 use kanto_contracts::conversations::transcript::*;
 #[cfg(feature = "server")]
-mod repository;
+use kanto_runtime::conversations::transcript as repository;
 
 #[post("/api/conversations/transcript", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
 pub async fn transcript_page(request: TranscriptRequest) -> Result<TranscriptPage, ServerFnError> {
@@ -17,9 +17,14 @@ pub async fn transcript_page(request: TranscriptRequest) -> Result<TranscriptPag
         let store = crate::resources::store()
             .await
             .map_err(|_| rejected(503, "Transcript storage unavailable."))?;
-        crate::conversations::access::authorize_chat(&store.database, &principal, request.chat_id)
-            .await?;
-        repository::page(&store.database, &principal, &request)
+        let project = crate::conversations::access::authorize_chat(
+            &store.database,
+            &principal,
+            request.chat_id,
+        )
+        .await?;
+        let project = request.before.is_none().then_some(project);
+        repository::page(&store.database, &principal, &request, project)
             .await
             .map_err(|_| rejected(503, "Could not load transcript."))
     }

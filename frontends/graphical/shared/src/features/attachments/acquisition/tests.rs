@@ -136,7 +136,7 @@ fn navigate(app: &mut AppState, field: &str, aba: bool) {
     }
     app.chat.input = "newer chat draft".into();
     app.chat.attachments.clear();
-    app.chat.attachment_error = Some("keep newer error".into());
+    app.ui.notice.show("keep newer error".into());
 }
 
 #[test]
@@ -156,10 +156,7 @@ fn preopen_owner_rejects_every_scope_change_and_aba_before_metadata_or_preview()
                 assert!(app.peek().attachment_state.previews.is_empty());
                 assert!(app.peek().chat.attachments.is_empty());
                 assert_eq!(app.peek().chat.input, "newer chat draft");
-                assert_eq!(
-                    app.peek().chat.attachment_error.as_deref(),
-                    Some("keep newer error")
-                );
+                assert_eq!(app.peek().ui.notice.text(), Some("keep newer error"));
             });
         }
     }
@@ -211,12 +208,7 @@ fn chat_zero_goal_waits_for_picker_custody_without_a_phantom_dialog() {
     });
 }
 
-#[cfg(all(
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    not(feature = "device-store"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn native_principal_without_http_binding_is_still_part_of_the_capture() {
     use crate::features::{
@@ -397,11 +389,6 @@ fn old_native_input_name_cannot_consume_a_reopened_dialog_even_if_element_id_is_
     );
 }
 
-#[cfg(not(all(
-    target_os = "android",
-    feature = "remote-client",
-    not(feature = "server")
-)))]
 #[test]
 fn initial_ssr_picker_markup_is_identical_without_process_nonce_or_authority_values() {
     fn fixture() -> Element {
@@ -423,11 +410,7 @@ fn initial_ssr_picker_markup_is_identical_without_process_nonce_or_authority_val
 // These tests drive the production upload owner through its typed in-process
 // connection. The dispatcher is a disposable protocol fixture, not backend
 // authority and not a change to production successful responses.
-#[cfg(all(
-    feature = "server",
-    not(target_arch = "wasm32"),
-    not(target_os = "android")
-))]
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 mod asynchronous {
     use super::*;
     use crate::features::session::Connection;
@@ -528,6 +511,41 @@ mod asynchronous {
             dom.render_immediate_to_vec();
         }
     }
+    #[test]
+    fn selection_reserves_upload_slots_before_reading_and_preserves_text() {
+        let (mut dom, app, wire) = setup();
+        let started = Rc::new(std::cell::Cell::new(0));
+        dom.in_scope(ScopeId::APP, || {
+            assert!(capture(app).is_some(), "authenticated picker");
+            for _ in 0..20 {
+                let started = started.clone();
+                super::super::super::attach_selection(app, selected().file, async move {
+                    started.set(started.get() + 1);
+                    std::future::pending().await
+                });
+            }
+        });
+        pump(&mut dom);
+        assert_eq!(started.get(), 4);
+        assert_eq!(app.peek().attachment_state.pending, 20);
+        assert_eq!(app.peek().chat.attachment_uploads, 20);
+        assert_eq!(app.peek().attachment_state.previews.len(), 20);
+        assert!(wire.borrow().calls.is_empty());
+        assert!(app.peek().ui.notice.text().is_none());
+        assert!(blocks_send(&app.peek()));
+        assert_eq!(app.peek().chat.input, "retain draft and IME");
+
+        dom.in_scope(ScopeId::APP, || {
+            super::super::super::attach_selection(app, selected().file, async {
+                panic!("a file beyond the pending limit must not be read");
+            });
+        });
+        pump(&mut dom);
+        assert_eq!(app.peek().attachment_state.pending, 20);
+        assert!(app.peek().ui.notice.text().is_some());
+        assert_eq!(app.peek().chat.input, "retain draft and IME");
+    }
+
     fn selected() -> selection::Selection {
         selection::Selection {
             file: StoredAttachment {
@@ -586,10 +604,7 @@ mod asynchronous {
                 assert!(app.peek().chat.attachments.is_empty());
                 assert_eq!(app.peek().attachment_state.pending, 0);
                 assert_eq!(app.peek().chat.input, "newer chat draft");
-                assert_eq!(
-                    app.peek().chat.attachment_error.as_deref(),
-                    Some("keep newer error")
-                );
+                assert_eq!(app.peek().ui.notice.text(), Some("keep newer error"));
             }
         }
     }

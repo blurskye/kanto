@@ -63,7 +63,7 @@ async fn publish(
         .unwrap();
 }
 
-async fn pool(db: &Database, provider: &str, strategy: RoutingStrategy) -> AcceptedSelection {
+async fn pool(db: &Fixture, provider: &str, strategy: RoutingStrategy) -> AcceptedSelection {
     let mut configuration = draft("observed-ranking");
     configuration.strategy = strategy;
     for (i, account) in ["rank-a", "rank-b"].into_iter().enumerate() {
@@ -85,8 +85,7 @@ async fn pool(db: &Database, provider: &str, strategy: RoutingStrategy) -> Accep
         target.protocol = ModelProtocol::OpenAiResponses;
     }
     let pool = save(
-        db,
-        "owner",
+        &db.owner,
         SavePool {
             pool_id: None,
             expected_revision: 0,
@@ -106,7 +105,8 @@ async fn pool(db: &Database, provider: &str, strategy: RoutingStrategy) -> Accep
 }
 
 #[tokio::test]
-async fn a_successful_sample_replaces_an_expired_refresh_attempt_in_the_same_second() {
+async fn a_post_reset_attempt_preserves_the_last_reading_until_success() {
+    use crate::storage::db::queries::providers::usage_reporting as usage_queries;
     let db = fixture().await;
     let _accepted = pool(&db, "openai", RoutingStrategy::QuotaAware).await;
     let now = crate::providers::usage_reporting::now();
@@ -115,19 +115,60 @@ async fn a_successful_sample_replaces_an_expired_refresh_attempt_in_the_same_sec
     )
     .await
     .unwrap();
-    observation.cached_at = now;
-    let fresh = quota_reporting_snapshot("openai", "rank-a", revision as u64, &observation);
-    let mut attempted = fresh.clone();
-    attempted.fresh_until = now;
-    attempted.source = "openai_codex:allowance_refresh_attempt".into();
-    let reporting = UsageReporting::new(db);
-    reporting.record_quota("owner", &attempted).await.unwrap();
-    reporting.record_quota("owner", &fresh).await.unwrap();
+    observation.cached_at = now - 1;
+    observation.usage.subscription_quota = quota::Status::Available(quota::Snapshot {
+        plan: None,
+        windows: crate::providers::adapters::openai::codex_signin::quota::windows(
+            &serde_json::json!({"rate_limit":{"primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":now}}}),
+        ),
+    });
+    let previous = quota_reporting_snapshot("openai", "rank-a", revision as u64, &observation);
+    let reporting = UsageReporting::new(db.clone());
+    reporting
+        .record_passive_quota("owner", &previous)
+        .await
+        .unwrap();
+
+    assert!(usage_queries::record_refresh_attempt(
+        &db, "owner", "openai", "rank-a", revision, now, now,
+    )
+    .await
+    .unwrap());
+    assert!(!usage_queries::record_refresh_attempt(
+        &db,
+        "owner",
+        "openai",
+        "rank-a",
+        revision,
+        now + 1,
+        now,
+    )
+    .await
+    .unwrap());
     assert_eq!(
-        reporting.quota("owner", "rank-a").await.unwrap(),
+        usage_queries::quota_for_routing(&db, "owner", "rank-a")
+            .await
+            .unwrap()
+            .1,
+        Some(previous.clone())
+    );
+
+    let fresh = quota::SubjectSnapshot {
+        observed_at: now,
+        fresh_until: now + 60,
+        ..previous
+    };
+    reporting
+        .record_passive_quota("owner", &fresh)
+        .await
+        .unwrap();
+    assert_eq!(
+        usage_queries::quota_for_routing(&db, "owner", "rank-a")
+            .await
+            .unwrap()
+            .1,
         Some(fresh)
     );
-    assert!(reporting.record_quota("owner", &attempted).await.is_err());
 }
 
 fn demand() -> CapabilityRequirements {

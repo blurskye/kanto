@@ -3,10 +3,9 @@
 use super::{secrets_match, IdentityService};
 use base64::Engine;
 use rand::{rngs::SysRng, TryRng};
-use std::{
-    io::{Read, Write},
-    path::Path,
-};
+#[cfg(unix)]
+use std::io::Write;
+use std::{io::Read, path::Path};
 
 #[derive(Debug)]
 pub struct SetupCodeRejected;
@@ -26,7 +25,7 @@ fn read_initialization_token(path: &Path) -> anyhow::Result<String> {
         use std::os::unix::fs::PermissionsExt;
         let file = std::fs::File::from(open(
             path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
         let metadata = file.metadata()?;
@@ -36,7 +35,10 @@ fn read_initialization_token(path: &Path) -> anyhow::Result<String> {
         );
         file
     };
-    #[cfg(not(unix))]
+    // Owner-only, singly linked and not behind a reparse point.
+    #[cfg(windows)]
+    let file = kanto_platform::private_file::open_private(path)?;
+    #[cfg(not(any(unix, windows)))]
     let file = std::fs::File::open(path)?;
     let mut token = String::new();
     file.take(1025).read_to_string(&mut token)?;
@@ -52,7 +54,35 @@ fn read_initialization_token(path: &Path) -> anyhow::Result<String> {
 
 impl IdentityService {
     pub fn ensure_initialization_token(&self, data_dir: &Path) -> anyhow::Result<()> {
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use kanto_platform::private_file;
+            match private_file::check_directory(data_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = data_dir.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    private_file::create_private_directory(data_dir)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            let path = data_dir.join("initialization-token");
+            let mut bytes = [0; 32];
+            SysRng.try_fill_bytes(&mut bytes)?;
+            let token = format!(
+                "kinit_{}\n",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+            );
+            // Published whole; another caller's valid proof is never replaced.
+            match private_file::create_private(&path, token.as_bytes()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            read_initialization_token(&path).map(|_| ())
+        }
+        #[cfg(not(any(unix, windows)))]
         anyhow::bail!(
             "Protected initialization-token storage requires a supported native platform adapter."
         );
@@ -120,10 +150,7 @@ impl IdentityService {
             !self.owner_configured().await?,
             "Runtime is already initialized."
         );
-        anyhow::ensure!(
-            (2..=64).contains(&username.trim().len()),
-            "Username must contain 2–64 bytes."
-        );
+        let username = super::setup_username(username)?;
         anyhow::ensure!(token.len() <= 1024, SetupCodeRejected);
         self.ensure_initialization_token(data_dir)?;
         let path = data_dir.join("initialization-token");
@@ -141,7 +168,7 @@ impl IdentityService {
             "usr_{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
         );
-        self.create_initial_admin(&user, username.trim(), &password_hash, now)
+        self.create_initial_admin(&user, username, &password_hash, now)
             .await?;
         // The SQL claim is authoritative and single-use even if filesystem cleanup fails.
         if std::fs::remove_file(path).is_err() {
@@ -162,17 +189,14 @@ impl IdentityService {
             !self.owner_configured().await?,
             "Runtime is already initialized."
         );
-        anyhow::ensure!(
-            (2..=64).contains(&username.trim().len()),
-            "Username must contain 2–64 bytes."
-        );
+        let username = super::setup_username(username)?;
         let mut bytes = [0; 16];
         SysRng.try_fill_bytes(&mut bytes)?;
         let user = format!(
             "usr_{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
         );
-        self.create_local_owner(&user, username.trim(), now).await?;
+        self.create_local_owner(&user, username, now).await?;
         // The first-owner proof has no purpose once an owner exists.
         match std::fs::remove_file(data_dir.join("initialization-token")) {
             Ok(()) => {}

@@ -68,18 +68,16 @@ async fn queued_registered_editor_save_rechecks_exact_session_device_role_grant_
             let (root, store, app, resources, token, target) = fixture().await;
             let file = opened(&app, &token, &target).await;
             let now = crate::auth::http::now().unwrap();
-            let owner = store
-                .identity()
-                .authenticate(&token, now)
-                .await
-                .unwrap()
-                .unwrap();
+            let pairing_caller =
+                kanto_runtime::identity::caller::test_support::caller(&resources, "owner")
+                    .await
+                    .unwrap();
             let proof = if matches!(revoke, Revoke::Device) {
                 let endpoint = "a".repeat(64);
                 store
                     .machines()
                     .create_pairing_invitation(
-                        &owner,
+                        &pairing_caller,
                         "invite_AAAAAAAAAAAAAAAAAAAA",
                         &kanto_runtime::machines::secret_hash(&[1; 32]),
                         now + 60,
@@ -93,7 +91,7 @@ async fn queued_registered_editor_save_rechecks_exact_session_device_role_grant_
                         "invite_AAAAAAAAAAAAAAAAAAAA",
                         &[1; 32],
                         &endpoint,
-                        "device_AAAAAAAAAAAAAAAAAAAA",
+                        "dev_AAAAAAAAAAAAAAAAAAAA",
                         "Phone",
                         &[3; 32],
                         now,
@@ -105,7 +103,7 @@ async fn queued_registered_editor_save_rechecks_exact_session_device_role_grant_
                         .machines()
                         .authenticate_device_authority(
                             &endpoint,
-                            "device_AAAAAAAAAAAAAAAAAAAA",
+                            "dev_AAAAAAAAAAAAAAAAAAAA",
                             &[3; 32],
                             now,
                         )
@@ -167,7 +165,7 @@ async fn queued_registered_editor_save_rechecks_exact_session_device_role_grant_
                 Revoke::Device => {
                     assert!(store
                         .machines()
-                        .revoke_device(&owner, "device_AAAAAAAAAAAAAAAAAAAA", now)
+                        .revoke_device(&pairing_caller, "dev_AAAAAAAAAAAAAAAAAAAA")
                         .await
                         .unwrap());
                 }
@@ -217,31 +215,164 @@ async fn queued_registered_editor_save_rechecks_exact_session_device_role_grant_
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn registered_save_physical_owner_outlives_aborted_http_waiter_and_shutdown_reports_unjoined()
-{
-    let (root, _store, app, resources, token, target) = fixture().await;
-    let file = opened(&app, &token, &target).await;
+async fn abandon_begun_save(
+    app: Router,
+    resources: &RuntimeResources,
+    token: &str,
+    save: SaveFile,
+) -> Release {
     let probe = Probe::new(Stage::Begun);
     let release = Release(Arc::clone(&probe));
     resources
         .handles
         .lifecycle
         .install_file_effect_probe(Arc::clone(&probe));
-    let save = SaveFile {
-        target,
-        expected_revision: file.revision,
-        content: "physically settled".into(),
-    };
     let call = request(
         "/api/projects/editor/save",
-        Some(&token),
+        Some(token),
         json!({"request": save}),
     );
     let job = tokio::spawn(async move { app.oneshot(call).await.unwrap() });
     reached(&probe).await;
     job.abort();
     assert!(job.await.unwrap_err().is_cancelled());
+    release
+}
+
+#[cfg(target_os = "linux")]
+async fn abandoned_save_notifies_the_running_language_server() {
+    use kanto_contracts::{lsp::LspServerConfig, projects::language::*};
+    use kanto_runtime::projects::language::LiveLanguageCaller;
+
+    let (root, store, app, resources, token, mut target) = fixture().await;
+    target.path = "save.rs".into();
+    std::fs::write(root.0.join("project/save.rs"), "fn before() {}\n").unwrap();
+    let file = opened(&app, &token, &target).await;
+    let security = crate::auth::http::HttpState::new(
+        &store,
+        resources.data_dir.clone(),
+        "https://editor.test",
+    )
+    .unwrap();
+    let language = crate::host::LanguageRuntime::new(&resources, &security).unwrap();
+    let owner = resources.handles.language.get().unwrap();
+    let caller = LiveLanguageCaller::authenticate(
+        security.runtime_id.clone(),
+        store.database.clone(),
+        token.clone(),
+    )
+    .await
+    .unwrap();
+
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("python3"))
+        .find(|path| path.is_file())
+        .expect("disposable language server requires Python")
+        .canonicalize()
+        .unwrap();
+    let script = root.0.join("fake-server.py");
+    std::fs::write(
+        &script,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../runtime/src/projects/language/fake_server.py"
+        )),
+    )
+    .unwrap();
+    let registration_caller = kanto_runtime::identity::caller::AuthenticatedCaller::from_session(
+        resources.clone(),
+        token.clone(),
+    )
+    .await
+    .unwrap();
+    kanto_runtime::integrations::lsp::register_server(
+        &registration_caller,
+        LspServerConfig {
+            id: "fixture".into(),
+            language_id: "rust".into(),
+            command: python.to_str().unwrap().into(),
+            args: vec![
+                script.to_str().unwrap().into(),
+                "--save".into(),
+                "--include-text".into(),
+            ],
+            env: Default::default(),
+            file_extensions: vec!["rs".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let document = owner
+        .open(
+            &caller,
+            OpenDocument {
+                scope: LanguageScope {
+                    runtime_id: security.runtime_id,
+                    project_directory_id: target.project_directory_id.clone(),
+                    client_epoch: "editor-fixture".into(),
+                    chat_id: None,
+                },
+                path: target.path.clone(),
+                language: "rust".into(),
+                revision: 1,
+                content: file.content,
+            },
+        )
+        .await
+        .unwrap()
+        .document;
+    let reply = owner
+        .lsp(
+            &caller,
+            LanguageRequest {
+                document,
+                server_id: "fixture".into(),
+                request_id: "fixture-hover".into(),
+                operation: LanguageOperation::Hover { offset: 4 },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(reply.result, LanguageResult::Hover { .. }));
+    let content = "fn saved() {}\n";
+    let save = SaveFile {
+        target,
+        expected_revision: file.revision,
+        content: content.into(),
+    };
+    let release = abandon_begun_save(app, &resources, &token, save).await;
+    drop(release);
+    let notice = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(bytes) = std::fs::read(root.0.join("project/saved.json")) {
+                if let Ok(notice) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    break notice;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    language.shutdown(Duration::from_secs(5)).await.unwrap();
+    let notice = notice.expect("abandoning the waiter must not lose didSave");
+    assert_eq!(notice["text"].as_str(), Some(content));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_save_physical_owner_outlives_aborted_http_waiter_and_shutdown_reports_unjoined()
+{
+    #[cfg(target_os = "linux")]
+    abandoned_save_notifies_the_running_language_server().await;
+
+    let (root, _store, app, resources, token, target) = fixture().await;
+    let file = opened(&app, &token, &target).await;
+    let save = SaveFile {
+        target,
+        expected_revision: file.revision,
+        content: "physically settled".into(),
+    };
+    let release = abandon_begun_save(app, &resources, &token, save).await;
     assert_eq!(resources.handles.lifecycle.outstanding(), 1);
     let report = resources.shutdown_owned_work(Duration::ZERO).await;
     assert!(

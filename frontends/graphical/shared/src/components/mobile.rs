@@ -2,8 +2,6 @@
 mod agents;
 #[path = "mobile/attachments/main.rs"]
 mod attachments;
-#[path = "mobile/chat/main.rs"]
-mod chat;
 #[path = "mobile/composer/main.rs"]
 pub(crate) mod composer;
 #[path = "mobile/settings/main.rs"]
@@ -19,8 +17,7 @@ mod top_bar;
 
 pub(crate) use agents::MobileAgentDrawer;
 // Narrow Web/Desktop composers reuse the same nested pages, not another service.
-pub(crate) use composer::{page_height, ComposerDrawer, DrawerPage, PhoneAccess, PhoneRequestBar};
-pub(crate) use shell::MobileShell;
+pub(crate) use composer::{page_height, ComposerDrawer, DrawerPage, PhoneAccess};
 
 fn focus_mobile_surface(id: &'static str) {
     crate::primitives::focus::request(id);

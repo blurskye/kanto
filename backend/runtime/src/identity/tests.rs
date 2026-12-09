@@ -186,7 +186,7 @@ async fn bootstrap_requires_private_single_use_proof_and_persists_sessions() {
     let identity = IdentityService::new(Database::connect(&url).await.unwrap());
     identity.migrate().await.unwrap();
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
     let token_path = path.join("initialization-token");
     for broken in [
         "",
@@ -215,6 +215,26 @@ async fn bootstrap_requires_private_single_use_proof_and_persists_sessions() {
     let proof = std::fs::read_to_string(&token_path).unwrap();
     identity.ensure_initialization_token(&path).unwrap();
     assert_eq!(std::fs::read_to_string(&token_path).unwrap(), proof);
+
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(identity
+        .initialize(&path, &proof, "owner", "long password", 1)
+        .await
+        .is_err());
+    assert!(!identity.owner_configured().await.unwrap());
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let moved = path.join("private-proof");
+    std::fs::rename(&token_path, &moved).unwrap();
+    symlink(&moved, &token_path).unwrap();
+    assert!(identity
+        .initialize(&path, &proof, "owner", "long password", 1)
+        .await
+        .is_err());
+    assert!(!identity.owner_configured().await.unwrap());
+    std::fs::remove_file(&token_path).unwrap();
+    std::fs::rename(&moved, &token_path).unwrap();
+
     assert!(identity
         .initialize(&path, "wrong", "owner", "long password", 1)
         .await
@@ -303,6 +323,11 @@ async fn revoked_password_caller_cannot_install_or_replace_a_password() {
         let before = identity_queries::password_hash(&identity.database, "owner-id")
             .await
             .unwrap();
+        caller.verify().await.unwrap();
+        let replacement = identity
+            .hash_password("revoked long password")
+            .await
+            .unwrap();
         // Another session of the same owner remains enabled throughout.
         let now = crate::storage::unix_timestamp().unwrap() as i64;
         let other = identity.issue_session("owner-id", now).await.unwrap();
@@ -312,11 +337,15 @@ async fn revoked_password_caller_cannot_install_or_replace_a_password() {
             .await
             .unwrap();
         assert!(identity
+            .store_changed_password(&caller, before.as_deref(), &replacement, 4)
+            .await
+            .is_err());
+        assert!(identity
             .change_password(
                 &caller,
                 Some("original long password"),
                 "revoked long password",
-                4
+                4,
             )
             .await
             .is_err());
@@ -335,7 +364,7 @@ async fn revoked_password_caller_cannot_install_or_replace_a_password() {
 }
 
 #[tokio::test]
-async fn owner_password_changes_need_the_current_password_and_share_the_sign_in_budget() {
+async fn owner_password_changes_need_the_current_password_and_have_a_separate_budget() {
     let (identity, caller, root) = password_fixture().await;
     assert!(!identity.has_password("owner-id").await.unwrap());
     assert!(matches!(
@@ -386,28 +415,51 @@ async fn owner_password_changes_need_the_current_password_and_share_the_sign_in_
         .login("owner", "another long password", 6)
         .await
         .is_ok());
-    // Wrong current passwords spend the sign-in budget of this account, so guessing
-    // stops well before the password can be found.
-    let mut refused = false;
-    for _ in 0..20 {
-        match identity
+    // Four logins above used the same window. Exhaust it without affecting password changes.
+    for _ in 0..6 {
+        assert!(matches!(
+            identity.login("owner", "a wrong password", 7).await,
+            Err(AuthError::InvalidCredentials)
+        ));
+    }
+    assert!(matches!(
+        identity.login("owner", "another long password", 7).await,
+        Err(AuthError::RateLimited)
+    ));
+    identity
+        .change_password(
+            &caller,
+            Some("another long password"),
+            "a third long password",
+            7,
+        )
+        .await
+        .unwrap();
+    // Three checks above used the separate window.
+    for _ in 0..7 {
+        assert!(matches!(
+            identity
+                .change_password(
+                    &caller,
+                    Some("a guessed password"),
+                    "a fourth long password",
+                    7
+                )
+                .await,
+            Err(AuthError::InvalidCredentials)
+        ));
+    }
+    assert!(matches!(
+        identity
             .change_password(
                 &caller,
-                Some("a guessed password"),
-                "a third long password",
-                7,
+                Some("a third long password"),
+                "a fourth long password",
+                7
             )
-            .await
-        {
-            Err(AuthError::RateLimited) => {
-                refused = true;
-                break;
-            }
-            Err(AuthError::InvalidCredentials) => {}
-            _ => panic!("a wrong current password must never change the password"),
-        }
-    }
-    assert!(refused, "guessing is bounded by the sign-in budget");
+            .await,
+        Err(AuthError::RateLimited)
+    ));
     sqlx::query("delete from users where id='owner-id'")
         .execute(identity.database.sqlite_pool().unwrap())
         .await
@@ -468,11 +520,7 @@ async fn password_change_retires_other_sessions_links_and_stale_password_verific
         .await
         .unwrap()
         .is_none());
-    assert!(identity
-        .redeem_web_link(&link, now)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(identity.redeem_web_link(&link).await.unwrap().is_none());
     assert!(identity_queries::create_verified_session(
         &identity.database,
         "stale-verification",

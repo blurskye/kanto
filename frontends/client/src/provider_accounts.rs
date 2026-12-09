@@ -31,8 +31,15 @@ impl<T: Transport> ProviderAccountsConnection for ServiceConnection<T> {
     }
     async fn update_exported_tool(
         &self,
-        request: kanto_contracts::providers::tools::UpdateExportedToolBindingRequest,
+        mut request: kanto_contracts::providers::tools::UpdateExportedToolBindingRequest,
     ) -> Result<kanto_contracts::providers::tools::ExportedToolBindingView, ClientError> {
+        let account_id = request.account_id.trim();
+        if account_id.is_empty() {
+            return Err(ClientError::InvalidRequest);
+        }
+        if account_id.len() != request.account_id.len() {
+            request.account_id = account_id.to_owned();
+        }
         let row: kanto_contracts::providers::tools::ExportedToolBindingView = self
             .json(
                 "/api/provider/exported-tools/update",
@@ -138,11 +145,22 @@ impl<T: Transport> ProviderAccountsConnection for ServiceConnection<T> {
         }
         Ok(row)
     }
+    async fn provider_account_delete_impact(
+        &self,
+        provider: String,
+        account: String,
+    ) -> Result<AccountRemoval, ClientError> {
+        self.json(
+            "/api/provider/accounts/delete-impact",
+            json!({"provider_id":provider,"account_id":account}),
+        )
+        .await
+    }
     async fn delete_provider_account(
         &self,
         provider: String,
         account: String,
-    ) -> Result<(), ClientError> {
+    ) -> Result<AccountRemoval, ClientError> {
         self.json(
             "/api/provider/accounts/delete",
             json!({"provider_id":provider,"account_id":account}),
@@ -230,13 +248,19 @@ impl<T: Transport> ProviderAccountsConnection for ServiceConnection<T> {
         {
             return Err(ClientError::InvalidRequest);
         }
+        // Allow the runtime's egress setup and its full provider handshake.
         let row: OAuthAttemptView = self
-            .json("/api/provider/oauth/start", json!({"request":request}))
+            .json_with(
+                "/api/provider/oauth/start",
+                json!({"request":request}),
+                Deadline::Unary(std::time::Duration::from_secs(90)),
+                MAX_RESPONSE,
+            )
             .await?;
         if !request.matches_acknowledgement(&row) {
             return Err(ClientError::InvalidResponse);
         }
-        Ok(row)
+        check_oauth_link(row)
     }
     async fn provider_oauth_status(
         &self,
@@ -248,7 +272,7 @@ impl<T: Transport> ProviderAccountsConnection for ServiceConnection<T> {
         if row.id != attempt {
             return Err(ClientError::InvalidResponse);
         }
-        Ok(row)
+        check_oauth_link(row)
     }
     async fn submit_provider_oauth_redirect(
         &self,
@@ -261,6 +285,67 @@ impl<T: Transport> ProviderAccountsConnection for ServiceConnection<T> {
         )
         .await
     }
+}
+
+/// An authorization link on the expected provider's HTTPS host.
+#[cfg(any(
+    feature = "native-client",
+    feature = "browser-client",
+    feature = "iroh-client",
+    feature = "in-process-client"
+))]
+#[derive(Clone)]
+pub struct OAuthVerificationUrl(url::Url);
+
+#[cfg(any(
+    feature = "native-client",
+    feature = "browser-client",
+    feature = "iroh-client",
+    feature = "in-process-client"
+))]
+impl OAuthVerificationUrl {
+    pub fn decode(view: &OAuthAttemptView) -> Result<Self, ClientError> {
+        let host = match view.provider_id.as_str() {
+            "alibaba" => "chat.qwen.ai",
+            "claude" => "claude.ai",
+            "github_copilot" => "github.com",
+            "google" => "accounts.google.com",
+            "moonshotai" => "auth.kimi.com",
+            "openai" => "auth.openai.com",
+            "xai" => "auth.x.ai",
+            _ => return Err(ClientError::InvalidResponse),
+        };
+        let url = view
+            .verification_uri
+            .as_deref()
+            .and_then(|value| url::Url::parse(value).ok())
+            .filter(|url| {
+                url.scheme() == "https"
+                    && url.host_str() == Some(host)
+                    && url.port().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+            .ok_or(ClientError::InvalidResponse)?;
+        Ok(Self(url))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[cfg(any(
+    feature = "native-client",
+    feature = "browser-client",
+    feature = "iroh-client",
+    feature = "in-process-client"
+))]
+fn check_oauth_link(mut row: OAuthAttemptView) -> Result<OAuthAttemptView, ClientError> {
+    if row.verification_uri.is_some() {
+        row.verification_uri = Some(OAuthVerificationUrl::decode(&row)?.as_str().to_owned());
+    }
+    Ok(row)
 }
 
 fn valid_operation_id(id: &str) -> bool {

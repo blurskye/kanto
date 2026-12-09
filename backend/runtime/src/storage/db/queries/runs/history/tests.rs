@@ -98,10 +98,11 @@ async fn insert(conn: &mut sqlx::SqliteConnection, run: Run<'_>) {
         .unwrap();
 }
 
-async fn say(conn: &mut sqlx::SqliteConnection, chat: i64, content: &str) {
-    sqlx::query("insert into messages(chat_id,role,content) values($1,'assistant',$2)")
+async fn say(conn: &mut sqlx::SqliteConnection, chat: i64, run: Option<&str>, content: &str) {
+    sqlx::query("insert into messages(chat_id,role,content,run_id) values($1,'assistant',$2,$3)")
         .bind(chat)
         .bind(content)
+        .bind(run)
         .execute(conn)
         .await
         .unwrap();
@@ -130,17 +131,15 @@ async fn seed(fixture: &crate::storage::db::test_support::Fixture) -> (Principal
     let owner = fixture_principal(database, "owner").await;
     let other = fixture_principal(database, "other").await;
     let mut conn = database.pool().acquire().await.unwrap();
-    // Parent rows for the schedule capture and the connector delivery are not what this
-    // reads, so they are left out.
-    sqlx::query("pragma foreign_keys=off")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
     sqlx::query("insert into projects(id,title,location) values(1,'Kanto',null)")
         .execute(&mut *conn)
         .await
         .unwrap();
     sqlx::query("insert into bots(id,principal_id,name,icon,agent_id,ask_first,created_at) values('kanto','owner','Kanto','bot','fixture-agent','[]',0)")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("insert into bots(id,principal_id,name,icon,agent_id,ask_first,created_at) values('lead','owner','Lead','bot','fixture-agent','[]',0)")
         .execute(&mut *conn)
         .await
         .unwrap();
@@ -151,7 +150,7 @@ async fn seed(fixture: &crate::storage::db::test_support::Fixture) -> (Principal
         (4, "Test worker", Some(1), None),
         (5, "Morning briefing", None, None),
         (6, "Someone else", None, None),
-        (7, "Telegram question", None, Some("kanto")),
+        (7, "Telegram question", None, Some("lead")),
         (8, "Release checklist", Some(1), None),
     ] {
         sqlx::query("insert into chats(id,title,project_id) values($1,$2,$3)")
@@ -170,13 +169,29 @@ async fn seed(fixture: &crate::storage::db::test_support::Fixture) -> (Principal
                 .unwrap();
         }
     }
+    sqlx::query("insert into chat_bots(chat_id,bot_id,position) values(7,'kanto',1)")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     let runs = [
-        Run::new("tg", 7, T0 + 100).done(T0 + 200),
+        Run::new("tg", 7, T0 + 100)
+            .with(serde_json::json!({"bot_id":"kanto"}))
+            .done(T0 + 200),
         Run::new("settled", 1, T0 + 3600).done(T0 + 7200),
         Run::new("failed", 1, T0 + 4000).failed(T0 + 4100, "Boom\nmore detail"),
         Run::new("live", 2, T0 + 8000)
             .with(serde_json::json!({"agent_id":"sisyphus","preferred_model_id":"asked"})),
-        Run::new("w1", 3, T0 + 8100).under("live"),
+        Run::new("w1", 3, T0 + 8100)
+            .with(serde_json::json!({
+                "prompt":"Check the current assignment\nDetails",
+                "agent_id":"removed-agent",
+                "configuration":{"agents":[{
+                    "id":"removed-agent","name":"Frozen worker","is_main_agent":false,
+                    "is_subagent":true,"description":"","icon":"","provider":"","model":"",
+                    "default_thinking_variant":"","prompt":""
+                }]}
+            }))
+            .under("live"),
         Run::new("w2", 4, T0 + 8200).under("live").done(T0 + 9000),
         Run::new("wf", 8, T0 + 8300).with(serde_json::json!({"workflow":{"title":"Release"}})),
         // Began yesterday evening and ended after midnight; settled stored as a text date.
@@ -190,14 +205,45 @@ async fn seed(fixture: &crate::storage::db::test_support::Fixture) -> (Principal
     for run in runs {
         insert(&mut conn, run).await;
     }
+    // A pre-link run can prove its answer with its own completed event segment.
+    for (sequence, value) in [
+        (
+            1,
+            serde_json::json!({"type":"assistant_delta","text":"Earlier tool preamble"}),
+        ),
+        (2, serde_json::json!({"type":"assistant_message_completed"})),
+        (
+            3,
+            serde_json::json!({"type":"assistant_delta","text":"Three places "}),
+        ),
+        (
+            4,
+            serde_json::json!({"type":"assistant_delta","text":"leak samples.\nMore on each below."}),
+        ),
+        (5, serde_json::json!({"type":"assistant_message_completed"})),
+        (
+            6,
+            serde_json::json!({"type":"assistant_delta","text":"Uncompleted suffix"}),
+        ),
+    ] {
+        event(&mut conn, "settled", sequence, value).await;
+    }
     say(
         &mut conn,
         1,
+        Some("settled"),
         "Three places leak samples.\nMore on each below.",
     )
     .await;
-    say(&mut conn, 5, "  \nSent the morning briefing.").await;
-    say(&mut conn, 7, "Answered a setup question.").await;
+    say(&mut conn, 1, None, "Later answer without attribution.").await;
+    say(
+        &mut conn,
+        5,
+        Some("nightly"),
+        "  \nSent the morning briefing.",
+    )
+    .await;
+    say(&mut conn, 7, Some("tg"), "Answered a setup question.").await;
     sqlx::query("insert into worker_results(run_id,content) values('w2','Lint is clean.')")
         .execute(&mut *conn)
         .await
@@ -212,11 +258,22 @@ async fn seed(fixture: &crate::storage::db::test_support::Fixture) -> (Principal
     event(&mut conn, "live", 2, serde_json::json!({"type":"tool_started","call_id":"a","name":"bash","target":"cargo check"})).await;
     event(&mut conn, "live", 3, serde_json::json!({"type":"tool_started","call_id":"b","name":"bash","target":"cargo test -p kanto-ui"})).await;
     event(&mut conn, "live", 4, serde_json::json!({"type":"tool_result","call_id":"b","name":"bash","output":"ok","ok":true})).await;
-    sqlx::query("insert into schedule_effect_authority_captures(occurrence_id,run_id,principal_id,owner_epoch,bot_id,bot_epoch,destructive) values('occ-1','nightly','owner',1,'kanto',1,0)")
+    sqlx::raw_sql(
+        "insert into prompt_schedules(id,principal_id,revision,definition_json,paused,created_at,updated_at)
+         values('schedule','owner',1,'{}',0,1,1);
+         insert into prompt_schedule_occurrences(id,schedule_id,principal_id,schedule_revision,due_at,observed_at,manual,state,definition_json,operation_id,intent_hash,chat_id,run_id)
+         values('occ-1','schedule','owner',1,1,1,0,'submitted','{}','schedule-op','hash',5,'nightly');
+         insert into connector_connections(id,principal_id,revision,bot_id,service,definition,credential_refs)
+         values('conn-1','owner',1,'kanto','telegram','{}','{}');",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query("insert into schedule_effect_authority_captures(occurrence_id,run_id,principal_id,owner_epoch,bot_id,bot_epoch) values('occ-1','nightly','owner',1,'kanto',1)")
         .execute(&mut *conn)
         .await
         .unwrap();
-    sqlx::query("insert into connector_inbound(id,connection_id,connection_revision,binding_revision,event_id,conversation_key,sender_id,payload,state,explanation,created_at) values('in-1','conn-1',1,1,'e1','k','s','{}','done','',1)")
+    sqlx::query("insert into connector_inbound(id,connection_id,connection_revision,binding_revision,event_id,conversation_key,sender_id,payload,state,explanation,created_at) values('in-1','conn-1',1,1,'e1','k','s','{}','admitted','',1)")
         .execute(&mut *conn)
         .await
         .unwrap();
@@ -242,6 +299,7 @@ fn window(from: i64, to: i64) -> RunListRequest {
         to,
         before: None,
         limit: 50,
+        active_only: false,
     }
 }
 
@@ -259,12 +317,28 @@ async fn windows_for_today_and_yesterday_return_the_runs_that_overlap_them() {
     let (owner, other) = seed(&fixture).await;
     let db = &fixture.database;
 
+    sqlx::query("insert into agent_runs(id,chat_id,request_json,status,created_at) values('malformed',1,'{','queued',datetime($1,'unixepoch'))")
+        .bind(T0 + 1200)
+        .execute(db.pool())
+        .await
+        .unwrap();
     let today = list(db, &owner, window(T0, T0 + DAY)).await.unwrap();
     assert_eq!(
         ids(&today),
         ["wf", "w2", "w1", "live", "failed", "settled", "tg", "late"]
     );
     assert_eq!(today.next_before, None);
+    let active = list(
+        db,
+        &owner,
+        RunListRequest {
+            active_only: true,
+            ..window(T0, T0 + DAY)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&active), ["wf", "w1", "live"]);
 
     let yesterday = list(db, &owner, window(T0 - DAY, T0)).await.unwrap();
     assert_eq!(ids(&yesterday), ["late", "nightly"]);
@@ -312,6 +386,7 @@ async fn records_say_what_each_run_is_and_where_it_came_from() {
     // Both timestamp spellings turn into seconds.
     assert_eq!(find(&today, "late").settled_at, Some(T0 + 1000));
     assert_eq!(find(&today, "late").created_at, T0 - 6400);
+    assert_eq!(find(&today, "late").report, None);
 
     let live = find(&today, "live");
     assert_eq!(live.status, RunLifecycleState::Running);
@@ -323,13 +398,19 @@ async fn records_say_what_each_run_is_and_where_it_came_from() {
         "the chosen model wins over the asked one"
     );
     assert_eq!(live.worker_count, 2);
-    assert_eq!(live.step.as_deref(), Some("cargo test -p kanto-ui"));
+    // The later call completed; the older, still-open command is the active step.
+    assert_eq!(live.step.as_deref(), Some("cargo check"));
     assert_eq!(live.report, None);
 
     let w1 = find(&today, "w1");
     assert_eq!(w1.kind, RunKind::Subagent);
     assert_eq!(w1.parent_run_id.as_deref(), Some("live"));
     assert_eq!(w1.title, "Lint worker");
+    assert_eq!(
+        w1.assignment.as_deref(),
+        Some("Check the current assignment")
+    );
+    assert_eq!(w1.agent_name.as_deref(), Some("Frozen worker"));
     assert_eq!(w1.worker_count, 0);
     assert_eq!(find(&today, "w2").report.as_deref(), Some("Lint is clean."));
 
@@ -367,6 +448,18 @@ async fn records_say_what_each_run_is_and_where_it_came_from() {
         nightly.report.as_deref(),
         Some("Sent the morning briefing.")
     );
+
+    let db = &fixture.database;
+    let mut conn = db.pool().acquire().await.unwrap();
+    insert(&mut conn, Run::new("nightly-continued", 5, T0 + 10)).await;
+    sqlx::query("update agent_runs set previous_run_id='nightly' where id='nightly-continued'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    let continued = list(db, &owner, window(T0, T0 + DAY)).await.unwrap();
+    assert_eq!(find(&continued, "nightly-continued").origin, nightly.origin);
+    assert!(!super::user_started(db, "nightly-continued").await.unwrap());
 }
 
 #[tokio::test]

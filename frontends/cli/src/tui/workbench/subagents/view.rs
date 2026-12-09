@@ -1,6 +1,9 @@
 //! Compact hierarchy with a separate retained read-only detail viewport.
 use super::*;
-use crate::tui::{rendering::SPINNER, views::shell::fit_text, widgets};
+use crate::tui::{
+    rendering::SPINNER,
+    widgets::{self, fit_text},
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -25,47 +28,30 @@ pub(super) fn row_label(run: &RunNode) -> String {
         task.map(theme::task_line),
     )
 }
-pub(super) fn status(run: &RunNode) -> &str {
-    if stopping(run) {
-        return "Stopping";
-    }
+pub(super) fn status(run: &RunNode) -> &'static str {
     match run.ending {
         Some(RunEnding::Completed) => "Done",
         Some(RunEnding::Cancelled) => "Cancelled",
         Some(RunEnding::Failed) => "Didn't finish",
         Some(RunEnding::Interrupted) => "Interrupted",
-        _ => match run
-            .inspection
-            .as_ref()
-            .map(|i| i.status)
-            .or_else(|| run.worker.as_ref().map(|w| w.status))
-            .map(|status| status.as_str())
-        {
-            Some("completed") => "Done",
-            Some("cancelled") => "Cancelled",
-            Some("failed") => "Didn't finish",
-            Some("interrupted") => "Interrupted",
-            Some("queued") => "Queued",
-            Some("running") => "Running",
-            Some("waiting") => "Waiting",
-            _ => "Worker",
+        _ if stopping(run) => "Stopping",
+        _ => match run.status() {
+            Some(RunLifecycleState::Completed) => "Done",
+            Some(RunLifecycleState::Cancelled) => "Cancelled",
+            Some(RunLifecycleState::Failed) => "Didn't finish",
+            Some(RunLifecycleState::Interrupted) => "Interrupted",
+            Some(RunLifecycleState::Queued) => "Queued",
+            Some(RunLifecycleState::Running) => "Running",
+            Some(RunLifecycleState::Cancelling) => "Stopping",
+            None => "Worker",
         },
     }
 }
 pub(super) fn elapsed(run: &RunNode, now: i64) -> Option<String> {
-    let start = run.created_at?;
-    let end = match run.settled_at {
+    let start = run.started_at?;
+    let end = match run.ended_at {
         Some(end) => end,
-        None if run.ending.is_some_and(RunEnding::is_durable)
-            || run
-                .inspection
-                .as_ref()
-                .map(|i| i.status)
-                .or_else(|| run.worker.as_ref().map(|w| w.status))
-                .is_none_or(|status| !status.is_active()) =>
-        {
-            return None
-        }
+        None if run.settled() => return None,
         None => now,
     };
     let total = end.saturating_sub(start).max(0);
@@ -79,13 +65,15 @@ pub(super) fn elapsed(run: &RunNode, now: i64) -> Option<String> {
 fn stop_notice(stop: &StopState) -> Option<&str> {
     match stop {
         StopState::Pending(_) | StopState::Received => None,
-        StopState::Unknown(_) => Some("The worker may not have stopped."),
-        StopState::Failed(_) => Some("Couldn't stop the worker. Try again."),
+        StopState::Unknown(_) => Some("The worker may not have stopped. Press s to retry."),
+        StopState::Failed(_) => Some("Couldn't stop the worker."),
     }
 }
 
 fn stopping(run: &RunNode) -> bool {
-    matches!(run.stop, Some(StopState::Pending(_) | StopState::Received))
+    !run.settled()
+        && (matches!(run.stop, Some(StopState::Pending(_) | StopState::Received))
+            || run.status() == Some(RunLifecycleState::Cancelling))
 }
 
 fn draw_stop_confirmation(frame: &mut Frame<'_>, area: Rect, name: &str, no_color: bool) {
@@ -140,10 +128,7 @@ pub(crate) fn render<C: Clone>(
         .and_then(|id| pane.nodes.get(id))
         .and_then(|run| run.stop.as_ref())
         .and_then(stop_notice)
-        .or_else(|| {
-            pane.inspect_refused
-                .then_some("Couldn't open the worker. Try again.")
-        })
+        .or_else(|| selection.and_then(|id| pane.nodes.get(id)?.follow_error))
         .or(pane.error.as_deref());
     let hints: &[(&str, u8)] = if pane.detail_run.is_some() {
         &[
@@ -153,6 +138,7 @@ pub(crate) fn render<C: Clone>(
             ("v details", 4),
             ("y copy", 2),
             ("s stop", 2),
+            ("u updates", 2),
             ("o chat", 1),
         ]
     } else {
@@ -202,6 +188,19 @@ pub(crate) fn render<C: Clone>(
     if wide || pane.detail_run.is_none() {
         let list = Rect::new(body.x, body.y, list_width, body.height);
         let mut lines = Vec::new();
+        let list_notice = match (pane.refresh_failed, pane.roster_loaded, pane.more) {
+            (true, false, _) => Some("Couldn't load workers. Press r to retry."),
+            (true, true, true) => Some("Last known workers (partial). Press r to refresh."),
+            (true, true, false) => Some("Last known workers. Press r to refresh."),
+            (false, _, true) => Some("Partial list. See the chat for other workers."),
+            (false, _, false) => None,
+        };
+        if let Some(notice) = list_notice {
+            lines.push(Line::styled(
+                fit_text(notice, usize::from(list.width)),
+                muted,
+            ));
+        }
 
         let visible = (list.height as usize).saturating_sub(lines.len());
         let top = pane.selected.saturating_sub(visible.saturating_sub(1));
@@ -249,22 +248,20 @@ pub(crate) fn render<C: Clone>(
                     ratatui::text::Span::raw(" "),
                     ratatui::text::Span::styled(
                         shown_name.to_owned(),
-                        ratatui::style::Style::default().fg(theme::color(
-                            no_color,
-                            if run.parent_run_id.is_some() {
-                                theme::subagent_name_color(name(run))
-                            } else {
-                                theme::TEXT
-                            },
-                        )),
+                        ratatui::style::Style::default().fg(theme::color(no_color, theme::TEXT)),
                     ),
                     ratatui::text::Span::raw(format!("{task}{}{time}", " ".repeat(padding))),
                 ])
                 .style(style),
             );
         }
-        if rows.is_empty() {
-            lines.push(Line::styled("No subagents yet", muted));
+        if rows.is_empty() && !pane.refresh_failed && !pane.more {
+            let label = if pane.roster_loaded {
+                "No subagents yet"
+            } else {
+                "Workers not loaded"
+            };
+            lines.push(Line::styled(label, muted));
         }
         frame.render_widget(Paragraph::new(lines).style(base), list);
     }

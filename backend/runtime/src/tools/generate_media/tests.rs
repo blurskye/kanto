@@ -189,18 +189,18 @@ fn a_model_must_be_in_the_current_list_and_so_must_the_default() {
 
     settings
         .selections
-        .set(MediaKind::Image, Some(image.clone()));
+        .set(MediaKind::Image, Some(other.clone()));
     let chosen = pick(&models, &settings, MediaKind::Image, None).unwrap();
-    assert_eq!(chosen.selection, image);
+    assert_eq!(chosen.selection, other);
     let asked = pick(
         &models,
         &settings,
         MediaKind::Image,
-        Some(&model_id(&other)),
+        Some(&model_id(&image)),
     )
     .unwrap();
     assert_eq!(
-        asked.selection, other,
+        asked.selection, image,
         "an id from the list beats the default"
     );
 
@@ -349,7 +349,7 @@ fn view(state: MediaState, explanation: Option<&str>) -> MediaOperationView {
 }
 
 #[test]
-fn a_failed_generation_is_explained_and_never_retried() {
+fn generation_failure_messages_explain_the_outcome() {
     for state in [
         MediaState::Failed,
         MediaState::CancelledBeforeDispatch,

@@ -2,6 +2,17 @@
 
 use super::*;
 
+pub(super) fn unix_nanos(time: std::time::SystemTime) -> Result<i64> {
+    Ok(i64::try_from(
+        time.duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+    )?)
+}
+
+fn before_deadline(deadline: i64) -> Result<bool> {
+    let now = unix_nanos(std::time::SystemTime::now())?;
+    Ok(now < deadline)
+}
+
 /// Existing connector delivery calls this immediately before its durable send
 /// claim, retaining the original hook invocation ID in its outbox intent. It
 /// does NOT authorize a different bot/destination or send an external message.
@@ -10,9 +21,10 @@ pub async fn require_notification_effect(
     invocation_id: &str,
 ) -> Result<()> {
     validation::id(invocation_id)?;
-    let (view, capture) = q::notification_continuation(&resources.store.database, invocation_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Hook notification continuation unavailable."))?;
+    let (view, capture, deadline) =
+        q::notification_continuation(&resources.store.database, invocation_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Hook notification continuation unavailable."))?;
     ensure!(
         view.state == HookInvocationState::Running,
         "Hook notification is no longer eligible; pending/unknown outcomes are not replayed."
@@ -32,8 +44,7 @@ pub async fn require_notification_effect(
         "Invocation is not a connector notification."
     );
     ensure!(
-        crate::storage::unix_timestamp()? as i64
-            <= view.started_at + i64::from(hook.definition.draft.timeout_seconds),
+        before_deadline(deadline)?,
         "Hook notification deadline expired; no new send."
     );
     let run = capture
@@ -48,7 +59,7 @@ pub async fn require_notification_effect(
         resources,
         &request,
         run,
-        &capture.id,
+        Arc::new(capture.clone()),
         view.event,
         false,
         Arc::new(|_| {
@@ -58,7 +69,12 @@ pub async fn require_notification_effect(
         }),
     )
     .await?;
-    current(&context, hook).await
+    current(&context, hook).await?;
+    ensure!(
+        before_deadline(deadline)?,
+        "Hook notification deadline expired; no new send."
+    );
+    Ok(())
 }
 /// Final connector enqueue/send claim callback. Composition installs this only
 /// on the connector runtime sharing resources.store.database; the opaque tx
@@ -75,7 +91,7 @@ pub async fn require_notification_effect_in(
         "Runtime stopped before notification claim."
     );
     let now = crate::storage::unix_timestamp()? as i64;
-    let (view, capture) = q::notification_continuation_in(tx, invocation_id)
+    let (view, capture, deadline) = q::notification_continuation_in(tx, invocation_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Original notification invocation unavailable."))?;
     ensure!(
@@ -102,12 +118,8 @@ pub async fn require_notification_effect_in(
             && hook.definition.draft.event == view.event,
         "Notification Bot/event differs from captured intent."
     );
-    let deadline = view
-        .started_at
-        .checked_add(i64::from(hook.definition.draft.timeout_seconds))
-        .ok_or_else(|| anyhow::anyhow!("Notification deadline invalid."))?;
     ensure!(
-        now <= deadline && q::active_in(tx, &capture.principal_id, hook).await?,
+        before_deadline(deadline)? && q::active_in(tx, &capture.principal_id, hook).await?,
         "Notification expired or hook activation was revoked."
     );
     ensure!(
@@ -187,6 +199,10 @@ pub async fn require_notification_effect_in(
     ensure!(
         !resources.handles.lifecycle.is_stopping(),
         "Runtime stopped before final notification claim."
+    );
+    ensure!(
+        before_deadline(deadline)?,
+        "Hook notification deadline expired; no new send."
     );
     Ok(())
 }

@@ -62,6 +62,16 @@ pub struct ProviderAccountView {
     #[serde(default)]
     pub plan: Option<String>,
 }
+impl ProviderAccountView {
+    /// Whether this account can be selected for use.
+    pub fn is_ready(&self) -> bool {
+        self.enabled
+            && self.credential_present
+            && !self.claim_required
+            && self.connection_message.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshProviderAccountRequest {
@@ -229,4 +239,10 @@ mod tests {
         assert!(!value.contains("api_key"));
         assert!(!value.contains("credential_blob"));
     }
+}
+
+/// Number of configured pool targets affected by an account removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRemoval {
+    pub pool_routes: u64,
 }

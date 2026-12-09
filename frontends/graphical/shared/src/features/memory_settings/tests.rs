@@ -1,66 +1,31 @@
 use super::*;
 use kanto_contracts::memory::{MemoryLifecycle, MemoryScope};
 
-fn snapshot(mode: MemoryMode) -> MemorySettingsSnapshot {
+fn snapshot(mode: MemoryLayers) -> MemorySettingsSnapshot {
     MemorySettingsSnapshot {
         revision: 1,
         settings: MemorySettings {
-            mode,
+            layers: mode,
             ..MemorySettings::default()
         },
     }
 }
 #[test]
-fn invalid_budget_draft_is_retained_and_cannot_be_published_as_old_value() {
-    let base = snapshot(MemoryMode::Direct);
-    let mut draft = SettingsDraft::new(base.clone());
-    draft.budget.clear();
-    draft.edited();
-    assert!(draft.dirty());
-    assert!(draft.request().is_none());
-    let mut acknowledged = base;
-    acknowledged.revision = 2;
-    draft.accept(acknowledged);
-    assert_eq!(draft.budget, "");
-    draft.budget = "1024".into();
-    assert_eq!(
-        draft.request().unwrap().settings.context_budget_tokens,
-        1024
-    );
-}
-#[test]
 fn saved_settings_do_not_consume_later_edits_or_composition() {
-    let mut draft = SettingsDraft::new(snapshot(MemoryMode::Off));
-    draft.value.mode = MemoryMode::Direct;
+    let mut draft = SettingsDraft::new(snapshot(MemoryLayers::OFF));
+    draft.value.layers = MemoryLayers::LEARNER;
     draft.edited();
     let request = draft.request().unwrap();
-    draft.budget = "512".into();
+    draft.value.layers.file = false;
     draft.edited();
     draft.composing = true;
     draft.accept(MemorySettingsSnapshot {
         revision: 2,
         ..request
     });
-    assert_eq!(draft.base.settings.mode, MemoryMode::Direct);
-    assert_eq!(draft.budget, "512");
+    assert_eq!(draft.base.settings.layers, MemoryLayers::LEARNER);
+    assert_eq!(draft.value.layers.file, false);
     assert!(draft.composing);
-}
-#[test]
-fn budget_only_applies_while_memory_is_on() {
-    let mut draft = SettingsDraft::new(snapshot(MemoryMode::Off));
-    draft.budget = "not a number".into();
-    draft.edited();
-    assert!(!draft.dirty());
-    assert!(draft.numbers_valid());
-    draft.value.mode = MemoryMode::File;
-    assert!(draft.dirty());
-    assert!(!draft.numbers_valid());
-    assert!(draft.request().is_none());
-    draft.budget = "4096".into();
-    assert_eq!(
-        draft.request().unwrap().settings.context_budget_tokens,
-        4096
-    );
 }
 fn stored_memory() -> StoredMemory {
     StoredMemory {
@@ -96,7 +61,7 @@ fn keeping_an_edit_on_a_newer_version_keeps_the_other_changes() {
     };
     editor.rebase(&newer);
     assert_eq!(editor.base, newer);
-    let request = editor.correction(4, "mutation".into());
+    let request = editor.correction(4, "mutation".into()).unwrap();
     assert_eq!(request.expected_version, 4);
     assert_eq!(request.folder, "work/release");
     assert_eq!(request.when, None);
@@ -122,6 +87,7 @@ fn a_saved_correction_leaves_the_row_clean_when_the_store_normalized_it() {
 fn pagination_belongs_to_the_executed_search_not_the_search_input() {
     let records = RecordPages {
         query: "old query".into(),
+        after: Some("record".into()),
         page: Some(MemoryPage {
             records: vec![stored_memory()],
             more: true,
@@ -240,41 +206,45 @@ fn record_pages((memory,): (StoredMemory,)) -> Element {
     rsx! {}
 }
 #[test]
-fn pin_toggle_changes_only_the_pin_and_ignores_unsaved_edits() {
-    let base = StoredMemory {
+fn a_match_says_whose_it_is_its_branch_and_its_age() {
+    let memory = |scope, folder: &str, at: &str| StoredMemory {
         id: "record".into(),
         version: 7,
-        scope: MemoryScope::User,
+        scope,
         scope_id: 0,
-        owner_id: "owner".into(),
+        owner_id: "bot-1".into(),
         title: "Coffee".into(),
-        folder: "personal".into(),
+        folder: folder.into(),
         kind: MemoryKind::Preference,
-        when: Some("mornings".into()),
+        when: None,
         content: "Black, no sugar".into(),
         pinned: false,
         lifecycle: MemoryLifecycle::Active,
-        provenance: "explicit".into(),
+        provenance: "learned".into(),
         sources: vec![],
         desired_embedding_space: None,
-        updated_at: "now".into(),
+        updated_at: at.into(),
     };
-    let mut editor = RecordEditor::new(base.clone());
-    editor.title = "Unsaved title".into();
-    editor.folder = "other".into();
-    let request = editor.pin_toggle(9, "mutation".into());
-    assert_eq!(request.chat_id, 9);
-    assert_eq!(request.expected_version, 7);
-    assert!(request.pinned);
+    let now = 1_000 + 3 * 86_400;
     assert_eq!(
-        (
-            request.title,
-            request.folder,
-            request.kind,
-            request.when,
-            request.content
+        records::where_and_when(
+            &memory(MemoryScope::User, "study/ethics", "1000"),
+            None,
+            now
         ),
-        (base.title, base.folder, base.kind, base.when, base.content)
+        "About you › Study › Ethics · 3d"
+    );
+    assert_eq!(
+        records::where_and_when(&memory(MemoryScope::Bot, "", "1000"), Some("Kanto"), 1_030),
+        "Kanto · now"
+    );
+    assert_eq!(
+        records::where_and_when(&memory(MemoryScope::Bot, "", "1000"), None, 1_000 + 7_200),
+        "A removed bot · 2h"
+    );
+    assert_eq!(
+        records::where_and_when(&memory(MemoryScope::Project, "", "not a time"), None, now),
+        "This project"
     );
 }
 #[test]
@@ -300,7 +270,7 @@ fn correction_sends_normalized_folder_and_blank_when_as_none() {
     editor.folder = "  Work/Deploy ".into();
     editor.when = "  ".into();
     assert!(editor.problem().is_none());
-    let request = editor.correction(4, "mutation".into());
+    let request = editor.correction(4, "mutation".into()).unwrap();
     assert_eq!(request.folder, "work/deploy");
     assert_eq!(request.when, None);
     assert!(request.pinned);
@@ -311,7 +281,7 @@ fn correction_sends_normalized_folder_and_blank_when_as_none() {
 
 #[test]
 fn provider_selection_requires_separate_explicit_consent_and_preserves_exact_request() {
-    let mut draft = SettingsDraft::new(snapshot(MemoryMode::Direct));
+    let mut draft = SettingsDraft::new(snapshot(MemoryLayers::LEARNER));
     draft.value.embedding_descriptor = Some("provider-owned-space".into());
     draft.edited();
     assert!(draft.request().is_none());
@@ -329,4 +299,52 @@ fn provider_selection_requires_separate_explicit_consent_and_preserves_exact_req
         draft.request().unwrap().settings.provider_embedding,
         Some(binding)
     );
+}
+#[test]
+fn download_progress_reads_as_a_share_once_the_size_is_known() {
+    use kanto_contracts::memory::EmbeddingDownloadProgress;
+    assert_eq!(page::download_meta(None), "Downloading");
+    let unsized_file = EmbeddingDownloadProgress {
+        files_completed: 0,
+        files_total: 2,
+        bytes_received: 10,
+        bytes_total: None,
+    };
+    assert_eq!(page::download_meta(Some(&unsized_file)), "Downloading");
+    let half_of_second = EmbeddingDownloadProgress {
+        files_completed: 1,
+        files_total: 2,
+        bytes_received: 50,
+        bytes_total: Some(100),
+    };
+    assert_eq!(
+        page::download_meta(Some(&half_of_second)),
+        "Downloading 75%"
+    );
+    let overrun = EmbeddingDownloadProgress {
+        files_completed: 3,
+        files_total: 2,
+        bytes_received: 500,
+        bytes_total: Some(100),
+    };
+    assert_eq!(page::download_meta(Some(&overrun)), "Downloading 100%");
+}
+#[test]
+fn a_rebuild_shows_its_share_until_nothing_waits() {
+    use kanto_contracts::memory::MemoryIndexState;
+    let index = |pending, leased, committed| MemoryIndexState {
+        unknown: 0,
+        pending,
+        leased,
+        failed: 0,
+        committed,
+    };
+    assert_eq!(page::embedded_share(&index(3, 1, 4)), Some(50));
+    assert_eq!(page::embedded_share(&index(1, 0, 999)), Some(99));
+    assert_eq!(page::embedded_share(&index(0, 0, 8)), None);
+    assert_eq!(
+        page::embed_ask(1),
+        "1 memory. Embed them to search by meaning, or start over with nothing learned."
+    );
+    assert!(page::embed_ask(12).starts_with("12 memories."));
 }

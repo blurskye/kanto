@@ -7,7 +7,7 @@ pub mod token_plan;
 
 use super::api_key::ApiKeyProtocolAdapter;
 
-pub static ADAPTER: ApiKeyProtocolAdapter = ApiKeyProtocolAdapter::new(&CONFIG).with_thinking_controls(thinking_controls);
+pub static ADAPTER: ApiKeyProtocolAdapter = ApiKeyProtocolAdapter::new(&CONFIG);
 pub use kanto_contracts::providers::inventory::ALIBABA as CONFIG;
 
 static ADAPTERS: [&'static dyn super::ProviderAdapter; 4] = [
@@ -18,10 +18,4 @@ static ADAPTERS: [&'static dyn super::ProviderAdapter; 4] = [
 ];
 pub(crate) fn adapters() -> &'static [&'static dyn super::ProviderAdapter] {
     &ADAPTERS
-}
-
-
-fn thinking_controls(model: &crate::providers::Model) -> crate::providers::model_settings::ThinkingControls {
-    use crate::providers::model_settings::{ThinkingControls, ThinkingToggle, ThinkingBudget};
-    ThinkingControls::advertised(model, ThinkingToggle::EnableThinking, Some(ThinkingBudget::Alibaba))
 }

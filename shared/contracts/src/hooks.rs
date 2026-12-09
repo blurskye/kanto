@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 
 pub const HOOK_SCHEMA_VERSION: u16 = 1;
 pub const MAX_HOOKS: usize = 200;
-pub const MAX_METADATA_BYTES: usize = 16 * 1024;
+/// At most 32 definitions, each stored in at most 64 KiB of JSON.
+pub const HOOK_LIST_PAGE_SIZE: usize = 32;
+// A 4096-byte tool path can be escaped in both the target and snapshot.
+pub const MAX_METADATA_BYTES: usize = 64 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,12 +35,27 @@ impl HookEventKind {
         Self::Failed,
         Self::NeedsYou,
     ];
+    pub fn has_tool_filters(self) -> bool {
+        matches!(
+            self,
+            Self::BeforeTool | Self::AfterTool | Self::AfterFileEdit
+        )
+    }
+
     pub fn is_gate(self) -> bool {
         matches!(
             self,
             Self::BeforeRun | Self::BeforeTool | Self::BeforeSuccess
         )
     }
+    /// Whether the event can match an exact file target.
+    pub fn supports_file_globs(self) -> bool {
+        matches!(
+            self,
+            Self::BeforeTool | Self::AfterTool | Self::AfterFileEdit
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::BeforeRun => "Before run",
@@ -91,6 +109,9 @@ pub struct HookFilter {
     /// Project-relative glob; matched against canonical path, never evaluated as code.
     pub file_globs: Vec<String>,
     pub outcomes: Vec<HookOriginalOutcome>,
+    /// Match the full shell command, without evaluating it as code.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_patterns: Vec<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,12 +126,14 @@ pub struct HookSecretBinding {
     pub expected_revision: i64,
     pub environment_name: String,
 }
+/// A program a hook runs. Its scope picks the folder: a hook for one project runs in
+/// that project; any other runs in the project of the run that set it off, through that
+/// run's own engine and access.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookCommand {
     pub executable: String,
     pub arguments: Vec<String>,
-    pub directory_id: String,
     pub cwd: String,
     pub secrets: Vec<HookSecretBinding>,
 }
@@ -156,6 +179,35 @@ pub enum HookAction {
     },
 }
 impl HookAction {
+    pub fn command(&self) -> Option<&HookCommand> {
+        match self {
+            Self::Command { command }
+            | Self::ManagedFormatter { command }
+            | Self::Check {
+                check: HookCheck::Command { command },
+            } => Some(command),
+            Self::Check {
+                check: HookCheck::FileExists { .. } | HookCheck::FileRevisionUnchanged,
+            }
+            | Self::ConnectorNotification { .. } => None,
+        }
+    }
+
+    /// The fixed project a file check reads. A command has none: its scope decides.
+    pub fn directory_id(&self) -> Option<&str> {
+        match self {
+            Self::Check {
+                check: HookCheck::FileExists { directory_id, .. },
+            } => Some(directory_id),
+            Self::Command { .. }
+            | Self::Check {
+                check: HookCheck::Command { .. } | HookCheck::FileRevisionUnchanged,
+            }
+            | Self::ManagedFormatter { .. }
+            | Self::ConnectorNotification { .. } => None,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Command { .. } => "Command",
@@ -314,26 +366,20 @@ pub struct HookGateView {
 mod tests {
     use super::*;
     #[test]
-    fn every_event_is_listed_once() {
-        let names: std::collections::BTreeSet<String> = HookEventKind::ALL
-            .iter()
-            .map(|event| serde_json::to_string(event).unwrap())
-            .collect();
-        assert_eq!(names.len(), HookEventKind::ALL.len());
-        // A new variant must be added to ALL: this match stops compiling until it is.
-        for event in HookEventKind::ALL {
-            match event {
-                HookEventKind::BeforeRun
-                | HookEventKind::BeforeTool
-                | HookEventKind::AfterTool
-                | HookEventKind::AfterFileEdit
-                | HookEventKind::BeforeSuccess
-                | HookEventKind::Finished
-                | HookEventKind::Failed
-                | HookEventKind::NeedsYou => {}
-            }
-        }
-        assert!(HookEventKind::ALL.contains(&HookEventKind::NeedsYou));
+    fn editor_events_have_stable_names_and_order() {
+        assert_eq!(
+            serde_json::to_value(HookEventKind::ALL).unwrap(),
+            serde_json::json!([
+                "before_run",
+                "before_tool",
+                "after_tool",
+                "after_file_edit",
+                "before_success",
+                "finished",
+                "failed",
+                "needs_you"
+            ])
+        );
     }
     #[test]
     fn public_intent_rejects_authority_and_unknown_fields() {
@@ -345,7 +391,6 @@ mod tests {
         let command = HookCommand {
             executable: "sensitive-executable".into(),
             arguments: vec!["sensitive-argument".into()],
-            directory_id: "d".into(),
             cwd: ".".into(),
             secrets: vec![HookSecretBinding {
                 secret_id: "secret-name".into(),

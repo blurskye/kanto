@@ -1,12 +1,9 @@
 //! Shared presentation semantics consumed by graphical and terminal renderers.
 
 pub mod access;
-pub mod agent_face;
 pub mod agents;
 pub mod appearance;
 pub mod bot_face;
-pub mod bots;
-pub mod chat_input;
 pub mod connection_methods;
 pub mod connectors;
 pub mod diffs;
@@ -24,6 +21,7 @@ pub mod scope_label;
 pub mod secrets;
 pub mod skills;
 pub mod subagent_bar;
+pub mod syntax;
 pub mod tool_output;
 pub mod tool_policy;
 pub mod tool_summary;

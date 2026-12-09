@@ -1,26 +1,6 @@
 //! Received terminal framing for the ONE provider transport, shared by native
 //! HTTP/WebSocket and ingress. EOF/output alone never establishes completion.
-use kanto_contracts::providers::wire::{ChatStreamEvent, FinishReason};
-
-/// Whether a turn's final finish reason completes it, given the tool calls that
-/// actually arrived. This is the single reading of provider stream termination:
-/// transport framing, attempt validation and usage settlement all ask it. A
-/// clean `Stop`, or `ToolCalls` with calls in hand, is a complete end without a
-/// separate `Done` frame; length cutoffs, filters, error and unknown reasons,
-/// and a stream that never named a reason, are not.
-pub fn completes_turn(reason: Option<&FinishReason>, tool_calls: usize) -> bool {
-    match reason {
-        Some(FinishReason::Stop) => true,
-        Some(FinishReason::ToolCalls) => tool_calls > 0,
-        Some(
-            FinishReason::Length
-            | FinishReason::ContentFilter
-            | FinishReason::Error
-            | FinishReason::Other(_),
-        )
-        | None => false,
-    }
-}
+use kanto_contracts::providers::wire::{completes_turn, ChatStreamEvent, FinishReason};
 
 #[derive(Default)]
 pub struct StreamFraming {
@@ -55,7 +35,20 @@ impl StreamFraming {
     /// Only after the original transport/parser returned cleanly. A parser's
     /// own Done is not duplicated; any error or unterminated prefix stays open.
     pub fn closing(&self) -> Option<ChatStreamEvent> {
-        (!self.done && self.terminal && !self.failed).then_some(ChatStreamEvent::Done)
+        if self.done {
+            None
+        } else {
+            self.deferred_closing()
+        }
+    }
+
+    pub(super) fn received_done(&self) -> bool {
+        self.done
+    }
+
+    /// An accepted relay withholds even an explicit Done until settlement.
+    pub(super) fn deferred_closing(&self) -> Option<ChatStreamEvent> {
+        (self.terminal && !self.failed).then_some(ChatStreamEvent::Done)
     }
 }
 
@@ -71,7 +64,7 @@ mod tests {
             FinishReason::Length,
             FinishReason::ContentFilter,
             FinishReason::Error,
-            FinishReason::Other("unrecognized_future_state".into()),
+            FinishReason::Unknown,
         ] {
             assert!(!completes_turn(Some(&reason), 1), "{reason:?} completed");
         }
@@ -93,6 +86,7 @@ mod tests {
         assert_eq!(state.closing(), Some(ChatStreamEvent::Done));
         state.observe(&ChatStreamEvent::Done);
         assert!(state.closing().is_none());
+        assert_eq!(state.deferred_closing(), Some(ChatStreamEvent::Done));
         state.observe(&ChatStreamEvent::Error {
             message: "original failed".into(),
             retryable: false,

@@ -21,17 +21,11 @@ pub type LoginResponse = (
     dioxus::fullstack::Json<SessionBinding>,
 );
 
-#[post("/api/auth/status", headers: dioxus::fullstack::HeaderMap, state: Extension<HttpState>, device: Option<Extension<http::VerifiedDevice>>)]
+#[post("/api/auth/status", state: Extension<HttpState>, principal: Option<Extension<kanto_runtime::identity::Principal>>, session: Option<Extension<http::VerifiedSession>>)]
 pub async fn auth_status() -> Result<AuthStatus, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let principal = if let Some(device) = device {
-            Some(device.0 .0)
-        } else {
-            http::principal(&state, &headers)
-                .await
-                .map_err(status_error)?
-        };
+        let principal = principal.map(|value| value.0);
         let username = match principal.as_ref() {
             Some(principal) => state
                 .identity
@@ -49,15 +43,10 @@ pub async fn auth_status() -> Result<AuthStatus, ServerFnError> {
                 .map_err(unavailable)?,
             None => false,
         };
-        let binding = match (
-            &principal_id,
-            http::credential(&headers).map_err(status_error)?,
-        ) {
-            (Some(principal), Some(credential)) => {
-                Some(binding(&state, principal, credential.token()))
-            }
-            _ => None,
-        };
+        let binding = principal_id
+            .as_deref()
+            .zip(session.as_ref())
+            .map(|(principal, session)| binding(&state, principal, &session.token));
         Ok(AuthStatus {
             setup_required: !state
                 .identity
@@ -88,6 +77,7 @@ pub async fn login(username: String, password: String) -> Result<LoginResponse, 
             .map_err(|error| ServerFnError::ServerError {
                 code: match error {
                     AuthError::InvalidCredentials => 401,
+                    AuthError::InvalidNewPassword => 400,
                     AuthError::RateLimited => 429,
                     AuthError::Unavailable(_) => 503,
                 },
@@ -100,7 +90,7 @@ pub async fn login(username: String, password: String) -> Result<LoginResponse, 
     unreachable!("the generated client invokes the backend")
 }
 
-#[post("/api/auth/logout", headers: dioxus::fullstack::HeaderMap, state: Extension<HttpState>)]
+#[post("/api/auth/logout", state: Extension<HttpState>, session: Option<Extension<http::VerifiedSession>>)]
 pub async fn logout() -> Result<
     (
         dioxus::fullstack::SetHeader<dioxus::fullstack::SetCookie>,
@@ -110,10 +100,10 @@ pub async fn logout() -> Result<
 > {
     #[cfg(feature = "server")]
     {
-        if let Some(credential) = http::credential(&headers).map_err(status_error)? {
+        if let Some(session) = session {
             state
                 .identity
-                .revoke_session(credential.token())
+                .revoke_session(&session.token)
                 .await
                 .map_err(unavailable)?;
         }
@@ -134,19 +124,17 @@ pub async fn set_owner_password(
     #[cfg(feature = "server")]
     {
         use kanto_runtime::identity::AuthError;
-        if !(10..=1024).contains(&password.len()) {
-            return Err(ServerFnError::ServerError {
-                code: 400,
-                message: "Password must contain 10–1024 bytes.".into(),
-                details: None,
-            });
-        }
         let now = http::now().map_err(status_error)?;
         state
             .identity
             .change_password(&caller, current_password.as_deref(), &password, now)
             .await
             .map_err(|error| match error {
+                AuthError::InvalidNewPassword => ServerFnError::ServerError {
+                    code: 400,
+                    message: error.to_string(),
+                    details: None,
+                },
                 AuthError::InvalidCredentials => ServerFnError::ServerError {
                     code: 401,
                     message: "Current password is incorrect.".into(),

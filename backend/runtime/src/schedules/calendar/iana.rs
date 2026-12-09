@@ -5,12 +5,10 @@
 //! `NextValid` is the first instant after a database gap, not a guessed DST
 //! duration added to the requested wall time.
 
-use super::{Calendar, FixedCalendar, LocalResolution};
+use super::{Calendar, LocalResolution};
 use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
-use chrono_tz::{GapInfo, Tz, TZ_VARIANTS};
+use chrono_tz::{GapInfo, Tz};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime};
-
-pub const FIXED_OFFSET_SUPPORT: &str = "UTC or UTC±HH:MM (fixed offset, at most ±14:00)";
 
 /// Safe, typed failures; caller-supplied text is never echoed into diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,31 +33,10 @@ impl std::error::Error for CalendarError {}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IanaCalendar;
 
-impl IanaCalendar {
-    pub const fn new() -> Self {
-        Self
-    }
-
-    pub fn database_version() -> &'static str {
-        chrono_tz::IANA_TZDB_VERSION
-    }
-
-    /// All names, including database links. Fixed-offset syntax is supported
-    /// separately, not advertised as a collection of invented IANA zones.
-    pub fn iana_zones() -> impl ExactSizeIterator<Item = &'static str> {
-        TZ_VARIANTS.iter().map(|zone| zone.name())
-    }
-}
-
 impl Calendar for IanaCalendar {
     fn date_at(&self, timezone: &str, at: i64) -> anyhow::Result<Date> {
         if let Ok(offset) = super::offset(timezone) {
-            // FixedCalendar uses `to_offset`, which may panic at Date::MIN/MAX.
-            // Check the same conversion before delegating to its one owner.
-            checked_timestamp(at)?
-                .checked_to_offset(offset)
-                .ok_or(CalendarError::OutOfRange)?;
-            return FixedCalendar.date_at(timezone, at);
+            return Ok(super::fixed_date_at(offset, at)?);
         }
         let zone = parse_zone(timezone)?;
         checked_timestamp(at)?;
@@ -81,13 +58,7 @@ impl Calendar for IanaCalendar {
 
     fn resolve(&self, timezone: &str, local: PrimitiveDateTime) -> anyhow::Result<LocalResolution> {
         if let Ok(offset) = super::offset(timezone) {
-            let at = local
-                .assume_utc()
-                .unix_timestamp()
-                .checked_sub(i64::from(offset.whole_seconds()))
-                .ok_or(CalendarError::OutOfRange)?;
-            checked_timestamp(at)?;
-            return FixedCalendar.resolve(timezone, local);
+            return Ok(super::resolve_fixed(offset, local)?);
         }
         let zone = parse_zone(timezone)?;
         let local = to_chrono_local(local)?;
@@ -117,7 +88,7 @@ impl Calendar for IanaCalendar {
     }
 
     fn supports(&self, timezone: &str) -> bool {
-        FixedCalendar.supports(timezone) || parse_zone(timezone).is_ok()
+        super::offset(timezone).is_ok() || parse_zone(timezone).is_ok()
     }
 }
 
@@ -127,7 +98,7 @@ fn parse_zone(name: &str) -> Result<Tz, CalendarError> {
     name.parse().map_err(|_| CalendarError::UnknownTimezone)
 }
 
-fn checked_timestamp(at: i64) -> Result<OffsetDateTime, CalendarError> {
+pub(super) fn checked_timestamp(at: i64) -> Result<OffsetDateTime, CalendarError> {
     OffsetDateTime::from_unix_timestamp(at).map_err(|_| CalendarError::OutOfRange)
 }
 

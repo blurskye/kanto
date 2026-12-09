@@ -1,14 +1,14 @@
 //! Device preferences and actual native permission/delivery owner.
 mod phone;
-use super::general::DeviceSaveFeedback;
+use super::general::{DeviceLoadFeedback, DeviceSaveFeedback};
 use crate::{
     features::{
         device_preferences::{Change, DeviceExperience, DeviceSetting},
         notifications::Notifications,
     },
     models::AppState,
-    platform::notifications::Permission,
-    primitives::controls::{Button, Input, Section},
+    platform::notifications::{BrowserPermission, Permission},
+    primitives::controls::Button,
 };
 use dioxus::prelude::*;
 use kanto_contracts::device_preferences::{NotificationKind, QuietHours};
@@ -51,7 +51,6 @@ fn reconnect(
     owner: Notifications,
     device: DeviceExperience,
     mut pending: Signal<bool>,
-    mut failed: Signal<bool>,
 ) {
     if *pending.peek() || !*owner.ready.peek() || !*device.ready.peek() || *device.saving.peek() {
         return;
@@ -61,7 +60,6 @@ fn reconnect(
         return;
     }
     pending.set(true);
-    failed.set(false);
     let revision = device.value.peek().revision;
     source.clone().spawn(async move {
         let result = request_baseline(&source, &owner, device, revision).await;
@@ -69,9 +67,7 @@ fn reconnect(
             *pending = false;
         }
         if source.runtime_current() && result.is_err() {
-            if let Ok(mut failed) = failed.try_write() {
-                *failed = true;
-            }
+            crate::features::notice::show(app, "Couldn't reconnect.");
         }
     });
 }
@@ -84,7 +80,7 @@ fn set_kind(
     match kind {
         NotificationKind::Completion => next.completion = enabled,
         NotificationKind::BotAsk => next.bot_ask = enabled,
-        NotificationKind::Question => next.question = enabled,
+        NotificationKind::Question | NotificationKind::SignIn => next.question = enabled,
         NotificationKind::Failure => next.failure = enabled,
         NotificationKind::Schedule => next.schedule = enabled,
         NotificationKind::LowQuota | NotificationKind::ExhaustedQuota => next.quota = enabled,
@@ -92,13 +88,83 @@ fn set_kind(
     }
 }
 
-#[component]
-fn NotificationActionError(failed: bool, message: &'static str) -> Element {
-    rsx! {
-        if failed {
-            p { role: "alert", class: "sk-alert", "{message}" }
-        }
+/// Every device shows these, each with its own line icon.
+const KINDS: [(NotificationKind, &str, &str); 5] = [
+    (NotificationKind::Completion, "Run finished", "check"),
+    (NotificationKind::BotAsk, "Approval needed", "shield"),
+    (NotificationKind::Question, "Question for you", "help"),
+    (NotificationKind::Failure, "Run failed", "x"),
+    (NotificationKind::LowQuota, "Quota low", "gauge"),
+];
+/// The wide layout also lists these two.
+const DESKTOP_KINDS: [(NotificationKind, &str, &str); 2] = [
+    (NotificationKind::Schedule, "Scheduled results", "calendar"),
+    (
+        NotificationKind::ResetExpiry,
+        "Unused resets expiring",
+        "clock",
+    ),
+];
+
+fn save_notifications(
+    app: Signal<AppState>,
+    device: DeviceExperience,
+    edit: &dyn Fn(&mut kanto_contracts::device_preferences::NotificationPreferences),
+) {
+    let mut next = device.value.peek().notifications;
+    edit(&mut next);
+    device.change(
+        app,
+        device.value.peek().revision,
+        Change::Notifications(next),
+    );
+}
+
+/// Moves one end of the saved quiet hours. Equal ends are refused with a notice.
+fn set_quiet(
+    app: Signal<AppState>,
+    device: DeviceExperience,
+    start: Option<u16>,
+    end: Option<u16>,
+) {
+    let Some(mut hours) = device.value.peek().notifications.quiet_hours else {
+        return;
+    };
+    hours.start_minute = start.unwrap_or(hours.start_minute);
+    hours.end_minute = end.unwrap_or(hours.end_minute);
+    if !hours.valid() {
+        crate::features::notice::show(app, "Start and end can't be the same.");
+        return;
     }
+    save_notifications(app, device, &|next| next.quiet_hours = Some(hours));
+}
+
+/// Half-hour steps, plus the saved minute when it falls between them.
+fn time_options(minute: u16) -> Vec<crate::components::shared::dropdown::DropdownOption> {
+    let mut minutes: Vec<u16> = (0..1440).step_by(30).collect();
+    if !minutes.contains(&minute) {
+        minutes.push(minute);
+        minutes.sort_unstable();
+    }
+    minutes
+        .into_iter()
+        .map(|m| crate::components::shared::dropdown::DropdownOption {
+            value: time_string(m),
+            label: time_string(m),
+        })
+        .collect()
+}
+
+/// Whether the permission card has anything to show for this permission.
+fn permission_shown(permission: &Permission) -> bool {
+    matches!(permission, Permission::Browser(BrowserPermission::Denied)) || permission.requestable()
+}
+
+/// Whether the feed went stale in a way Reconnect can fix.
+fn reconnect_shown(app: Signal<AppState>, owner: &Notifications) -> bool {
+    !owner.feed_current()
+        && (owner.retired() || (owner.stream_refusal)().is_some())
+        && crate::features::run_view::capture(app).runtime_current()
 }
 
 #[component]
@@ -106,31 +172,28 @@ fn PermissionControl(#[props(default)] compact: bool) -> Element {
     let owner = use_context::<Notifications>();
     use super::kit::SkRow;
     let permission = owner.permission();
-    let mut failed = use_signal(|| false);
-    let observed = owner.permission;
-    use_effect(move || {
-        if observed().deliverable() {
-            failed.set(false);
-        }
-    });
-    let requestable = permission.requestable();
-    if !requestable && !matches!(permission, Permission::AndroidDenied { requestable: false }) {
+    if matches!(permission, Permission::Browser(BrowserPermission::Denied)) {
+        return rsx! {
+            div { class: if compact { "sk-card sk-notification-action phone-settings-card" } else { "sk-card sk-notification-action" },
+                SkRow { title: permission.description(), meta: "Allow notifications in your browser's site settings.", icon: "bell" }
+            }
+        };
+    }
+    if !permission.requestable() {
         return rsx! {};
     }
     let action = rsx! {
         Button {
             r#type: "button",
-            class: if requestable { "sk-btn primary" } else { "sk-btn" },
+            class: "sk-btn primary",
             disabled: (owner.permission_pending)(),
-            onclick: move |_| if requestable { owner.refresh_permission(Some(failed)) }
-                else { owner.open_permission_settings(failed) },
-            if requestable { "Allow" } else { "Open settings" }
+            onclick: move |_| owner.refresh_permission(true),
+            "Allow"
         }
     };
     rsx! {
         div { class: if compact { "sk-card sk-notification-action phone-settings-card" } else { "sk-card sk-notification-action" },
-            SkRow { title: if requestable { "Allow notifications" } else { "Notifications are blocked" }, icon: "bell", end: action }
-            NotificationActionError { failed: failed(), message: "Couldn't change notifications. Try again." }
+            SkRow { title: "Allow notifications", icon: "bell", end: action }
         }
     }
 }
@@ -142,132 +205,124 @@ fn ReconnectControl(#[props(default)] compact: bool) -> Element {
     let device = use_context::<DeviceExperience>();
     let app = use_context::<Signal<AppState>>();
     let pending = use_signal(|| false);
-    let failed = use_signal(|| false);
     let busy = pending() || !(owner.ready)() || !(device.ready)() || (device.saving)();
+    let title = (owner.stream_refusal)().unwrap_or("Notifications are disconnected");
 
     rsx! {
         div { class: if compact { "sk-card sk-notification-action phone-settings-card" } else { "sk-card sk-notification-action" },
-            SkRow { title: "Notifications are disconnected", icon: "error",
+            SkRow { title, icon: "error",
                 end: rsx! {
                     Button { r#type: "button", class: "sk-btn", disabled: busy,
-                        onclick: move |_| reconnect(app, owner.clone(), device, pending, failed),
+                        onclick: move |_| reconnect(app, owner.clone(), device, pending),
                         "Reconnect" }
                 }
             }
-            NotificationActionError { failed: failed(), message: "Couldn't reconnect. Try again." }
         }
     }
 }
 
-/// App › Notifications on the wide layout: what to hear about, then quiet hours.
+/// App › Notifications on the wide layout: delivery problems, what to hear
+/// about, then quiet hours.
 #[component]
 fn DesktopNotificationsPanel() -> Element {
     let device = use_context::<DeviceExperience>();
     let owner = use_context::<Notifications>();
     let app = use_context::<Signal<AppState>>();
     use super::kit::{SkCard, SkPage, SkRow, SkSection, SkSwitch};
-    use crate::components::shared::dropdown::{Dropdown, DropdownOption};
-    const KINDS: [(NotificationKind, &str); 7] = [
-        (NotificationKind::Completion, "Run finished"),
-        (NotificationKind::BotAsk, "A bot needs your OK"),
-        (NotificationKind::Question, "Agent has a question"),
-        (NotificationKind::Failure, "Run failed"),
-        (NotificationKind::LowQuota, "Quota low"),
-        (NotificationKind::Schedule, "Scheduled results"),
-        (NotificationKind::ResetExpiry, "Expiring reset benefits"),
-    ];
     let prefs = device.value().notifications;
     let permission = owner.permission();
     let busy = !(device.ready)() || (device.saving)();
-    let source = crate::features::run_view::capture(app);
-    let mut quiet_error = use_signal(|| None::<&'static str>);
-    let save =
-        move |edit: &dyn Fn(&mut kanto_contracts::device_preferences::NotificationPreferences)| {
-            let mut next = device.value.peek().notifications;
-            edit(&mut next);
-            device.change(
-                app,
-                device.value.peek().revision,
-                Change::Notifications(next),
-            );
-        };
-    let mut set_quiet = move |start: Option<u16>, end: Option<u16>| {
-        let Some(mut hours) = device.value.peek().notifications.quiet_hours else {
-            return;
-        };
-        hours.start_minute = start.unwrap_or(hours.start_minute);
-        hours.end_minute = end.unwrap_or(hours.end_minute);
-        if !hours.valid() {
-            quiet_error.set(Some("Start and end can't be the same."));
-            return;
-        }
-        quiet_error.set(None);
-        save(&|next| next.quiet_hours = Some(hours));
-    };
-    let times = move |minute: u16| {
-        let mut minutes: Vec<u16> = (0..1440).step_by(30).collect();
-        if !minutes.contains(&minute) {
-            minutes.push(minute);
-            minutes.sort_unstable();
-        }
-        minutes
-            .into_iter()
-            .map(|m| DropdownOption {
-                value: time_string(m),
-                label: time_string(m),
-            })
-            .collect::<Vec<_>>()
-    };
-    let feed_current = owner.feed_current();
+    let (ask, reconnect) = (permission_shown(&permission), reconnect_shown(app, &owner));
     rsx! {
         SkPage { label: "Notifications",
-            PermissionControl {}
-            if !feed_current && owner.retired() && source.runtime_current() {
-                ReconnectControl {}
+            DeviceLoadFeedback { app, device }
+            if ask || reconnect {
+                SkSection { title: "Delivery",
+                    if ask { PermissionControl {} }
+                    if reconnect { ReconnectControl {} }
+                }
             }
             SkSection { title: "Notify me about",
                 SkCard {
-                    for (kind, label) in KINDS {
-                        SkRow { key: "{label}", title: label,
+                    for (kind, label, icon) in KINDS.into_iter().chain(DESKTOP_KINDS) {
+                        SkRow { key: "{label}", title: label, icon,
                             end: rsx! { SkSwitch { label, value: prefs.enabled(kind), disabled: busy,
-                                on_change: move |enabled: bool| save(&|next| set_kind(next, kind, enabled)) } }
+                                on_change: move |enabled: bool| save_notifications(app, device, &|next| set_kind(next, kind, enabled)) } }
                         }
                         DeviceSaveFeedback { app, device, setting: DeviceSetting::Notification(kind) }
                     }
-                    SkRow { title: "Sound when a chat ends",
+                    SkRow { title: "Sound when a chat ends", icon: "volume",
                         end: rsx! { SkSwitch { label: "Sound when a chat ends", value: prefs.sound, disabled: busy || !permission.sound_supported(),
-                            on_change: move |enabled: bool| save(&|next| set_sound(next, enabled)) } }
+                            on_change: move |enabled: bool| save_notifications(app, device, &|next| set_sound(next, enabled)) } }
                     }
                     DeviceSaveFeedback { app, device, setting: DeviceSetting::Sound }
                 }
             }
             SkSection { title: "Quiet hours",
                 SkCard {
-                    SkRow { title: "Mute on a schedule",
-                        end: rsx! { SkSwitch { label: "Quiet hours", value: prefs.quiet_hours.is_some(), disabled: busy,
-                            on_change: move |on: bool| { quiet_error.set(None); save(&|next| next.quiet_hours = on.then_some(QuietHours { start_minute: 1320, end_minute: 420 })) } } }
-                    }
-                    DeviceSaveFeedback { app, device, setting: DeviceSetting::QuietSchedule }
-                    if let Some(hours) = prefs.quiet_hours {
-                        SkRow { title: "From",
-                            end: rsx! { div { class: "sk-control-narrow",
-                                Dropdown { value: time_string(hours.start_minute), options: times(hours.start_minute), aria_label: "Quiet hours start",
-                                    on_change: move |raw: String| if !busy { if let Some(minute) = parse_time(&raw) { set_quiet(Some(minute), None) } } }
-                            } }
-                        }
-                        DeviceSaveFeedback { app, device, setting: DeviceSetting::QuietStart }
-                        SkRow { title: "Until",
-                            end: rsx! { div { class: "sk-control-narrow",
-                                Dropdown { value: time_string(hours.end_minute), options: times(hours.end_minute), aria_label: "Quiet hours end",
-                                    on_change: move |raw: String| if !busy { if let Some(minute) = parse_time(&raw) { set_quiet(None, Some(minute)) } } }
-                            } }
-                        }
-                        DeviceSaveFeedback { app, device, setting: DeviceSetting::QuietEnd }
+                    QuietHoursRows { app, device, busy }
+                }
+            }
+        }
+    }
+}
+
+/// The quiet hours switch and, while it's on, its From and Until rows.
+#[component]
+fn QuietHoursRows(
+    app: Signal<AppState>,
+    device: DeviceExperience,
+    busy: bool,
+    #[props(default)] compact: bool,
+) -> Element {
+    use super::kit::{SkRow, SkSwitch};
+    use crate::components::shared::dropdown::Dropdown;
+    let quiet = device.value().notifications.quiet_hours;
+    let title = if compact {
+        "Mute notifications at set times"
+    } else {
+        "Mute on a schedule"
+    };
+    let ends = quiet.map(|hours| {
+        [
+            ("From", "Quiet hours start", hours.start_minute, true),
+            ("Until", "Quiet hours end", hours.end_minute, false),
+        ]
+    });
+    let pick = move |start: bool, raw: String| {
+        if busy {
+            return;
+        }
+        if let Some(minute) = parse_time(&raw) {
+            if start {
+                set_quiet(app, device, Some(minute), None)
+            } else {
+                set_quiet(app, device, None, Some(minute))
+            }
+        }
+    };
+    rsx! {
+        SkRow { title, icon: "moon",
+            end: rsx! { SkSwitch { label: "Quiet hours", value: quiet.is_some(), disabled: busy,
+                on_change: move |on: bool| { save_notifications(app, device, &|next| next.quiet_hours = on.then_some(DEFAULT_QUIET_HOURS)) } } }
+        }
+        DeviceSaveFeedback { app, device, setting: DeviceSetting::QuietSchedule, compact }
+        if let Some(ends) = ends {
+            for (title, aria, minute, start) in ends {
+                if compact {
+                    Dropdown { key: "{title}", value: time_string(minute), options: time_options(minute), aria_label: aria, disabled: busy,
+                        row: title.to_owned(), row_icon: "clock".to_owned(),
+                        on_change: move |raw: String| pick(start, raw) }
+                } else {
+                    SkRow { key: "{title}", title, icon: "clock",
+                        end: rsx! { div { class: "sk-control-narrow",
+                            Dropdown { value: time_string(minute), options: time_options(minute), aria_label: aria, disabled: busy,
+                                on_change: move |raw: String| pick(start, raw) }
+                        } }
                     }
                 }
-                if let Some(message) = quiet_error() { p { role: "alert", class: "sk-alert", "{message}" } }
+                DeviceSaveFeedback { app, device, setting: if start { DeviceSetting::QuietStart } else { DeviceSetting::QuietEnd }, compact }
             }
-
         }
     }
 }
@@ -277,71 +332,38 @@ pub(super) fn NotificationsPanel(#[props(default)] compact: bool) -> Element {
     let device = try_consume_context::<DeviceExperience>();
     let owner = try_consume_context::<Notifications>();
     let app = try_consume_context::<Signal<AppState>>();
-    let (Some(device), Some(owner), Some(app)) = (device, owner, app) else {
+    if device.is_none() || owner.is_none() || app.is_none() {
         return rsx! {};
-    };
-    if !compact {
-        return rsx! { DesktopNotificationsPanel {} };
     }
-    let prefs = device.value();
-    let permission = owner.permission();
-    // Saving a preference does not require permission to deliver it on this device.
-    // Compact clients retain their existing delivery-aware controls.
-    let device_busy = !(device.ready)() || (device.saving)();
-    let busy = device_busy
-        || (compact && (!(owner.ready)() || !owner.feed_current() || !permission.deliverable()));
-    let sound_busy = if cfg!(target_arch = "wasm32") {
-        device_busy
+    if compact {
+        rsx! { phone::PhoneNotificationsPanel {} }
     } else {
-        busy
-    };
-    let source = crate::features::run_view::capture(app);
-    rsx! {
-        PermissionControl { compact: true }
-        if !owner.feed_current() && owner.retired() && source.runtime_current() {
-            ReconnectControl { compact: true }
-        }
-        Section { class: "settings-release-section", aria_label: "Notify me about",
-            h2 { "Notify me about" }
-            div { class: "settings-card",
-            for (kind, label) in [(NotificationKind::Completion, "Run finished"), (NotificationKind::BotAsk, "A bot needs your OK"), (NotificationKind::Question, "Agent has a question"), (NotificationKind::Failure, "Run failed"), (NotificationKind::LowQuota, "Quota low")] {
-                label { class: "settings-release-switch-row", span { "{label}" }
-                    Input { r#type: "checkbox", role: "switch", aria_label: label, checked: prefs.notifications.enabled(kind), disabled: busy,
-                        onchange: move |e: FormEvent| {
-                            let mut next = device.value.peek().notifications; let enabled = e.checked();
-                            match kind { NotificationKind::Completion => next.completion = enabled, NotificationKind::BotAsk => next.bot_ask = enabled, NotificationKind::Question => next.question = enabled, NotificationKind::Failure => next.failure = enabled, NotificationKind::Schedule => next.schedule = enabled, NotificationKind::LowQuota | NotificationKind::ExhaustedQuota => next.quota = enabled, NotificationKind::ResetExpiry => next.reset_expiry = enabled }
-                            device.change(app, device.value.peek().revision, Change::Notifications(next));
-                        } }
-                }
-                DeviceSaveFeedback { app, device, setting: DeviceSetting::Notification(kind), compact: true }
-            }
-            }
-        }
-        phone::PhoneQuietHoursEditor { app, device, disabled: busy, compact: true }
-        p { class: "settings-release-help", "Kanto needs to be running and connected to notify you." }
-        details { class: if compact { "phone-settings-notification-more" } else { "settings-release-more settings-notification-options" }, summary { "More notifications" }
-            div { class: "settings-card",
-            for (kind, label) in [(NotificationKind::Schedule, "Scheduled prompt results"), (NotificationKind::ResetExpiry, "Expiring reset benefits")] {
-                label { class: "settings-release-switch-row", span { "{label}" }
-                    Input { r#type: "checkbox", role: "switch", aria_label: label, checked: prefs.notifications.enabled(kind), disabled: busy,
-                        onchange: move |e: FormEvent| {
-                            let mut next = device.value.peek().notifications;
-                            if kind == NotificationKind::Schedule { next.schedule = e.checked(); } else { next.reset_expiry = e.checked(); }
-                            device.change(app, device.value.peek().revision, Change::Notifications(next));
-                        }
-                    }
-                }
-                DeviceSaveFeedback { app, device, setting: DeviceSetting::Notification(kind), compact: true }
-            }
-            label { class: "settings-release-switch-row", span { "Sound" }
-                Input { r#type: "checkbox", role: "switch", aria_label: "Notification sound", checked: prefs.notifications.sound, disabled: sound_busy || !permission.sound_supported(),
-                    onchange: move |e: FormEvent| { let mut next = device.value.peek().notifications; set_sound(&mut next, e.checked()); device.change(app, device.value.peek().revision, Change::Notifications(next)); } }
-            }
-            DeviceSaveFeedback { app, device, setting: DeviceSetting::Sound, compact: true }
-            }
-        }
+        rsx! { DesktopNotificationsPanel {} }
     }
 }
+
+/// Sound when a chat ends, for the phone's General › Sounds card.
+#[component]
+pub(super) fn PhoneSoundRow() -> Element {
+    use super::kit::{SkRow, SkSwitch};
+    let (Some(device), Some(owner), Some(app)) = (
+        try_consume_context::<DeviceExperience>(),
+        try_consume_context::<Notifications>(),
+        try_consume_context::<Signal<AppState>>(),
+    ) else {
+        return rsx! {};
+    };
+    let busy = !(device.ready)() || (device.saving)();
+    rsx! {
+        SkRow { title: "Sound when a chat ends", icon: "volume",
+            end: rsx! { SkSwitch { label: "Sound when a chat ends", value: device.value().notifications.sound,
+                disabled: busy || !owner.permission().sound_supported(),
+                on_change: move |enabled: bool| save_notifications(app, device, &|next| set_sound(next, enabled)) } }
+        }
+        DeviceSaveFeedback { app, device, setting: DeviceSetting::Sound, compact: true }
+    }
+}
+
 fn set_sound(
     prefs: &mut kanto_contracts::device_preferences::NotificationPreferences,
     enabled: bool,
@@ -352,6 +374,11 @@ fn set_sound(
     }
     prefs.sound = enabled;
 }
+
+const DEFAULT_QUIET_HOURS: QuietHours = QuietHours {
+    start_minute: 1320,
+    end_minute: 420,
+};
 
 fn time_string(minute: u16) -> String {
     format!("{:02}:{:02}", minute / 60, minute % 60)
@@ -387,6 +414,87 @@ mod tests {
             assert!(!html.contains("role=\"status\"") && !html.contains("role=\"alert\""));
             assert!(!html.contains("Check notification status"));
             assert!(!html.contains("Check permission"));
+        }
+    }
+
+    #[test]
+    fn each_layout_lists_its_kinds_with_icons_and_quiet_hours_rows() {
+        fn scene(compact: bool) -> Element {
+            let app = use_signal(AppState::default);
+            use_context_provider(|| app);
+            let size = use_signal(move || {
+                if compact {
+                    (390.0, 844.0)
+                } else {
+                    (1440.0, 900.0)
+                }
+            });
+            use_context_provider(|| crate::Viewport(size.into()));
+            crate::components::shared::dropdown::mobile::provide();
+            let device = crate::features::device_preferences::provide(app);
+            let mut value = device.value;
+            value.with_mut(|v| v.notifications.quiet_hours = Some(DEFAULT_QUIET_HOURS));
+            crate::features::notifications::retained_state_for_test();
+            rsx! { NotificationsPanel { compact } }
+        }
+        for compact in [false, true] {
+            let mut dom = VirtualDom::new_with_props(scene, compact);
+            dom.rebuild_in_place();
+            let html = dioxus::ssr::render(&dom);
+            let mut order = vec![
+                "Run finished",
+                "Approval needed",
+                "Question for you",
+                "Run failed",
+                "Quota low",
+            ];
+            if !compact {
+                order.extend([
+                    "Scheduled results",
+                    "Unused resets expiring",
+                    "Sound when a chat ends",
+                ]);
+            }
+            order.extend([
+                if compact {
+                    "Mute notifications at set times"
+                } else {
+                    "Mute on a schedule"
+                },
+                "From",
+                "22:00",
+                "Until",
+                "07:00",
+            ]);
+            let at: Vec<_> = order
+                .iter()
+                .map(|label| {
+                    html.find(label)
+                        .unwrap_or_else(|| panic!("{label}: {html}"))
+                })
+                .collect();
+            assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{html}");
+            assert!(html.matches("class=\"sk-row-icon\"").count() >= 7, "{html}");
+            for gone in [
+                "A bot needs your OK",
+                "More notifications",
+                "Save quiet hours",
+                "type=\"time\"",
+            ] {
+                assert!(!html.contains(gone), "{gone}: {html}");
+            }
+            // Every checkbox is the shared switch, never a bare checkbox.
+            assert_eq!(
+                html.matches("type=\"checkbox\"").count(),
+                html.matches("role=\"switch\" type=\"checkbox\"").count(),
+                "{html}"
+            );
+            if compact {
+                assert!(
+                    !html.contains("Scheduled results") && !html.contains("Sound when a chat ends"),
+                    "{html}"
+                );
+            }
         }
     }
 

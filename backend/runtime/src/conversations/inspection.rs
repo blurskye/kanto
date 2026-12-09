@@ -1,11 +1,12 @@
+use crate::conversations::StoredMessage;
+use crate::identity::caller::AuthenticatedCaller;
 use crate::storage::db::queries::conversations::{inspection as inspection_queries, save_message};
 use crate::storage::db::queries::settings_context_memory;
 use crate::storage::db::Database;
-use kanto_contracts::conversations::sessions::StoredMessage;
 use kanto_contracts::inspection::*;
 
 /// One page of captured context for trusted internal readers, already authorized
-/// by their caller. Principal-facing reads use [`page_for_principal`].
+/// by their caller. Caller-facing reads use [`page_for_caller`].
 pub async fn page(db: &Database, request: &InspectionRequest) -> anyhow::Result<InspectionPage> {
     anyhow::ensure!(request.valid(), "Invalid inspection page");
     let mut rows = records(db, request).await?;
@@ -35,29 +36,29 @@ pub async fn page(db: &Database, request: &InspectionRequest) -> anyhow::Result<
     rows.truncate(10);
     let next_before = more.then(|| rows.last().unwrap().id);
     rows.reverse();
-    let metrics = inspection_queries::metrics_content(db, request.chat_id).await?;
+    let metrics = inspection_queries::latest_metrics(db, request.chat_id).await?;
     Ok(InspectionPage {
         baseline,
         injections: rows,
         next_before,
-        metrics: metrics.map(|s| serde_json::from_str(&s)).transpose()?,
+        metrics,
     })
 }
 
-/// One page for a verified principal. The chat's bot, task and project owners
-/// decide whether that principal may read its captured context.
-pub async fn page_for_principal(
-    db: &Database,
-    principal: &str,
+/// Reads captured context and checks both chat access and the original caller proof.
+pub async fn page_for_caller(
+    caller: &AuthenticatedCaller,
     request: &InspectionRequest,
 ) -> anyhow::Result<InspectionPage> {
+    let db = &caller.resources().store.database;
+    let principal = caller.principal().user_id();
     let mut tx = db.transaction().await?;
     settings_context_memory::authorize(&mut tx, principal, Some(request.chat_id)).await?;
     tx.commit().await?;
     let rows = page(db, request).await?;
-    // The chat may change owners while the reads run, so check again before returning.
     let mut tx = db.transaction().await?;
     settings_context_memory::authorize(&mut tx, principal, Some(request.chat_id)).await?;
+    caller.verify_in_transaction(&mut tx).await?;
     tx.commit().await?;
     Ok(rows)
 }
@@ -69,21 +70,17 @@ async fn records(db: &Database, request: &InspectionRequest) -> anyhow::Result<V
             chat_id: request.chat_id,
             before: request.before.unwrap_or(i64::MAX),
             message_id: request.message_id,
-            offset: i64::from(request.offset) + 1,
         },
     )
     .await?;
+    let scrub = crate::credentials::scrub::Scrubber::load(db).await?;
     Ok(rows
         .into_iter()
         .map(
-            |(id, label, role, text, total, mut after_message, mut after_tool_call, position)| {
-                // Old replay/compaction captures have a capture timestamp, not a proven
-                // original insertion position. Do not quietly invent that history.
-                let mut position_known = !label.contains("replayed data")
-                    && !matches!(
-                        label.as_str(),
-                        "Compaction summary" | "System prompt update"
-                    );
+            |(id, label, role, text, _total, mut after_message, mut after_tool_call, position)| {
+                // Older replay captures do not prove their original insertion position.
+                let mut position_known =
+                    !label.contains("replayed data") && label != "System prompt update";
                 if let Some(raw) = position {
                     let anchor = serde_json::from_str::<CapturePosition>(&raw)
                         .ok()
@@ -97,14 +94,21 @@ async fn records(db: &Database, request: &InspectionRequest) -> anyhow::Result<V
                         after_message = Some(anchor);
                     }
                 }
+                let text = scrub.redact_output(&text);
+                let total_chars = text.chars().count() as u64;
                 Injection {
                     id,
-                    label,
-                    role,
-                    text,
-                    total_chars: total.max(0) as u64,
+                    label: scrub.redact_output(&label).chars().take(1024).collect(),
+                    role: scrub.redact_output(&role).chars().take(64).collect(),
+                    text: text
+                        .chars()
+                        .skip(request.offset as usize)
+                        .take(4096)
+                        .collect(),
+                    total_chars,
                     after_message,
-                    after_tool_call,
+                    after_tool_call: after_tool_call
+                        .map(|s| scrub.redact_output(&s).chars().take(256).collect()),
                     position_known,
                 }
             },
@@ -329,9 +333,9 @@ mod tests {
         record_at(
             &database,
             chat,
-            "Compaction summary",
-            "user",
-            "summary",
+            "Compaction · Harness",
+            "continuation context",
+            "continuation",
             Some(user),
         )
         .await

@@ -14,7 +14,7 @@
 
 pub mod profile;
 
-use std::{path::PathBuf, sync::OnceLock, time::Duration};
+use std::{path::PathBuf, sync::OnceLock};
 
 use base64::Engine;
 use kanto_contracts::machines::{
@@ -22,14 +22,15 @@ use kanto_contracts::machines::{
 };
 use kanto_iroh_transport::{
     identity::{encode, load_or_create_secret, random_id},
-    inspection::{fingerprint, parse_live_ticket, response_error, UNREACHABLE},
+    inspection::{fingerprint, parse_live_ticket, response_error},
     BootstrapClient, BootstrapRequest, BootstrapResponse, ControlRequest, ControlResponse,
-    KantoTicket, NetworkMode, PROTOCOL_VERSION,
+    EndpointAddr, EndpointId, KantoTicket, NetworkMode, PROTOCOL_VERSION,
 };
 use kanto_platform::clock::unix_timestamp;
 use kanto_platform::private_file::{lock_private, write_private};
 use rand::Rng;
 
+use crate::identity::valid_paired_principal;
 use crate::iroh::IrohConnection;
 
 /// Machine records file. The name predates the registry DTO and stays stable so
@@ -39,8 +40,6 @@ pub(crate) const CLIENT_PROFILES_FILE: &str = "client-profiles.json";
 /// registry file, so a lock on its own inode would exclude nobody.
 const CLIENT_PROFILES_LOCK_FILE: &str = "client-profiles.lock";
 const CLIENT_SECRET_FILE: &str = "iroh-client-secret";
-const PROTOCOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-const PROTOCOL_CLAIM_TIMEOUT: Duration = Duration::from_secs(45);
 
 static CLIENT_DIR: OnceLock<PathBuf> = OnceLock::new();
 // One endpoint for this native installation, shared across independent peer
@@ -48,18 +47,12 @@ static CLIENT_DIR: OnceLock<PathBuf> = OnceLock::new();
 // with the foreground connection at the relay. Owned for the process lifetime.
 static CLIENT: tokio::sync::OnceCell<BootstrapClient> = tokio::sync::OnceCell::const_new();
 
-/// The shell sets the writable client directory once at startup (Android passes
-/// its app data dir). Later calls are ignored; tests use `KANTO_CLIENT_DIR`.
-pub fn set_data_dir(path: PathBuf) {
-    let _ = CLIENT_DIR.set(path);
-}
-
 /// Actual shell-initialized custody only; never environment/HOME fallback.
 pub fn initialized_data_dir() -> Option<PathBuf> {
     CLIENT_DIR.get().cloned()
 }
 
-/// Confirm actual Activity custody once. An earlier different root is never
+/// Set the writable client directory once. An earlier different root is never
 /// replaced, and initialization failure cannot silently select another directory.
 pub fn set_verified_data_dir(path: PathBuf) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -97,10 +90,23 @@ pub fn data_dir() -> anyhow::Result<PathBuf> {
     }
 }
 
+/// Publishes a device settings file beside the native client's other records.
+pub fn write_device_setting(file_name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut components = std::path::Path::new(file_name).components();
+    anyhow::ensure!(
+        matches!(components.next(), Some(std::path::Component::Normal(_)))
+            && components.next().is_none(),
+        "Expected a device settings file name."
+    );
+    write_private(&data_dir()?.join(file_name), bytes)
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(crate) struct StoredProfile {
     pub(crate) profile: RemoteServerProfile,
     pub(crate) endpoint_ticket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invitation_id: Option<[u8; 16]>,
     #[serde(default)]
     pub(crate) device_secret: String,
     #[serde(default)]
@@ -109,14 +115,47 @@ pub(crate) struct StoredProfile {
     pub(crate) default: bool,
 }
 
+fn saved_fingerprint(endpoint_id: &str) -> String {
+    endpoint_id
+        .parse::<EndpointId>()
+        .map_or_else(|_| "Unknown".into(), |id| fingerprint(&id.to_string()))
+}
+
+impl StoredProfile {
+    fn routing_address(&self) -> anyhow::Result<kanto_iroh_transport::EndpointAddr> {
+        let address = kanto_iroh_transport::parse_endpoint(&self.endpoint_ticket)?;
+        anyhow::ensure!(
+            address.id.to_string() == self.profile.endpoint_id,
+            "The saved routing address does not match the paired endpoint."
+        );
+        Ok(address)
+    }
+
+    fn device_secret(&self) -> anyhow::Result<[u8; 32]> {
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut secret = [0_u8; 32];
+        anyhow::ensure!(
+            matches!(
+                engine.decode_slice(self.device_secret.trim(), &mut secret),
+                Ok(32)
+            ),
+            "The stored device credential is invalid."
+        );
+        Ok(secret)
+    }
+}
+
 /// Every paired machine, newest record last, with its default marker.
 pub fn list_machines() -> anyhow::Result<Vec<SavedMachine>> {
     Ok(read_profiles()?
         .into_iter()
         .filter(|stored| !stored.pending)
-        .map(|stored| SavedMachine {
-            profile: stored.profile,
-            is_default: stored.default,
+        .map(|mut stored| {
+            stored.profile.endpoint_fingerprint = saved_fingerprint(&stored.profile.endpoint_id);
+            SavedMachine {
+                profile: stored.profile,
+                is_default: stored.default,
+            }
         })
         .collect())
 }
@@ -165,7 +204,8 @@ pub fn forget(id: &str) -> anyhow::Result<()> {
     write_profiles(&stored)
 }
 
-fn parse_ticket(value: &str) -> anyhow::Result<KantoTicket> {
+/// Parses an invitation and checks protocol compatibility without contacting the machine.
+pub fn parse_ticket(value: &str) -> anyhow::Result<KantoTicket> {
     let ticket = value.parse::<KantoTicket>().map_err(|_| {
         anyhow::anyhow!("That isn't a pairing ticket; copy it again from the other machine.")
     })?;
@@ -180,42 +220,93 @@ fn parse_ticket(value: &str) -> anyhow::Result<KantoTicket> {
 pub async fn inspect_ticket(ticket: &str) -> anyhow::Result<IrohTicketInspection> {
     let parsed = parse_ticket(ticket)?;
     let client = native_client().await?;
-    if let Some(profile) = finish_interrupted_pairing(&client, &parsed).await? {
+    if let Some((saved, server_name, _)) = interrupted_pairing(&client, &parsed).await? {
         return Ok(IrohTicketInspection {
-            server_name: profile.label,
-            endpoint_id: profile.endpoint_id,
-            endpoint_fingerprint: profile.endpoint_fingerprint,
+            server_name,
+            endpoint_fingerprint: saved_fingerprint(&saved.profile.endpoint_id),
+            endpoint_id: saved.profile.endpoint_id,
             purpose: "pair_device".into(),
             expires_at: parsed.expires_at(),
             owner_configured: true,
         });
     }
     let ticket = parse_live_ticket(ticket, unix_timestamp())?;
-    kanto_iroh_transport::inspection::inspect_ticket(&client, &ticket).await
+    Ok(kanto_iroh_transport::inspection::inspect_ticket(&client, &ticket).await?)
+}
+
+/// Inspect an invitation, returning the saved profile if pairing was recovered.
+pub async fn inspect_ticket_with_recovery(
+    ticket: &str,
+) -> anyhow::Result<(IrohTicketInspection, Option<RemoteServerProfile>)> {
+    let parsed = parse_ticket(ticket)?;
+    let client = native_client().await?;
+    if let Some(profile) = finish_interrupted_pairing(&client, &parsed).await? {
+        let inspection = IrohTicketInspection {
+            server_name: profile.label.clone(),
+            endpoint_id: profile.endpoint_id.clone(),
+            endpoint_fingerprint: profile.endpoint_fingerprint.clone(),
+            purpose: "pair_device".into(),
+            expires_at: parsed.expires_at(),
+            owner_configured: true,
+        };
+        return Ok((inspection, Some(profile)));
+    }
+    let ticket = parse_live_ticket(ticket, unix_timestamp())?;
+    let inspection = kanto_iroh_transport::inspection::inspect_ticket(&client, &ticket).await?;
+    Ok((inspection, None))
 }
 
 /// Claim ownership of a fresh server and pair this device as its administrator.
 pub async fn claim_owner(request: ClaimRemoteOwnerRequest) -> anyhow::Result<RemoteServerProfile> {
     let ticket = parse_ticket(&request.ticket)?;
-    let device_name = profile::for_pairing(request.device_name)?;
+    let device_name = request.device_name;
+    let device_name =
+        tokio::task::spawn_blocking(move || profile::for_pairing(device_name)).await??;
     let client = native_client().await?;
     if let Some(profile) = finish_interrupted_pairing(&client, &ticket).await? {
         return Ok(profile);
     }
     let ticket = parse_live_ticket(&request.ticket, unix_timestamp())?;
-    let (profile_id, requested_device_id, device_secret) = prepare_pending_profile(&ticket)?;
+    let mut pending = prepare_pending_profile(ticket.endpoint())?;
+    pending.invitation_id = Some(ticket.invitation_id());
+    let device_secret = pending.device_secret()?;
     let response = BootstrapRequest::claim_owner(
         &ticket,
         request.username,
         request.password,
-        requested_device_id.clone(),
+        pending.profile.device_id.clone(),
         device_name,
         device_secret,
     );
-    let response = tokio::time::timeout(PROTOCOL_CLAIM_TIMEOUT, client.request(&ticket, response))
-        .await
-        .map_err(|_| anyhow::anyhow!(UNREACHABLE))??;
+    let response = client.request(&ticket, response).await?;
 
+    complete_pairing(&client, ticket.endpoint(), pending, device_secret, response).await
+}
+
+/// Validate the identity fields used by both enrollment and recovery.
+#[derive(PartialEq, Eq)]
+struct PairedIdentity {
+    user_id: String,
+    role: String,
+}
+
+impl PairedIdentity {
+    fn new(user_id: String, role: String) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            valid_paired_principal(&user_id) && matches!(role.as_str(), "admin" | "user"),
+            "The server returned an invalid paired identity."
+        );
+        Ok(Self { user_id, role })
+    }
+}
+
+async fn complete_pairing(
+    client: &BootstrapClient,
+    target: &EndpointAddr,
+    pending: StoredProfile,
+    device_secret: [u8; 32],
+    response: BootstrapResponse,
+) -> anyhow::Result<RemoteServerProfile> {
     let BootstrapResponse::Claimed {
         server_name,
         endpoint_id,
@@ -227,112 +318,130 @@ pub async fn claim_owner(request: ClaimRemoteOwnerRequest) -> anyhow::Result<Rem
         return Err(response_error(response));
     };
     anyhow::ensure!(
-        endpoint_id == ticket.endpoint_id().to_string(),
-        "the connected server identity does not match the ticket"
+        endpoint_id == target.id.to_string(),
+        "The connected server identity does not match the selected machine."
     );
     anyhow::ensure!(
-        device_id == requested_device_id,
+        device_id == pending.profile.device_id,
         "The server returned a different device identity."
     );
-    let control = tokio::time::timeout(
-        PROTOCOL_CALL_TIMEOUT,
-        client.authenticate(&ticket, device_id.clone(), device_secret),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!(UNREACHABLE))??;
+    let identity = PairedIdentity::new(user_id, role)?;
+    let control = client
+        .authenticate_endpoint(target.clone(), device_id, device_secret)
+        .await?;
     match control {
         ControlResponse::Authenticated {
             endpoint_id: authenticated_endpoint,
-            user_id: authenticated_user,
-            role: authenticated_role,
+            user_id,
+            role,
             ..
-        } if authenticated_endpoint == endpoint_id
-            && authenticated_user == user_id
-            && authenticated_role == role => {}
+        } if authenticated_endpoint == endpoint_id => {
+            anyhow::ensure!(
+                PairedIdentity::new(user_id, role)? == identity,
+                "The authenticated server identity did not match the invitation."
+            );
+        }
         ControlResponse::Error { message, .. } => anyhow::bail!(message),
         _ => anyhow::bail!("The authenticated server identity did not match the invitation."),
     }
-    let profile = RemoteServerProfile {
-        id: profile_id,
-        label: server_name,
-        endpoint_fingerprint: fingerprint(&endpoint_id),
+    tokio::task::spawn_blocking(move || finish_profile(pending, server_name, identity, None))
+        .await?
+}
+
+/// Pair with the authenticated runtime on which the user requested the short code.
+pub async fn pair_device_with_setup_code(
+    source: &impl crate::machines::MachinesConnection,
+    code: &str,
+    device_name: String,
+) -> anyhow::Result<RemoteServerProfile> {
+    let offer = source.redeem_setup_pairing_code(code).await?;
+    pair_device(&offer.ticket, device_name).await
+}
+
+/// Pair an unpaired native device with an independently selected, pinned
+/// Iroh endpoint. The code replaces only the invitation secret, not the pin.
+pub async fn pair_new_device_with_setup_code(
+    routing_address: &str,
+    expected_endpoint_id: &str,
+    code: &str,
+    device_name: String,
+) -> anyhow::Result<RemoteServerProfile> {
+    let target = kanto_iroh_transport::parse_endpoint(routing_address)?;
+    anyhow::ensure!(
+        target.id.to_string() == expected_endpoint_id,
+        "Machine identity does not match."
+    );
+    anyhow::ensure!(
+        !code.trim().is_empty() && code.len() <= 32,
+        "Enter a valid setup code."
+    );
+    let device_name =
+        tokio::task::spawn_blocking(move || profile::for_pairing(device_name)).await??;
+    let client = native_client().await?;
+    let pending = prepare_pending_profile(&target)?;
+    let device_secret = pending.device_secret()?;
+    // A lost enrollment reply can be recovered using the persisted pending
+    // device proof, never by reusing the code.
+    if let Ok(ControlResponse::Authenticated {
+        server_name,
         endpoint_id,
-        device_id,
         user_id,
         role,
-    };
-    finish_profile(&profile, &ticket.endpoint_routing_ticket(), &device_secret)?;
-    Ok(profile)
+    }) = client
+        .authenticate_endpoint(
+            target.clone(),
+            pending.profile.device_id.clone(),
+            device_secret,
+        )
+        .await
+    {
+        anyhow::ensure!(
+            endpoint_id == expected_endpoint_id && role == "admin",
+            "Paired identity does not match."
+        );
+        let identity = PairedIdentity::new(user_id, role)?;
+        return tokio::task::spawn_blocking(move || {
+            finish_profile(pending, server_name, identity, None)
+        })
+        .await?;
+    }
+    let reply = client
+        .request_endpoint(
+            target.clone(),
+            BootstrapRequest::PairWithSetupCode {
+                code: code.to_owned(),
+                device_id: pending.profile.device_id.clone(),
+                device_name,
+                device_secret,
+            },
+        )
+        .await?;
+    complete_pairing(&client, &target, pending, device_secret, reply).await
 }
 
 /// Join an already-initialized server as an additional device.
 pub async fn pair_device(ticket: &str, device_name: String) -> anyhow::Result<RemoteServerProfile> {
     let raw_ticket = ticket;
     let ticket = parse_ticket(ticket)?;
-    let device_name = profile::for_pairing(device_name)?;
+    let device_name =
+        tokio::task::spawn_blocking(move || profile::for_pairing(device_name)).await??;
     let client = native_client().await?;
     if let Some(profile) = finish_interrupted_pairing(&client, &ticket).await? {
         return Ok(profile);
     }
     let ticket = parse_live_ticket(raw_ticket, unix_timestamp())?;
-    let (profile_id, requested_device_id, device_secret) = prepare_pending_profile(&ticket)?;
+    let mut pending = prepare_pending_profile(ticket.endpoint())?;
+    pending.invitation_id = Some(ticket.invitation_id());
+    let device_secret = pending.device_secret()?;
     let response = BootstrapRequest::PairDevice {
         invitation_id: ticket.invitation_id(),
         invitation_secret: ticket.invitation_secret(),
-        device_id: requested_device_id.clone(),
+        device_id: pending.profile.device_id.clone(),
         device_name,
         device_secret,
     };
-    let response = tokio::time::timeout(PROTOCOL_CLAIM_TIMEOUT, client.request(&ticket, response))
-        .await
-        .map_err(|_| anyhow::anyhow!(UNREACHABLE))??;
-    let BootstrapResponse::Claimed {
-        server_name,
-        endpoint_id,
-        device_id,
-        user_id,
-        role,
-    } = response
-    else {
-        return Err(response_error(response));
-    };
-    anyhow::ensure!(
-        endpoint_id == ticket.endpoint_id().to_string(),
-        "the connected server identity does not match the ticket"
-    );
-    anyhow::ensure!(
-        device_id == requested_device_id,
-        "The server returned a different device identity."
-    );
-    let control = tokio::time::timeout(
-        PROTOCOL_CALL_TIMEOUT,
-        client.authenticate(&ticket, device_id.clone(), device_secret),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!(UNREACHABLE))??;
-    match control {
-        ControlResponse::Authenticated {
-            endpoint_id: authenticated_endpoint,
-            user_id: authenticated_user,
-            role: authenticated_role,
-            ..
-        } if authenticated_endpoint == endpoint_id
-            && authenticated_user == user_id
-            && authenticated_role == role => {}
-        ControlResponse::Error { message, .. } => anyhow::bail!(message),
-        _ => anyhow::bail!("The authenticated server identity did not match the invitation."),
-    }
-    let profile = RemoteServerProfile {
-        id: profile_id,
-        label: server_name,
-        endpoint_fingerprint: fingerprint(&endpoint_id),
-        endpoint_id,
-        device_id,
-        user_id,
-        role,
-    };
-    finish_profile(&profile, &ticket.endpoint_routing_ticket(), &device_secret)?;
-    Ok(profile)
+    let response = client.request(&ticket, response).await?;
+    complete_pairing(&client, ticket.endpoint(), pending, device_secret, response).await
 }
 
 /// The persisted principal expectation for a paired machine. The device
@@ -344,7 +453,7 @@ pub fn paired_principal(id: &str) -> anyhow::Result<String> {
         .find(|saved| saved.profile.id == id && !saved.pending)
         .ok_or_else(|| anyhow::anyhow!("That machine is not paired."))?;
     anyhow::ensure!(
-        !stored.profile.user_id.is_empty(),
+        valid_paired_principal(&stored.profile.user_id),
         "the paired machine has no authenticated principal yet"
     );
     Ok(stored.profile.user_id)
@@ -357,19 +466,27 @@ pub async fn connect(id: &str) -> anyhow::Result<IrohConnection> {
     Ok(connection)
 }
 
+/// No active pairing exists for the selected machine.
+#[derive(Debug)]
+pub struct MachineNotPaired;
+
+impl std::fmt::Display for MachineNotPaired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("That machine is not paired.")
+    }
+}
+
+impl std::error::Error for MachineNotPaired {}
+
 /// Local pairing lookup only. The first authenticated request binds the shared
 /// endpoint, so opening the cached application never waits for network startup.
 pub fn saved_connection(id: &str) -> anyhow::Result<IrohConnection> {
     let stored = read_profiles()?
         .into_iter()
         .find(|saved| saved.profile.id == id && !saved.pending)
-        .ok_or_else(|| anyhow::anyhow!("That machine is not paired."))?;
-    let address = kanto_iroh_transport::parse_endpoint(&stored.endpoint_ticket)?;
-    let decoded =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(stored.device_secret.trim())?;
-    let device_secret: [u8; 32] = decoded
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("the stored device credential is invalid"))?;
+        .ok_or(MachineNotPaired)?;
+    let address = stored.routing_address()?;
+    let device_secret = stored.device_secret()?;
     Ok(IrohConnection::saved(
         address,
         ControlRequest {
@@ -377,78 +494,123 @@ pub fn saved_connection(id: &str) -> anyhow::Result<IrohConnection> {
             device_id: stored.profile.device_id,
             device_secret,
         },
+        stored.profile.user_id,
     ))
 }
 
-/// Record a finished pairing, replacing the machine's pending or older record.
-/// The first machine becomes the default.
+/// Finish only the registry record whose credential the exchange used.
 fn finish_profile(
-    profile: &RemoteServerProfile,
-    endpoint_ticket: &str,
-    device_secret: &[u8; 32],
-) -> anyhow::Result<()> {
+    proof: StoredProfile,
+    label: String,
+    identity: PairedIdentity,
+    recovered_route: Option<String>,
+) -> anyhow::Result<RemoteServerProfile> {
     let lock = lock_profiles()?;
     let mut stored = read_profiles()?;
-    let mark_default = stored.iter().all(|saved| saved.pending || !saved.default);
-    stored.retain(|saved| saved.profile.endpoint_id != profile.endpoint_id);
-    for saved in stored.iter_mut() {
-        if mark_default {
-            saved.default = false;
+    let index = stored.iter().position(|saved| {
+        saved.profile.id == proof.profile.id
+            && saved.profile.endpoint_id == proof.profile.endpoint_id
+            && saved.profile.device_id == proof.profile.device_id
+            && saved.device_secret == proof.device_secret
+    });
+    let index = index.ok_or_else(|| anyhow::anyhow!("The saved pairing changed."))?;
+    if !stored[index].pending {
+        anyhow::ensure!(
+            stored[index].profile.user_id == identity.user_id,
+            "The authenticated principal does not match the saved pairing."
+        );
+        // Device authentication verifies the peer, not the freshness of the routing hints.
+        if let Some(route) = recovered_route {
+            if stored[index].routing_address().is_err() {
+                stored[index].endpoint_ticket = route;
+                write_profiles(&stored)?;
+            }
+        }
+        let mut profile = stored.swap_remove(index).profile;
+        profile.endpoint_fingerprint = saved_fingerprint(&profile.endpoint_id);
+        drop(lock);
+        profile::pairing_changed();
+        return Ok(profile);
+    }
+    anyhow::ensure!(proof.pending, "The saved pairing changed.");
+    let mut completed = stored.remove(index);
+    stored.retain(|saved| saved.profile.endpoint_id != completed.profile.endpoint_id);
+    if let Some(route) = recovered_route {
+        // Keep a valid route another exchange published while this one was authenticating.
+        if completed.endpoint_ticket == proof.endpoint_ticket
+            || completed.routing_address().is_err()
+        {
+            completed.endpoint_ticket = route;
         }
     }
-    stored.push(StoredProfile {
-        profile: profile.clone(),
-        endpoint_ticket: endpoint_ticket.to_owned(),
-        device_secret: encode(device_secret),
-        pending: false,
-        default: mark_default || stored.iter().all(|saved| !saved.default),
-    });
+    completed.profile.label = label;
+    completed.profile.endpoint_fingerprint = saved_fingerprint(&completed.profile.endpoint_id);
+    completed.profile.user_id = identity.user_id;
+    completed.profile.role = identity.role;
+    completed.invitation_id = proof.invitation_id;
+    completed.pending = false;
+    completed.default = stored.iter().all(|saved| saved.pending || !saved.default);
+    let profile = completed.profile.clone();
+    stored.push(completed);
     write_profiles(&stored)?;
-    // The device profile has its own lock; never take it while holding this one.
     drop(lock);
-    profile::paired(&profile.id)
+    profile::pairing_changed();
+    Ok(profile)
 }
 
 pub(crate) async fn native_client() -> anyhow::Result<BootstrapClient> {
     CLIENT
         .get_or_try_init(|| async {
             let directory = data_dir()?;
-            protect_client_directory(&directory)?;
-            let secret = load_or_create_secret(&directory.join(CLIENT_SECRET_FILE))?;
+            let secret = tokio::task::spawn_blocking(move || {
+                protect_client_directory(&directory)?;
+                load_or_create_secret(&directory.join(CLIENT_SECRET_FILE))
+            })
+            .await??;
             BootstrapClient::bind(secret, NetworkMode::N0).await
         })
         .await
         .cloned()
 }
 
-/// An interrupted pairing can leave its device already enrolled while the
-/// pending record survives. Finish that record from its saved device proof;
-/// sending the invitation again would be rejected as already used. A device
-/// that is not enrolled yet returns `None`, and the ordinary enrollment runs
-/// with the same device identity.
 async fn finish_interrupted_pairing(
     client: &BootstrapClient,
     ticket: &KantoTicket,
 ) -> anyhow::Result<Option<RemoteServerProfile>> {
-    let endpoint_id = ticket.endpoint_id().to_string();
-    let pending = read_profiles()?
-        .into_iter()
-        .find(|saved| saved.profile.endpoint_id == endpoint_id);
-    let Some(pending) = pending else {
+    let Some((mut proof, label, identity)) = interrupted_pairing(client, ticket).await? else {
         return Ok(None);
     };
-    let device_secret = decode_device_secret(&pending.device_secret)?;
-    let control = tokio::time::timeout(
-        PROTOCOL_CALL_TIMEOUT,
-        client.authenticate(ticket, pending.profile.device_id.clone(), device_secret),
-    )
-    .await;
-    let Ok(Ok(ControlResponse::Authenticated {
+    let route = ticket.endpoint_routing_ticket();
+    proof.invitation_id = Some(ticket.invitation_id());
+    tokio::task::spawn_blocking(move || {
+        finish_profile(proof, label, identity, Some(route)).map(Some)
+    })
+    .await?
+}
+
+async fn interrupted_pairing(
+    client: &BootstrapClient,
+    ticket: &KantoTicket,
+) -> anyhow::Result<Option<(StoredProfile, String, PairedIdentity)>> {
+    let endpoint_id = ticket.endpoint_id().to_string();
+    let invitation_id = Some(ticket.invitation_id());
+    let saved = read_profiles()?.into_iter().find(|saved| {
+        saved.profile.endpoint_id == endpoint_id
+            && (saved.pending || saved.invitation_id == invitation_id)
+    });
+    let Some(saved) = saved else {
+        return Ok(None);
+    };
+    let device_secret = saved.device_secret()?;
+    let control = client
+        .authenticate(ticket, saved.profile.device_id.clone(), device_secret)
+        .await;
+    let Ok(ControlResponse::Authenticated {
         server_name,
         endpoint_id: authenticated_endpoint,
         user_id,
         role,
-    })) = control
+    }) = control
     else {
         return Ok(None);
     };
@@ -456,73 +618,58 @@ async fn finish_interrupted_pairing(
         authenticated_endpoint == endpoint_id,
         "the connected server identity does not match the saved machine"
     );
-    let profile = RemoteServerProfile {
-        id: pending.profile.id,
-        label: server_name,
-        endpoint_fingerprint: fingerprint(&endpoint_id),
-        endpoint_id,
-        device_id: pending.profile.device_id,
-        user_id,
-        role,
-    };
-    finish_profile(&profile, &pending.endpoint_ticket, &device_secret)?;
-    Ok(Some(profile))
+    let identity = PairedIdentity::new(user_id, role)?;
+    Ok(Some((saved, server_name, identity)))
 }
 
-fn decode_device_secret(encoded: &str) -> anyhow::Result<[u8; 32]> {
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded.trim())?;
-    decoded
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("the pending device credential is invalid"))
-}
-
-fn prepare_pending_profile(ticket: &KantoTicket) -> anyhow::Result<(String, String, [u8; 32])> {
-    let endpoint_id = ticket.endpoint_id().to_string();
+fn prepare_pending_profile(target: &EndpointAddr) -> anyhow::Result<StoredProfile> {
+    let endpoint_id = target.id.to_string();
+    let route = kanto_iroh_transport::encode_endpoint(target.clone());
     let _lock = lock_profiles()?;
     let mut stored = read_profiles()?;
-    for saved in &stored {
-        if saved.pending && saved.profile.endpoint_id == endpoint_id {
-            let secret = decode_device_secret(&saved.device_secret)?;
-            return Ok((
-                saved.profile.id.clone(),
-                saved.profile.device_id.clone(),
-                secret,
-            ));
+    if let Some(saved) = stored
+        .iter_mut()
+        .find(|saved| saved.pending && saved.profile.endpoint_id == endpoint_id)
+    {
+        if saved.endpoint_ticket != route {
+            saved.endpoint_ticket = route;
+            let pending = saved.clone();
+            write_profiles(&stored)?;
+            return Ok(pending);
         }
+        return Ok(saved.clone());
     }
 
-    let profile_id = random_id("srv");
-    let device_id = random_id("dev");
     let mut device_secret = [0_u8; 32];
     rand::rng().fill_bytes(&mut device_secret);
-    let pending = RemoteServerProfile {
-        id: profile_id.clone(),
-        label: "Pending server".into(),
-        endpoint_fingerprint: fingerprint(&endpoint_id),
-        endpoint_id,
-        device_id: device_id.clone(),
-        user_id: String::new(),
-        role: String::new(),
-    };
-    stored.push(StoredProfile {
-        profile: pending,
-        endpoint_ticket: ticket.endpoint_routing_ticket(),
+    let pending = StoredProfile {
+        profile: RemoteServerProfile {
+            id: random_id("srv"),
+            label: "Pending server".into(),
+            endpoint_fingerprint: fingerprint(&endpoint_id),
+            endpoint_id,
+            device_id: random_id("dev"),
+            user_id: String::new(),
+            role: String::new(),
+        },
+        endpoint_ticket: route,
+        invitation_id: None,
         device_secret: encode(&device_secret),
         pending: true,
         default: false,
-    });
+    };
+    stored.push(pending.clone());
     write_profiles(&stored)?;
-    Ok((profile_id, device_id, device_secret))
+    Ok(pending)
 }
 
 pub(crate) fn read_profiles() -> anyhow::Result<Vec<StoredProfile>> {
     let path = data_dir()?.join(CLIENT_PROFILES_FILE);
-    if !path.exists() {
-        return Ok(Vec::new());
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
     }
-    Ok(serde_json::from_slice::<Vec<StoredProfile>>(
-        &std::fs::read(path)?,
-    )?)
 }
 
 /// Hold this from the read a registry change builds on until its
@@ -537,7 +684,7 @@ fn protect_client_directory(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn lock_profiles() -> anyhow::Result<std::fs::File> {
+fn lock_profiles() -> anyhow::Result<kanto_platform::private_file::PrivateLock> {
     let data_dir = data_dir()?;
     protect_client_directory(&data_dir)?;
     Ok(lock_private(&data_dir.join(CLIENT_PROFILES_LOCK_FILE))?)
@@ -570,7 +717,48 @@ mod tests {
     }
 
     fn pair(id: &str) {
-        finish_profile(&profile(id), &format!("ticket-{id}"), &[1_u8; 32]).expect("pair");
+        let mut proof = StoredProfile {
+            profile: profile(id),
+            endpoint_ticket: format!("ticket-{id}"),
+            invitation_id: None,
+            device_secret: encode(&[1_u8; 32]),
+            pending: true,
+            default: false,
+        };
+        let identity = PairedIdentity::new(
+            std::mem::take(&mut proof.profile.user_id),
+            std::mem::take(&mut proof.profile.role),
+        )
+        .unwrap();
+        {
+            let _lock = lock_profiles().unwrap();
+            let mut stored = read_profiles().unwrap();
+            stored.push(proof.clone());
+            write_profiles(&stored).unwrap();
+        }
+        finish_profile(proof, id.into(), identity, None).expect("pair");
+    }
+
+    #[test]
+    fn saved_routing_address_must_match_the_paired_endpoint() {
+        let expected = kanto_iroh_transport::SecretKey::generate().public();
+        let other = kanto_iroh_transport::SecretKey::generate().public();
+        let mut stored = StoredProfile {
+            profile: profile("machine"),
+            endpoint_ticket: kanto_iroh_transport::encode_endpoint(
+                kanto_iroh_transport::EndpointAddr::new(other),
+            ),
+            invitation_id: None,
+            device_secret: encode(&[1_u8; 32]),
+            pending: false,
+            default: true,
+        };
+        stored.profile.endpoint_id = expected.to_string();
+        assert!(stored.routing_address().is_err());
+        stored.endpoint_ticket = kanto_iroh_transport::encode_endpoint(
+            kanto_iroh_transport::EndpointAddr::new(expected),
+        );
+        assert_eq!(stored.routing_address().unwrap().id, expected);
     }
 
     /// A fresh client directory selected through the process-wide environment, so
@@ -587,11 +775,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).expect("temp dir");
             std::env::set_var("KANTO_CLIENT_DIR", &path);
-            let client_dir = Self { path, _turn: turn };
-            // Both production pairing paths persist the local device profile
-            // before recording a machine; `finish_profile` requires it.
-            profile::for_pairing("test-device".into()).expect("device profile");
-            client_dir
+            Self { path, _turn: turn }
         }
     }
     impl Drop for ClientDir {
@@ -605,8 +789,8 @@ mod tests {
     fn registry_tracks_the_default_and_forgets_machines() {
         let _client_dir = ClientDir::new("registry");
 
-        finish_profile(&profile("one"), "ticket-one", &[1_u8; 32]).expect("first machine");
-        finish_profile(&profile("two"), "ticket-two", &[2_u8; 32]).expect("second machine");
+        pair("one");
+        pair("two");
 
         let machines = list_machines().expect("machines");
         assert_eq!(machines.len(), 2);
@@ -631,6 +815,32 @@ mod tests {
         forget("two").expect("forget");
         assert_eq!(list_machines().expect("machines").len(), 1);
         assert!(forget("two").is_err());
+    }
+
+    #[test]
+    fn damaged_endpoint_id_stays_listed_and_can_be_forgotten() {
+        let _client_dir = ClientDir::new("damaged-endpoint");
+        pair("broken");
+        let mut rows = read_profiles().unwrap();
+        rows[0].profile.endpoint_id = "éééééx".into();
+        write_profiles(&rows).unwrap();
+
+        let machines = list_machines().unwrap();
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].profile.endpoint_fingerprint, "Unknown");
+        forget(&machines[0].profile.id).unwrap();
+        assert!(list_machines().unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_registry_is_not_treated_as_empty_or_replaced() {
+        let client_dir = ClientDir::new("malformed-registry");
+        let path = client_dir.path.join(CLIENT_PROFILES_FILE);
+        assert!(list_machines().unwrap().is_empty());
+        std::fs::write(&path, b"[").unwrap();
+        assert!(list_machines().is_err());
+        assert!(set_default("missing").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"[");
     }
 
     #[test]

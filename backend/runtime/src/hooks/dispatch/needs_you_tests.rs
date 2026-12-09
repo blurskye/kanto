@@ -14,12 +14,13 @@ fn installation(command: CommandAdapter) -> HookInstallation {
     }
 }
 
-fn payload(event_id: &str) -> NeedsYouPayload {
+/// Something in the fixture's project needs the person; its hooks are for that project.
+fn payload(fixture: &Fixture, event_id: &str) -> NeedsYouPayload {
     NeedsYouPayload {
         kind: "question".into(),
         title: "Asks for your answer".into(),
         bot: None,
-        project: None,
+        project: Some(fixture.directory.clone()),
         machine: "fixture-machine".into(),
         chat_id: Some(7),
         event_id: event_id.into(),
@@ -43,7 +44,7 @@ async fn a_new_thing_runs_the_hook_once_even_when_announced_again() {
     let first = needs_you(
         &fixture.resources,
         &fixture.principal,
-        payload("question:a"),
+        payload(&fixture, "question:a"),
     )
     .await
     .unwrap();
@@ -52,7 +53,7 @@ async fn a_new_thing_runs_the_hook_once_even_when_announced_again() {
     let again = needs_you(
         &fixture.resources,
         &fixture.principal,
-        payload("question:a"),
+        payload(&fixture, "question:a"),
     )
     .await
     .unwrap();
@@ -62,7 +63,7 @@ async fn a_new_thing_runs_the_hook_once_even_when_announced_again() {
     needs_you(
         &fixture.resources,
         &fixture.principal,
-        payload("question:b"),
+        payload(&fixture, "question:b"),
     )
     .await
     .unwrap();
@@ -83,22 +84,38 @@ async fn the_command_is_told_what_needs_the_person_and_nothing_else() {
         })
     });
     let fixture = ready(command).await;
-    needs_you(
-        &fixture.resources,
-        &fixture.principal,
-        payload("question:a"),
-    )
-    .await
-    .unwrap();
+    let mut event = payload(&fixture, "question:a");
+    event.bot = Some("fixture-bot".into());
+    let ran = needs_you(&fixture.resources, &fixture.principal, event)
+        .await
+        .unwrap();
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     let metadata: serde_json::Value = serde_json::from_str(&seen[0]).unwrap();
-    let told = &metadata["needs_you"];
-    assert_eq!(told["kind"], "question");
-    assert_eq!(told["title"], "Asks for your answer");
-    assert_eq!(told["machine"], "fixture-machine");
-    assert_eq!(told["chat_id"], 7);
-    assert_eq!(told["event_id"], "question:a");
+    assert_eq!(
+        metadata,
+        serde_json::json!({
+            "schema_version": HOOK_SCHEMA_VERSION,
+            "event_id": ran[0].event_id,
+            "event": "needs_you",
+            "run_id": null,
+            "tool_kind": null,
+            "file": null,
+            "file_target": null,
+            "intent_fingerprint": null,
+            "original_outcome": null,
+            "file_targets_observable": false,
+            "needs_you": {
+                "kind": "question",
+                "title": "Asks for your answer",
+                "machine": "fixture-machine",
+                "chat_id": 7,
+                "event_id": "question:a",
+                "bot": "fixture-bot",
+                "project": fixture.directory
+            }
+        })
+    );
 }
 
 #[tokio::test]
@@ -112,7 +129,7 @@ async fn nothing_runs_without_an_enabled_hook_and_nothing_is_kept() {
     let ran = needs_you(
         &fixture.resources,
         &fixture.principal,
-        payload("question:a"),
+        payload(&fixture, "question:a"),
     )
     .await
     .unwrap();
@@ -126,26 +143,34 @@ async fn nothing_runs_without_an_enabled_hook_and_nothing_is_kept() {
     let ran = needs_you(
         &fixture.resources,
         &fixture.principal,
-        payload("question:b"),
+        payload(&fixture, "question:a"),
     )
     .await
     .unwrap();
     assert_eq!(ran.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
 async fn a_failing_hook_never_blocks_and_is_not_run_again() {
     let calls = Arc::new(AtomicUsize::new(0));
     let fixture = ready(adapter(HookEffectResult::Denied, calls.clone())).await;
+    let mut invocation_id = None;
     for _ in 0..2 {
         let ran = needs_you(
             &fixture.resources,
             &fixture.principal,
-            payload("question:a"),
+            payload(&fixture, "question:a"),
         )
         .await
         .unwrap();
         assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].state, HookInvocationState::Warned);
+        if let Some(first) = &invocation_id {
+            assert_eq!(&ran[0].id, first);
+        } else {
+            invocation_id = Some(ran[0].id.clone());
+        }
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -159,10 +184,14 @@ fn a_needs_you_hook_is_a_command_that_never_blocks() {
         command: HookCommand {
             executable: "/bin/true".into(),
             arguments: vec![],
-            directory_id: "directory".into(),
             cwd: ".".into(),
             secrets: vec![],
         },
+    };
+    // No run is going when something needs you, so the hook names its project.
+    assert!(crate::hooks::validation::validate(&draft).is_err());
+    draft.scope = HookScope::Project {
+        directory_id: "directory".into(),
     };
     assert!(crate::hooks::validation::validate(&draft).is_ok());
     draft.failure_policy = HookFailurePolicy::Required;

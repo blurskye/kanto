@@ -51,51 +51,7 @@ pub(crate) fn ImagePreviewHost(mut app: Signal<AppState>) -> Element {
         .viewing
         .clone()
         .filter(|v| v.target.current(&state));
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    if let Some(request) = request.as_ref().filter(|request| request.file.is_video()) {
-        return rsx! { NativeVideoPreview { key:"{request.return_to}", app, request:request.clone(), closing:state.attachment_state.view_closing } };
-    }
     rsx! { if let Some(request)=request { ImagePreview { key:"{request.return_to}",app,request,closing:state.attachment_state.view_closing } } }
-}
-
-// The native cinema owns video presentation. Do not first animate a second
-// WebView poster and wait for its exit/entry deadline before starting playback.
-#[cfg(all(
-    target_os = "android",
-    feature = "remote-client",
-    not(feature = "server")
-))]
-#[component]
-fn NativeVideoPreview(app: Signal<AppState>, request: Request, closing: bool) -> Element {
-    let file = app
-        .read()
-        .attachment_state
-        .previews
-        .iter()
-        .find(|p| p.target == request.target && Some(p.key) == request.upload_key)
-        .map(|p| p.file.clone())
-        .unwrap_or_else(|| request.file.clone());
-    let key = request.return_to.clone();
-    // Upload acknowledgment changes metadata, not the live decoder/presentation.
-    let available = file.size > 0 && (!file.id.is_empty() || request.video.is_some());
-    use_effect(use_reactive!(|closing, key| {
-        if closing {
-            finish(app, &key);
-        }
-    }));
-    crate::features::back::use_back_handler(move || {
-        close(app);
-        true
-    });
-    rsx! {
-        Div { class:"native-video-preview", role:"dialog", aria_modal:"true", aria_label:"Video preview",
-            super::video::Player { key:"{request.return_to}:{available}", app, file, local:request.video, poster:request.image, return_to:request.return_to }
-        }
-    }
 }
 
 #[component]
@@ -194,7 +150,7 @@ fn ImagePreview(app: Signal<AppState>, request: Request, closing: bool) -> Eleme
             finish(app, &key);
         } else {
             // Mount only after source geometry is known. CSS starting-style
-            // supplies the first frame; a timer cannot guarantee a WebView paint.
+            // supplies the first frame; a timer cannot guarantee a browser paint.
             started.set(true);
             shown.set(true);
             if !reduced {
@@ -281,7 +237,6 @@ fn ImagePreview(app: Signal<AppState>, request: Request, closing: bool) -> Eleme
                     let delta=match e.delta(){WheelDelta::Pixels(v)=>v.y,WheelDelta::Lines(v)=>v.y*16.0,WheelDelta::Pages(v)=>v.y*300.0};
                     let p=e.client_coordinates();let(x,y)=coordinate(p.x,p.y);let next=zoom.peek().scale*(-delta*0.002).exp();zoom.write().around(next,x,y);
                 },
-                ondoubleclick:move |e:MouseEvent|{if is_video || closing {return;}let p=e.client_coordinates();let(x,y)=coordinate(p.x,p.y);let next=if zoom.peek().scale>1.0{1.0}else{2.5};zoom.write().around(next,x,y);},
                 if let Some(image)=image.as_ref() {
                     img {class:"image-preview-measure",src:"{image}",alt:"",aria_hidden:"true",
                         onmounted:move |e|{image_node.set(Some(e));measure_image.call(());},
@@ -292,7 +247,12 @@ fn ImagePreview(app: Signal<AppState>, request: Request, closing: bool) -> Eleme
                 if !ready {span {class:"media-loading-spinner",role:"status",aria_label:"Loading preview"}}
                 if started() { Div {class:"media-origin-plane",style:"{size}{geom}","data-open":shown().to_string(),"data-ready":ready.to_string(),"data-reduced":reduced.to_string(),
                     Div {class:"image-preview-canvas",style:format!("transform:translate3d({}px,{}px,0) scale({});",z.x,z.y,z.scale),"data-tracking":z.tracking().to_string(),
-                        if let Some(image)=image.clone().filter(|_|!image_failed()) {img {class:"image-preview-image",src:"{image}",alt:"{request.file.name}",draggable:"false",onclick:move |e:MouseEvent|e.stop_propagation()}}
+                        if let Some(image)=image.clone().filter(|_|!image_failed()) {
+                            img {class:"image-preview-image",src:"{image}",alt:"{request.file.name}",draggable:"false",
+                                onclick:move |e:MouseEvent|e.stop_propagation(),
+                                ondoubleclick:move |e:MouseEvent|{if is_video || closing {return;}let p=e.client_coordinates();let(x,y)=coordinate(p.x,p.y);let next=if zoom.peek().scale>1.0{1.0}else{2.5};zoom.write().around(next,x,y);}
+                            }
+                        }
                         if is_video && playing() {
                             super::video::Player {key:"{video_file.id}:{video_file.size}",app,file:video_file,local:request.video,poster:image.clone()}
                         }

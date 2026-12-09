@@ -66,6 +66,22 @@ pub fn definition() -> ToolDefinition {
     )
 }
 
+pub(crate) fn list_definition() -> ToolDefinition {
+    crate::tools::registry::tool(
+        "generate_media",
+        "List available media models and the saved defaults. Generation needs Internet access.",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "action": {"type": "string", "enum": ["list"]},
+                "kind": {"type": "string", "enum": ["image", "speech", "video"]}
+            },
+            "required": ["action"]
+        }),
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Arguments {
@@ -221,10 +237,7 @@ async fn generate(
     run_id: &str,
     wanted: Generate,
 ) -> anyhow::Result<ProjectToolResult> {
-    crate::policy::access::require_effect(
-        crate::policy::access::captured(request)?,
-        crate::policy::access::Effect::Network,
-    )?;
+    crate::policy::access::require_run_effect(request, crate::policy::access::Effect::Network)?;
     let principal = principal(request)?;
     let saved = settings(database, &principal).await?;
     let models = usable(database, &principal).await?;
@@ -333,6 +346,22 @@ async fn generate(
         finished.map_err(|error| anyhow::anyhow!("Media generation did not finish: {error}"))
     }
     .await;
+    let generated = match generated {
+        Err(error) if admitted_operation => match media.close_open(&principal, &operation_id).await
+        {
+            Ok(view)
+                if matches!(
+                    view.state,
+                    MediaState::OutcomeUnknown | MediaState::Completed
+                ) =>
+            {
+                Ok(view)
+            }
+            Ok(_) => Err(error),
+            Err(close_error) => Err(close_error.into()),
+        },
+        other => other,
+    };
     reservation
         .settle(
             generated.as_ref().ok().map(|view| view.state),
@@ -342,9 +371,6 @@ async fn generate(
                 .and_then(|view| view.usage.total_tokens),
         )
         .await;
-    if generated.is_err() && admitted_operation {
-        media.close_open(&principal, &operation_id).await?;
-    }
     let view = generated?;
     match (view.state, view.attachments.first()) {
         (MediaState::Completed, Some(attachment)) => {
@@ -459,7 +485,7 @@ fn project_id(request: &AdmittedRunRequest) -> anyhow::Result<String> {
 
 fn failure(view: &MediaOperationView) -> String {
     let outcome = match view.state {
-        MediaState::Failed => "Media generation failed.",
+        MediaState::Failed | MediaState::FailedBeforeDispatch => "Media generation failed.",
         MediaState::CancelledBeforeDispatch => "Media generation was cancelled before it was sent.",
         MediaState::OutcomeUnknown => {
             "Media generation may have been sent, but its result is not confirmed."

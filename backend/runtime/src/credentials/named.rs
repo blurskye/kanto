@@ -1,18 +1,25 @@
 //! Protected named-secret custody and exact, current-authority consumer gates.
 //! Does not replace provider account refresh/token custody or execute consumers.
 use crate::{
-    credentials::CredentialCustody,
+    credentials::{scrub::Scrubber, CredentialCustody},
     identity::Principal,
-    storage::db::{queries::credentials::named as queries, Database},
+    storage::db::{queries::credentials::named as queries, Database, Transaction},
 };
 use kanto_contracts::secrets::*;
-use std::collections::BTreeSet;
+
+mod spaces;
+mod ssh_keys;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Invalid,
     Forbidden,
     Conflict,
+    SpaceNameTaken,
     Unavailable,
 }
 impl std::fmt::Display for Failure {
@@ -20,6 +27,7 @@ impl std::fmt::Display for Failure {
         f.write_str(match self {
             Self::Invalid => "Secret definition or reference is invalid.",
             Self::Forbidden => "This secret or consumer is not authorized.",
+            Self::SpaceNameTaken => "That name is taken.",
             Self::Conflict => "The secret changed. Check your edits before saving.",
             Self::Unavailable => {
                 "Couldn't confirm the secret was saved. Reload before trying again."
@@ -37,10 +45,6 @@ pub(crate) fn query_failure(error: anyhow::Error) -> Failure {
 }
 /// A bot or project lists at most this many saved secret names.
 pub const MAX_LISTED_SECRETS: usize = 32;
-/// Shorter values are not redacted from output: masking them would hide ordinary words.
-pub const MIN_REDACTED_VALUE_BYTES: usize = 8;
-/// The consumer recorded in the audit trail for a shell command's secret.
-pub const SHELL_CONSUMER_ID: &str = "command_run";
 
 #[derive(Clone)]
 pub struct NamedSecrets {
@@ -58,7 +62,6 @@ impl NamedSecrets {
         principal: &Principal,
         now: i64,
     ) -> Result<Vec<SecretView>, Failure> {
-        let _guard = self.custody.operations().lock().await;
         let mut tx = self.database.transaction().await.map_err(query_failure)?;
         queries::authorize(&mut tx, principal.user_id(), None, true)
             .await
@@ -67,7 +70,7 @@ impl NamedSecrets {
             .await
             .map_err(query_failure)?;
         tx.commit().await.map_err(query_failure)?;
-        self.with_custody_state(records).await
+        Ok(records.into_iter().map(|record| record.view).collect())
     }
     pub async fn list(
         &self,
@@ -76,23 +79,98 @@ impl NamedSecrets {
         after: Option<&str>,
         now: i64,
     ) -> Result<SecretList, Failure> {
-        let _guard = self.custody.operations().lock().await;
+        self.list_scope(principal, project, None, None, after, now)
+            .await
+    }
+
+    pub async fn list_bot(
+        &self,
+        principal: &Principal,
+        bot: &str,
+        after: Option<&str>,
+        now: i64,
+    ) -> Result<SecretList, Failure> {
+        validate_id(bot)?;
+        self.list_scope(principal, None, Some(bot), None, after, now)
+            .await
+    }
+
+    /// List the secrets of a single user-created namespace.
+    pub async fn list_space_secrets(
+        &self,
+        principal: &Principal,
+        space: &str,
+        after: Option<&str>,
+        now: i64,
+    ) -> Result<SecretList, Failure> {
+        validate_id(space)?;
+        self.list_scope(principal, None, None, Some(space), after, now)
+            .await
+    }
+
+    async fn list_scope(
+        &self,
+        principal: &Principal,
+        project: Option<&str>,
+        bot: Option<&str>,
+        space: Option<&str>,
+        after: Option<&str>,
+        now: i64,
+    ) -> Result<SecretList, Failure> {
         let mut tx = self.database.transaction().await.map_err(query_failure)?;
         queries::authorize(&mut tx, principal.user_id(), project, true)
             .await
             .map_err(query_failure)?;
+        authorize_secret_owner(&mut tx, principal.user_id(), bot).await?;
+        if let Some(space) = space {
+            queries::spaces::require(&mut tx, principal.user_id(), space)
+                .await
+                .map_err(query_failure)?;
+        }
         let (records, next_after) = queries::list(
             &mut tx,
             principal.user_id(),
             project,
+            bot,
+            space,
             after.unwrap_or(""),
             now,
         )
         .await
         .map_err(query_failure)?;
         tx.commit().await.map_err(query_failure)?;
-        let items = self.with_custody_state(records).await?;
+        let items = records.into_iter().map(|record| record.view).collect();
         Ok(SecretList { items, next_after })
+    }
+    /// Read current metadata even if the secret moved to another owned project.
+    pub async fn load(
+        &self,
+        principal: &Principal,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<SecretView>, Failure> {
+        validate_id(id)?;
+        let _guard = self.custody.operations().lock().await;
+        let mut tx = self.database.transaction().await.map_err(query_failure)?;
+        queries::authorize(&mut tx, principal.user_id(), None, true)
+            .await
+            .map_err(query_failure)?;
+        let record = queries::record(&mut tx, principal.user_id(), id, now)
+            .await
+            .map_err(query_failure)?;
+        let Some(record) = record.filter(|record| !record.deleted) else {
+            return Ok(None);
+        };
+        queries::authorize(
+            &mut tx,
+            principal.user_id(),
+            record.view.definition.owner.project_id(),
+            true,
+        )
+        .await
+        .map_err(query_failure)?;
+        tx.commit().await.map_err(query_failure)?;
+        Ok(self.with_custody_state(vec![record]).await?.pop())
     }
     /// A configured secret whose value is gone from custody reads as unavailable.
     async fn with_custody_state(
@@ -100,7 +178,7 @@ impl NamedSecrets {
         records: Vec<queries::Record>,
     ) -> Result<Vec<SecretView>, Failure> {
         let custody = self.custody.clone();
-        let keys: BTreeSet<_> = tokio::task::spawn_blocking(move || custody.credential_keys(""))
+        let keys: BTreeSet<_> = tokio::task::spawn_blocking(move || custody.credential_keys())
             .await
             .map_err(|_| Failure::Unavailable)?
             .map_err(|_| Failure::Unavailable)?
@@ -125,12 +203,21 @@ impl NamedSecrets {
         request: SaveSecretRequest,
         now: i64,
     ) -> Result<SecretView, Failure> {
+        self.save_inner(principal, request, now, false)
+            .await?
+            .ok_or(Failure::Conflict)
+    }
+
+    async fn save_inner(
+        &self,
+        principal: &Principal,
+        mut request: SaveSecretRequest,
+        now: i64,
+        skip_existing_machine_name: bool,
+    ) -> Result<Option<SecretView>, Failure> {
         validate_id(&request.id)?;
         validate_definition(&request.definition, now)?;
-        if request
-            .expected_revision
-            .is_some_and(|v| v <= 0 || v == i64::MAX)
-        {
+        if request.expected_revision.is_some_and(|v| v <= 0) {
             return Err(Failure::Invalid);
         }
         let plaintext = request
@@ -150,11 +237,29 @@ impl NamedSecrets {
         queries::authorize(
             &mut tx,
             principal.user_id(),
-            request.definition.project_id.as_deref(),
+            request.definition.owner.project_id(),
             true,
         )
         .await
         .map_err(query_failure)?;
+        authorize_secret_owner(
+            &mut tx,
+            principal.user_id(),
+            request.definition.owner.bot_id(),
+        )
+        .await?;
+        if skip_existing_machine_name
+            && queries::personal_name_exists(&mut tx, principal.user_id(), &request.definition.name)
+                .await
+                .map_err(query_failure)?
+        {
+            return Ok(None);
+        }
+        if let SecretOwner::Space { id } = &request.definition.owner {
+            queries::spaces::require(&mut tx, principal.user_id(), id)
+                .await
+                .map_err(query_failure)?;
+        }
         let existing = queries::record(&mut tx, principal.user_id(), &request.id, now)
             .await
             .map_err(query_failure)?;
@@ -166,7 +271,7 @@ impl NamedSecrets {
                 queries::authorize(
                     &mut tx,
                     principal.user_id(),
-                    record.view.definition.project_id.as_deref(),
+                    record.view.definition.owner.project_id(),
                     true,
                 )
                 .await
@@ -174,48 +279,53 @@ impl NamedSecrets {
             }
             _ => return Err(Failure::Conflict),
         }
-        let previous_key =
-            existing
-                .as_ref()
-                .and_then(|r| if r.revoked { None } else { r.value_key.clone() });
-        let key = if plaintext.is_some() {
-            format!("named.{}", uuid::Uuid::new_v4().simple())
-        } else {
-            previous_key.ok_or(Failure::Invalid)?
-        };
-        if plaintext.is_some() {
-            queries::stage_value(&mut tx, principal.user_id(), &request.id, &key, now)
-                .await
-                .map_err(query_failure)?;
-            // Durable intent FIRST, immutable key SECOND, metadata CAS THIRD.
-            tx.commit().await.map_err(query_failure)?;
-            self.custody
-                .set_credential(&key, plaintext.unwrap())
-                .map_err(|_| Failure::Unavailable)?;
-            tx = self
-                .database
-                .write_transaction()
-                .await
-                .map_err(query_failure)?;
-            queries::authorize(
-                &mut tx,
-                principal.user_id(),
-                request.definition.project_id.as_deref(),
-                true,
-            )
-            .await
-            .map_err(query_failure)?;
-            if let Some(record) = &existing {
-                queries::authorize(
-                    &mut tx,
-                    principal.user_id(),
-                    record.view.definition.project_id.as_deref(),
-                    true,
-                )
-                .await
-                .map_err(query_failure)?;
+        if let Some(record) = &existing {
+            if record.view.definition.owner.bot_id().is_some()
+                && record.view.definition.owner != request.definition.owner
+            {
+                return Err(Failure::Invalid);
+            }
+            if request.definition.owner != SecretOwner::You
+                && queries::has_project_grants(&mut tx, &request.id)
+                    .await
+                    .map_err(query_failure)?
+            {
+                return Err(Failure::Conflict);
             }
         }
+        if matches!(request.definition.owner, SecretOwner::Space { .. })
+            && request
+                .definition
+                .consumers
+                .iter()
+                .any(|consumer| *consumer != SecretConsumer::shell())
+        {
+            return Err(Failure::Invalid);
+        }
+        if request.definition.owner.bot_id().is_some() {
+            validate_bot_mcp_grants(&mut tx, principal.user_id(), &request.definition).await?;
+        }
+        if request.definition.metadata.is_none() {
+            request.definition.metadata = existing
+                .as_ref()
+                .and_then(|record| record.view.definition.metadata.clone());
+        }
+        if request.expected_revision == Some(i64::MAX) {
+            return Err(Failure::Conflict);
+        }
+        let previous_key = existing
+            .as_ref()
+            .filter(|record| !record.revoked)
+            .and_then(|record| record.value_key.as_deref());
+        let key = if let Some(plaintext) = plaintext {
+            let key = format!("named.{}", uuid::Uuid::new_v4().simple());
+            queries::insert_value(&mut tx, &key, plaintext)
+                .await
+                .map_err(query_failure)?;
+            key
+        } else {
+            previous_key.ok_or(Failure::Invalid)?.to_owned()
+        };
         let action = if existing.is_none() {
             SecretAuditAction::Created
         } else if plaintext.is_some() {
@@ -223,7 +333,7 @@ impl NamedSecrets {
         } else {
             SecretAuditAction::MetadataChanged
         };
-        let mut view = queries::save(
+        let view = queries::save(
             &mut tx,
             principal.user_id(),
             &request.id,
@@ -235,15 +345,136 @@ impl NamedSecrets {
         )
         .await
         .map_err(query_failure)?;
-        tx.commit().await.map_err(query_failure)?;
-        if view.definition.expires_at.is_some_and(|t| t <= now) {
-            view.state = SecretState::Expired;
+        if let Some(previous) = previous_key.filter(|previous| *previous != key.as_str()) {
+            queries::remove_unused_value(&mut tx, previous)
+                .await
+                .map_err(query_failure)?;
         }
-        // Collection is maintenance, not grounds to deny an already committed ACK.
-        // A crash/lost ACK is reconciled by the exact saved ID/revision, not replay.
-        let _ = self.collect_unused_locked().await;
-        Ok(view)
+        tx.commit().await.map_err(query_failure)?;
+        Ok(Some(view))
     }
+    pub async fn set_project_grant(
+        caller: &crate::identity::caller::AuthenticatedCaller,
+        request: SetProjectSecretGrant,
+    ) -> Result<SetProjectSecretGrant, Failure> {
+        validate_reference(&request.reference)?;
+        if request.project.project_id <= 0
+            || request.project.directory_id.is_empty()
+            || request.project.directory_id.len() > 128
+        {
+            return Err(Failure::Invalid);
+        }
+        let r = caller.resources();
+        let _guard = r.credentials.operations().lock().await;
+        let mut tx = r
+            .store
+            .database
+            .write_transaction()
+            .await
+            .map_err(query_failure)?;
+        caller
+            .verify_in_transaction(&mut tx)
+            .await
+            .map_err(|_| Failure::Forbidden)?;
+        let principal = caller.principal().user_id();
+        queries::authorize(&mut tx, principal, None, true)
+            .await
+            .map_err(query_failure)?;
+        if !crate::storage::db::queries::projects::visible_workspace_in(
+            &mut tx,
+            principal,
+            Some(&request.project.directory_id),
+            None,
+        )
+        .await
+        .map_err(query_failure)?
+        .is_some_and(|(directory, _, _)| directory.record_id == Some(request.project.project_id))
+        {
+            return Err(Failure::Forbidden);
+        }
+        let now =
+            i64::try_from(crate::storage::unix_timestamp().map_err(|_| Failure::Unavailable)?)
+                .map_err(|_| Failure::Unavailable)?;
+        let record = queries::record(&mut tx, principal, &request.reference.id, now)
+            .await
+            .map_err(query_failure)?
+            .ok_or(Failure::Forbidden)?;
+        if record.deleted
+            || record.view.definition.owner != SecretOwner::You
+            || (request.granted && record.view.state != SecretState::Configured)
+        {
+            return Err(Failure::Forbidden);
+        }
+        if record.view.reference != request.reference {
+            return Err(Failure::Conflict);
+        }
+        if queries::set_project_grant(&mut tx, principal, &request)
+            .await
+            .map_err(query_failure)?
+        {
+            let action = if request.granted {
+                SecretAuditAction::ProjectGranted
+            } else {
+                SecretAuditAction::ProjectGrantRemoved
+            };
+            queries::audit(&mut tx, principal, &request.reference, action, None, now)
+                .await
+                .map_err(query_failure)?;
+        }
+        tx.commit().await.map_err(query_failure)?;
+        Ok(request)
+    }
+
+    /// Store a new imported MCP secret as part of the server settings transaction.
+    pub(crate) async fn import_value(
+        tx: &mut Transaction<'_>,
+        principal: &str,
+        base: &str,
+        consumer: SecretConsumer,
+        input: SecretInput,
+        now: i64,
+    ) -> Result<SecretRef, Failure> {
+        let value = input.expose_for_write();
+        if value.is_empty() || value.len() > 64 * 1024 || value.contains('\0') {
+            return Err(Failure::Invalid);
+        }
+        let mut name = base.to_owned();
+        let mut suffix = 2u32;
+        while queries::personal_name_exists(tx, principal, &name)
+            .await
+            .map_err(query_failure)?
+        {
+            name = format!("{base}_{suffix}");
+            suffix = suffix.checked_add(1).ok_or(Failure::Conflict)?;
+        }
+        let definition = SecretDefinition {
+            owner: kanto_contracts::secrets::SecretOwner::You,
+            metadata: None,
+            name,
+            consumers: vec![consumer],
+            expires_at: None,
+        };
+        validate_definition(&definition, now)?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let key = format!("named.{id}");
+        queries::insert_value(tx, &key, value)
+            .await
+            .map_err(query_failure)?;
+        let view = queries::save(
+            tx,
+            principal,
+            &id,
+            None,
+            &definition,
+            &key,
+            SecretAuditAction::Created,
+            now,
+        )
+        .await
+        .map_err(query_failure)?;
+        Ok(view.reference)
+    }
+
     pub async fn revoke(
         &self,
         principal: &Principal,
@@ -284,7 +515,7 @@ impl NamedSecrets {
         queries::authorize(
             &mut tx,
             principal.user_id(),
-            record.view.definition.project_id.as_deref(),
+            record.view.definition.owner.project_id(),
             true,
         )
         .await
@@ -292,8 +523,12 @@ impl NamedSecrets {
         let view = queries::retire(&mut tx, principal.user_id(), reference, delete, now)
             .await
             .map_err(query_failure)?;
+        if let Some(key) = record.value_key.as_deref() {
+            queries::remove_unused_value(&mut tx, key)
+                .await
+                .map_err(query_failure)?;
+        }
         tx.commit().await.map_err(query_failure)?;
-        let _ = self.collect_unused_locked().await;
         Ok(view)
     }
     pub async fn audit(
@@ -315,7 +550,7 @@ impl NamedSecrets {
         queries::authorize(
             &mut tx,
             principal.user_id(),
-            record.view.definition.project_id.as_deref(),
+            record.view.definition.owner.project_id(),
             true,
         )
         .await
@@ -350,7 +585,7 @@ impl NamedSecrets {
             .await
             .map_err(query_failure)?;
         let value = self
-            .resolve_in_transaction(&mut tx, principal, project, reference, consumer, now)
+            .resolve_in_transaction(&mut tx, principal, project, None, reference, consumer, now)
             .await?;
         tx.commit().await.map_err(query_failure)?;
         Ok(value)
@@ -361,6 +596,21 @@ impl NamedSecrets {
         &self,
         principal: &str,
         project: Option<&str>,
+        kind: SecretConsumerKind,
+        id: &str,
+        bindings: &[(String, SecretRef)],
+        now: i64,
+    ) -> Result<(), Failure> {
+        self.authorize_environment_for(principal, project, None, kind, id, bindings, now)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn authorize_environment_for(
+        &self,
+        principal: &str,
+        project: Option<&str>,
+        bot: Option<&str>,
         kind: SecretConsumerKind,
         id: &str,
         bindings: &[(String, SecretRef)],
@@ -381,6 +631,7 @@ impl NamedSecrets {
         queries::authorize(&mut tx, principal, project, false)
             .await
             .map_err(query_failure)?;
+        authorize_bot(&mut tx, principal, bot).await?;
         for (slot, reference) in bindings {
             let consumer = SecretConsumer {
                 kind,
@@ -392,7 +643,7 @@ impl NamedSecrets {
             if !seen.insert(slot) || now < 0 {
                 return Err(Failure::Invalid);
             }
-            self.current_record(&mut tx, principal, project, reference, &consumer, now)
+            self.current_record(&mut tx, principal, project, bot, reference, &consumer, now)
                 .await?;
         }
         Ok(())
@@ -402,6 +653,7 @@ impl NamedSecrets {
         tx: &mut crate::storage::db::Transaction<'_>,
         principal: &str,
         project: Option<&str>,
+        bot: Option<&str>,
         reference: &SecretRef,
         consumer: &SecretConsumer,
         now: i64,
@@ -421,21 +673,35 @@ impl NamedSecrets {
         }
         if record.revoked
             || record.deleted
-            || record.view.state != SecretState::Configured
-            || record
-                .view
-                .definition
-                .project_id
-                .as_deref()
-                .is_some_and(|p| Some(p) != project)
+            || record.view.state == SecretState::Expired
+            || record.value_key.is_none()
+            || record.view.definition.metadata == Some(SecretMetadata::Ssh)
             || !record.view.definition.consumers.contains(consumer)
         {
             return Err(Failure::Forbidden);
         }
+        if let Some(bot) = bot {
+            if consumer.kind != SecretConsumerKind::McpEnvironment
+                || !bot_records(tx, principal, bot, now)
+                    .await
+                    .map_err(query_failure)?
+                    .iter()
+                    .any(|candidate| &candidate.view.reference == reference)
+            {
+                return Err(Failure::Forbidden);
+            }
+        } else {
+            let owner = &record.view.definition.owner;
+            if matches!(owner, SecretOwner::Bot { .. } | SecretOwner::Space { .. })
+                || owner.project_id().is_some_and(|id| Some(id) != project)
+            {
+                return Err(Failure::Forbidden);
+            }
+        }
         queries::authorize(
             tx,
             principal,
-            record.view.definition.project_id.as_deref(),
+            record.view.definition.owner.project_id(),
             false,
         )
         .await
@@ -447,17 +713,17 @@ impl NamedSecrets {
         tx: &mut crate::storage::db::Transaction<'_>,
         principal: &str,
         project: Option<&str>,
+        bot: Option<&str>,
         reference: &SecretRef,
         consumer: &SecretConsumer,
         now: i64,
     ) -> Result<ResolvedSecret, Failure> {
         let record = self
-            .current_record(tx, principal, project, reference, consumer, now)
+            .current_record(tx, principal, project, bot, reference, consumer, now)
             .await?;
-        let value = self
-            .custody
-            .credential(record.value_key.as_deref().ok_or(Failure::Unavailable)?)
-            .map_err(|_| Failure::Unavailable)?
+        let value = queries::value(tx, record.value_key.as_deref().ok_or(Failure::Unavailable)?)
+            .await
+            .map_err(query_failure)?
             .ok_or(Failure::Unavailable)?;
         // This is a resolution audit, never a claim that a tool/send succeeded.
         queries::audit(
@@ -470,12 +736,31 @@ impl NamedSecrets {
         )
         .await
         .map_err(query_failure)?;
-        Ok(ResolvedSecret(value))
+        Ok(ResolvedSecret(
+            self.database
+                .pinned_secrets
+                .pin(&record.view.definition.name, value),
+        ))
     }
     pub async fn resolve_environment(
         &self,
         principal: &str,
         project: Option<&str>,
+        kind: SecretConsumerKind,
+        id: &str,
+        bindings: &[(String, SecretRef)],
+        now: i64,
+    ) -> Result<SecretEnvironment, Failure> {
+        self.resolve_environment_for(principal, project, None, kind, id, bindings, now)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resolve_environment_for(
+        &self,
+        principal: &str,
+        project: Option<&str>,
+        bot: Option<&str>,
         kind: SecretConsumerKind,
         id: &str,
         bindings: &[(String, SecretRef)],
@@ -511,6 +796,7 @@ impl NamedSecrets {
         queries::authorize(&mut tx, principal, project, false)
             .await
             .map_err(query_failure)?;
+        authorize_bot(&mut tx, principal, bot).await?;
         let mut values = Vec::new();
         for (name, reference) in bindings {
             let consumer = SecretConsumer {
@@ -520,40 +806,62 @@ impl NamedSecrets {
             };
             values.push((
                 name.clone(),
-                self.resolve_in_transaction(&mut tx, principal, project, reference, &consumer, now)
-                    .await?,
+                self.resolve_in_transaction(
+                    &mut tx, principal, project, bot, reference, &consumer, now,
+                )
+                .await?,
             ));
         }
         tx.commit().await.map_err(query_failure)?;
         Ok(SecretEnvironment(values))
     }
-    /// Secret records a run may see: global ones plus those scoped to its project directory.
-    async fn visible_records(
-        tx: &mut crate::storage::db::Transaction<'_>,
+    /// Overlay only slots already declared for this local server. A settings
+    /// probe or a non-bot run never calls this path.
+    pub(crate) async fn bot_mcp_bindings(
+        &self,
         principal: &str,
-        project: Option<&str>,
+        bot: &str,
+        server: &str,
+        base: &[(String, SecretRef)],
         now: i64,
-    ) -> anyhow::Result<Vec<queries::Record>> {
-        let scopes: Vec<Option<&str>> = match project {
-            Some(_) => vec![None, project],
-            None => vec![None],
-        };
-        let mut records = Vec::new();
-        for scope in scopes {
-            let mut after = String::new();
-            loop {
-                let (page, next) = queries::list(tx, principal, scope, &after, now).await?;
-                records.extend(page);
-                match next {
-                    Some(next) => after = next,
-                    None => break,
+    ) -> anyhow::Result<Vec<(String, SecretRef)>> {
+        let mut tx = self.database.transaction().await?;
+        authorize_bot(&mut tx, principal, Some(bot)).await?;
+        let records = queries::bot_mcp_records(&mut tx, principal, bot, server, now).await?;
+        anyhow::ensure!(records.len() <= 32, "Too many bot MCP secret grants.");
+        let mut overrides = BTreeMap::new();
+        for record in records {
+            for grant in &record.view.definition.consumers {
+                if grant.kind != SecretConsumerKind::McpEnvironment
+                    || grant.id != server
+                    || !base.iter().any(|(slot, _)| slot == &grant.slot)
+                {
+                    continue;
                 }
+                anyhow::ensure!(
+                    overrides
+                        .insert(
+                            grant.slot.as_str().to_owned(),
+                            record.view.reference.clone()
+                        )
+                        .is_none(),
+                    "Multiple bot secrets are granted to the same MCP slot."
+                );
             }
         }
-        Ok(records)
+        Ok(base
+            .iter()
+            .map(|(slot, reference)| {
+                (
+                    slot.clone(),
+                    overrides.remove(slot).unwrap_or_else(|| reference.clone()),
+                )
+            })
+            .collect())
     }
-    /// Resolves saved secrets for one shell command. `allowed` None means an
-    /// unrestricted run, which may use any saved secret. Each use is audited.
+
+    /// Resolves explicitly granted shell secrets. The run's optional name list
+    /// further restricts the grant. Each use is audited.
     pub async fn command_environment(
         &self,
         principal: &str,
@@ -561,98 +869,89 @@ impl NamedSecrets {
         names: &[String],
         allowed: Option<&[String]>,
     ) -> anyhow::Result<SecretEnvironment> {
+        self.command_environment_for_bot(principal, project, None, names, allowed)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn command_environment_for(
+        &self,
+        principal: &str,
+        project: Option<&str>,
+        bot: Option<&str>,
+        names: &[String],
+        allowed: Option<&[String]>,
+    ) -> anyhow::Result<SecretEnvironment> {
+        self.command_environment_for_bot(principal, project, bot, names, allowed)
+            .await
+    }
+
+    pub(crate) async fn command_environment_for_bot(
+        &self,
+        principal: &str,
+        project: Option<&str>,
+        bot: Option<&str>,
+        names: &[String],
+        allowed: Option<&[String]>,
+    ) -> anyhow::Result<SecretEnvironment> {
         let _guard = self.custody.operations().lock().await;
         let mut tx = self.database.write_transaction().await?;
-        // Read after both waits, so a secret that expired while this call was queued is refused.
-        let now = crate::storage::unix_timestamp()? as i64;
-        queries::authorize(&mut tx, principal, project, false).await?;
-        let records = Self::visible_records(&mut tx, principal, project, now).await?;
+        // Read after both waits: neither an expired value nor a removed grant
+        // can authorize a use just because it was valid before asking.
+        let now = i64::try_from(crate::storage::unix_timestamp()?)?;
+        let available = Box::pin(ShellSecrets::load(
+            &mut tx, principal, project, bot, allowed, now,
+        ))
+        .await?;
+        let consumer = SecretConsumer::shell();
         let mut values = Vec::with_capacity(names.len());
         for name in names {
-            if let Some(allowed) = allowed {
-                anyhow::ensure!(
-                    allowed.contains(name),
-                    "This chat can't use the secret {}. Add it in the project or bot settings.",
-                    name
-                );
-            }
-            let matching: Vec<&queries::Record> = records
-                .iter()
-                .filter(|record| record.view.definition.name == *name)
-                .collect();
-            anyhow::ensure!(
-                !matching.is_empty(),
-                "There's no saved secret named {}. Add it in Secrets.",
-                name
-            );
-            anyhow::ensure!(
-                matching.len() == 1,
-                "More than one saved secret is named {}. Rename one in Secrets.",
-                name
-            );
-            let record = matching[0];
-            anyhow::ensure!(
-                record.view.state == SecretState::Configured,
-                "The saved secret {} can't be used right now. Check it in Secrets.",
-                name
-            );
-            let unreadable = || {
-                anyhow::anyhow!(
-                    "The saved secret {} can't be read. Save it again in Secrets.",
-                    name
-                )
-            };
-            let key = record.value_key.as_deref().ok_or_else(unreadable)?;
-            let value = self.custody.credential(key)?.ok_or_else(unreadable)?;
-            let consumer = SecretConsumer {
-                kind: SecretConsumerKind::ToolEnvironment,
-                id: SHELL_CONSUMER_ID.into(),
+            let record = available.select(name)?;
+            let key = record.value_key.as_deref().ok_or(Failure::Unavailable)?;
+            let value = queries::value(&mut tx, key).await?.ok_or_else(|| {
+                anyhow::anyhow!("The saved secret {name} can't be read. Save it again in Secrets.")
+            })?;
+            let use_slot = SecretConsumer {
                 slot: name.clone(),
+                ..consumer.clone()
             };
             queries::audit(
                 &mut tx,
                 principal,
                 &record.view.reference,
                 SecretAuditAction::Resolved,
-                Some(&consumer),
+                Some(&use_slot),
                 now,
             )
             .await?;
-            values.push((name.clone(), ResolvedSecret(value)));
+            values.push((
+                name.clone(),
+                ResolvedSecret(self.database.pinned_secrets.pin(name, value)),
+            ));
         }
         tx.commit().await?;
         Ok(SecretEnvironment(values))
     }
-    /// Every saved value a run could have been given, for redaction only. It writes
-    /// no audit row: reading a value in order to hide it is not a use of it.
-    pub async fn redaction_environment(
+
+    /// Safe discovery for BotContext. This includes SSH and integration
+    /// credentials, rather than only names eligible for command environment slots.
+    pub(crate) async fn bot_secret_names(
         &self,
         principal: &str,
-        project: Option<&str>,
-        allowed: Option<&[String]>,
-        now: i64,
-    ) -> anyhow::Result<SecretEnvironment> {
-        let _guard = self.custody.operations().lock().await;
+        bot: &str,
+    ) -> anyhow::Result<Vec<String>> {
         let mut tx = self.database.transaction().await?;
-        let records = Self::visible_records(&mut tx, principal, project, now).await?;
+        let now = i64::try_from(crate::storage::unix_timestamp()?)?;
+        let names: BTreeSet<_> = bot_records(&mut tx, principal, bot, now)
+            .await?
+            .into_iter()
+            .filter(|record| record.view.state == SecretState::Configured)
+            .map(|record| record.view.definition.name)
+            .collect();
         tx.commit().await?;
-        let mut values = Vec::new();
-        for record in records {
-            if allowed.is_some_and(|allowed| !allowed.contains(&record.view.definition.name)) {
-                continue;
-            }
-            let Some(key) = record.value_key.as_deref() else {
-                continue;
-            };
-            // A referenced secret without its value leaves the redaction set incomplete,
-            // so callers withhold the output instead of showing it unmasked.
-            let value = self.custody.credential(key)?.ok_or_else(|| {
-                anyhow::anyhow!("A saved secret's value is missing, so its results are withheld.")
-            })?;
-            values.push((record.view.definition.name.clone(), ResolvedSecret(value)));
-        }
-        Ok(SecretEnvironment(values))
+        Ok(names.into_iter().collect())
     }
+
     /// Names a run can use right now, for `secret_list`. Names only, never values.
     pub async fn usable_names(
         &self,
@@ -661,51 +960,281 @@ impl NamedSecrets {
         allowed: Option<&[String]>,
         now: i64,
     ) -> anyhow::Result<Vec<String>> {
-        let mut tx = self.database.transaction().await?;
-        let records = Self::visible_records(&mut tx, principal, project, now).await?;
-        tx.commit().await?;
-        let mut names: Vec<String> = records
-            .into_iter()
-            .filter(|record| record.view.state == SecretState::Configured)
-            .map(|record| record.view.definition.name)
-            .filter(|name| {
-                valid_environment_slot(name) && allowed.is_none_or(|allowed| allowed.contains(name))
-            })
-            .collect();
-        names.sort();
-        names.dedup();
-        Ok(names)
-    }
-    /// Daemon startup/maintenance only. The shared custody mutex serializes this
-    /// with all writes and resolutions. No credential value is ever replayed.
-    pub async fn reconcile(&self) -> Result<usize, Failure> {
-        let _guard = self.custody.operations().lock().await;
-        let mut removed = 0;
-        loop {
-            let batch = self.collect_unused_locked().await?;
-            removed += batch;
-            if batch == 0 {
-                return Ok(removed);
-            }
-        }
-    }
-    async fn collect_unused_locked(&self) -> Result<usize, Failure> {
-        let keys = queries::unused_value_keys(&self.database)
+        self.usable_names_for(principal, project, None, allowed, now)
             .await
-            .map_err(query_failure)?;
-        for key in &keys {
-            self.custody
-                .delete_credential(key)
-                .map_err(|_| Failure::Unavailable)?;
-            queries::forget_unused_value(&self.database, key)
-                .await
-                .map_err(query_failure)?;
-        }
-        Ok(keys.len())
+    }
+
+    pub(crate) async fn usable_names_for(
+        &self,
+        principal: &str,
+        project: Option<&str>,
+        bot: Option<&str>,
+        allowed: Option<&[String]>,
+        now: i64,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut tx = self.database.transaction().await?;
+        let now = now.max(i64::try_from(crate::storage::unix_timestamp()?)?);
+        let available = Box::pin(ShellSecrets::load(
+            &mut tx, principal, project, bot, allowed, now,
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(available.names())
     }
 }
 
-pub struct ResolvedSecret(String);
+/// Only current grants matter. Run snapshots can advertise names, never grant custody.
+async fn bot_records(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    bot: &str,
+    now: i64,
+) -> anyhow::Result<Vec<queries::Record>> {
+    let bot = crate::storage::db::queries::bots::by_id_in(tx, principal, bot)
+        .await?
+        .ok_or(Failure::Forbidden)?;
+    let rows = bot
+        .projects
+        .rows
+        .iter()
+        .map(|row| row.project_id.as_str())
+        .collect::<Vec<_>>();
+    let ids = bot
+        .secrets
+        .iter()
+        .map(|grant| grant.id.as_str())
+        .collect::<Vec<_>>();
+    queries::bot_usable_records(
+        tx,
+        principal,
+        &bot.id,
+        &rows,
+        bot.projects.any_project,
+        &ids,
+        now,
+    )
+    .await
+}
+
+#[cfg(unix)]
+impl NamedSecrets {
+    /// Keep custody and authority valid throughout the signing operation;
+    /// neither the raw key nor the resolved-key list escapes this boundary.
+    pub(crate) async fn with_ssh_keys<T>(
+        &self,
+        principal: &str,
+        project: Option<&str>,
+        bot: Option<&str>,
+        run: &str,
+        use_keys: impl FnOnce(Vec<(&str, &str)>) -> T,
+    ) -> anyhow::Result<T> {
+        use crate::storage::db::queries::runs::{lifecycle, original_authority};
+
+        let _guard = self.custody.operations().lock().await;
+        let mut tx = self.database.write_transaction().await?;
+        original_authority::require_current_local_in(&mut tx, run).await?;
+        anyhow::ensure!(lifecycle::running_in(&mut tx, run).await?, "Run stopped.");
+        queries::authorize(&mut tx, principal, project, false).await?;
+        let now = i64::try_from(crate::storage::unix_timestamp()?)?;
+        let records = match bot {
+            Some(bot) => bot_records(&mut tx, principal, bot, now).await?,
+            None => {
+                queries::shell_records(&mut tx, principal, None, None, &[], None, false, now)
+                    .await?
+            }
+        };
+        let mut keys = Vec::new();
+        for record in records {
+            if record.view.state != SecretState::Configured
+                || record.view.definition.metadata != Some(SecretMetadata::Ssh)
+            {
+                continue;
+            }
+            if let Some(key) = record.value_key.as_deref() {
+                if let Some(value) = queries::value(&mut tx, key).await? {
+                    keys.push((record.view.definition.name, zeroize::Zeroizing::new(value)));
+                }
+            }
+        }
+        let result = use_keys(
+            keys.iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect(),
+        );
+        tx.commit().await?;
+        Ok(result)
+    }
+}
+
+struct ShellSecrets<'a> {
+    records: BTreeMap<String, Vec<queries::Record>>,
+    project_spaces: Vec<String>,
+    allowed: Option<&'a [String]>,
+}
+
+impl<'a> ShellSecrets<'a> {
+    async fn load(
+        tx: &mut Transaction<'_>,
+        principal: &str,
+        project: Option<&str>,
+        bot: Option<&str>,
+        allowed: Option<&'a [String]>,
+        now: i64,
+    ) -> anyhow::Result<Self> {
+        queries::authorize(tx, principal, project, false).await?;
+        let (records, project_spaces) = if let Some(id) = bot {
+            (bot_records(tx, principal, id, now).await?, Vec::new())
+        } else {
+            let spaces = queries::spaces::project_grants(tx, principal, project).await?;
+            let space_ids = spaces.iter().map(String::as_str).collect::<Vec<_>>();
+            let records = queries::shell_records(
+                tx,
+                principal,
+                project,
+                None,
+                &space_ids,
+                allowed,
+                project.is_some() && allowed.is_some(),
+                now,
+            )
+            .await?;
+            (records, spaces)
+        };
+        let mut by_name = BTreeMap::<String, Vec<_>>::new();
+        for record in records {
+            by_name
+                .entry(record.view.definition.name.clone())
+                .or_default()
+                .push(record);
+        }
+        Ok(Self {
+            records: by_name,
+            project_spaces,
+            allowed,
+        })
+    }
+
+    fn rank(&self, record: &queries::Record) -> (u8, usize) {
+        match &record.view.definition.owner {
+            SecretOwner::Bot { .. } => (0, 0),
+            SecretOwner::Project { .. } => (1, 0),
+            SecretOwner::Space { id } => {
+                let index = self.project_spaces.iter().position(|space| space == id);
+                (2, index.unwrap_or(usize::MAX))
+            }
+            SecretOwner::You => (3, 0),
+        }
+    }
+
+    fn select(&self, name: &str) -> anyhow::Result<&queries::Record> {
+        let Some(records) = self.records.get(name) else {
+            if self
+                .allowed
+                .is_some_and(|allowed| !allowed.iter().any(|saved| saved == name))
+            {
+                anyhow::bail!(
+                    "This chat can't use the secret {name}. Add it in the project or bot settings."
+                );
+            }
+            anyhow::bail!("There's no saved secret named {name}. Add it in Secrets.");
+        };
+        let first = records
+            .iter()
+            .min_by_key(|record| self.rank(record))
+            .expect("record groups are nonempty");
+        let rank = self.rank(first);
+        let shell = SecretConsumer::shell();
+        let mut usable = records
+            .iter()
+            .filter(|record| self.rank(record) == rank && shell_eligible(record, &shell));
+        let selected = usable.next().ok_or_else(|| {
+            anyhow::anyhow!("The saved secret {name} can't be used right now. Check it in Secrets.")
+        })?;
+        anyhow::ensure!(
+            usable.next().is_none(),
+            "More than one saved secret is named {name}. Rename one in Secrets."
+        );
+        Ok(selected)
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.records
+            .keys()
+            .filter(|name| self.select(name).is_ok())
+            .cloned()
+            .collect()
+    }
+}
+
+// Only management can address a draft owner. All effect lookups still require a
+// saved bot of this principal, and records always stay scoped to this principal.
+async fn authorize_secret_owner(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    bot: Option<&str>,
+) -> Result<(), Failure> {
+    use crate::storage::db::queries::bots;
+    if let Some(id) = bot {
+        if crate::bots::valid_new_id(id) && !bots::exists_in(tx, id).await.map_err(query_failure)? {
+            return Ok(());
+        }
+    }
+    authorize_bot(tx, principal, bot).await
+}
+
+async fn authorize_bot(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    bot: Option<&str>,
+) -> Result<(), Failure> {
+    if let Some(bot) = bot {
+        if !crate::storage::db::queries::bots::owned_in(tx, principal, bot)
+            .await
+            .map_err(query_failure)?
+        {
+            return Err(Failure::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+async fn validate_bot_mcp_grants(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    definition: &SecretDefinition,
+) -> Result<(), Failure> {
+    use kanto_contracts::mcp_settings::McpTransport;
+    let shell = SecretConsumer::shell();
+    for consumer in &definition.consumers {
+        if *consumer == shell {
+            continue;
+        }
+        if consumer.kind != SecretConsumerKind::McpEnvironment {
+            return Err(Failure::Invalid);
+        }
+        let server = crate::storage::db::queries::mcp_settings::load(tx, principal, &consumer.id)
+            .await
+            .map_err(query_failure)?
+            .ok_or(Failure::Forbidden)?;
+        match &server.definition.transport {
+            McpTransport::Stdio { environment, .. }
+                if environment
+                    .iter()
+                    .any(|binding| binding.name == consumer.slot) => {}
+            _ => return Err(Failure::Forbidden),
+        }
+    }
+    Ok(())
+}
+
+fn shell_eligible(record: &queries::Record, consumer: &SecretConsumer) -> bool {
+    record.view.state == SecretState::Configured
+        && record.view.definition.metadata != Some(SecretMetadata::Ssh)
+        && valid_command_environment_slot(&record.view.definition.name)
+        && record.view.definition.consumers.contains(consumer)
+}
+
+pub struct ResolvedSecret(Arc<str>);
 impl ResolvedSecret {
     pub fn expose(&self) -> &str {
         &self.0
@@ -713,7 +1242,7 @@ impl ResolvedSecret {
     /// Defensive exact-value redaction. It does not prove confinement or prevent
     /// a hostile consumer from encoding/exfiltrating a credential.
     pub fn redact_output(&self, output: &str) -> String {
-        redact_values([("", self.expose())], output, |_| "[REDACTED]".to_owned())
+        Scrubber::for_consumer([("", self.expose())]).redact_output(output)
     }
 }
 impl std::fmt::Debug for ResolvedSecret {
@@ -744,95 +1273,33 @@ impl SecretEnvironment {
             .map(|(name, value)| (name.as_str(), value.expose()))
     }
     pub fn redact_output(&self, output: &str) -> String {
-        redact_values(self.values(), output, |_| "[REDACTED]".to_owned())
+        self.scrubber().redact_output(output)
     }
-    /// Mask decoded keys too: schemas can contain credentials as property names.
-    pub fn redact_json(&self, value: &mut serde_json::Value) {
-        redact_json_strings(value, &|text: &str| self.redact_output(text));
+
+    pub(crate) fn scrubber(&self) -> Scrubber {
+        Scrubber::for_consumer(self.values())
     }
-    /// Replaces each value of at least MIN_REDACTED_VALUE_BYTES with `[secret NAME]`.
-    pub fn redact_named_output(&self, output: &str) -> String {
-        redact_values(
-            self.values()
-                .filter(|(_, value)| value.len() >= MIN_REDACTED_VALUE_BYTES),
-            output,
-            |name| format!("[secret {name}]"),
-        )
+
+    #[cfg(test)]
+    pub(crate) fn redact_json(
+        &self,
+        value: &mut serde_json::Value,
+    ) -> Result<(), crate::credentials::scrub::RedactionCollision> {
+        let scrubber = self.scrubber();
+        crate::credentials::scrub::redact_json_strings(value, &|text| scrubber.redact_output(text))
     }
-    pub fn redact_named_json(&self, value: &mut serde_json::Value) {
-        redact_json_strings(value, &|text: &str| self.redact_named_output(text));
-    }
-    /// No values at all: nothing a run could have been given needs redaction.
-    pub(crate) fn none() -> Self {
-        Self(Vec::new())
-    }
+
     #[cfg(test)]
     pub(crate) fn for_tests(values: &[(&str, &str)]) -> Self {
         Self(
             values
                 .iter()
-                .map(|(name, value)| ((*name).to_owned(), ResolvedSecret((*value).to_owned())))
+                .map(|(name, value)| ((*name).to_owned(), ResolvedSecret((*value).into())))
                 .collect(),
         )
     }
 }
 
-fn redact_json_strings(value: &mut serde_json::Value, redact: &dyn Fn(&str) -> String) {
-    match value {
-        serde_json::Value::String(text) => *text = redact(text),
-        serde_json::Value::Array(items) => {
-            for item in items {
-                redact_json_strings(item, redact);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            *map = std::mem::take(map)
-                .into_iter()
-                .map(|(key, mut value)| {
-                    redact_json_strings(&mut value, redact);
-                    (redact(&key), value)
-                })
-                .collect();
-        }
-        _ => {}
-    }
-}
-
-/// Match against the original output so overlapping credentials cannot expose each other.
-/// Each match becomes `mark(label)`; overlapping matches merge into one replacement.
-fn redact_values<'a>(
-    values: impl IntoIterator<Item = (&'a str, &'a str)>,
-    output: &str,
-    mark: impl Fn(&str) -> String,
-) -> String {
-    let mut ranges: Vec<(usize, usize, String)> = Vec::new();
-    for (label, value) in values {
-        let encoded = serde_json::to_string(value).expect("string serialization");
-        for needle in [value, &encoded[1..encoded.len() - 1]] {
-            if needle.is_empty() {
-                continue;
-            }
-            let mut offset = 0;
-            while let Some(found) = output[offset..].find(needle) {
-                let start = offset + found;
-                ranges.push((start, start + needle.len(), label.to_owned()));
-                offset = start + output[start..].chars().next().unwrap().len_utf8();
-            }
-        }
-    }
-    ranges.sort_unstable();
-    let mut redacted = String::new();
-    let mut end = 0;
-    for (start, next_end, label) in ranges {
-        if start >= end {
-            redacted.push_str(&output[end..start]);
-            redacted.push_str(&mark(&label));
-        }
-        end = end.max(next_end);
-    }
-    redacted.push_str(&output[end..]);
-    redacted
-}
 impl std::fmt::Debug for SecretEnvironment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SecretEnvironment([REDACTED])")
@@ -862,7 +1329,7 @@ pub fn normalize_secret_names(names: &[String]) -> anyhow::Result<Vec<String>> {
 }
 pub fn validate_reference(reference: &SecretRef) -> Result<(), Failure> {
     validate_id(&reference.id)?;
-    if reference.revision <= 0 || reference.revision == i64::MAX {
+    if reference.revision <= 0 {
         Err(Failure::Invalid)
     } else {
         Ok(())
@@ -880,19 +1347,34 @@ fn validate_id(id: &str) -> Result<(), Failure> {
         Ok(())
     }
 }
+// Maximum Unix timestamp, in seconds, supported by the phone's DateTime.
+const MAX_EXPIRY: i64 = 8_640_000_000_000;
+
 fn validate_definition(definition: &SecretDefinition, now: i64) -> Result<(), Failure> {
     if now < 0
         || definition.name.trim().is_empty()
         || definition.name.len() > 256
         || definition.name.chars().any(char::is_control)
-        || definition.consumers.is_empty()
+        || !definition.has_valid_shell_name()
         || definition.consumers.len() > 32
-        || definition.expires_at.is_some_and(|t| t <= now)
+        || definition
+            .expires_at
+            .is_some_and(|t| t <= now || t > MAX_EXPIRY)
     {
         return Err(Failure::Invalid);
     }
-    if let Some(id) = &definition.project_id {
-        validate_id(id)?;
+    match &definition.owner {
+        SecretOwner::Space { id } | SecretOwner::Project { id } | SecretOwner::Bot { id } => {
+            validate_id(id)?
+        }
+        SecretOwner::You => {}
+    }
+    if definition
+        .metadata
+        .as_ref()
+        .is_some_and(|kind| !kind.is_valid())
+    {
+        return Err(Failure::Invalid);
     }
     let mut seen = BTreeSet::new();
     for consumer in &definition.consumers {
@@ -904,12 +1386,18 @@ fn validate_definition(definition: &SecretDefinition, now: i64) -> Result<(), Fa
     Ok(())
 }
 fn validate_consumer(consumer: &SecretConsumer) -> Result<(), Failure> {
-    if consumer.kind == SecretConsumerKind::McpEnvironment {
-        if !crate::policy::settings::safe_id(&consumer.id) {
-            return Err(Failure::Invalid);
+    match consumer.kind {
+        SecretConsumerKind::McpEnvironment => {
+            if !crate::policy::settings::safe_id(&consumer.id) {
+                return Err(Failure::Invalid);
+            }
         }
-    } else {
-        validate_id(&consumer.id)?;
+        SecretConsumerKind::ProxyPassword => {
+            if !crate::configuration::network::valid_network_id(&consumer.id) {
+                return Err(Failure::Invalid);
+            }
+        }
+        _ => validate_id(&consumer.id)?,
     }
     if matches!(
         consumer.kind,
@@ -931,50 +1419,6 @@ fn validate_consumer(consumer: &SecretConsumer) -> Result<(), Failure> {
         return Err(Failure::Invalid);
     }
     Ok(())
-}
-pub fn valid_environment_slot(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| b == b'_' || b.is_ascii_uppercase() || (i > 0 && b.is_ascii_digit()))
-        && ![
-            "LD_", "DYLD_", "GIT_", "DBUS_", "XDG_", "SYSTEMD_", "CARGO_", "RUSTUP_",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-        && !matches!(
-            name,
-            "PATH"
-                | "HOME"
-                | "SHELL"
-                | "ENV"
-                | "BASH_ENV"
-                | "IFS"
-                | "CDPATH"
-                | "PYTHONPATH"
-                | "PYTHONHOME"
-                | "PERL5OPT"
-                | "PERL5LIB"
-                | "RUBYOPT"
-                | "NODE_OPTIONS"
-                | "RUSTC_WRAPPER"
-                | "RUSTC"
-                | "RUSTFLAGS"
-                | "GLIBC_TUNABLES"
-                | "TMPDIR"
-                | "TMP"
-                | "TEMP"
-                | "SSL_CERT_FILE"
-                | "SSL_CERT_DIR"
-                | "REQUESTS_CA_BUNDLE"
-                | "CURL_CA_BUNDLE"
-                | "HTTP_PROXY"
-                | "HTTPS_PROXY"
-                | "ALL_PROXY"
-                | "NO_PROXY"
-        )
 }
 
 #[cfg(test)]

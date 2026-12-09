@@ -1,6 +1,6 @@
 //! Frontend request routing identities. None of these grant backend authority.
 use crate::connection::Session;
-use kanto_contracts::conversations::sessions::StoredMessage;
+use kanto_contracts::conversations::transcript::TranscriptMessage;
 use kanto_contracts::runs::{AgentEvent, SequencedAgentEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,7 +71,7 @@ impl RuntimeEnvelope {
 
 #[derive(Debug)]
 pub(crate) enum RuntimeEvent {
-    Transcript(u64, Vec<StoredMessage>),
+    Transcript(u64, Vec<TranscriptMessage>),
     Started {
         generation: u64,
         run_id: String,
@@ -101,6 +101,11 @@ pub(crate) enum RuntimeEvent {
         generation: u64,
         definite: bool,
         message: String,
+    },
+    /// The saved choice changed before dispatch. No message was sent.
+    SubmissionAccessChanged {
+        generation: u64,
+        access: kanto_contracts::runs::access::AccessScope,
     },
     Failed(u64, String),
     AccessLoaded {
@@ -132,6 +137,7 @@ impl RuntimeEvent {
             | Self::CancellationResult(generation, _)
             | Self::Started { generation, .. }
             | Self::SubmissionFailed { generation, .. }
+            | Self::SubmissionAccessChanged { generation, .. }
             | Self::OriginalAccepted { generation, .. }
             | Self::OriginalObserved { generation, .. }
             | Self::RunSnapshot { generation, .. }

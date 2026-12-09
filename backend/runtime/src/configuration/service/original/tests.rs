@@ -7,11 +7,12 @@ use crate::{
         queries::configuration::{
             self as config, original_operations::tests as journal_fixture, writer_tests as epochs,
         },
+        test_support::{hold_writer, wait_for_writer},
         Database,
     },
 };
 use kanto_contracts::configuration::{Configuration, StoredAgent};
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 struct Fixture {
     root: PathBuf,
     resources: RuntimeResources,
@@ -68,8 +69,7 @@ impl Fixture {
     }
     async fn request(&self, nonce: char) -> SubmitConfigurationOperation {
         let mut configuration = load(self.db(), self.caller.principal()).await.unwrap();
-        configuration.preferences.custom_instructions =
-            " 日本 👩‍💻 e\u{301}\r\n\r▎\n  final  \n".into();
+        configuration.set_primary_agent_prompt_text(" 日本 👩‍💻 e\u{301}\r\n\r▎\n  final  \n".into());
         request(&self.runtime, &nonce.to_string().repeat(64), configuration)
     }
     async fn fresh(&self) -> AuthenticatedCaller {
@@ -115,12 +115,8 @@ async fn waiting(
 ) -> tokio::task::JoinHandle<anyhow::Result<ConfigurationOperationStatus>> {
     let resources = f.resources.clone();
     let runtime = f.runtime.clone();
-    let mut task =
-        tokio::spawn(async move { submit(&resources, &caller, &runtime, submitted).await });
-    // The test holds SQLite's real writer, not a pause inside submit.
-    assert!(tokio::time::timeout(Duration::from_millis(100), &mut task)
-        .await
-        .is_err());
+    let task = tokio::spawn(async move { submit(&resources, &caller, &runtime, submitted).await });
+    wait_for_writer(f.db()).await;
     task
 }
 
@@ -153,15 +149,10 @@ async fn lost_ack_status_and_duplicate_observation_preserve_original_bytes_and_o
         panic!("actual CAS receipt");
     };
     assert_eq!(
-        receipt
-            .configuration
-            .preferences
-            .custom_instructions
-            .as_bytes(),
+        receipt.configuration.primary_agent_prompt_text().as_bytes(),
         original
             .configuration
-            .preferences
-            .custom_instructions
+            .primary_agent_prompt_text()
             .as_bytes()
     );
     f.finish();
@@ -174,7 +165,11 @@ async fn same_nonce_different_text_or_fingerprint_cannot_reuse_acceptance() {
         .await
         .unwrap();
     let mut changed = original.configuration.clone();
-    changed.preferences.custom_instructions.push('\r');
+    changed.set_primary_agent_prompt_text({
+        let mut text = changed.primary_agent_prompt_text().to_owned();
+        text.push('\r');
+        text
+    });
     let changed = request(&f.runtime, &original.reference.nonce, changed);
     assert!(submit(&f.resources, &f.caller, &f.runtime, changed.clone())
         .await
@@ -238,7 +233,7 @@ async fn original_session_aba_while_waiting_rolls_back_and_new_session_only_read
     let f = Fixture::new().await;
     let original = f.request('e').await;
     let raw = config::load(f.db()).await.unwrap();
-    let mut writer = f.db().write_transaction().await.unwrap();
+    let mut writer = hold_writer(f.db()).await;
     let task = waiting(&f, f.caller.clone(), original.clone()).await;
     epochs::revoke_session_in(&mut writer, &f.token, true).await;
     writer.commit().await.unwrap();
@@ -268,7 +263,7 @@ async fn shutdown_while_waiting_for_sqlite_writer_leaves_configuration_and_journ
     let f = Fixture::new().await;
     let original = f.request('f').await;
     let raw = config::load(f.db()).await.unwrap();
-    let writer = f.db().write_transaction().await.unwrap();
+    let writer = hold_writer(f.db()).await;
     let task = waiting(&f, f.caller.clone(), original).await;
     f.resources.handles.lifecycle.request_stop();
     writer.rollback().await.unwrap();
@@ -298,7 +293,7 @@ async fn accepted_status_uses_current_session_without_readmission_or_today_paylo
             .is_err()
     );
     let mut today = load(f.db(), fresh.principal()).await.unwrap();
-    today.preferences.custom_instructions = "today unrelated\r\n".into();
+    today.set_primary_agent_prompt_text("today unrelated\r\n".into());
     save_verified(&f.resources, &fresh, today.clone())
         .await
         .unwrap();
@@ -329,7 +324,7 @@ async fn actual_paired_authority_save_preserves_none_budget_disabled_memory_role
     let endpoint = "a".repeat(64);
     machines
         .create_pairing_invitation(
-            f.caller.principal(),
+            &f.caller,
             "invite_AAAAAAAAAAAAAAAAAAAAAA",
             &crate::machines::secret_hash(&[1; 32]),
             now() + 60,
@@ -359,10 +354,8 @@ async fn actual_paired_authority_save_preserves_none_budget_disabled_memory_role
     let memory = crate::storage::db::queries::settings_context_memory::settings(f.db(), "owner")
         .await
         .unwrap();
-    assert!(!memory.settings.mode.enabled());
+    assert!(!memory.settings.layers.agent);
     let mut original = f.request('b').await;
-    let name = original.configuration.machine_name.clone();
-    original.configuration.machine_name = None;
     original.configuration.preferences.chat_budget = None;
     original.configuration.preferences.subagents_enabled = false;
     original.configuration.preferences.composer_motion = false;
@@ -401,7 +394,6 @@ async fn actual_paired_authority_save_preserves_none_budget_disabled_memory_role
     };
     let mut expected = original.configuration;
     expected.revision += 1;
-    expected.machine_name = name;
     assert_eq!(receipt.configuration, expected);
     assert_eq!(load(f.db(), paired.principal()).await.unwrap(), expected);
     assert_eq!(

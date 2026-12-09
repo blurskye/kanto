@@ -75,12 +75,33 @@ impl<T: crate::service::Transport> HooksConnection for crate::service::ServiceCo
             .await
     }
     async fn hooks(&self) -> Result<Vec<HookDefinition>, ClientError> {
-        let result: Vec<HookDefinition> =
-            self.json("/api/hooks/list", serde_json::json!({})).await?;
-        if result.len() > MAX_HOOKS || result.iter().any(|v| v.revision <= 0) {
-            return Err(ClientError::InvalidResponse);
+        let mut result: Vec<HookDefinition> = Vec::new();
+        loop {
+            let after = result.last().map(|hook| hook.id.as_str());
+            let page: Vec<HookDefinition> = self
+                .json("/api/hooks/list", serde_json::json!({"after":after}))
+                .await?;
+            if page.len() > HOOK_LIST_PAGE_SIZE
+                || result.len() + page.len() > MAX_HOOKS
+                || page
+                    .iter()
+                    .any(|hook| hook.revision <= 0 || hook.id.is_empty())
+                || page
+                    .first()
+                    .is_some_and(|hook| after.is_some_and(|id| hook.id.as_str() <= id))
+                || page.windows(2).any(|pair| pair[0].id >= pair[1].id)
+            {
+                return Err(ClientError::InvalidResponse);
+            }
+            let more = page.len() == HOOK_LIST_PAGE_SIZE;
+            result.extend(page);
+            if !more {
+                result.sort_unstable_by(|a, b| {
+                    a.draft.order.cmp(&b.draft.order).then(a.id.cmp(&b.id))
+                });
+                return Ok(result);
+            }
         }
-        Ok(result)
     }
     async fn save_hook(&self, request: HookSaveRequest) -> Result<HookDefinition, ClientError> {
         let value: HookDefinition = self
@@ -153,15 +174,25 @@ impl<T: crate::service::Transport> HooksConnection for crate::service::ServiceCo
                 serde_json::json!({"request":request}),
             )
             .await?;
-        if page.invocations.len() > usize::from(request.limit)
+        let limit = usize::from(request.limit);
+        if page.invocations.len() > limit
+            || page.next_before.is_some_and(|next| {
+                page.invocations.len() != limit
+                    || page.invocations.last().map(|v| v.sequence) != Some(next)
+            })
             || page
                 .invocations
                 .windows(2)
                 .any(|w| w[0].sequence <= w[1].sequence)
             || page.invocations.iter().any(|v| {
-                v.stdout
-                    .as_ref()
-                    .is_some_and(|s| s.len() > MAX_OUTPUT_BYTES)
+                v.sequence <= 0
+                    || request
+                        .before_sequence
+                        .is_some_and(|before| v.sequence >= before)
+                    || request.hook_id.as_ref().is_some_and(|id| &v.hook_id != id)
+                    || v.stdout
+                        .as_ref()
+                        .is_some_and(|s| s.len() > MAX_OUTPUT_BYTES)
                     || v.stderr
                         .as_ref()
                         .is_some_and(|s| s.len() > MAX_OUTPUT_BYTES)

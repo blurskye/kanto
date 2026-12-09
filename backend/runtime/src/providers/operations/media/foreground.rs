@@ -197,6 +197,8 @@ async fn cancel_when_requested(
         // An unreadable state counts as cancelled, so nothing new is sent in doubt.
         if queries::cancel_requested(database, principal, operation_id)
             .await
+            .ok()
+            .flatten()
             .unwrap_or(true)
         {
             break;
@@ -218,10 +220,10 @@ async fn refuse(
     view: &mut MediaOperationView,
     reason: impl Into<String>,
 ) -> Result<MediaOperationView, Failure> {
-    let cancelled =
-        queries::cancel_requested(&media.database, principal.user_id(), &view.operation_id)
-            .await
-            .unwrap_or(true);
+    let cancelled = matches!(
+        queries::cancel_requested(&media.database, principal.user_id(), &view.operation_id).await,
+        Ok(Some(true))
+    );
     if cancelled {
         media
             .settle(principal, view, MediaState::CancelledBeforeDispatch, None)
@@ -229,7 +231,7 @@ async fn refuse(
     } else {
         view.explanation = Some(reason.into());
         media
-            .settle(principal, view, MediaState::Failed, None)
+            .settle(principal, view, MediaState::FailedBeforeDispatch, None)
             .await?;
     }
     Ok(view.clone())

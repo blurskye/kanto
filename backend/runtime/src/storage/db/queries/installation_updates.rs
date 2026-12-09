@@ -98,10 +98,8 @@ pub(crate) async fn settle(
     Ok(())
 }
 #[cfg(test)]
-pub(crate) async fn fixture() -> crate::storage::db::Database {
-    let db = crate::storage::db::Database::connect("sqlite::memory:")
-        .await
-        .unwrap();
+pub(crate) async fn fixture(url: &str) -> crate::storage::db::Database {
+    let db = crate::storage::db::Database::connect(url).await.unwrap();
     crate::storage::db::queries::identity::migrate(&db)
         .await
         .unwrap();
@@ -117,7 +115,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn commit_precedes_dispatch_scopes_identity_and_never_reclaims_unknown() {
-        let db = fixture().await;
+        let db = fixture("sqlite::memory:").await;
         let request = ApplyUpdate {
             operation_id: "once".into(),
             expected_revision: 7,

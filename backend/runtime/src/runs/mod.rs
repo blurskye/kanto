@@ -13,14 +13,16 @@ pub mod context;
 pub mod coordinator;
 pub mod events;
 pub mod execution;
+pub(crate) mod failure;
 pub mod history;
 pub mod lifecycle;
 pub mod observation;
+pub(crate) mod project_agent;
+mod prompt_reminders;
 pub mod questions;
 pub mod root_reports;
 pub mod service;
 pub mod tail;
-pub mod title;
 pub mod usage;
 pub mod workers;
 

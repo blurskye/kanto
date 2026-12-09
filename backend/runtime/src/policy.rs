@@ -5,8 +5,9 @@
 
 pub mod access;
 pub(crate) mod connector_delegation;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod review;
+pub use crate::storage::db::queries::connectors::delegation::SenderGrantRevisionConflict;
 pub use connector_delegation::GrantRefused;
 pub mod settings;
 

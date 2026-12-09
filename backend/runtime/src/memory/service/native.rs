@@ -1,7 +1,12 @@
 //! Native context boundary, called by the existing coordinator before transcript
 //! assembly. No second loop, admission, background job or external request.
 use super::*;
-use crate::runs::{context::AdmittedRunRequest, coordinator::RunContext};
+use crate::{
+    runs::{context::AdmittedRunRequest, coordinator::RunContext},
+    storage::db::queries::settings_context_memory::{
+        self as settings, CapturedMemoryPolicyChanged,
+    },
+};
 #[cfg(test)]
 mod original_writer_tests;
 
@@ -43,15 +48,24 @@ pub(crate) async fn execute_for_run(
         anyhow::anyhow!("Memory policy was not captured at admission; no agent memory operation.")
     })?;
     anyhow::ensure!(
-        captured.settings.mode.enabled() && service.settings_snapshot().await? == *captured,
+        service.settings_snapshot().await? == *captured,
         "Captured memory is off or its policy changed; no agent memory effect."
     );
     service.captured_policy = Some(captured.clone());
-    if request.connector_delegation.is_some() {
-        // A sender is not the owner: Direct records only, kept to its own thread.
+    service.bot_memory = Some(request.memory_layers());
+    service.memory_worker = request.memory_worker;
+    if let Some(bot) = request.memory_bot_id() {
         anyhow::ensure!(
-            captured.settings.mode == MemoryMode::Direct,
-            "Connector threads use memory only in Direct mode."
+            queries::owns_chat_bot(database, user, scope_chat, bot).await?,
+            "Memory bot scope changed."
+        );
+        service.bot_id = Some(bot.to_owned());
+    }
+    if request.connector_delegation.is_some() {
+        // A sender is not the owner: records stay in its own thread.
+        anyhow::ensure!(
+            captured.settings.layers.agent,
+            "Connector thread memory is off."
         );
         service.session_only = true;
     }
@@ -86,7 +100,8 @@ pub(crate) async fn for_run(
         return Ok(None);
     }
     // Disabled memory must not invoke its privileged owner at all.
-    let Some(captured_memory) = captured_memory.filter(|s| s.settings.mode.enabled()) else {
+    let Some(captured_memory) = captured_memory.filter(|_| request.memory_layers().enabled())
+    else {
         return Ok(None);
     };
     let user = request
@@ -98,22 +113,36 @@ pub(crate) async fn for_run(
         .await?
         .ok_or_else(|| anyhow::anyhow!("Memory profile principal is no longer enabled."))?;
     let principal = crate::identity::Principal::verified(user.into(), role);
+    let scope_chat = request.memory_chat.unwrap_or(request.chat_id);
     let mut service = MemoryService::for_principal(
         context.database,
         &context.data_dir,
         &context.credential_store,
         &principal,
-        Some(request.chat_id),
+        Some(scope_chat),
     )
     .await?;
-    anyhow::ensure!(
-        service.settings_snapshot().await? == *captured_memory,
-        "Memory policy changed after admission; no later enablement or replacement policy."
-    );
+    if let Some(bot) = request.memory_bot_id() {
+        anyhow::ensure!(
+            queries::owns_chat_bot(context.database, user, scope_chat, bot).await?,
+            "Memory bot scope changed."
+        );
+        service.bot_id = Some(bot.to_owned());
+    }
     service.captured_policy = Some(captured_memory.clone());
+    service.bot_memory = Some(request.memory_layers());
+    let project = if let Some(directory) = request.project_directory_id() {
+        let mut tx = context.database.transaction().await?;
+        let project =
+            crate::storage::db::queries::projects::linked_project(&mut tx, user, directory).await?;
+        tx.commit().await?;
+        project
+    } else {
+        None
+    };
     let profile = service
-        .profile(request.chat_id, &captured_memory.settings)
-        .await?;
+        .profile(scope_chat, project, &captured_memory.settings)
+        .await;
     crate::runs::service::require_current_authority(context.database, run_id).await?;
     crate::runs::cancellation::ensure_not_cancelled(
         context.database,
@@ -121,6 +150,14 @@ pub(crate) async fn for_run(
         &context.handles.lifecycle,
     )
     .await?;
+    let profile = match profile {
+        Ok(profile) => profile,
+        Err(error) if error.is::<CapturedMemoryPolicyChanged>() => {
+            warn_profile_policy_changed(run_id);
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let Some(profile) = profile else {
         return Ok(None);
     };
@@ -137,7 +174,7 @@ pub(crate) async fn for_run(
         &profile.text,
         None,
     )?;
-    crate::storage::db::queries::settings_context_memory::record_profile_for_run(
+    match settings::record_profile_for_run(
         context.database,
         user,
         &captured,
@@ -145,6 +182,27 @@ pub(crate) async fn for_run(
         run_id,
         &context.handles.lifecycle,
     )
-    .await?;
-    Ok(Some(profile.text))
+    .await
+    {
+        Ok(()) => Ok(Some(profile.text)),
+        Err(error) if error.is::<CapturedMemoryPolicyChanged>() => {
+            crate::runs::service::require_current_authority(context.database, run_id).await?;
+            crate::runs::cancellation::ensure_not_cancelled(
+                context.database,
+                run_id,
+                &context.handles.lifecycle,
+            )
+            .await?;
+            warn_profile_policy_changed(run_id);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn warn_profile_policy_changed(run_id: &str) {
+    tracing::warn!(
+        run_id,
+        "Memory profile skipped because settings changed; start a new run to use them"
+    );
 }

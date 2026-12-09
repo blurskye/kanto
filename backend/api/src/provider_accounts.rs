@@ -12,9 +12,9 @@ use kanto_contracts::providers::catalog::AccountCatalog;
 use kanto_contracts::providers::{accounts::ProviderAccountView, usage::ProviderUsageView};
 
 pub use kanto_contracts::providers::accounts::{
-    AccountOperationPage, AccountOperationView, AccountRefreshView, ConnectProviderAccountRequest,
-    OAuthAttemptView, OAuthStartIntent, RefreshProviderAccountRequest,
-    UpdateProviderAccountRequest,
+    AccountOperationPage, AccountOperationView, AccountRefreshView, AccountRemoval,
+    ConnectProviderAccountRequest, OAuthAttemptView, OAuthStartIntent,
+    RefreshProviderAccountRequest, UpdateProviderAccountRequest,
 };
 
 pub use kanto_contracts::identity::InitializeRuntimeRequest;
@@ -130,7 +130,7 @@ pub async fn connect_provider_account(
             ));
         }
         // Runtime captures proxy custody BEFORE taking this shared rotation lock.
-        let connected = kanto_runtime::providers::accounts::service::connect_account(
+        return kanto_runtime::providers::accounts::service::connect_account(
             &store.database,
             &credentials,
             principal.user_id(),
@@ -138,22 +138,7 @@ pub async fn connect_provider_account(
             &caller,
         )
         .await
-        .map_err(server_error)?;
-        return Ok(ProviderAccountView {
-            region: connected.region,
-            method: connected.method,
-            connection_message: None,
-            revision: Some(connected.revision),
-            operation_id: Some(connected.operation_id),
-            claim_required: false,
-            id: connected.id,
-            provider_id: connected.provider_id,
-            label: connected.label,
-            enabled: connected.enabled,
-            credential_present: connected.credential_present,
-            signed_in_as: None,
-            plan: None,
-        });
+        .map_err(server_error);
     }
     #[cfg(not(feature = "server"))]
     {
@@ -186,11 +171,34 @@ pub async fn update_provider_account(
     }
 }
 
-#[post("/api/provider/accounts/delete", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/provider/accounts/delete-impact", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>, caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
+pub async fn provider_account_delete_impact(
+    provider_id: String,
+    account_id: String,
+) -> Result<AccountRemoval, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        ready_store(&principal).await?;
+        return kanto_runtime::providers::accounts::service::account_removal_impact(
+            &caller,
+            &provider_id,
+            &account_id,
+        )
+        .await
+        .map_err(server_error);
+    }
+    #[cfg(not(feature = "server"))]
+    {
+        let _ = (provider_id, account_id);
+        unreachable!("the generated client invokes the backend")
+    }
+}
+
+#[post("/api/provider/accounts/delete", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>, caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn delete_provider_account(
     provider_id: String,
     account_id: String,
-) -> Result<(), ServerFnError> {
+) -> Result<AccountRemoval, ServerFnError> {
     #[cfg(feature = "server")]
     {
         let store = ready_store(&principal).await?;
@@ -200,7 +208,7 @@ pub async fn delete_provider_account(
         return kanto_runtime::providers::accounts::service::delete_account(
             &store.database,
             &credentials,
-            principal.user_id(),
+            &caller,
             &provider_id,
             &account_id,
             &data_dir,
@@ -261,7 +269,19 @@ pub async fn provider_account_operation_status(
             &id,
         )
         .await
-        .map_err(server_error);
+        .map_err(|error| {
+            use kanto_runtime::providers::accounts::service::AccountOperationNotObserved;
+
+            if error.is::<AccountOperationNotObserved>() {
+                ServerFnError::ServerError {
+                    code: 404,
+                    message: error.to_string(),
+                    details: None,
+                }
+            } else {
+                server_error(error)
+            }
+        });
     }
     #[cfg(not(feature = "server"))]
     {
@@ -332,27 +352,6 @@ pub async fn load_provider_usage(
         let _ = (provider_id, account_id);
         unreachable!("the generated client invokes the backend")
     }
-}
-
-#[post("/api/provider/setup/status", state: dioxus::server::axum::Extension<crate::auth::http::HttpState>)]
-pub async fn provider_setup_status() -> Result<bool, ServerFnError> {
-    #[cfg(feature = "server")]
-    {
-        let initialized = state
-            .identity
-            .owner_configured()
-            .await
-            .map_err(server_error)?;
-        if !initialized {
-            state
-                .identity
-                .ensure_initialization_token(&state.data_dir)
-                .map_err(server_error)?;
-        }
-        return Ok(initialized);
-    }
-    #[cfg(not(feature = "server"))]
-    unreachable!("the generated client invokes the backend")
 }
 
 #[post("/api/provider/setup/complete", state: dioxus::server::axum::Extension<crate::auth::http::HttpState>)]
@@ -477,6 +476,13 @@ fn setup_error(error: anyhow::Error) -> ServerFnError {
 #[cfg(feature = "server")]
 fn server_error(error: impl Into<anyhow::Error>) -> ServerFnError {
     let error = error.into();
+    if error.is::<kanto_runtime::providers::accounts::service::AccountRevisionConflict>() {
+        return ServerFnError::ServerError {
+            code: 409,
+            message: error.to_string(),
+            details: None,
+        };
+    }
     if let Some(refusal) =
         error.downcast_ref::<kanto_runtime::providers::accounts::service::AccountRefused>()
     {
@@ -501,5 +507,5 @@ fn provider_change_unconfirmed() -> ServerFnError {
     ServerFnError::new("Couldn't confirm the provider change. Reload to check before trying again.")
 }
 
-#[cfg(all(test, feature = "server", feature = "native-client", unix))]
+#[cfg(all(test, feature = "server", unix))]
 mod scope_tests;

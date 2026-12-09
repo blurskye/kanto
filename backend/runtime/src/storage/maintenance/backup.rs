@@ -11,33 +11,52 @@ fn exclusions() -> Vec<String> {
      "Transcripts contain visible user/assistant text only, not tools, attachments or provider continuation.",
      "Agent exports exclude identity, avatars, tails, role enablement, defaults and execution authority."].into_iter().map(str::to_owned).collect()
 }
-fn bounded_json(value: &impl serde::Serialize) -> anyhow::Result<Vec<u8>> {
-    struct Buffer(Vec<u8>);
-    impl std::io::Write for Buffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > MAX_BACKUP_BYTES.saturating_sub(self.0.len()) {
-                return Err(std::io::Error::other("Backup exceeds bounds."));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
+#[derive(Default)]
+struct BoundedJson<'a> {
+    len: usize,
+    hash: Option<&'a mut Sha256>,
+}
+
+impl std::io::Write for BoundedJson<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_BACKUP_BYTES - self.len {
+            return Err(std::io::Error::other("Backup exceeds bounds."));
         }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+        self.len += bytes.len();
+        if let Some(hash) = &mut self.hash {
+            hash.update(bytes);
         }
+        Ok(bytes.len())
     }
-    let mut buffer = Buffer(Vec::new());
-    serde_json::to_writer(&mut buffer, value).map_err(|_| Failure::Bounds)?;
-    Ok(buffer.0)
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
+
 fn digest(value: &PortableBackup) -> anyhow::Result<String> {
-    let bytes = bounded_json(&(
-        value.format_version,
-        value.exported_at,
-        &value.data,
-        &value.exclusions,
-    ))?;
-    Ok(data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes)))
+    let mut hash = Sha256::new();
+    serde_json::to_writer(
+        BoundedJson {
+            len: 0,
+            hash: Some(&mut hash),
+        },
+        &(
+            value.format_version,
+            value.exported_at,
+            &value.data,
+            &value.exclusions,
+        ),
+    )
+    .map_err(|_| Failure::Bounds)?;
+    Ok(data_encoding::HEXLOWER.encode(&hash.finalize()))
 }
+
+fn check_size(value: &PortableBackup) -> anyhow::Result<()> {
+    serde_json::to_writer(BoundedJson::default(), value).map_err(|_| Failure::Bounds)?;
+    Ok(())
+}
+
 pub(crate) fn seal(data: PortableData, exported_at: i64) -> anyhow::Result<PortableBackup> {
     let mut result = PortableBackup {
         format_version: 1,
@@ -46,20 +65,24 @@ pub(crate) fn seal(data: PortableData, exported_at: i64) -> anyhow::Result<Porta
         sha256: String::new(),
         exclusions: exclusions(),
     };
+    validate(&result)?;
     result.sha256 = digest(&result)?;
-    verify(&result)?;
+    check_size(&result)?;
     Ok(result)
 }
+
 pub(crate) fn verify(value: &PortableBackup) -> anyhow::Result<()> {
+    validate(value)?;
+    check_size(value)?;
+    anyhow::ensure!(value.sha256 == digest(value)?, Failure::Verification);
+    Ok(())
+}
+
+fn validate(value: &PortableBackup) -> anyhow::Result<()> {
     anyhow::ensure!(
-        value.format_version == 1 && value.exported_at >= 0 && value.exclusions == exclusions(),
+        value.format_version == 1 && value.exported_at >= 0,
         Failure::Invalid
     );
-    anyhow::ensure!(
-        bounded_json(value)?.len() <= MAX_BACKUP_BYTES,
-        Failure::Bounds
-    );
-    anyhow::ensure!(value.sha256 == digest(value)?, Failure::Verification);
     let mut ids = BTreeSet::new();
     match &value.data {
         PortableData::AgentProfiles(agents) => {
@@ -129,6 +152,13 @@ mod tests {
             1,
         )
         .unwrap();
+        verify(&bundle).unwrap();
+        bundle.exclusions[0] = "Exclusion wording from an earlier export.".into();
+        assert!(
+            verify(&bundle).is_err(),
+            "metadata is also covered by the checksum"
+        );
+        bundle.sha256 = digest(&bundle).unwrap();
         verify(&bundle).unwrap();
         if let PortableData::Transcripts(chats) = &mut bundle.data {
             chats[0].messages[0].text.push('x');

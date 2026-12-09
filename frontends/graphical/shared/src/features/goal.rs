@@ -14,37 +14,15 @@ use std::{cell::RefCell, rc::Rc};
 mod session;
 use session::{GoalSession, Operation, View};
 
-const SAVE_FAILURE: &str = "Couldn't save the goal. Try again.";
+const SAVE_FAILURE: &str = "Couldn't save the goal.";
 
-fn action_failure(mut app: Signal<AppState>, source: usize) {
-    let has_goal = current_goal(&app.peek()).is_some();
-    if has_goal {
-        app.write().chat.goal_status = Some((source, Err(SAVE_FAILURE.into())));
-    } else {
-        app.write().ui.shortcut_status = Some(SAVE_FAILURE.into());
-        crate::features::shortcuts::clear_shortcut_status(app);
-    }
-}
+const NO_GOAL: &str = "No goal is set for this chat.";
+const WAIT_UPLOADS: &str = "Wait for uploads to finish before setting a goal.";
+const CHANGE_PENDING: &str = "A goal change is still in progress. Try again in a moment.";
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) type Endpoint = kanto_client::browser::BrowserConnection;
-#[cfg(all(
-    target_os = "linux",
-    feature = "desktop-client",
-    not(feature = "server")
-))]
-pub(crate) type Endpoint = kanto_client::native::NativeConnection;
-#[cfg(all(target_os = "android", feature = "remote-client"))]
-pub(crate) type Endpoint = kanto_client::iroh::IrohConnection;
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    )),
-    not(all(target_os = "android", feature = "remote-client"))
-))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) type Endpoint = kanto_client::in_process::InProcessConnection;
 #[derive(Clone)]
 struct Services<C = Endpoint> {
@@ -70,22 +48,6 @@ pub(crate) fn provide(endpoint: Result<Endpoint, ClientError>, runtime: String) 
     );
     use_context_provider(|| services);
 }
-#[cfg(any(
-    all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    ),
-    all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    )
-))]
-pub(crate) fn provide_native(session: &kanto_client::connection::ClientSession<Endpoint>) {
-    let services = use_services(Ok(session.connection().clone()), session.context().clone());
-    use_context_provider(|| services);
-}
 fn use_services<C: Clone + 'static>(
     endpoint: Result<C, ClientError>,
     context: ResourceContext,
@@ -97,6 +59,10 @@ fn use_services<C: Clone + 'static>(
         refresh,
     })
 }
+pub(crate) fn refresh_signal() -> Option<Signal<u64>> {
+    try_consume_context::<Services>().map(|services| services.refresh)
+}
+
 fn view(app: &AppState) -> View {
     View {
         chat: app.chat.selected_chat,
@@ -207,7 +173,7 @@ fn publish<C: Clone>(
         }
     });
     if command_failed {
-        action_failure(app, source);
+        crate::features::notice::show(app, SAVE_FAILURE);
     }
     (published, retry_read)
 }
@@ -218,10 +184,7 @@ fn materialize_goal(state: &mut AppState, origin: &View, goal: &ChatGoal) -> boo
     if origin.chat != 0
         || goal.chat_id <= 0
         || origin.owner.is_none()
-        || origin
-            .binding
-            .as_ref()
-            .is_none_or(|binding| !binding.is_valid())
+        || origin.binding.is_none()
         || view(state) != *origin
     {
         return false;
@@ -273,37 +236,25 @@ fn apply_with<C: GoalConnection + Clone + 'static>(
     let source = current.chat;
     let epoch = current.epoch;
     let creates_chat = source == 0 && matches!(&command, GoalCommand::Set(_));
-    if creates_chat
-        && (current.owner.is_none()
-            || current
-                .binding
-                .as_ref()
-                .is_none_or(|binding| !binding.is_valid()))
-    {
-        action_failure(app, source);
+    if creates_chat && (current.owner.is_none() || current.binding.is_none()) {
+        crate::features::notice::show(app, SAVE_FAILURE);
         return;
     }
     if creates_chat
         && (app.peek().chat.attachment_uploads > 0
             || crate::features::attachments::blocks_send(&app.peek()))
     {
-        app.write().chat.goal_status = Some((
-            source,
-            Err("Wait for uploads to finish before setting a goal.".into()),
-        ));
+        crate::features::notice::show(app, WAIT_UPLOADS);
         return;
     }
     let mut operation = match begin(&services, current, true) {
         Ok(Some(operation)) => operation,
         Ok(None) => {
-            app.write().chat.goal_status = Some((
-                source,
-                Err("A goal change is still in progress. Try again in a moment.".into()),
-            ));
+            crate::features::notice::show(app, CHANGE_PENDING);
             return;
         }
         Err(_) => {
-            action_failure(app, source);
+            crate::features::notice::show(app, SAVE_FAILURE);
             return;
         }
     };
@@ -323,9 +274,11 @@ fn apply_with<C: GoalConnection + Clone + 'static>(
     });
     app.with_mut(|s| {
         s.chat.goal_pending = Some((source, epoch));
-        s.chat.goal_status = None;
-        if s.ui.shortcut_status.as_deref() == Some(SAVE_FAILURE) {
-            s.ui.shortcut_status = None;
+        if matches!(
+            s.ui.notice.text(),
+            Some(SAVE_FAILURE | NO_GOAL | WAIT_UPLOADS | CHANGE_PENDING)
+        ) {
+            s.ui.notice.dismiss();
         }
         if !matches!(command, GoalCommand::Show) {
             s.chat.last_run_ending = None;
@@ -335,6 +288,7 @@ fn apply_with<C: GoalConnection + Clone + 'static>(
         GoalCommand::Set(value) => Some(value.clone()),
         _ => None,
     };
+    let show = matches!(&command, GoalCommand::Show);
     Runtime::current().spawn(services.owner, async move {
         let reply = operation
             .session
@@ -351,6 +305,9 @@ fn apply_with<C: GoalConnection + Clone + 'static>(
                 .map(|(input, edit)| (input.as_str(), edit)),
         );
         if published {
+            if show && current_goal(&app.peek()).is_none() {
+                crate::features::notice::show(app, NO_GOAL);
+            }
             if let Some(request) = plan_after {
                 crate::features::conversations::run::submit_command(
                     app,
@@ -369,9 +326,14 @@ fn use_observation<C: GoalConnection + Clone + 'static>(
     let selected = use_memo(move || current().chat);
     // A goal loop ends by clearing the goal on the server, so look again when a run finishes.
     let running = use_memo(move || app.read().chat.pending_run_chat_id.is_some());
+    let command_pending = use_memo(move || pending(&app.read()));
     use_effect(move || {
         let _ = (services.refresh)();
         let _ = running();
+        // Sidebar pushes can arrive before a command reply. Read again after it settles.
+        if command_pending() {
+            return;
+        }
         let view = current();
         let chat_id = view.chat;
         if chat_id == 0 {
@@ -440,13 +402,6 @@ pub(crate) fn GoalContext(app: Signal<AppState>, #[props(default)] class: String
     let _selected_chat = selected() as i64;
     let state = app.read();
     let goal = current_goal(&state).and_then(|g| g.value.clone());
-    let status = state
-        .chat
-        .goal_status
-        .as_ref()
-        .filter(|(id, _)| *id == selected())
-        .and_then(|(_, result)| result.as_ref().err())
-        .cloned();
     let pursuing = pursuit(&state).is_some();
     drop(state);
     // Completion of a model run is not evidence that a goal was achieved.
@@ -498,7 +453,6 @@ pub(crate) fn GoalContext(app: Signal<AppState>, #[props(default)] class: String
         GoalStrip {
             phase,
             value: goal,
-            status,
             elapsed: elapsed(),
             on_clear: move |_| apply(app, GoalCommand::Clear),
             class,
@@ -510,7 +464,6 @@ pub(crate) fn GoalContext(app: Signal<AppState>, #[props(default)] class: String
 fn GoalStrip(
     phase: GoalPhase,
     value: Option<String>,
-    status: Option<String>,
     elapsed: u64,
     on_clear: EventHandler<()>,
     #[props(default)] class: String,
@@ -588,9 +541,6 @@ fn GoalStrip(
                         path { d: "m7 10 5 5 5-5" }
                     }
                 }
-            }
-            if let Some(message) = status {
-                Div { class: "pb-2 text-kanto-danger", role: "alert", "{message}" }
             }
             if expanded_value {
                 Div { class: "border-t border-kanto-border pt-2 pb-1",

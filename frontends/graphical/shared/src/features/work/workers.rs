@@ -58,16 +58,25 @@ fn Panel(app: Signal<AppState>, on_load_chat: EventHandler<usize>) -> Element {
             )
         }
     });
+    let changes = try_consume_context::<crate::features::attention::Live>();
     use_future(move || async move {
+        let mut seen = None;
         loop {
             futures_timer::Delay::new(std::time::Duration::from_secs(1)).await;
+            if *tree.state().peek() == UseResourceState::Pending {
+                continue;
+            }
+            let chat = view.peek().0;
+            let revision = changes.map(|live| (chat, live.worker_revision(chat as i64)));
+            let changed = revision.is_some() && revision != seen;
+            seen = revision;
             let active = tree.peek().as_ref().is_some_and(|(identity, result)| {
                 *identity == *view.peek()
                     && result
                         .as_ref()
                         .is_ok_and(|t| t.workers.iter().any(|w| w.status.is_active()))
             });
-            if active {
+            if changed || (changes.is_none() && active) {
                 refresh += 1;
             }
         }

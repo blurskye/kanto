@@ -7,9 +7,12 @@ use dioxus::server::axum::{
     routing::{get, post},
     Json, Router,
 };
+use kanto_contracts::providers::wire::{
+    ChatMessage, ChatRequest, ChatRole, ChatStreamEvent, ToolChoice,
+};
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicU8, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
@@ -17,6 +20,7 @@ use std::sync::{
 fn account_scopes_in_owned_process() {
     if std::env::var_os("KANTO_ACCOUNT_SCOPE_FIXTURE").is_some() {
         tokio::runtime::Runtime::new().unwrap().block_on(check());
+        println!("account scope check completed");
         return;
     }
     use std::os::unix::fs::DirBuilderExt;
@@ -32,7 +36,10 @@ fn account_scopes_in_owned_process() {
     command
         .args([
             "--exact",
-            "provider_accounts::scope_tests::account_scopes_in_owned_process",
+            concat!(module_path!(), "::account_scopes_in_owned_process")
+                .split_once("::")
+                .unwrap()
+                .1,
             "--nocapture",
         ])
         .env("KANTO_ACCOUNT_SCOPE_FIXTURE", "1")
@@ -42,6 +49,10 @@ fn account_scopes_in_owned_process() {
         .env("XDG_CACHE_HOME", &root)
         .env("KANTO_DATA_DIR", &root)
         .env_remove("KANTO_DATABASE_URL")
+        .env_remove("KANTO_STORAGE_KIND")
+        .env_remove("KANTO_STORAGE_PATH")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
         .kill_on_drop(true);
     let output = tokio::runtime::Runtime::new().unwrap().block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(120), command.output())
@@ -52,7 +63,10 @@ fn account_scopes_in_owned_process() {
     std::fs::write(root.join("stdout.txt"), &output.stdout).unwrap();
     std::fs::write(root.join("stderr.txt"), &output.stderr).unwrap();
     assert!(
-        output.status.success(),
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == "account scope check completed"),
         "owned fixture failed; evidence: {}\n{}",
         root.display(),
         String::from_utf8_lossy(&output.stderr)
@@ -66,20 +80,32 @@ fn account_scopes_in_owned_process() {
 #[derive(Clone, Default)]
 struct Fixture {
     mode: Arc<AtomicU8>,
+    a_rotated: Arc<AtomicBool>,
     metadata_calls: Arc<AtomicUsize>,
     entered: Arc<tokio::sync::Notify>,
+    body_started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+}
+impl Fixture {
+    fn check_credential(&self, account: &str, headers: &HeaderMap) {
+        let expected = if account == "a" && self.a_rotated.load(Ordering::SeqCst) {
+            "Bearer fixture-a-rotated".into()
+        } else {
+            format!("Bearer fixture-{account}")
+        };
+        assert_eq!(
+            headers.get("authorization").unwrap().to_str().unwrap(),
+            expected
+        );
+    }
 }
 async fn models(
     State(state): State<Fixture>,
     Path(account): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    assert_eq!(
-        headers.get("authorization").unwrap().to_str().unwrap(),
-        format!("Bearer fixture-{account}")
-    );
+    state.check_credential(&account, &headers);
     state.metadata_calls.fetch_add(1, Ordering::SeqCst);
     match state.mode.load(Ordering::SeqCst) {
         1 => return (StatusCode::BAD_GATEWAY, "synthetic failure").into_response(),
@@ -98,10 +124,7 @@ async fn infer(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    assert_eq!(
-        headers.get("authorization").unwrap().to_str().unwrap(),
-        format!("Bearer fixture-{account}")
-    );
+    state.check_credential(&account, &headers);
     assert_eq!(body["model"], "shared");
     if account == "b" {
         assert_eq!(
@@ -114,9 +137,16 @@ async fn infer(
         .lock()
         .unwrap()
         .push((account.clone(), body.clone()));
+    if state.mode.load(Ordering::SeqCst) == 4 {
+        let body = axum::body::Body::from_stream(futures_util::stream::once(async move {
+            state.body_started.notify_one();
+            std::future::pending::<Result<&'static str, std::convert::Infallible>>().await
+        }));
+        return ([("content-type", "application/json")], body).into_response();
+    }
     if body["stream"] == true {
         assert_eq!(account, "b");
-        return ([("content-type", "text/event-stream")], "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"B stream\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n").into_response();
+        return ([("content-type", "text/event-stream")], "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"B stream\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n").into_response();
     }
     if account == "a" {
         Json(json!({"choices":[{"message":{"role":"assistant","content":"A answer"}}]}))
@@ -125,9 +155,9 @@ async fn infer(
         Json(json!({"content":[{"type":"text","text":"B answer"}]})).into_response()
     }
 }
-fn request(account: &str) -> crate::providers::ChatRequest {
-    crate::providers::ChatRequest {
-        model_settings: Default::default(),
+fn request(account: &str) -> ChatRequest {
+    ChatRequest {
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: None,
         realtime_text_only: false,
@@ -135,14 +165,11 @@ fn request(account: &str) -> crate::providers::ChatRequest {
         model_id: "shared".into(),
         account_id: Some(account.into()),
         api_key: String::new(),
-        messages: vec![crate::providers::ChatMessage::text(
-            crate::providers::ChatRole::User,
-            "fixture",
-        )],
+        messages: vec![ChatMessage::text(ChatRole::User, "fixture")],
         thinking_variant: None,
         speed_variant: None,
         tools: vec![],
-        tool_choice: crate::providers::ToolChoice::Auto,
+        tool_choice: ToolChoice::Auto,
     }
 }
 async fn call(origin: &str, token: &str, route: &str, body: Value) -> reqwest::Response {
@@ -221,14 +248,17 @@ async fn check() {
     let remote = format!("http://{}", listener.local_addr().unwrap());
     let router = Router::new()
         .route("/models/{account}", get(models))
-        .route("/infer/{account}", post(infer))
+        .route("/{account}/chat/completions", post(infer))
+        .route("/{account}/messages", post(infer))
         .with_state(state.clone());
     let provider = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    let store = DurableStore::connect("sqlite::memory:").await.unwrap();
     let installation =
         std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("installation");
+    let store = DurableStore::connect_at("sqlite::memory:", &installation)
+        .await
+        .unwrap();
     let resources =
         crate::resources::RuntimeResources::from_store(store.clone(), &installation).unwrap();
     let hash = store
@@ -249,6 +279,33 @@ async fn check() {
     let now = kanto_runtime::storage::unix_timestamp().unwrap() as i64;
     let a = store.identity().issue_session("a", now).await.unwrap();
     let b = store.identity().issue_session("b", now).await.unwrap();
+    let owner = store
+        .identity()
+        .authenticate(&a.token, now)
+        .await
+        .unwrap()
+        .unwrap();
+    use kanto_contracts::network_settings::{
+        EgressBinding, NetworkConfiguration, SaveNetworkSettingsRequest,
+    };
+    kanto_runtime::configuration::network::NetworkSettings::new(
+        store.database.clone(),
+        resources.credentials.clone(),
+    )
+    .save(
+        &kanto_runtime::identity::caller::test_support::caller(&resources, owner.user_id())
+            .await
+            .unwrap(),
+        SaveNetworkSettingsRequest {
+            expected_revision: 0,
+            configuration: NetworkConfiguration {
+                default_egress: EgressBinding::Direct,
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let security = HttpState::new(&store, installation.clone(), &origin).unwrap();
@@ -262,8 +319,13 @@ async fn check() {
         (&ca, "a", "openai_compatible"),
         (&cb, "b", "anthropic_messages"),
     ] {
+        let operation = if protocol == "anthropic_messages" {
+            "messages"
+        } else {
+            "chat/completions"
+        };
         connection.connect_provider_account(kanto_contracts::providers::accounts::ConnectProviderAccountRequest { region: String::new(),
-        method: String::new(), operation_id: format!("connect-{account}"), expected_revision: None, id: account.into(), provider_id: "custom".into(), label: account.into(), credential: json!({"api_key":format!("fixture-{account}"), "models_url":format!("{remote}/models/{account}"), "inference_url":format!("{remote}/infer/{account}"), "protocol":protocol}).to_string() }).await.unwrap();
+        method: String::new(), operation_id: format!("connect-{account}"), expected_revision: None, id: account.into(), provider_id: "custom".into(), label: account.into(), credential: json!({"api_key":format!("fixture-{account}"), "models_url":format!("{remote}/models/{account}"), "inference_url":format!("{remote}/{account}/{operation}"), "protocol":protocol}).to_string() }).await.unwrap();
     }
     let ac = ca
         .list_provider_models("custom".into(), "a".into())
@@ -309,8 +371,9 @@ async fn check() {
             .is_err(),
         "paused account remains ineligible for model selection"
     );
+    state.a_rotated.store(true, Ordering::SeqCst);
     let replacement = kanto_contracts::providers::accounts::ConnectProviderAccountRequest { region: String::new(),
-        method: String::new(), operation_id: "replace-a".into(), expected_revision: ca.list_provider_accounts("custom".into()).await.unwrap()[0].revision, id: "a".into(), provider_id: "custom".into(), label: paused.label.clone(), credential: json!({"api_key":"fixture-a", "models_url":format!("{remote}/models/a"), "inference_url":format!("{remote}/infer/a"), "protocol":"openai_compatible"}).to_string() };
+        method: String::new(), operation_id: "replace-a".into(), expected_revision: ca.list_provider_accounts("custom".into()).await.unwrap()[0].revision, id: "a".into(), provider_id: "custom".into(), label: paused.label.clone(), credential: json!({"api_key":"fixture-a-rotated", "models_url":format!("{remote}/models/a"), "inference_url":format!("{remote}/a/chat/completions"), "protocol":"openai_compatible"}).to_string() };
     let replaced = ca
         .connect_provider_account(replacement.clone())
         .await
@@ -407,39 +470,17 @@ async fn check() {
     assert!(refresh(&ca, "custom", "b", "foreign-refresh")
         .await
         .is_err());
-    // Earlier authorized refreshes may legitimately advance cached_at. Capture
-    // the complete current scoped receipt before the unrelated legacy mutation;
-    // compare every field, including its timestamp, rather than an older receipt.
-    let before_legacy = ca
-        .list_provider_models("custom".into(), "a".into())
+    let other_catalog = cb
+        .list_provider_models("custom".into(), "b".into())
         .await
         .unwrap();
-    let mut legacy_model = kanto_runtime::providers::accounts::scoped::account_observation(
-        &store.database,
-        "a",
-        "custom",
-        "a",
-    )
-    .await
-    .unwrap()
-    .1
-    .models[0]
-        .clone();
-    legacy_model.id = "legacy-only".into();
-    sqlx::query("insert into provider_model_catalog(provider_id,model_id,label,payload_json,cached_at) values('custom',$1,$2,$3,$4)")
-        .bind(&legacy_model.id)
-        .bind(&legacy_model.name)
-        .bind(serde_json::to_string(&legacy_model).unwrap())
-        .bind(now)
-        .execute(store.database.sqlite_pool().unwrap())
-        .await
-        .unwrap();
+    assert_eq!(other_catalog.models[0].label, "Account b");
     assert_eq!(
         ca.list_provider_models("custom".into(), "a".into())
             .await
             .unwrap()
             .models,
-        before_legacy.models
+        catalog.models
     );
     store
         .upsert_account(
@@ -495,7 +536,7 @@ async fn check() {
         ca.connect_provider_account(kanto_contracts::providers::accounts::ConnectProviderAccountRequest { region: String::new(),
         method: String::new(),
             operation_id: format!("connect-{probe}"), expected_revision: None, id: probe.clone(), provider_id: "custom".into(), label: probe.clone(),
-            credential: json!({"api_key":format!("fixture-{probe}"), "models_url":format!("{remote}/models/{probe}"), "inference_url":format!("{remote}/infer/{probe}")}).to_string(),
+            credential: json!({"api_key":format!("fixture-{probe}"), "models_url":format!("{remote}/models/{probe}"), "inference_url":format!("{remote}/{probe}/chat/completions")}).to_string(),
         }).await.unwrap();
         let probe_before = ca
             .list_provider_models("custom".into(), probe.clone())
@@ -639,6 +680,7 @@ async fn check() {
     .await;
     assert!(!denied.status().is_success());
     use futures_util::StreamExt;
+    use kanto_runtime::providers::inference::admission::IntentBounds;
     let b_caller = kanto_runtime::identity::caller::AuthenticatedCaller::from_session(
         resources.clone(),
         b.token.clone(),
@@ -648,15 +690,14 @@ async fn check() {
     let mut stream = crate::provider_client::stream_chat(
         resources.clone(),
         b_caller,
-        "scope-b-stream".into(),
-        60,
+        IntentBounds::new("scope-b-stream", 60).unwrap(),
         request("b"),
     )
     .await
     .unwrap();
     let mut text = String::new();
     while let Some(event) = stream.next().await {
-        if let crate::providers::ChatStreamEvent::Delta { text: delta } = event.unwrap() {
+        if let ChatStreamEvent::Delta { text: delta } = event.unwrap() {
             text.push_str(&delta);
         }
     }
@@ -690,8 +731,7 @@ async fn check() {
     let (stale, slot) = kanto_runtime::providers::inference::admission::accept(
         &resources,
         &a_caller,
-        "scope-stale-a",
-        60,
+        IntentBounds::new("scope-stale-a", 60).unwrap(),
         &request("a"),
     )
     .await
@@ -709,8 +749,7 @@ async fn check() {
         crate::provider_client::stream_chat(
             resources.clone(),
             a_caller,
-            "scope-stale-a".into(),
-            60,
+            IntentBounds::new("scope-stale-a", 60).unwrap(),
             request("a"),
         )
         .await
@@ -728,7 +767,7 @@ async fn check() {
         sqlx::query("create trigger fail_account_owner before insert on provider_account_scopes when new.account_id='unreserved' begin select raise(abort,'owned reservation fixture'); end").execute(pool).await.unwrap();
     }
     let unreserved = ca.connect_provider_account(kanto_contracts::providers::accounts::ConnectProviderAccountRequest { region: String::new(),
-        method: String::new(), operation_id: "unreserved".into(), expected_revision: None, id: "unreserved".into(), provider_id: "custom".into(), label: "Reservation failure".into(), credential: json!({"api_key":"fixture-a", "models_url":format!("{remote}/models/a"), "inference_url":format!("{remote}/infer/a")}).to_string() }).await;
+        method: String::new(), operation_id: "unreserved".into(), expected_revision: None, id: "unreserved".into(), provider_id: "custom".into(), label: "Reservation failure".into(), credential: json!({"api_key":"fixture-a-rotated", "models_url":format!("{remote}/models/a"), "inference_url":format!("{remote}/a/chat/completions")}).to_string() }).await;
     assert!(unreserved.is_err());
     assert!(
         kanto_runtime::storage::db::queries::providers::account_by_id(
@@ -762,11 +801,11 @@ async fn check() {
         sqlx::query("create trigger fail_partial_catalog before update of observation on provider_account_scopes when new.account_id='partial' and new.observation is not null begin select raise(abort,'owned publication fixture'); end").execute(pool).await.unwrap();
     }
     let partial = ca.connect_provider_account(kanto_contracts::providers::accounts::ConnectProviderAccountRequest { region: String::new(),
-        method: String::new(), operation_id: "partial".into(), expected_revision: None, id: "partial".into(), provider_id: "custom".into(), label: "Partial fixture".into(), credential: json!({"api_key":"fixture-a", "models_url":format!("{remote}/models/a"), "inference_url":format!("{remote}/infer/a")}).to_string() }).await;
+        method: String::new(), operation_id: "partial".into(), expected_revision: None, id: "partial".into(), provider_id: "custom".into(), label: "Partial fixture".into(), credential: json!({"api_key":"fixture-a-rotated", "models_url":format!("{remote}/models/a"), "inference_url":format!("{remote}/a/chat/completions")}).to_string() }).await;
     assert!(partial.is_err());
     let count_after_unknown = state.metadata_calls.load(Ordering::SeqCst);
     assert!(ca.connect_provider_account(kanto_contracts::providers::accounts::ConnectProviderAccountRequest { region: String::new(),
-        method: String::new(), operation_id: "partial".into(), expected_revision: None, id: "partial".into(), provider_id: "custom".into(), label: "Partial fixture".into(), credential: json!({"api_key":"fixture-a", "models_url":format!("{remote}/models/a"), "inference_url":format!("{remote}/infer/a")}).to_string() }).await.is_err());
+        method: String::new(), operation_id: "partial".into(), expected_revision: None, id: "partial".into(), provider_id: "custom".into(), label: "Partial fixture".into(), credential: json!({"api_key":"fixture-a-rotated", "models_url":format!("{remote}/models/a"), "inference_url":format!("{remote}/a/chat/completions")}).to_string() }).await.is_err());
     assert_eq!(
         state.metadata_calls.load(Ordering::SeqCst),
         count_after_unknown,
@@ -808,6 +847,13 @@ async fn check() {
     ca.delete_provider_account("custom".into(), "a".into())
         .await
         .unwrap();
+    assert!(cb
+        .delete_provider_account("custom".into(), "a".into())
+        .await
+        .is_err());
+    ca.delete_provider_account("custom".into(), "a".into())
+        .await
+        .unwrap();
     assert!(
         store
             .upsert_account(
@@ -828,6 +874,25 @@ async fn check() {
             .is_err(),
         "deleted account identity must not be recycled into old run pins"
     );
+    state.mode.store(4, Ordering::SeqCst);
+    let querying = call(
+        &origin,
+        &b.token,
+        "/api/provider/chat",
+        json!({"request": request("b"), "operation_id": "scope-b-held-body", "elapsed_seconds": 60}),
+    );
+    tokio::pin!(querying);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            _ = state.body_started.notified() => {}
+            response = &mut querying => panic!("chat ended before body collection: {response:?}"),
+        }
+        store.identity().revoke_session(&b.token).await.unwrap();
+        assert!(!querying.await.status().is_success());
+    })
+    .await
+    .expect("revocation must stop waiting for the provider body");
+
     daemon.abort();
     provider.abort();
     let _ = daemon.await;

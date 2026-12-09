@@ -5,6 +5,7 @@
 //! changes nothing.
 use super::*;
 use crate::connection::{self, Opened, Target};
+use std::sync::Arc;
 
 pub(super) const THIS_COMPUTER: &str = "This computer";
 /// How often the current machine is checked for quiet recovery.
@@ -20,15 +21,14 @@ pub(super) struct Reply {
 
 /// The current machine's answer to a reachability check.
 pub(super) struct Check {
-    target: Option<String>,
-    runtime_id: String,
+    pending: Arc<()>,
     reachable: bool,
 }
 
 #[derive(Default)]
 pub(super) struct MachineCheck {
     last: Option<std::time::Instant>,
-    waiting: bool,
+    pending: Option<Arc<()>>,
     /// A deliberate retry can report a rejection in the machine picker.
     asked: bool,
 }
@@ -63,7 +63,6 @@ mod tests {
         TuiApp::new(TuiState {
             connection: session("local"),
             runtime: None,
-            extension_count: 0,
             no_color: false,
             access: None,
             codemode: kanto_contracts::configuration::Codemode::Only,
@@ -182,7 +181,10 @@ mod tests {
         app.sessions
             .fresh_draft(
                 &session,
-                (ChatView::new(&session, false), WorkbenchOwner::default()),
+                (
+                    ChatView::new(&session, false, &Default::default()),
+                    WorkbenchOwner::default(),
+                ),
             )
             .unwrap();
         app.selected_mut().editor.insert("second draft");
@@ -261,13 +263,14 @@ mod tests {
         app.selected_mut().transcript.status.clear();
         app.selected_mut().editor.insert("keep me");
         let tab = app.selected_id();
-        let check = |reachable| Check {
-            target: Some("paired".into()),
-            runtime_id: "remote".into(),
-            reachable,
-        };
-        app.machine_check.waiting = true;
-        app.machine_check_completion(check(false));
+        fn pending_check(app: &mut TuiApp, reachable: bool) -> Check {
+            let pending = Arc::new(());
+            app.machine_check.pending = Some(pending.clone());
+            Check { pending, reachable }
+        }
+        let old = pending_check(&mut app, false);
+        let check = pending_check(&mut app, false);
+        app.machine_check_completion(check);
         assert_eq!(app.machine_footer(), ("Build box".to_owned(), true));
         assert!(app.selected().transcript.status.is_empty());
         for width in [80, 120] {
@@ -277,17 +280,22 @@ mod tests {
         // Choosing the current machine again retries instead of switching.
         app.switch_machine(Some("paired".into()));
         assert_eq!(app.state.connection.context().runtime_id, "remote");
-        app.machine_check_completion(check(false));
+        let check = pending_check(&mut app, false);
+        app.machine_check_completion(check);
         assert_eq!(
             app.selected().transcript.palette.status(),
-            "Couldn't reconnect. Try again."
+            "Couldn't reconnect."
         );
         for width in [80, 120] {
             let text = crate::tui::test_support::screen_rows(&mut app, width, 24).join("\n");
-            assert_eq!(text.matches("Couldn't reconnect. Try again.").count(), 1);
+            assert_eq!(text.matches("Couldn't reconnect.").count(), 1);
             println!("MACHINE reconnect-{width}\n{text}\nEND MACHINE");
         }
-        app.machine_check_completion(check(true));
+        let check = pending_check(&mut app, true);
+        app.machine_check_completion(old);
+        assert!(app.machine_check.pending.is_some());
+        assert_eq!(app.machine_footer(), ("Build box".to_owned(), true));
+        app.machine_check_completion(check);
         assert_eq!(app.machine_footer(), ("Build box".to_owned(), false));
         assert_eq!(app.selected_id(), tab);
         assert_eq!(app.selected().editor.text(), "keep me");
@@ -297,12 +305,6 @@ mod tests {
             println!("MACHINE recovered-{width}\n{text}\nEND MACHINE");
         }
         assert!(app.selected().transcript.palette.status().is_empty());
-        // A stale answer for another machine is ignored.
-        app.machine_check_completion(Check {
-            target: None,
-            runtime_id: "local".into(),
-            reachable: false,
-        });
         assert!(app.unreachable.is_empty());
     }
 
@@ -473,6 +475,25 @@ impl TuiApp {
             };
             self.left_machines.push((left, self.selected_id()));
         } else {
+            let retired: Vec<_> = self
+                .sessions
+                .states()
+                .filter(|state| {
+                    let context = state.session().context();
+                    context.runtime_id == old.runtime_id && context.principal_id == old.principal_id
+                })
+                .map(|state| state.id())
+                .collect();
+            for tab in retired {
+                if let Some(pane) = self
+                    .sessions
+                    .get_mut(tab)
+                    .and_then(|chat| chat.workbench.pane.as_mut())
+                {
+                    let cleanup = pane.retire_language();
+                    self.close_retired_language(cleanup);
+                }
+            }
             self.sessions
                 .retire_scope(&old.runtime_id, &old.principal_id, settings::resources)?;
         }
@@ -488,7 +509,7 @@ impl TuiApp {
             Some(tab) => tab,
             None => self.sessions.new_draft(&opened.session, || {
                 (
-                    ChatView::new(&opened.session, self.state.no_color),
+                    ChatView::new(&opened.session, self.state.no_color, &self.device),
                     WorkbenchOwner::default(),
                 )
             })?,
@@ -506,6 +527,7 @@ impl TuiApp {
             Target::Paired { machine } => (Some(machine), None),
         };
         self.state.connection = opened.session;
+        self.editor_preferences = Default::default();
         self.paired_machine = paired_machine;
         self.installed_local_runtime = installed_local_runtime;
         self.known_machines = true;
@@ -523,6 +545,7 @@ impl TuiApp {
         } else {
             format!("On {now}.")
         });
+        self.refresh_active_browser_profiles()?;
         Ok(())
     }
 
@@ -547,7 +570,7 @@ impl TuiApp {
 
     pub(super) fn poll_machine_check(&mut self) {
         let check = &self.machine_check;
-        if check.waiting || check.last.is_some_and(|at| at.elapsed() < CHECK_INTERVAL) {
+        if check.pending.is_some() || check.last.is_some_and(|at| at.elapsed() < CHECK_INTERVAL) {
             return;
         }
         self.check_machine();
@@ -558,36 +581,39 @@ impl TuiApp {
         let Some(runtime) = self.state.runtime.clone() else {
             return;
         };
-        if self.machine_check.waiting {
+        if self.machine_check.pending.is_some() {
             return;
         }
+        let pending = Arc::new(());
         self.machine_check.last = Some(std::time::Instant::now());
-        self.machine_check.waiting = true;
+        self.machine_check.pending = Some(pending.clone());
         let session = self.state.connection.clone();
-        let target = self.paired_machine.clone();
         let sender = self.sender.clone();
         runtime.spawn(async move {
             use kanto_client::identity::IdentityConnection;
             let result = session.connection().auth_status().await;
             let _ = sender.send(Completion::MachineCheck(Check {
-                target,
-                runtime_id: session.context().runtime_id.clone(),
+                pending,
                 reachable: !matches!(result, Err(ClientError::Offline)),
             }));
         });
     }
 
     pub(super) fn machine_check_completion(&mut self, check: Check) {
-        if check.target != self.paired_machine
-            || check.runtime_id != self.state.connection.context().runtime_id
+        if !self
+            .machine_check
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, &check.pending))
         {
             return;
         }
         let asked = std::mem::take(&mut self.machine_check.asked);
-        self.machine_check.waiting = false;
-        let was_unreachable = self.unreachable.contains(&check.target);
+        self.machine_check.pending = None;
+        let target = &self.paired_machine;
+        let was_unreachable = self.unreachable.contains(target);
         if check.reachable {
-            self.unreachable.retain(|machine| machine != &check.target);
+            self.unreachable.retain(|machine| machine != target);
             if was_unreachable {
                 // Lists read while it was away may have failed; read them again.
                 self.sidebar.owner = None;
@@ -599,13 +625,13 @@ impl TuiApp {
             }
         } else {
             if !was_unreachable {
-                self.unreachable.push(check.target);
+                self.unreachable.push(target.clone());
             }
             if asked {
                 self.selected_mut()
                     .transcript
                     .palette
-                    .machine_feedback(Some("Couldn't reconnect. Try again.".into()));
+                    .machine_feedback(Some("Couldn't reconnect.".into()));
             }
         }
     }

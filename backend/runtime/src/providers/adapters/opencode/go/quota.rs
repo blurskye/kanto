@@ -27,7 +27,8 @@ fn parse_window(raw: Option<&Value>, id: &str, label: &str, period: Period) -> O
     let used_percent = raw
         .get("percent")
         .or_else(|| raw.get("usagePercent"))
-        .and_then(Value::as_f64)?;
+        .and_then(Value::as_f64)
+        .filter(|percent| (0.0..=100.0).contains(percent))?;
     Some(Window {
         id: id.to_owned(),
         label: label.to_owned(),

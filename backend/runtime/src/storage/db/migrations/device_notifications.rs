@@ -52,6 +52,36 @@ pub(super) async fn upgrade_bot_ask_kind(database: &Database) -> anyhow::Result<
     tx.commit().await
 }
 
+pub(super) async fn upgrade_run_link(database: &Database) -> anyhow::Result<()> {
+    let mut tx = database.write_transaction().await?;
+    super::bookkeeping::add_column(
+        &mut tx,
+        "device_committed_notifications",
+        "run_id",
+        "alter table device_committed_notifications add column run_id text",
+    )
+    .await?;
+    for (column, statement) in [
+        (
+            "captured_bot_mode",
+            "alter table device_committed_notifications drop column captured_bot_mode",
+        ),
+        (
+            "bot_id",
+            "alter table device_committed_notifications drop column bot_id",
+        ),
+    ] {
+        super::bookkeeping::drop_column(
+            &mut tx,
+            "device_committed_notifications",
+            column,
+            statement,
+        )
+        .await?;
+    }
+    tx.commit().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,14 +5,12 @@
 //! exposes transcript pages.
 use dioxus::prelude::*;
 use kanto_contracts::inspection::*;
-#[cfg(feature = "server")]
-mod repository;
 
-#[post("/api/agent/context/inspect", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/agent/context/inspect", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn inspect_context(request: InspectionRequest) -> Result<InspectionPage, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        if !principal.is_admin() {
+        if !caller.principal().is_admin() {
             return Err(ServerFnError::ServerError {
                 code: 403,
                 message: "You can't view this chat's context.".into(),
@@ -29,9 +27,13 @@ pub async fn inspect_context(request: InspectionRequest) -> Result<InspectionPag
         let store = crate::resources::store()
             .await
             .map_err(|_| ServerFnError::new("Context isn't available right now."))?;
-        crate::conversations::access::authorize_chat(&store.database, &principal, request.chat_id)
-            .await?;
-        repository::page_for_principal(&store.database, principal.user_id(), &request)
+        crate::conversations::access::authorize_chat(
+            &store.database,
+            caller.principal(),
+            request.chat_id,
+        )
+        .await?;
+        kanto_runtime::conversations::inspection::page_for_caller(&caller, &request)
             .await
             .map_err(|_| ServerFnError::new("Couldn't load the context."))
     }

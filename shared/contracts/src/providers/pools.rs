@@ -129,13 +129,27 @@ pub struct PoolDraft {
     pub strategy: RoutingStrategy,
     /// At most two alternate routes. Ambiguous/partial results never qualify.
     pub max_alternates: u8,
-    /// A bounded wait may be represented by existing work continuation, never a new loop.
-    pub queue_deadline_seconds: u32,
     pub limits: PoolLimits,
     /// Explicit spending policy. Old pools/defaults remain ManualOnly.
     #[serde(default = "manual_reset_policy")]
     pub reset_policy: super::usage::reporting::ResetPolicy,
 }
+impl PoolDraft {
+    /// Copies configuration into a paused pool with new alias and route identities.
+    pub fn duplicate(mut self, slug: String, label: String) -> Self {
+        self.slug = slug;
+        self.label = label;
+        self.paused = true;
+        for alias in &mut self.aliases {
+            alias.id = None;
+            for target in &mut alias.targets {
+                target.id = None;
+            }
+        }
+        self
+    }
+}
+
 fn manual_reset_policy() -> super::usage::reporting::ResetPolicy {
     super::usage::reporting::ResetPolicy::ManualOnly
 }
@@ -150,7 +164,6 @@ impl Default for PoolDraft {
             aliases: vec![],
             strategy: RoutingStrategy::QuotaAware,
             max_alternates: 2,
-            queue_deadline_seconds: 60,
             limits: PoolLimits::default(),
             reset_policy: manual_reset_policy(),
         }
@@ -218,6 +231,7 @@ pub struct PoolActivityRequest {
 #[serde(rename_all = "snake_case")]
 pub enum PoolChange {
     Save,
+    AccountRemoved,
     Retire,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

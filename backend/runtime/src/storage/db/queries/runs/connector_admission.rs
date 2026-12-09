@@ -143,12 +143,16 @@ pub(crate) async fn chat_is_connector(tx: &mut Transaction<'_>, chat: i64) -> an
             .await?,
     )
 }
-pub(crate) async fn incompatible_hooks(
+pub(crate) async fn required_hooks_apply(
     tx: &mut Transaction<'_>,
     authority: &DelegatedAuthority,
 ) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar("select exists(select 1 from hook_definitions where principal_id=$1 and enabled=1 and retired=0 and (scope_kind='machine' or (scope_kind='bot' and scope_id=$2) or (scope_kind='project' and scope_id=$3)))")
-        .bind(&authority.owner_id).bind(&authority.bot_id).bind(&authority.restrictions.project_directory_id).fetch_one(&mut **tx.transaction_mut()).await?)
+    Ok(sqlx::query_scalar("select exists(select 1 from hook_definitions where principal_id=$1 and enabled=1 and retired=0 and (scope_kind='machine' or (scope_kind='bot' and scope_id=$2) or (scope_kind='project' and scope_id=$3)) and json_extract(payload,'$.draft.failure_policy')='required' and json_extract(payload,'$.draft.event') in ('before_run','before_tool','before_success'))")
+        .bind(&authority.owner_id)
+        .bind(&authority.bot_id)
+        .bind(&authority.restrictions.project_directory_id)
+        .fetch_one(&mut **tx.transaction_mut())
+        .await?)
 }
 
 #[derive(Clone, Copy)]
@@ -190,12 +194,12 @@ pub(crate) async fn record_reply_delivery(
     run: &str,
     id: &str,
 ) -> anyhow::Result<()> {
-    sqlx::query("update connector_reply_captures set delivery_id=$2 where run_id=$1 and text is not null and (delivery_id is null or delivery_id=$2)")
+    sqlx::query("update connector_reply_captures set delivery_id=$2,text=null where run_id=$1 and text is not null and delivery_id is null")
         .bind(run).bind(id).execute(&mut **tx.transaction_mut()).await?;
     Ok(())
 }
 pub(crate) async fn block_reply(tx: &mut Transaction<'_>, run: &str) -> anyhow::Result<()> {
-    sqlx::query("update connector_reply_captures set blocked_reason='Reply admission/output is unconfirmed or unavailable. Existing delivery receipts remain authoritative; no automatic replay.' where run_id=$1 and delivery_id is null")
+    sqlx::query("update connector_reply_captures set text=null,blocked_reason='Reply admission/output is unconfirmed or unavailable. Existing delivery receipts remain authoritative; no automatic replay.' where run_id=$1 and delivery_id is null")
         .bind(run).execute(&mut **tx.transaction_mut()).await?;
     Ok(())
 }
@@ -203,7 +207,7 @@ pub(crate) async fn capture_reply(
     tx: &mut Transaction<'_>,
     run: &str,
 ) -> anyhow::Result<Option<String>> {
-    let row: Option<(i64,Option<i64>,Option<String>,i64,String)> = sqlx::query_as("select c.after_message_id,c.message_id,c.text,r.chat_id,r.lifecycle_status from connector_reply_captures c join connector_work_admissions a on a.run_id=c.run_id join agent_runs r on r.id=c.run_id and r.chat_id=a.chat_id where c.run_id=$1 and r.lifecycle_status in ('completed','failed') and r.cancel_requested_at is null")
+    let row: Option<(i64,Option<i64>,Option<String>,i64,String)> = sqlx::query_as("select c.after_message_id,c.message_id,c.text,r.chat_id,r.lifecycle_status from connector_reply_captures c join connector_work_admissions a on a.run_id=c.run_id join agent_runs r on r.id=c.run_id and r.chat_id=a.chat_id where c.run_id=$1 and c.delivery_id is null and c.blocked_reason is null and r.lifecycle_status in ('completed','failed') and r.cancel_requested_at is null")
         .bind(run).fetch_optional(&mut **tx.transaction_mut()).await?;
     let Some((after, _message, text, chat, state)) = row else {
         return Ok(None);
@@ -224,7 +228,7 @@ pub(crate) async fn capture_reply(
     // A later ordinary turn can already exist. The next user boundary excludes
     // it, even if this completed reply is enqueued only after restart.
     let next_user: Option<i64> = sqlx::query_scalar(
-        "select min(id) from messages where chat_id=$1 and role='user' and id>$2",
+        "select min(id) from messages where chat_id=$1 and role='user' and steered=false and id>$2",
     )
     .bind(chat)
     .bind(after)
@@ -233,6 +237,8 @@ pub(crate) async fn capture_reply(
     let response: Option<(i64,String)> = sqlx::query_as("select id,content from messages where chat_id=$1 and role='assistant' and id>$2 and ($3 is null or id<$3) order by id desc limit 1")
         .bind(chat).bind(after).bind(next_user).fetch_optional(&mut **tx.transaction_mut()).await?;
     let Some((id, text)) = response else {
+        sqlx::query("update connector_reply_captures set blocked_reason='The Bot finished without an answer.' where run_id=$1 and delivery_id is null")
+            .bind(run).execute(&mut **tx.transaction_mut()).await?;
         return Ok(None);
     };
     anyhow::ensure!(
