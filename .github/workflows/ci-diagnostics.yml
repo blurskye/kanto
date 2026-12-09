@@ -49,13 +49,17 @@ jobs:
           engine = read("engine", "*.log")
           section = engine.partition("=== smoke-shields-weston ===")[2].partition("\nSTEP smoke-shields-weston")[0]
           engine_lines = section.splitlines()
-          checks = [line for line in engine_lines if re.fullmatch(r"SMOKE [\w-]+ EXIT=\d+", line)]
-          errors = [line for line in engine_lines if re.search(
-              r"(?i)assertionerror|operation not permitted|no isolated network|(^error\b)"
-              r"|timeout|timed out|fatal|permission denied|could not|failed|cannot|not found", line
-          )]
-          report("Linux x86_64 Weston smoke", checks + errors)
+          indices = set()
+          for index, line in enumerate(engine_lines):
+              if "GLIBC_ABI_GNU2_TLS" in line or re.match(r"(?:Error|AssertionError):", line):
+                  indices.update(range(max(0, index - 1), min(len(engine_lines), index + 2)))
+          report("Linux x86_64 Weston smoke", [engine_lines[i] for i in sorted(indices)])
 
           flutter = read("flutter", "flutter.log")
-          report("Flutter failing test", [line for line in flutter.splitlines() if "[E]" in line])
+          flutter_lines = flutter.splitlines()
+          explicit = [line for line in flutter_lines if re.search(
+              r"\[E\]|expected:|actual:|exception caught|to run this test again|error:", line, re.I
+          )]
+          failure_progress = [line for line in flutter_lines if re.search(r"\+\d+\s+-[1-9]\d*:", line)]
+          report("Flutter failing test", explicit + failure_progress[:3])
           PY
