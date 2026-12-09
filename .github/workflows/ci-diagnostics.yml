@@ -4,89 +4,51 @@ on:
     branches: [ci-diagnostics]
     paths: [.github/workflows/ci-diagnostics.yml]
 permissions:
-  contents: read
   actions: read
 jobs:
-  scroll-stages:
+  pin-errors:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, run: "48340466076", artifact: browser-ui-retry-x86_64 }
-          - { arch: aarch64, run: "48347397173", artifact: browser-ui-arm64-chrome }
+          - { name: linux-x86_64, id: "148516146631" }
+          - { name: linux-arm64, id: "148516146404" }
+          - { name: windows-x86_64, id: "148516146078" }
+          - { name: macos-intel, id: "148516146549" }
+          - { name: macos-arm64, id: "148516146584" }
     env:
       GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      ARCH: ${{ matrix.arch }}
-      SOURCE_RUN: ${{ matrix.run }}
-      ARTIFACT: ${{ matrix.artifact }}
+      JOB: ${{ matrix.id }}
+      PLATFORM: ${{ matrix.name }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 23a59dc27b0f766805b09ffff388494be2ddb5fb
-      - name: Compare capture, decode, draw and CPU for matched live scroll trials
+      - name: Read compiler errors from the completed GPUI pin job
         run: |
-          set -euo pipefail
-          root="$RUNNER_TEMP/kanto-scroll-stages"
-          gh run download "$SOURCE_RUN" -n "$ARTIFACT" -D "$root"
-          python3 - "$root" "$ARCH" <<'PY'
-          from math import isclose
-          from pathlib import Path
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$JOB/logs" > "$RUNNER_TEMP/pin.log"
+          python3 - "$RUNNER_TEMP/pin.log" <<'PY'
+          import os
+          import re
           import sys
+          from pathlib import Path
 
-          sys.path.insert(0, "scripts/tests")
-          from browser_ui_match import read_run, input_totals
-
-          def fmt(value):
-              return "—" if value is None else f"{value:.1f}"
-
-          def note(title, rows):
-              detail = "\n".join(rows)[:3700]
+          errors = []
+          lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          for i, line in enumerate(lines):
+              line = re.sub(r"^\S+Z\s*", "", line).strip()
+              line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+              if not re.search(r"^error(\[E\d+\])?: |cannot find -l", line):
+                  continue
+              if "could not compile" in line or "build failed, waiting" in line:
+                  continue
+              details = []
+              for next_line in lines[i + 1:i + 8]:
+                  next_line = re.sub(r"^\S+Z\s*", "", next_line).strip()
+                  if next_line.startswith(("-->", "= note:", "= help:", "Package ")):
+                      details.append(next_line)
+              errors.append(" ".join([line, *details])[:510])
+          for index in range(0, min(len(errors), 24), 5):
+              detail = "\n".join(errors[index:index + 5])
               detail = detail.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::notice title={arch} {title}::{detail}")
-
-          stages = ("to app", "to daemon", "dispatch", "inject", "to page",
-                    "page paint", "paint to capture", "encode", "relay", "to viewer",
-                    "decode", "app draw", "engine total")
-          root, arch = Path(sys.argv[1]), sys.argv[2]
-          for trial in (1, 2):
-              app, native, native_events = read_run(root / f"{trial}-gpui")
-              web, browser, browser_events = read_run(root / f"{trial}-web")
-              for tag, report in (("GPUI", app), ("Chromium", web)):
-                  note(f"{trial} {tag} codecs", [
-                      f"encoder {report.get('encoder')}; decoder {report.get('decoder')}; copies {report.get('copies')}"
-                  ])
-              for name, left in native.items():
-                  right = browser.get(name)
-                  if not right:
-                      continue
-                  g = input_totals(left, native_events)
-                  c = input_totals(right, browser_events)
-                  if not (left["fixture_viewport"] and left["fixture_viewport"] == right["fixture_viewport"]
-                          and left["stream_frame_sizes"] and left["stream_frame_sizes"] == right["stream_frame_sizes"]
-                          and left["sent"] == right["sent"] == 600
-                          and all(isclose(load["input_hz"] or 0, 60, abs_tol=1) and load["shown"] == 600
-                                  and load["pictures_per_second"] for load in (left, right))
-                          and g[0] and c[0] and g[3] == c[3]
-                          and all(isclose(a, b, abs_tol=0.1) for a, b in zip(g[1:3], c[1:3]))):
-                      continue
-                  rows = []
-                  for tag, load in (("GPUI", left), ("Chromium", right)):
-                      rows.append(f"{tag}: {fmt(load['pictures_per_second'])} draws/s; "
-                                  f"{fmt(load['stream_pictures_per_second'])} stream pictures/s; "
-                                  f"p95 latency {fmt(load['p95_ms'])} ms, skipped {load['skipped']}")
-                      med, p95 = load["stage_medians_ms"], load["stage_p95_ms"]
-                      rows.append("  stage p50/p95 ms: " + ", ".join(
-                          f"{stage} {fmt(med.get(stage))}/{fmt(p95.get(stage))}"
-                          for stage in stages if med.get(stage) is not None or p95.get(stage) is not None))
-                      for role in (load.get("cpu") or {}).get("roles", []):
-                          if role["role"] not in ("app", "web", "web-renderer", "web-gpu", "engine", "engine-content", "daemon"):
-                              continue
-                          threads = ", ".join(f"{thread['name']} {fmt(thread['percent'])}"
-                                              for thread in role.get("threads", [])[:5])
-                          rows.append(f"  {role['role']} CPU {fmt(role['percent'])}% "
-                                      f"(main {fmt(role['main_thread_percent'])}%): {threads}")
-                  note(f"{trial} {name}", rows)
+              print(f"::notice title={os.environ['PLATFORM']} compiler errors {index+1}::{detail}")
           PY
