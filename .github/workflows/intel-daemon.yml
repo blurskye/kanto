@@ -109,7 +109,7 @@ jobs:
           phase='compile and link'
           cmake --build onnxruntime-build --target onnxruntime --parallel "$(sysctl -n hw.ncpu)" 2>&1 | tee "$log"
           phase='verify built x86_64 dylib'
-          lipo -verify_arch x86_64 onnxruntime-build/libonnxruntime.1.dylib 2>&1 | tee "$log"
+          lipo onnxruntime-build/libonnxruntime.1.dylib -verify_arch x86_64 2>&1 | tee "$log"
           trap - ERR
           # With these set, ort-sys links -lonnxruntime from this directory instead of
           # trying its prebuilt download.

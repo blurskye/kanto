@@ -447,7 +447,7 @@ jobs:
             -DFETCHCONTENT_TRY_FIND_PACKAGE_MODE=NEVER -DBUILD_SHARED_LIBS=OFF \
             -Donnxruntime_BUILD_SHARED_LIB=ON -Donnxruntime_BUILD_UNIT_TESTS=OFF
           cmake --build onnxruntime-build --target onnxruntime --parallel "$(sysctl -n hw.ncpu)"
-          lipo -verify_arch x86_64 onnxruntime-build/libonnxruntime.1.dylib
+          lipo onnxruntime-build/libonnxruntime.1.dylib -verify_arch x86_64
           # With these set, ort-sys links -lonnxruntime from this directory instead of
           # trying its prebuilt download.
           { echo "ORT_LIB_PATH=$RUNNER_TEMP/onnxruntime-build"; echo "ORT_PREFER_DYNAMIC_LINK=1"; } >> "$GITHUB_ENV"
