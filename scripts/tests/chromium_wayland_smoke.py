@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
@@ -87,19 +88,32 @@ def trial(package, injector, chromium, playwright, output):
                    str(input_ready), json.dumps(flags)]
         with (folder / "startup.log").open("w") as log:
             cage = subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True)
+            device = None
             try:
                 wait_for_web(cage, lambda: any(p.suffix != ".lock" for p in runtime.glob("wayland-*")),
                              15, "the compositor did not start")
                 if not resize_display(injector, runtime, 2700, 960, log):
                     raise RuntimeError("could not set the benchmark display size")
+                device = subprocess.Popen(
+                    [str(injector), str(runtime)], stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=log, text=True, start_new_session=True)
+                # Leave the virtual keyboard and pointer on the seat while Chromium
+                # connects. The resize helper's temporary devices are already gone.
+                area = {"x": 0, "y": 0, "width": 2700, "height": 960,
+                        "windowWidth": 2700, "windowHeight": 960}
+                send_input(device, {"area": area})
                 display_ready.touch()
                 wait_for_web(cage, input_ready.is_file, 25, "Chromium did not paint the canvas")
-                inject_wheel(injector, runtime, log)
+                wheel = {"kind": "wheel", "y": 0.5, "dx": 0}
+                send_input(device, {"event": dict(wheel, x=0.4, dy=57, notch=True)})
+                send_input(device, {"event": dict(wheel, x=0.6, dy=24, notch=False)})
                 code = cage.wait(timeout=30)
             except (RuntimeError, subprocess.TimeoutExpired) as error:
                 print(error, file=log)
                 code = 2
             finally:
+                if device is not None:
+                    stop(device)
                 stop(cage)
         data = (folder / "startup.log").read_text(errors="replace").splitlines()
         picture = next((line for line in data if line.startswith('{"painted":true,')), None)
@@ -108,17 +122,17 @@ def trial(package, injector, chromium, playwright, output):
         return result, bool(picture and wheel and code == 0)
 
 
-def inject_wheel(injector, runtime, log):
-    area = {"x": 0, "y": 0, "width": 2700, "height": 960, "windowWidth": 2700, "windowHeight": 960}
-    wheel = {"kind": "wheel", "y": 0.5, "dx": 0}
-    requests = [
-        {"area": area},
-        {"event": dict(wheel, x=0.4, dy=57, notch=True)},
-        {"event": dict(wheel, x=0.6, dy=24, notch=False)},
-    ]
-    payload = "".join(json.dumps(line) + "\n" for line in requests)
-    subprocess.run([str(injector), str(runtime)], input=payload, text=True, timeout=5,
-                   stdout=log, stderr=log, check=True)
+def send_input(device, request):
+    try:
+        device.stdin.write(json.dumps(request) + "\n")
+        device.stdin.flush()
+    except OSError as error:
+        raise RuntimeError("The virtual Wayland input device exited") from error
+    if not select.select([device.stdout], [], [], 5)[0]:
+        raise RuntimeError("The virtual Wayland input device did not answer")
+    answer = device.stdout.readline()
+    if not answer or not json.loads(answer).get("ok"):
+        raise RuntimeError(f"The virtual Wayland input device did not accept the request: {answer.strip()}")
 
 
 def main():
