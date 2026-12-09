@@ -1,0 +1,61 @@
+name: ci-diagnostics
+
+on:
+  push:
+    branches: [ci-diagnostics]
+    paths: [.github/workflows/ci-diagnostics.yml]
+
+permissions:
+  actions: read
+
+jobs:
+  linux-reports:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_RUN: "48227566257"
+    steps:
+      - name: Read the saved public CI reports
+        run: |
+          reports="$RUNNER_TEMP/kanto-reports"
+          gh run download "$SOURCE_RUN" -n report-engine-x86_64-p1 -D "$reports/engine"
+          gh run download "$SOURCE_RUN" -n report-flutter -D "$reports/flutter"
+          python3 - "$reports" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          reports = Path(sys.argv[1])
+          ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+          credential = re.compile(
+              r"(?i)(\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+"
+              r"|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}"
+          )
+
+          def read(folder, pattern):
+              return ansi.sub("", next((reports / folder).rglob(pattern)).read_text(errors="replace"))
+
+          def report(title, lines):
+              selected = list(dict.fromkeys(lines))[:10]
+              if not selected:
+                  selected = ["No matching diagnostics in the saved report."]
+              clean = [credential.sub("[redacted]", line.strip())[:220] for line in selected]
+              message = "\n".join(clean)
+              escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::notice title={title}::{escaped}")
+
+          engine = read("engine", "*.log")
+          section = engine.partition("=== smoke-shields-weston ===")[2].partition("\nSTEP smoke-shields-weston")[0]
+          engine_lines = section.splitlines()
+          checks = [line for line in engine_lines if re.fullmatch(r"SMOKE [\w-]+ EXIT=\d+", line)]
+          errors = [line for line in engine_lines if re.search(
+              r"(?i)assertionerror|operation not permitted|no isolated network|(^error\b)"
+              r"|timeout|timed out|fatal|permission denied|could not|failed|cannot|not found", line
+          )]
+          report("Linux x86_64 Weston smoke", checks + errors)
+
+          flutter = read("flutter", "flutter.log")
+          report("Flutter failing test", [line for line in flutter.splitlines() if "[E]" in line])
+          PY
