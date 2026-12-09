@@ -17,7 +17,7 @@ jobs:
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48263067121 -p 'report-host-*' -D "$reports/linux"
+          gh run download 48266123767 -n report-proof-x86_64-no-mesa-debian-stable -D "$reports/no-mesa"
           gh run download 48265304470 -n launch-windows-2025 -D "$reports/windows"
           python3 - "$reports" <<'PY'
           from collections import Counter
@@ -53,12 +53,16 @@ jobs:
                   {key: data.get("leaks", {}).get(key) for key in ("procs", "dirs")},
               ])
 
-          launch("Windows canonical data root launch", root / "windows/report.json")
-          for artifact in sorted((root / "linux").iterdir()):
-              launch(artifact.name + " launch", artifact / "launch/report.json")
-              entries = read(artifact / "typing.txt")
-              logs = read(artifact / "typing-app/app.log")
-              errors = [line for line in logs if re.search(
-                  r"(?i)fail|error|panic|cannot|unsupported|not found|not available", line)]
-              note(artifact.name + " typing", entries + (errors[:5] or logs[-5:]))
+          win_report = root / "windows/report.json"
+          win = json.loads(win_report.read_text())
+          note("Windows resource counts", [win.get("leaks")])
+          run_dir = root / "no-mesa/proof/no-mesa-debian-stable-no-dri"
+          proof = json.loads((run_dir / "report.json").read_text())
+          note("Linux no-Mesa fallback proof", [
+              f"Failures: {proof.get('failures')}",
+              f"Unexpected libraries: {proof.get('unexpected')}",
+              proof.get("software_gl"),
+              f"Typing: {proof.get('typing')}",
+          ])
+          launch("Linux no-Mesa launch", run_dir / "browser_launch_check/report.json")
           PY
