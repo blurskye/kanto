@@ -6,74 +6,31 @@ on:
 permissions:
   actions: read
 jobs:
-  ui:
+  chromium-exit:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read Chromium pipe diagnostics and the saved GPUI and web draws
+      - name: Read Chromium’s process exit and Wayland diagnostics
         run: |
           set -euo pipefail
-          reports="$RUNNER_TEMP/kanto-reports"
+          root="$RUNNER_TEMP/kanto-web"
           for arch in x86_64 aarch64; do
-            gh run download 48324188998 -n "browser-ui-retry-$arch" -D "$reports/$arch"
+            gh run download 48324188998 -n "browser-ui-retry-$arch" -D "$root/$arch"
           done
-          python3 - "$reports" <<'PY'
-          import json
+          python3 - "$root" <<'PY'
           from pathlib import Path
           import re
           import sys
 
           root = Path(sys.argv[1])
-          redacted = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
-          known = re.compile(r"failed|error|could not|timeout|apparmor|undefined symbol|not found|no such|thread [^ ]+ panicked|panic|exited|wayland|closed", re.I)
-
-          def note(title, lines):
-              body = "\n".join(redacted.sub("[redacted]", str(line))[:460] for line in lines)[:3500]
-              print(f"::notice title={title}::" + body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
-
-          for arch in ("x86_64", "aarch64"):
-              folder = root / arch
-              codes = folder / "exit-codes.tsv"
-              for mode in ("1-gpui", "1-web", "2-web", "2-gpui"):
-                  path = folder / mode
-                  report = path / "report.json"
-                  if report.is_file():
-                      data = json.loads(report.read_text())
-                      rows = [f"Draw path: {data.get('copies', {}).get('viewer')}; client={data['client']}"]
-                      if mode.endswith("-web"):
-                          note(f"{arch} {mode} setup", data["failures"][:12] + data["notes"][:8])
-                      else:
-                          for load in data["loads"]:
-                              if "60 Hz input" not in load["name"]:
-                                  continue
-                              roles = (load.get("cpu") or {}).get("roles", [])
-                              app = next((cpu for cpu in roles if cpu["role"] == "app"), {})
-                              times = load.get("stage_p95_ms") or {}
-                              rows.append(f"{load['name']}: app CPU {app.get('percent')}, main {app.get('main_thread_percent')}, "
-                                          f"decode threads {app.get('threads', [])[:3]}, H264 Hz {load.get('stream_pictures_per_second')}, "
-                                          f"decode p95 {times.get('decode')}, draw p95 {times.get('app draw')}")
-                      for load in data["loads"]:
-                          if "60 Hz input" not in load["name"]:
-                              continue
-                          gap = load["frame_interval_ms"]
-                          rows.append(f"{load['name']}: {load['shown']}/{load['sent']} answered; "
-                                      f"input {load['input_hz']} Hz; viewport {load['fixture_viewport']}; "
-                                      f"frame size {load['stream_frame_sizes']}; "
-                                      f"draws {load['pictures_per_second']} Hz; skipped {load['skipped']}; "
-                                      f"latency p50/p95 {load['p50_ms']}/{load['p95_ms']} ms; "
-                                      f"draw gap p95/max {gap['p95']}/{gap['max']} ms")
-                      note(f"{arch} {mode}", rows + data["failures"][:4])
-                  else:
-                      lines = [f"No report; exit codes: {codes.read_text().strip() if codes.is_file() else 'missing'}"]
-                      for name in ("app.log", "chromium.log", "web-driver.log", "daemon.log"):
-                          log = path / name
-                          if log.is_file():
-                              last = log.read_text(errors="replace").splitlines()
-                              interesting = [line for line in last if known.search(line)
-                                             and "pkarr" not in line and "VideoToolbox" not in line]
-                              lines += [f"{name}: {line}" for line in ((interesting[:3] + last[-9:]) if name == "web-driver.log" else (interesting or last)[-2:])]
-                      note(f"{arch} {mode}", lines)
+          fatal = re.compile(r"FATAL|Check failed|process did exit|exitCode=|signal=|[Ss]egmentation|SIG[A-Z]+|Received signal|[Pp]rotocol error|[Ll]ost (the )?connection|Wayland.*(failed|error)|[Ii]nvalid (argument|object)|XDG_RUNTIME_DIR|not found|has been closed|lib.*symbol", re.I)
+          for path in sorted(root.glob("*/*-web/web-driver.log")):
+              lines = path.read_text(errors="replace").splitlines()
+              relevant = [line for line in lines if fatal.search(line)]
+              safe = [line[:460] for line in relevant if "<launching>" not in line and "/home/runner/work" not in line]
+              detail = "\n".join(safe)[:3600].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::notice title={path.parent.parent.name} {path.parent.name} Chromium exit::{detail}")
           PY
