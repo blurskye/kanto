@@ -69,8 +69,9 @@ jobs:
           echo "- $TARGET files: daemon package $daemon, agentfox 1, engine $engine; the package $total" |
             tee -a "$GITHUB_STEP_SUMMARY"
           ls -la "$pkg" "$pkg/browser"
-          tar -C "$RUNNER_TEMP/package" -czf "$RUNNER_TEMP/kanto-$TARGET.tar.gz" "kanto-$TARGET"
-          echo "- $TARGET archive (side note): $(( $(wc -c < "$RUNNER_TEMP/kanto-$TARGET.tar.gz") / 1048576 )) MiB" >> "$GITHUB_STEP_SUMMARY"
+          # GNU tar treats a Windows drive letter in the archive name as a remote host.
+          tar -C package -czf "kanto-$TARGET.tar.gz" "kanto-$TARGET"
+          echo "- $TARGET archive (side note): $(( $(wc -c < "kanto-$TARGET.tar.gz") / 1048576 )) MiB" >> "$GITHUB_STEP_SUMMARY"
           { echo "PACKAGE=$pkg"; echo "EXE=$exe"; echo "DRIVER=$pkg/browser/agentfox$exe"; } >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
