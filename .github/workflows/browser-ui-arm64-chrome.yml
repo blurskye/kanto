@@ -1,0 +1,134 @@
+name: browser-ui-arm64-chrome
+
+# Compare the hosted ARM64 viewer with a Chrome build that supports H.264.
+on:
+  push:
+    branches: [browser-ui-arm64-chrome-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ui:
+    name: GPUI and web (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: traced-package-${{ env.ARCH }}
+          path: inputs
+          run-id: "48310654141"
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-${{ env.ARCH }}
+          path: inputs
+          run-id: "48272083548"
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-${{ env.ARCH }}
+          path: inputs
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: benchmark-media
+          path: media
+          run-id: "48310182929"
+          github-token: ${{ github.token }}
+      - name: Build the observer and install the hosted display dependencies
+        run: |
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends dbus-daemon nasm libegl1 libgles2 libgbm1 libegl-mesa0 \
+            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
+          cargo metadata --format-version 1 > /dev/null
+          cargo build --locked --profile daemon -p kanto-browser-latency
+          npm install --prefix "$RUNNER_TEMP/playwright" --no-audit --no-fund playwright@1.58.2
+          runner="$RUNNER_TEMP/playwright/node_modules/.bin/playwright"
+          "$runner" install-deps chromium
+      - name: Fetch pinned ARM64 Chrome with H.264 support
+        run: |
+          archive="$RUNNER_TEMP/google-chrome-arm64.deb"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_159.0.8154.58-1_arm64.deb \
+            -o "$archive"
+          echo "389039a64fe60c60471237676876d146d13d8ff2dc1045bc3beb598ea2b3626e  $archive" | sha256sum --check
+          dpkg-deb -x "$archive" "$RUNNER_TEMP/chrome"
+          echo "CHROME=$RUNNER_TEMP/chrome/opt/google/chrome/chrome" >> "$GITHUB_ENV"
+      - name: Alternate GPUI and web trials on the same hosted runner
+        run: |
+          mkdir -p benchmark release
+          for archive in inputs/*.tar; do tar -xf "$archive" -C release; done
+          pkg=$PWD/release/pkg-$ARCH
+          cage=$RUNNER_TEMP/benchmark-cage
+          cat > "$cage" <<BASH
+          #!/usr/bin/env bash
+          if [[ \${1:-} == -- ]]; then shift; fi
+          exec env WLR_RENDERER=pixman LD_LIBRARY_PATH='$pkg/browser/lib' XKB_CONFIG_ROOT='$pkg/browser/share/xkb' \
+            '$pkg/browser/cage' -- env -u LD_LIBRARY_PATH -u XKB_CONFIG_ROOT "\$@"
+          BASH
+          chmod +x "$cage"
+          module=$RUNNER_TEMP/playwright/node_modules/playwright
+          chromium=$CHROME
+          "$chromium" --version | tee benchmark/chrome-version.txt
+          common=(--benchmark-media media --no-sites --cage "$cage" --injector "$PWD/release/bins-$ARCH/kanto-browser-input")
+          gpui=(--app "$PWD/release/app-$ARCH/kanto-desktop-native" --decoder software)
+          web=(--web --web-software --chromium "$chromium" --playwright "$module"
+               --web-size 2700x1100 --web-viewport 1280x816)
+          run() {
+            local label=$1 code=0
+            shift
+            python3 -I scripts/tests/browser_latency_check.py "$pkg" target/daemon/kanto-browser-latency \
+              "benchmark/$label" --label "hosted-$ARCH-$label" "${common[@]}" "$@" || code=$?
+            printf '%s\t%s\n' "$label" "$code" >> benchmark/exit-codes.tsv
+          }
+          run preflight-gpui "${gpui[@]}" --scroll-preflight
+          run preflight-web "${web[@]}" --scroll-preflight
+          python3 -I scripts/tests/browser_ui_match.py benchmark/preflight-gpui benchmark/preflight-web
+
+          run 1-gpui "${gpui[@]}"
+          run 1-web "${web[@]}"
+          run 2-web "${web[@]}"
+          run 2-gpui "${gpui[@]}"
+          status=0
+          for trial in 1 2; do
+            python3 -I scripts/tests/browser_ui_match.py "benchmark/$trial-gpui" "benchmark/$trial-web" || status=1
+          done
+          exit "$status"
+      - name: Summarize client draws and compare measured viewports
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I scripts/tests/browser_benchmark_summary.py benchmark "$GITHUB_STEP_SUMMARY" \
+            1-gpui 1-web 2-web 2-gpui
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-ui-arm64-chrome
+          path: benchmark
+          if-no-files-found: warn
+          retention-days: 14

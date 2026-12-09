@@ -1603,6 +1603,11 @@ impl<'a> Suite<'a> {
     /// Pace the same wheel and touchpad input on the plain article and the moving-media
     /// article. Reload between loads so each starts at the top.
     async fn long_page(&mut self, wheel: Scroll, pan: Scroll, sections: u32) -> Result<()> {
+        if self.options.scroll_preflight {
+            // Open one unmeasured fixture after the window's first resize request.
+            // The browser can still report its old page viewport on the first load.
+            self.open_fixture("/long?sections=80").await?;
+        }
         let notch = self.fixture_scroll.map_or(NOTCH, |(notch, _)| notch);
         let (media, media_label) = if self.options.loop_video {
             ("video=1", "long page, video playing")
