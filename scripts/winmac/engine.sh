@@ -302,7 +302,12 @@ case $step in
     rm -f "$arg"
     ;;
   package)
-    "$build" package < /dev/null
+    if [[ $os == macos ]]; then
+      # Kanto ships the staged app in a tar archive. No disk image is needed.
+      "$build" build browser/installer/stage-package < /dev/null
+    else
+      "$build" package < /dev/null
+    fi
     program
     ;;
   archive)
