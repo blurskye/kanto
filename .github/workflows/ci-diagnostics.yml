@@ -9,25 +9,26 @@ permissions:
   actions: read
 
 jobs:
-  windows-package:
+  windows-launch:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      JOB: "148156481243"
+      JOB: "148158081740"
     steps:
-      - name: Read the completed Windows packaging step
+      - name: Read the completed Windows launch report
         run: |
           set -euo pipefail
-          gh run view 48261572496 --job "$JOB" --log-failed > "$RUNNER_TEMP/package.log"
-          python3 - "$RUNNER_TEMP/package.log" <<'PY'
+          gh run view 48262043796 --job "$JOB" --log-failed > "$RUNNER_TEMP/package.log"
+          gh run download 48262043796 -n launch-windows-2025 -D "$RUNNER_TEMP/launch"
+          python3 - "$RUNNER_TEMP/package.log" "$RUNNER_TEMP/launch" <<'PY'
           from pathlib import Path
           import re
           import sys
 
           lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
-          step = [line.split("\t", 2)[-1] for line in lines if "\tThe package\t" in line]
+          step = [line.split("\t", 2)[-1] for line in lines if "\tLaunch check (from the package)\t" in line]
           selected = [line for line in step if re.search(
               r"(?i)error|cannot|failed|not found|missing|unexpected|refused|denied|"
               r"no such file|fatal|tar:|gzip:|traceback", line
@@ -35,5 +36,13 @@ jobs:
           secret = re.compile(r"(?i)\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
           message = "\n".join(secret.sub("[redacted]", line)[:350] for line in selected)
           message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-          print(f"::notice title=Windows package log::{message}")
+          print(f"::notice title=Windows launch log::{message}")
+          folder = Path(sys.argv[2])
+          for file in sorted(folder.glob("*.log")):
+              lines = file.read_text(errors="replace").splitlines()
+              keys = [line for line in lines if re.search(
+                  r"(?i)failed|error|exception|denied|could not|not found|incompatible|timed out", line)]
+              excerpt = [secret.sub("[redacted]", line)[:320] for line in (keys or lines)[-7:]]
+              message = "\n".join(excerpt).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::notice title=Windows {file.name}::{message}")
           PY
