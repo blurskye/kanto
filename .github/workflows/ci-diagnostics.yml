@@ -13,7 +13,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read Chromium’s process exit and Wayland diagnostics
+      - name: Read the Chromium startup crash stack
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/kanto-web"
@@ -29,7 +29,11 @@ jobs:
           fatal = re.compile(r"FATAL|Check failed|process did exit|exitCode=|signal=|[Ss]egmentation|SIG[A-Z]+|Received signal|[Pp]rotocol error|[Ll]ost (the )?connection|Wayland.*(failed|error)|[Ii]nvalid (argument|object)|XDG_RUNTIME_DIR|not found|has been closed|lib.*symbol", re.I)
           for path in sorted(root.glob("*/*-web/web-driver.log")):
               lines = path.read_text(errors="replace").splitlines()
-              relevant = [line for line in lines if fatal.search(line)]
+              relevant = []
+              for index, line in enumerate(lines):
+                  if "Received signal" in line:
+                      relevant.extend(lines[index:index + 15])
+              relevant += [line for line in lines if fatal.search(line)]
               safe = [line[:460] for line in relevant if "<launching>" not in line and "/home/runner/work" not in line]
               detail = "\n".join(safe)[:3600].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
               print(f"::notice title={path.parent.parent.name} {path.parent.name} Chromium exit::{detail}")
