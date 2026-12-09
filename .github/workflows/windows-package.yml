@@ -34,20 +34,18 @@ jobs:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build the repaired launch test
+      - name: Build the browser driver with working exit notification
         run: |
           cargo metadata --format-version 1 > /dev/null
           RUSTFLAGS='-C target-feature=+crt-static' cargo build --locked --profile daemon \
-            --target x86_64-pc-windows-msvc -p kanto-browser-latency
-          mkdir -p "$RUNNER_TEMP/kanto/bins"
-          cp target/x86_64-pc-windows-msvc/daemon/kanto-browser-latency.exe "$RUNNER_TEMP/kanto/bins/"
-      - name: Save the repaired launch tool for further package checks
-        uses: actions/upload-artifact@v4
+            --target x86_64-pc-windows-msvc -p agentfox
+      - name: The validated launch tool
+        uses: actions/download-artifact@v4
         with:
           name: latency-tool-${{ matrix.target }}
-          path: ${{ runner.temp }}/kanto/bins/kanto-browser-latency.exe
-          if-no-files-found: error
-          retention-days: 7
+          path: ${{ runner.temp }}/kanto/bins
+          run-id: "48265304470"
+          github-token: ${{ github.token }}
       - name: The previously uploaded package
         uses: actions/download-artifact@v4
         with:
@@ -61,7 +59,19 @@ jobs:
           mkdir -p package
           tar -xzf "download/package/kanto-$TARGET.tar.gz" -C package
           pkg=$RUNNER_TEMP/package/kanto-$TARGET
+          cp "$GITHUB_WORKSPACE/target/x86_64-pc-windows-msvc/daemon/agentfox.exe" "$pkg/browser/"
+          rm -- "$pkg/bundle.json"
+          "$pkg/kanto-daemon.exe" --write-package-manifest "$pkg"
+          tar -C package -czf "kanto-$TARGET.tar.gz" "kanto-$TARGET"
           { echo "PACKAGE=$pkg"; echo "EXE=.exe"; echo "DRIVER=$pkg/browser/agentfox.exe"; } >> "$GITHUB_ENV"
+      - name: Save the package with the corrected driver
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.target }}
+          path: ${{ runner.temp }}/kanto-${{ matrix.target }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
       - name: Machine
         run: |
           uname -a
