@@ -1,0 +1,121 @@
+name: windows-native
+
+# Rebuild the daemon with the listener cleanup fix, reusing the browser engine and driver.
+on:
+  push:
+    branches: [windows-native-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    strategy:
+      matrix:
+        include:
+          - os: windows-2025
+            target: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      OS: ${{ matrix.os }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Git keeps line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - uses: cargo-bins/cargo-binstall@main
+      - name: Rebuild the production daemon with the socket shutdown fix
+        run: |
+          cargo binstall -y --force dioxus-cli@0.7.10
+          cargo metadata --format-version 1 > /dev/null
+          cargo fetch --locked
+          dx build --package kanto-web --platform web --renderer web --release --profile daemon \
+            --frozen --fullstack true --force-sequential --codesign false
+      - name: The validated launch tool
+        uses: actions/download-artifact@v4
+        with:
+          name: latency-tool-${{ matrix.target }}
+          path: ${{ runner.temp }}/kanto/bins
+          run-id: "48265304470"
+          github-token: ${{ github.token }}
+      - name: The previously uploaded package
+        uses: actions/download-artifact@v4
+        with:
+          name: package-${{ matrix.target }}
+          path: ${{ runner.temp }}/download/package
+          run-id: "48268396128"
+          github-token: ${{ github.token }}
+      - name: Package the new daemon with the previously built browser
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p previous package
+          tar -xzf "download/package/kanto-$TARGET.tar.gz" -C previous
+          browser="previous/kanto-$TARGET/browser"
+          pkg=$RUNNER_TEMP/package/kanto-$TARGET
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" \
+            "$GITHUB_WORKSPACE/target/dx/kanto-web/release/web" "$pkg" \
+            --agentfox "$browser/agentfox.exe" --engine "$browser/engine"
+          tar -C package -czf "kanto-$TARGET.tar.gz" "kanto-$TARGET"
+          { echo "PACKAGE=$pkg"; echo "EXE=.exe"; echo "DRIVER=$pkg/browser/agentfox.exe"; } >> "$GITHUB_ENV"
+      - name: Save the rebuilt Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.target }}
+          path: ${{ runner.temp }}/kanto-${{ matrix.target }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - name: Machine
+        run: |
+          uname -a
+          if [[ $RUNNER_OS == macOS ]]; then
+            sw_vers
+            sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+            system_profiler SPDisplaysDataType
+          else
+            powershell -NoProfile -Command 'Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version; Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors; Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion'
+          fi
+      # Launches, sessions, leaks, the local and public page with keys, wheel and clicks,
+      # the page's sound (an audio element and Web Audio, heard at their pitch), and the
+      # encoder; one row per system goes to the run summary.
+      # It runs the package's own daemon, which finds browser/ beside itself; meanwhile the
+      # processes of every browser session are counted.
+      - name: Launch check (from the package)
+        run: |
+          mkdir -p "$RUNNER_TEMP/launch"
+          python -I scripts/winmac/session-processes.py "$DRIVER" "$RUNNER_TEMP/launch/stop-counting" \
+            "$RUNNER_TEMP/launch/processes.json" > "$RUNNER_TEMP/launch/processes.txt" 2>&1 &
+          counter=$!
+          status=0
+          python -I scripts/tests/browser_launch_check.py "$PACKAGE" \
+            "$RUNNER_TEMP/kanto/bins/kanto-browser-latency$EXE" "$RUNNER_TEMP/launch" \
+            --label "gh-$TARGET" --summary "$GITHUB_STEP_SUMMARY" --time-limit 50 || status=$?
+          touch "$RUNNER_TEMP/launch/stop-counting"
+          wait "$counter" || true
+          echo "processes per browser session:"
+          cat "$RUNNER_TEMP/launch/processes.txt"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: launch-${{ matrix.os }}
+          path: ${{ runner.temp }}/launch
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Nothing the package loads from outside it but the OS
+        if: ${{ !cancelled() && env.PACKAGE != '' }}
+        run: python -I scripts/winmac/bundle-audit.py "$PACKAGE"

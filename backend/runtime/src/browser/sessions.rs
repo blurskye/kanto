@@ -1709,6 +1709,9 @@ async fn run(lifecycle: Arc<RuntimeLifecycle>, mut task: Task, authority: LiveAu
     if detail != CLOSED_BY_OWNER && detail != KANTO_STOPPED {
         log_session_end(&physical, &detail).await;
     }
+    // On Windows the picture listener wakes by connecting to its own socket.
+    // Close it while the socket's directory still exists.
+    drop(physical.screen);
     let _ = std::fs::remove_dir_all(&physical.run_dir);
     let _ = std::fs::remove_dir_all(&physical.display_dir);
     downloads::stop(&task.database, &task.owner, &task.profile, &task.dirs).await;

@@ -29,6 +29,13 @@ fn owner_root(data_dir: &Path, owner: &str) -> PathBuf {
 
 /// The folder every owner's profiles live in. The helper refuses links below it.
 pub(super) fn profiles_root(data_dir: &Path) -> PathBuf {
+    // Resolve the configured data root's spelling (including 8.3 aliases)
+    // before adding profile components. The download code still checks links
+    // below that root rather than resolving them.
+    #[cfg(windows)]
+    let resolved = canonical(data_dir).ok();
+    #[cfg(windows)]
+    let data_dir = resolved.as_deref().unwrap_or(data_dir);
     data_dir.join("browser").join("profiles")
 }
 
@@ -39,14 +46,7 @@ pub(super) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     let path = std::fs::canonicalize(path)?;
     // Windows answers in its long-path form, which the engine does not take.
     #[cfg(windows)]
-    if let Some(text) = path.to_str() {
-        if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
-            return Ok(PathBuf::from(format!(r"\\{share}")));
-        }
-        if let Some(local) = text.strip_prefix(r"\\?\") {
-            return Ok(PathBuf::from(local));
-        }
-    }
+    let path = kanto_platform::private_file::plain_path(&path);
     Ok(path)
 }
 
