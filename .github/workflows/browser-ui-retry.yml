@@ -106,8 +106,11 @@ jobs:
           run 1-web "${web[@]}"
           run 2-web "${web[@]}"
           run 2-gpui "${gpui[@]}"
-          python3 -I scripts/tests/browser_ui_match.py benchmark/1-gpui benchmark/1-web
-          python3 -I scripts/tests/browser_ui_match.py benchmark/2-gpui benchmark/2-web
+          status=0
+          for trial in 1 2; do
+            python3 -I scripts/tests/browser_ui_match.py "benchmark/$trial-gpui" "benchmark/$trial-web" || status=1
+          done
+          exit "$status"
       - name: Summarize client draws and compare measured viewports
         if: ${{ !cancelled() }}
         run: |

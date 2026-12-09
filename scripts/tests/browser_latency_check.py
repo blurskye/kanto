@@ -267,15 +267,27 @@ try {
   if (viewport) {
     const [w, h] = viewport.split('x').map(Number);
     await page.addStyleTag({content: `
+      .kanto-chat-workbench {
+        --workspace-pane-width: ${w}px !important; transition: none !important;
+      }
       .kanto-browser-surface {
         width: ${w}px !important; height: ${h}px !important; flex: none !important;
       }`});
-    await surface.evaluate(element => {
-      const box = element.getBoundingClientRect();
-      if (box.left < 0 || box.top < 0 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1) {
-        throw new Error('the requested benchmark viewport is clipped by the window');
-      }
-    });
+    try {
+      await page.waitForFunction(([width, height]) => {
+        const element = document.querySelector('[aria-label="Browser page"]');
+        if (!element) return false;
+        const box = element.getBoundingClientRect();
+        const inside = (x, y) => element.contains(document.elementFromPoint(x, y));
+        return Math.abs(box.width - width) < 1 && Math.abs(box.height - height) < 1 &&
+          inside(box.left + 2, box.top + 2) && inside(box.right - 2, box.bottom - 2);
+      }, [w, h], {timeout: 10000});
+    } catch (error) {
+      const bounds = await surface.evaluate(element => ({
+        window: [innerWidth, innerHeight], surface: element.getBoundingClientRect().toJSON(),
+      }), undefined, {timeout: 1000});
+      throw new Error(`the requested benchmark viewport did not fit: ${JSON.stringify(bounds)}`, {cause: error});
+    }
   }
   await shot('browser-open');
   writeFileSync(ready, 'ready\n');
