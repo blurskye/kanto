@@ -1,0 +1,123 @@
+name: intel-scroll-cadence
+
+on:
+  push:
+    branches: [intel-scroll-cadence-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cadence:
+    runs-on: macos-26-intel
+    timeout-minutes: 95
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-macos-x86_64
+          path: inputs
+          run-id: "48305143497"
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: benchmark-media
+          path: media
+          run-id: "48310182929"
+          github-token: ${{ github.token }}
+      - name: Build the same stream benchmark
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          cargo build --locked --profile daemon -p kanto-browser-latency
+      - name: Alternate automatic and explicit 60 Hz refresh on one runner
+        run: |
+          mkdir -p release benchmark
+          tar -xzf inputs/kanto-macos-x86_64.tar.gz -C release
+          pkg="$PWD/release/kanto-macos-x86_64"
+          engine="$pkg/browser/AgentFox.app/Contents/MacOS/agentfox"
+          test -x "$engine"
+          sysctl machdep.cpu.brand_string hw.ncpu > benchmark/machine.txt
+          sw_vers >> benchmark/machine.txt
+          shasum -a 256 "$engine" > benchmark/engine.sha256
+
+          trial() {
+            local label=$1 rate=$2 code=0 wrapper
+            wrapper="$RUNNER_TEMP/kanto-engine-$label"
+            {
+              printf '#!/bin/bash\nset -euo pipefail\nengine=%q\nrate=%q\n' "$engine" "$rate"
+              cat <<'BASH'
+          profile=
+          previous=
+          for arg in "$@"; do
+            if [[ $previous == --profile ]]; then profile=$arg; break; fi
+            previous=$arg
+          done
+          case "$profile" in
+            /tmp/kl-*/data/browser/profiles/*/sandbox/agentfox|/private/tmp/kl-*/data/browser/profiles/*/sandbox/agentfox)
+              printf '\nuser_pref("layout.frame_rate", %s);\n' "$rate" >> "$profile/user.js"
+              ;;
+            *) printf 'Unexpected benchmark profile: %s\n' "$profile" >&2; exit 2 ;;
+          esac
+          exec "$engine" "$@"
+          BASH
+            } > "$wrapper"
+            chmod 700 "$wrapper"
+            KANTO_BROWSER_AGENTFOX="$pkg/browser/agentfox" KANTO_BROWSER_ENGINE="$wrapper" \
+              python -I scripts/tests/browser_latency_check.py "$pkg" target/daemon/kanto-browser-latency \
+                "benchmark/$label" --label "$label" --decoder software \
+                --benchmark-media media --no-sites || code=$?
+            printf '%s\t%s\t%s\n' "$label" "$rate" "$code" >> benchmark/exit-codes.tsv
+          }
+          trial 1-auto -1
+          trial 2-60 60
+          trial 3-60 60
+          trial 4-auto -1
+      - name: Compare measured refresh, H.264 cadence, and scroll latency
+        if: ${{ !cancelled() }}
+        run: |
+          python -I - <<'PY'
+          import json
+          from pathlib import Path
+
+          missing = False
+          for label in ("1-auto", "2-60", "3-60", "4-auto"):
+              path = Path("benchmark") / label / "report.json"
+              if not path.is_file():
+                  print(f"::error title={label}::No report; see the trial logs.")
+                  missing = True
+                  continue
+              data = json.loads(path.read_text())
+              lines = [note for note in data["notes"] if "animation callbacks" in note]
+              if not lines:
+                  print(f"::error title={label}::Fixture refresh was not measured.")
+                  missing = True
+              loads = [load for load in data["loads"] if "60 Hz input" in load["name"]]
+              if len(loads) != 4 or any(not load["shown"] for load in loads):
+                  print(f"::error title={label}::One or more scroll workloads did not measure.")
+                  missing = True
+              for load in loads:
+                  gap = load["frame_interval_ms"]
+                  lines.append(f"{load['name']}: p50/p95 {load['p50_ms']}/{load['p95_ms']} ms; "
+                               f"stop lag {load['stop_lag_ms']} ms; H.264 {load['stream_pictures_per_second']} Hz; "
+                               f"frame gap p95/max {gap['p95']}/{gap['max']} ms")
+              detail = "\n".join(lines).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::notice title={label} scroll cadence::{detail}")
+          raise SystemExit(int(missing))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: intel-scroll-cadence
+          path: benchmark
+          if-no-files-found: warn
+          retention-days: 14
