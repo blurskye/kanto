@@ -1,0 +1,71 @@
+name: linux-desktop
+
+on:
+  push:
+    branches: [linux-desktop-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  arm64-desktop:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: The clean Linux daemon package
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-aarch64
+          path: artifacts
+          run-id: "48266123767"
+          github-token: ${{ github.token }}
+      - name: The desktop package with the new launcher
+        uses: actions/download-artifact@v4
+        with:
+          name: app-aarch64
+          path: artifacts
+          run-id: "48268650624"
+          github-token: ${{ github.token }}
+      - name: The compositor input tool
+        uses: actions/download-artifact@v4
+        with:
+          name: bins-aarch64
+          path: artifacts
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: The browser latency tool
+        uses: actions/download-artifact@v4
+        with:
+          name: repaired-latency-tool-aarch64
+          path: artifacts
+          run-id: "48263067121"
+          github-token: ${{ github.token }}
+      - name: Mesa software rendering
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgbm1 libegl-mesa0 \
+            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
+      - name: Open the packaged GPUI desktop and exercise typing
+        run: |
+          for archive in artifacts/*.tar; do tar -xf "$archive" -C artifacts; done
+          pkg="$PWD/artifacts/pkg-aarch64"
+          cage="$RUNNER_TEMP/desktop-cage"
+          cat > "$cage" <<BASH
+          #!/usr/bin/env bash
+          if [[ \${1:-} == -- ]]; then shift; fi
+          exec env WLR_RENDERER=pixman LD_LIBRARY_PATH='$pkg/browser/lib' XKB_CONFIG_ROOT='$pkg/browser/share/xkb' \\
+            '$pkg/browser/cage' -- env -u LD_LIBRARY_PATH -u XKB_CONFIG_ROOT "\$@"
+          BASH
+          chmod +x "$cage"
+          python3 -I scripts/tests/browser_latency_check.py "$pkg" "$PWD/artifacts/kanto-browser-latency" \
+            "$RUNNER_TEMP/desktop-check" --typing-only --label "gh-arm64-desktop" --cage "$cage" \
+            --injector "$PWD/artifacts/bins-aarch64/kanto-browser-input" \
+            --app "$PWD/artifacts/app-aarch64/kanto-desktop-native"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-arm64-desktop
+          path: ${{ runner.temp }}/desktop-check
+          if-no-files-found: warn
