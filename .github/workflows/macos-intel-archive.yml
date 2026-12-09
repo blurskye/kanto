@@ -1,0 +1,147 @@
+name: macos-intel-archive
+
+on:
+  push:
+    branches: [macos-intel-archive-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  intel:
+    runs-on: macos-26-intel
+    timeout-minutes: 100
+    steps:
+      - name: Read the completed stage-two checkpoint
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-state-macos-26-intel-p2
+          path: ${{ runner.temp }}/checkpoint
+          run-id: "48243462051"
+          github-token: ${{ github.token }}
+      - name: Use the original build directory
+        run: |
+          test "$(cat "$RUNNER_TEMP/checkpoint/state")" = "done"
+          echo "WORK=$(cat "$RUNNER_TEMP/checkpoint/work")" >> "$GITHUB_ENV"
+      - name: Git keeps line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      # Firefox needs the MacOSX 26.4 SDK or newer: the image's Xcode when it has one, else
+      # the newest release Xcode that does. Bootstrap fetches the SDK when none does.
+      - name: Xcode (macOS)
+        run: |
+          at_least() {
+            local IFS=. i
+            local -a have want
+            read -r -a have <<< "$1"
+            read -r -a want <<< "$2"
+            for i in 0 1 2; do
+              if (( 10#${have[i]:-0} != 10#${want[i]:-0} )); then
+                (( 10#${have[i]:-0} > 10#${want[i]:-0} ))
+                return
+              fi
+            done
+            return 0
+          }
+          sdk=$(xcrun --sdk macosx --show-sdk-version)
+          if ! at_least "$sdk" 26.4; then
+            best='' best_sdk=0
+            for app in /Applications/Xcode_*.app; do
+              if [[ -L $app || $app == *[Bb]eta* ]]; then continue; fi
+              found=$(DEVELOPER_DIR=$app/Contents/Developer xcrun --sdk macosx --show-sdk-version 2> /dev/null) || continue
+              if at_least "$found" 26.4 && at_least "$found" "$best_sdk"; then
+                best=$app best_sdk=$found
+              fi
+            done
+            if [[ -n $best ]]; then
+              sudo xcode-select -s "$best"
+              sdk=$best_sdk
+            else
+              echo "::warning::no Xcode here has the MacOSX 26.4 SDK; the build needs bootstrap to fetch it"
+            fi
+          fi
+          echo "Xcode $(xcode-select -p), MacOSX SDK $sdk"
+      - name: Disk (macOS)
+        run: |
+          df -h /
+          # Preinstalled SDKs the engine build never uses. The selected Xcode stays.
+          keep=$(cd "$(xcode-select -p)/../.." && pwd -P)
+          for app in /Applications/Xcode*.app; do
+            if [[ -L $app || $app -ef $keep ]]; then continue; fi
+            sudo rm -rf "$app"
+          done
+          xcrun simctl runtime delete all > /dev/null 2>&1 || true
+          sudo rm -rf "$HOME/Library/Android" /usr/local/share/dotnet "$HOME/.dotnet" "$HOME/.ghcup" || true
+          if [[ -z ${WORK:-} ]]; then echo "WORK=$HOME/af" >> "$GITHUB_ENV"; fi
+          df -h /
+      - name: Work directory
+        run: |
+          mkdir -p "$WORK"
+          {
+            echo "MOZBUILD_STATE_PATH=$WORK/mozbuild"
+            echo "SCCACHE_DIR=$WORK/sccache"
+            echo "SCCACHE_CACHE_SIZE=4500M"
+          } >> "$GITHUB_ENV"
+          echo "building in $WORK"
+      - name: Tools (macOS)
+        # The engine scripts use bash 4, GNU make (.ONESHELL), GNU sed, tar and coreutils.
+        run: |
+          brew install bash coreutils gnu-tar gnu-sed make rsync zstd
+          for formula in coreutils gnu-tar gnu-sed make; do
+            echo "$(brew --prefix "$formula")/libexec/gnubin" >> "$GITHUB_PATH"
+          done
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+      # configure runs "rustup which rustc" for the rustc it found. On macos-26 that was
+      # Homebrew's rustup, whose "rustup" on PATH ran rustc itself; rustup's own install in
+      # ~/.cargo/bin, first on PATH, gives one consistent rustup, rustc and cargo.
+      - name: Rust (macOS)
+        run: |
+          type -a rustup rustc cargo || true
+          if [[ ! -x $HOME/.cargo/bin/rustup ]]; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+              sh -s -- -y --no-modify-path --default-toolchain none --profile minimal
+          fi
+          "$HOME/.cargo/bin/rustup" toolchain install stable --profile minimal
+          "$HOME/.cargo/bin/rustup" default stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The compiled tree
+        uses: actions/download-artifact@v4
+        with:
+          name: objdir-macos-26-intel-p2
+          path: ${{ runner.temp }}/incoming
+          run-id: "48243462051"
+          github-token: ${{ github.token }}
+      - name: Restore the compiled tree and build tools
+        run: |
+          bash scripts/winmac/engine.sh "$WORK" unpack "$RUNNER_TEMP/incoming/source.tar.zst"
+          bash scripts/winmac/engine.sh "$WORK" prepare
+          bash scripts/winmac/engine.sh "$WORK" bootstrap
+      - name: Rebuild the changed Remote Settings module
+        timeout-minutes: 40
+        run: |
+          bash scripts/winmac/engine.sh "$WORK" build 35
+          test "$(cat "$WORK/state")" = "done"
+      - name: Stage and archive AgentFox.app
+        timeout-minutes: 20
+        run: |
+          bash scripts/winmac/engine.sh "$WORK" package
+          bash scripts/winmac/engine.sh "$WORK" archive "$GITHUB_WORKSPACE/engine-out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-macos-26-intel
+          path: engine-out/engine.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Engine smokes
+        timeout-minutes: 12
+        run: bash scripts/winmac/engine.sh "$WORK" smoke
