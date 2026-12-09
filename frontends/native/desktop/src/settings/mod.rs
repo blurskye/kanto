@@ -1301,7 +1301,7 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         if std::mem::take(&mut self.focus_pending) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         let (width, height) = dialog_size(window);
         // Opening: the scrim fades in over 200ms and the window settles in over 220ms.
@@ -1339,6 +1339,7 @@ impl Render for Settings {
                 offset: gpui::point(px(0.), px(24.)),
                 blur_radius: px(80.),
                 spread_radius: px(0.),
+                inset: false,
             }])
             .opacity(surface)
             .child(self.navigation(theme, cx))
@@ -1348,9 +1349,9 @@ impl Render for Settings {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "tab" {
                     if event.keystroke.modifiers.shift {
-                        window.focus_prev();
+                        window.focus_prev(cx);
                     } else {
-                        window.focus_next();
+                        window.focus_next(cx);
                     }
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" {

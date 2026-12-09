@@ -1339,7 +1339,7 @@ impl AnswerRender {
                 let Some(at) = press.hit(event.position, true) else {
                     return;
                 };
-                window.focus(&press.focus);
+                window.focus(&press.focus, cx);
                 *press.state.borrow_mut() = Some(AnswerPick {
                     answer: press.index,
                     from: at,

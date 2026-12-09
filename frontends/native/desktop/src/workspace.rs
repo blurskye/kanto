@@ -1564,7 +1564,7 @@ impl Workspace {
             }
             Command::FocusLeft => {
                 self.sidebar_open = true;
-                window.focus(&self.sidebar_focus);
+                window.focus(&self.sidebar_focus, cx);
                 cx.notify();
             }
             Command::FocusDown => self.execute(Command::FocusComposer, window, cx),
@@ -1573,7 +1573,7 @@ impl Workspace {
                     let from_sidebar = self.sidebar_focus.contains_focused(window, cx);
                     tab.view.update(cx, |chat, cx| {
                         if command == Command::FocusUp || from_sidebar {
-                            chat.focus_transcript(window);
+                            chat.focus_transcript(window, cx);
                         } else {
                             chat.focus_panel(window, cx);
                         }
@@ -1653,7 +1653,7 @@ impl Workspace {
                 cx.stop_propagation();
                 self.cancel_leader();
                 settings.update(cx, |settings, cx| {
-                    window.focus(&settings.focus_handle());
+                    window.focus(&settings.focus_handle(), cx);
                     settings.escape(window, cx);
                 });
                 cx.notify();
@@ -1756,7 +1756,7 @@ impl Workspace {
             && !modifiers.alt
             && !modifiers.platform
         {
-            self.traverse_focus(modifiers.shift, window);
+            self.traverse_focus(modifiers.shift, window, cx);
             cx.stop_propagation();
         }
     }
@@ -1767,7 +1767,7 @@ impl Workspace {
     /// workspace takes focus back at the end of that frame.
     fn take_back_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let home = self.home_focus(cx);
-        window.focus(&home);
+        window.focus(&home, cx);
         // A pending leader stays pending: its element went away, you didn't move.
         if self.leader {
             self.leader_focus = Some(home);
@@ -1813,7 +1813,7 @@ impl Workspace {
             });
             if lost {
                 let home = this.home_focus(cx);
-                window.focus(&home);
+                window.focus(&home, cx);
                 if this.leader {
                     this.leader_focus = Some(home);
                 }
@@ -1847,11 +1847,11 @@ impl Workspace {
         }
     }
 
-    fn traverse_focus(&self, reverse: bool, window: &mut Window) {
+    fn traverse_focus(&self, reverse: bool, window: &mut Window, cx: &mut gpui::App) {
         if reverse {
-            window.focus_prev();
+            window.focus_prev(cx);
         } else {
-            window.focus_next();
+            window.focus_next(cx);
         }
     }
 
@@ -2362,7 +2362,7 @@ impl Render for Workspace {
             }));
         }
         if !self.focus.contains_focused(window, cx) {
-            window.focus(&self.home_focus(cx));
+            window.focus(&self.home_focus(cx), cx);
         }
         let visible_transcript = self
             .settings

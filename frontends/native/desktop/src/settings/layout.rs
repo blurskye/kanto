@@ -29,6 +29,7 @@ pub(crate) fn card(theme: Theme) -> Div {
             offset: gpui::point(px(0.), px(1.)),
             blur_radius: px(2.),
             spread_radius: px(0.),
+            inset: false,
         }])
         .overflow_hidden()
 }
@@ -215,6 +216,7 @@ pub(crate) fn switch(id: impl Into<ElementId>, on: bool, theme: Theme) -> Statef
                         offset: gpui::point(px(0.), px(1.)),
                         blur_radius: px(2.),
                         spread_radius: px(0.),
+                        inset: false,
                     }])
                 })
         }
@@ -703,12 +705,14 @@ pub(super) fn segment_base(
                     offset: gpui::point(px(0.), px(1.)),
                     blur_radius: px(2.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
                 gpui::BoxShadow {
                     color: gpui::hsla(0., 0., 0., 0.06),
                     offset: gpui::point(px(0.), px(0.)),
                     blur_radius: px(0.),
                     spread_radius: px(1.),
+                    inset: false,
                 },
             ])
         })

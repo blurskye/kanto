@@ -90,7 +90,7 @@ impl Composer {
             search.set_text("", cx);
             search.set_placeholder("Search branches and worktrees", cx);
         });
-        window.focus(&self.search.read(cx).focus_handle(cx));
+        window.focus(&self.search.read(cx).focus_handle(cx), cx);
         cx.emit(ComposerEvent::WorktreesOpened);
         cx.notify();
     }

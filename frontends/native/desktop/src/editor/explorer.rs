@@ -76,8 +76,8 @@ impl Explorer {
         self.focus.clone()
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus);
+    pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+        window.focus(&self.focus, cx);
     }
 
     pub fn collapse(&mut self, cx: &mut Context<Self>) {
@@ -242,7 +242,7 @@ impl Render for Explorer {
             .track_focus(&self.focus)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, _| window.focus(&this.focus)),
+                cx.listener(|this, _: &MouseDownEvent, window, cx| window.focus(&this.focus, cx)),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.key(event, cx)))
             .overflow_y_scroll()

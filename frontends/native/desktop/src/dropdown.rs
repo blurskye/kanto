@@ -232,6 +232,7 @@ pub fn surface(theme: Theme) -> Div {
                 offset: point(px(0.), px(1.)),
                 blur_radius: px(2.),
                 spread_radius: px(0.),
+                inset: false,
             },
             // Offset plus blur stays within SHADOW_ROOM: a scrolling menu clips at that margin,
             // and a wider shadow showed as a hard grey box around the menu.
@@ -240,6 +241,7 @@ pub fn surface(theme: Theme) -> Div {
                 offset: point(px(0.), px(3.)),
                 blur_radius: px(9.),
                 spread_radius: px(0.),
+                inset: false,
             },
         ])
         .occlude()

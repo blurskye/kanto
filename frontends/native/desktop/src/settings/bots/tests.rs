@@ -205,7 +205,7 @@ fn escape(settings: &Entity<super::super::Settings>, cx: &mut gpui::VisualTestCo
     settings.update_in(cx, |settings, window, cx| {
         let home = settings.focus_handle();
         if !home.contains_focused(window, cx) {
-            window.focus(&home);
+            window.focus(&home, cx);
         }
     });
     cx.simulate_keystrokes("escape");

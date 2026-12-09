@@ -132,7 +132,7 @@ impl BrowserPage {
         if let Some(filters) = &mut self.filters {
             filters.adding = true;
             filters.problem = None;
-            window.focus(&filters.url.focus_handle(cx));
+            window.focus(&filters.url.focus_handle(cx), cx);
             cx.notify();
         }
     }

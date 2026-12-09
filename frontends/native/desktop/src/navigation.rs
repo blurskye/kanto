@@ -385,7 +385,7 @@ impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         if std::mem::take(&mut self.opened) {
-            window.focus(&self.input.read(cx).focus_handle(cx));
+            window.focus(&self.input.read(cx).focus_handle(cx), cx);
         }
         let leaving = self.closing.map_or(0., |(started, event)| {
             let progress = started.elapsed().as_secs_f32() / crate::motion::FAST.as_secs_f32();
@@ -474,7 +474,9 @@ impl Render for Palette {
                 .rounded(px(SEARCH_ROW_RADIUS))
                 .relative()
                 .track_focus(&focus)
-                .on_mouse_down(MouseButton::Left, move |_, window, _| window.focus(&focus))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    window.focus(&focus, cx)
+                })
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -552,12 +554,14 @@ impl Render for Palette {
                             offset: point(px(0.), px(1.)),
                             blur_radius: px(2.),
                             spread_radius: px(0.),
+                            inset: false,
                         },
                         BoxShadow {
                             color: hsla(0., 0., 0., 0.18),
                             offset: point(px(0.), px(8.)),
                             blur_radius: px(24.),
                             spread_radius: px(0.),
+                            inset: false,
                         },
                     ])
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -606,7 +606,7 @@ fn badge(shared: Rc<Cell<Frame>>, still: bool, theme: Theme) -> impl IntoElement
             let dot = art::dot_size(face);
             let badge = art::badge_bounds(face);
             let round = badge.size.height * 0.5;
-            window.paint_shadows(
+            window.paint_drop_shadows(
                 badge,
                 Corners::all(round),
                 &[BoxShadow {
@@ -614,6 +614,7 @@ fn badge(shared: Rc<Cell<Frame>>, still: bool, theme: Theme) -> impl IntoElement
                     offset: point(px(0.), px(1.)),
                     blur_radius: px(3.),
                     spread_radius: px(0.),
+                    inset: false,
                 }],
             );
             let ring = px(1.5);

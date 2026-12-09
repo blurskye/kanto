@@ -372,7 +372,15 @@ impl Element for CodeArea {
                 window.paint_quad(quad);
             }
             for (origin, line) in &frame.numbers {
-                line.paint(*origin, line_height, window, cx).ok();
+                line.paint(
+                    *origin,
+                    line_height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .ok();
             }
             if let Some(bounds) = frame.text_bounds {
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -380,7 +388,15 @@ impl Element for CodeArea {
                         window.paint_quad(quad);
                     }
                     for (origin, line) in &frame.lines {
-                        line.paint(*origin, line_height, window, cx).ok();
+                        line.paint(
+                            *origin,
+                            line_height,
+                            gpui::TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .ok();
                     }
                     if let Some(caret) = frame.caret.take() {
                         window.paint_quad(caret);

@@ -394,7 +394,7 @@ impl ChatSidebar {
         };
         let next = self.place_bots[(at + step) % count].clone();
         self.show_who(next, cx);
-        window.focus(&self.who_focus);
+        window.focus(&self.who_focus, cx);
         cx.stop_propagation();
     }
 
@@ -650,9 +650,9 @@ impl ChatSidebar {
     fn dismiss_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = false;
         if let Some(focus) = self.menu_return.take() {
-            window.focus(&focus);
+            window.focus(&focus, cx);
         } else {
-            window.focus(&self.new_focus);
+            window.focus(&self.new_focus, cx);
         }
         cx.notify();
     }
@@ -666,7 +666,7 @@ impl ChatSidebar {
         self.menu_return = window.focused(cx);
         self.menu = true;
         self.menu_cursor = 0;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.refresh_subagents(cx);
         cx.notify();
     }
@@ -1804,19 +1804,19 @@ impl ChatSidebar {
     fn focus_surface(&self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.active.and_then(|index| self.tabs.get(index));
         if let Some(browser) = tab.and_then(|tab| tab.browser.as_ref()) {
-            browser.read(cx).focus_page(window, cx);
+            browser.update(cx, |view, cx| view.focus_page(window, cx));
         } else if let Some(terminal) = tab.and_then(|tab| tab.terminal.as_ref()) {
-            terminal.read(cx).focus(window);
+            terminal.update(cx, |view, cx| view.focus(window, cx));
         } else if let Some(editor) = tab.and_then(|tab| tab.editor.as_ref()) {
-            editor.read(cx).focus(window);
+            editor.update(cx, |view, cx| view.focus(window, cx));
         } else if let Some(command) = tab.and_then(|tab| tab.command.as_ref()) {
-            command.read(cx).focus(window);
+            command.update(cx, |view, cx| view.focus(window, cx));
         } else if let Some(desktop) = tab.and_then(|tab| tab.desktop.as_ref()) {
-            desktop.read(cx).focus(window);
+            desktop.update(cx, |view, cx| view.focus(window, cx));
         } else if tab.is_none() {
-            window.focus(&self.picker_focus[0]);
+            window.focus(&self.picker_focus[0], cx);
         } else {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -1953,7 +1953,7 @@ impl ChatSidebar {
                         tab.pointer_focus = false;
                     }
                 }
-                window.focus(&stops[next]);
+                window.focus(&stops[next], cx);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -2071,9 +2071,9 @@ impl Render for ChatSidebar {
             .cursor(CursorStyle::ResizeLeftRight)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, _| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.drag = Some((f32::from(event.position.x), width));
-                    window.focus(&this.separator_focus);
+                    window.focus(&this.separator_focus, cx);
                 }),
             )
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -2159,6 +2159,7 @@ fn ring(color: gpui::Hsla) -> Vec<gpui::BoxShadow> {
         offset: gpui::point(px(0.), px(0.)),
         blur_radius: px(0.),
         spread_radius: px(1.5),
+        inset: false,
     }]
 }
 
@@ -2194,6 +2195,7 @@ mod tests {
         KeyDownEvent {
             keystroke: Keystroke::parse(value).unwrap(),
             is_held: false,
+            prefer_character_input: false,
         }
     }
 
@@ -2286,7 +2288,7 @@ mod tests {
         sidebar.update_in(cx, |sidebar, window, cx| {
             sidebar.folder = Some("project".into());
             sidebar.open(SidebarTab::Browser, cx);
-            window.focus(&sidebar.new_focus);
+            window.focus(&sidebar.new_focus, cx);
             sidebar.show_menu(window, cx);
             assert!(sidebar.menu);
             sidebar.key(&key("down"), window, cx);
@@ -2360,8 +2362,8 @@ mod tests {
             sidebar.open(SidebarTab::Browser, cx);
         });
         cx.run_until_parked();
-        sidebar.update_in(cx, |sidebar, window, _| {
-            window.focus(&sidebar.new_focus);
+        sidebar.update_in(cx, |sidebar, window, cx| {
+            window.focus(&sidebar.new_focus, cx);
         });
         for (keys, index) in [("shift-tab", 1), ("shift-tab", 0), ("tab", 1)] {
             cx.simulate_keystrokes(keys);
@@ -2390,7 +2392,7 @@ mod tests {
                 let button = tab.feedback(0, true, theme, window);
                 assert_eq!(button.background_target(true, false, false), theme.selected);
                 assert_eq!(button.background_target(true, true, false), theme.selected);
-                window.focus(&tab.focus);
+                window.focus(&tab.focus, cx);
                 assert_eq!(
                     tab.feedback(0, true, theme, window)
                         .background_target(false, false, true),

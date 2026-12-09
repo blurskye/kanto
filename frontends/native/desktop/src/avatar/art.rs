@@ -434,8 +434,9 @@ pub(super) fn paint_face(
     *shown = image.as_ref().map(Arc::downgrade);
     if let Some(image) = image {
         super::keep_image_for_scene(&image, window, cx, sweep);
+        let bounds = raster_bounds(scaled);
         window
-            .paint_image(raster_bounds(scaled), Default::default(), image, 0, false)
+            .paint_image(bounds, bounds, Default::default(), image, 0, false)
             .ok();
     }
 

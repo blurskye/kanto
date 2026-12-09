@@ -197,8 +197,8 @@ impl CommandOutput {
         view
     }
 
-    pub(super) fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus);
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+        window.focus(&self.focus, cx);
     }
 
     /// Streams the output from the last offset read. A stream that ends while the command runs

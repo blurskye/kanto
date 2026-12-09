@@ -626,7 +626,7 @@ impl Render for ScheduleEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         if std::mem::take(&mut self.opened) && self.modal {
-            window.focus(&self.name.focus_handle(cx));
+            window.focus(&self.name.focus_handle(cx), cx);
         }
         let content = if self.modal {
             self.dialog(theme, window, cx)

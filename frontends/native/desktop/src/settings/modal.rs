@@ -379,15 +379,15 @@ impl RenderOnce for FocusScope {
                             return;
                         }
                         if mounted.upgrade().is_some() {
-                            window.focus(&scope);
+                            window.focus(&scope, cx);
                             tab_within(&scope, false, window, cx);
                         } else if let Some(opener) = opener
                             .and_then(|focus| focus.upgrade())
                             .filter(|opener| previous.as_ref() != Some(opener))
                         {
-                            window.focus(&opener);
+                            window.focus(&opener, cx);
                         } else {
-                            window.blur();
+                            window.blur(cx);
                         }
                     });
                 });
@@ -395,7 +395,7 @@ impl RenderOnce for FocusScope {
                 let mounted = cx.weak_entity();
                 window.on_next_frame(move |window, cx| {
                     if mounted.upgrade().is_some() && !scope.contains_focused(window, cx) {
-                        window.focus(&scope);
+                        window.focus(&scope, cx);
                         tab_within(&scope, false, window, cx);
                     }
                 });
@@ -417,13 +417,13 @@ impl RenderOnce for FocusScope {
     }
 }
 
-fn tab_within(scope: &FocusHandle, backwards: bool, window: &mut Window, cx: &App) {
+fn tab_within(scope: &FocusHandle, backwards: bool, window: &mut Window, cx: &mut App) {
     let mut first = None;
     loop {
         if backwards {
-            window.focus_prev();
+            window.focus_prev(cx);
         } else {
-            window.focus_next();
+            window.focus_next(cx);
         }
         let focused = window.focused(cx);
         if focused
@@ -433,7 +433,7 @@ fn tab_within(scope: &FocusHandle, backwards: bool, window: &mut Window, cx: &Ap
             return;
         }
         if focused.is_none() || focused == first {
-            window.focus(scope);
+            window.focus(scope, cx);
             return;
         }
         if first.is_none() {

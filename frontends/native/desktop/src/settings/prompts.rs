@@ -286,7 +286,7 @@ impl PromptsPage {
 
     fn open(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.show_detail(id, cx);
-        window.focus(&name.read(cx).focus_handle(cx));
+        window.focus(&name.read(cx).focus_handle(cx), cx);
     }
 
     /// Shows a prompt's page in place of the list or of the prompt open now.
@@ -1135,6 +1135,7 @@ fn shadow(alpha: f32, y: f32, blur: f32) -> Vec<BoxShadow> {
         offset: gpui::point(px(0.), px(y)),
         blur_radius: px(blur),
         spread_radius: px(0.),
+        inset: false,
     }]
 }
 

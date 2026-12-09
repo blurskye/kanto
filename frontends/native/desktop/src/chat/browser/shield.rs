@@ -273,6 +273,7 @@ impl BrowserView {
                         offset: gpui::point(px(0.), px(10.)),
                         blur_radius: px(30.),
                         spread_radius: px(0.),
+                        inset: false,
                     }])
                     .text_size(px(13.))
                     .text_color(theme.text)

@@ -219,7 +219,7 @@ fn enter(pane: &Pane, window: &mut Window, cx: &mut App) {
             .find(|(pane, spot)| pane == home && home.contains(spot, window))
             .map(|(_, spot)| spot.clone())
     });
-    window.focus(spot.as_ref().unwrap_or(home));
+    window.focus(spot.as_ref().unwrap_or(home), cx);
 }
 
 /// A pane that holds focus while `focus` or anything inside it has it.

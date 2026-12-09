@@ -117,7 +117,7 @@ impl RenameDialog {
             input
         });
         cx.observe(&name, |_, _, cx| cx.notify()).detach();
-        window.focus(&name.read(cx).focus_handle(cx));
+        window.focus(&name.read(cx).focus_handle(cx), cx);
         Self {
             session,
             id: space.id.clone(),

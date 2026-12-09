@@ -464,7 +464,7 @@ impl ChatView {
         if key == "escape" && bar.read(cx).open {
             bar.update(cx, |bar, cx| {
                 bar.open = false;
-                window.focus(&bar.toggle);
+                window.focus(&bar.toggle, cx);
                 cx.notify();
             });
             return true;
@@ -612,7 +612,7 @@ impl ChatView {
             return None;
         }
         if state.focus_when_armed.replace(false) && state.armed {
-            window.focus(&state.toggle);
+            window.focus(&state.toggle, cx);
         }
         let viewing = state.viewing.clone();
         let open = state.open;
@@ -700,7 +700,7 @@ impl ChatView {
                         bar.open = !bar.open;
                         bar.armed = false;
                         bar.hovered = None;
-                        window.focus(&bar.toggle);
+                        window.focus(&bar.toggle, cx);
                         cx.notify();
                     });
                 }

@@ -1089,7 +1089,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         if !event.modifiers.shift && self.bounds.is_some_and(|b| b.contains(&event.position)) {
             if let Some((_, token)) = self
                 .paste_pills

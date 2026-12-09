@@ -451,7 +451,7 @@ impl BotsPage {
             changes.push(cx.observe(&known, |_, _, cx| cx.notify()));
             known
         });
-        window.focus(&name.read(cx).focus_handle(cx));
+        window.focus(&name.read(cx).focus_handle(cx), cx);
         self.editor = Some(Editor {
             original,
             draft: baseline.clone(),
@@ -876,7 +876,7 @@ impl BotsPage {
             };
             self.trail
                 .update(cx, |trail, cx| trail.open(Page::Bots, title.to_owned(), cx));
-            window.focus(&editor.name.read(cx).focus_handle(cx));
+            window.focus(&editor.name.read(cx).focus_handle(cx), cx);
             cx.notify();
         }
     }
@@ -1230,7 +1230,7 @@ impl BotsPage {
         editor.menu = false;
         editor.confirming = true;
         editor.belongings = None;
-        window.focus(&editor.focus);
+        window.focus(&editor.focus, cx);
         let connection = self.session.connection.clone();
         crate::net::run_owned(
             cx,
@@ -1341,7 +1341,7 @@ impl BotsPage {
         if let Some(editor) = self.editor.as_mut().filter(|_| !self.busy) {
             editor.menu = false;
             editor.tagging = true;
-            window.focus(&editor.tag.read(cx).focus_handle(cx));
+            window.focus(&editor.tag.read(cx).focus_handle(cx), cx);
         }
         cx.notify();
     }

@@ -161,5 +161,6 @@ fn card(theme: Theme) -> Div {
             offset: point(px(0.), px(8.)),
             blur_radius: px(24.),
             spread_radius: px(0.),
+            inset: false,
         }])
 }

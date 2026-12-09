@@ -1091,6 +1091,7 @@ fn card(id: impl Into<ElementId>, selected: bool, active: bool, theme: Theme) ->
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(0.),
                 spread_radius: px(3.),
+                inset: false,
             }])
         })
         .hover(move |style| style.border_color(hover))
@@ -1189,6 +1190,7 @@ fn soft_ellipse(x: f32, y: f32, reach_x: f32, reach_y: f32, peak: f32, accent: g
             offset: point(gpui::px(0.), gpui::px(0.)),
             blur_radius: gpui::px(sigma),
             spread_radius: gpui::px(0.),
+            inset: false,
         }])
 }
 
@@ -1446,6 +1448,7 @@ impl Setup {
                         offset: point(px(0.), px(18.)),
                         blur_radius: px(60.),
                         spread_radius: px(0.),
+                        inset: false,
                     }])
                     .child(icons::icon(icons::KANTO_MARK, px(64.), theme.text)),
             )
@@ -1947,6 +1950,7 @@ impl Setup {
                                         offset: point(px(0.), px(1.)),
                                         blur_radius: px(3.),
                                         spread_radius: px(0.),
+                                        inset: false,
                                     }])
                             } else {
                                 button
@@ -2154,7 +2158,7 @@ impl Render for Setup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         if std::mem::take(&mut self.focus_pending) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         let welcome = self.step == Step::Welcome;
         let viewport = window.viewport_size();

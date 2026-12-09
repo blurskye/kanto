@@ -293,12 +293,14 @@ pub fn shadow(theme: Theme) -> Vec<BoxShadow> {
             offset: point(px(0.), px(0.)),
             blur_radius: px(0.),
             spread_radius: px(1.),
+            inset: false,
         },
         BoxShadow {
             color: hsla(0., 0., 0., drop),
             offset: point(px(0.), px(12.)),
             blur_radius: px(32.),
             spread_radius: px(0.),
+            inset: false,
         },
     ]
 }

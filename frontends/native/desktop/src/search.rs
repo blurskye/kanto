@@ -222,7 +222,7 @@ impl Search {
     }
 
     fn near_end(&self) -> bool {
-        let left = self.scroll.max_offset().height + self.scroll.offset().y;
+        let left = self.scroll.max_offset().y + self.scroll.offset().y;
         left < px(MORE_AHEAD)
     }
 
@@ -321,16 +321,16 @@ impl Search {
                 let mut first_outside = None;
                 loop {
                     if event.keystroke.modifiers.shift {
-                        window.focus_prev();
+                        window.focus_prev(cx);
                     } else {
-                        window.focus_next();
+                        window.focus_next(cx);
                     }
                     if self.focus.contains_focused(window, cx) {
                         break;
                     }
                     let focused = window.focused(cx);
                     if focused.is_none() || focused == first_outside {
-                        window.focus(&self.input.read(cx).focus_handle(cx));
+                        window.focus(&self.input.read(cx).focus_handle(cx), cx);
                         break;
                     }
                     if first_outside.is_none() {
@@ -399,7 +399,9 @@ impl Search {
         .rounded(px(SEARCH_ROW_RADIUS))
         .relative()
         .track_focus(&focus)
-        .on_mouse_down(MouseButton::Left, move |_, window, _| window.focus(&focus))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            window.focus(&focus, cx)
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -467,7 +469,7 @@ impl Render for Search {
         if std::mem::take(&mut self.focus_pending)
             || (self.error.is_none() && self.refresh_focus.is_focused(window))
         {
-            window.focus(&self.input.read(cx).focus_handle(cx));
+            window.focus(&self.input.read(cx).focus_handle(cx), cx);
         }
         // A list shorter than the palette, or one scrolled near its end, reads the next page.
         if self.next.is_some() && self.near_end() {
@@ -626,12 +628,14 @@ impl Render for Search {
                     offset: point(px(0.), px(1.)),
                     blur_radius: px(2.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
                 BoxShadow {
                     color: hsla(0., 0., 0., 0.18),
                     offset: point(px(0.), px(8.)),
                     blur_radius: px(24.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
             ])
             // A press inside the card is not a press on the scrim behind it.

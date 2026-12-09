@@ -143,7 +143,7 @@ impl PickDialog {
             }
             cx.notify();
         });
-        window.focus(&query.read(cx).focus_handle(cx));
+        window.focus(&query.read(cx).focus_handle(cx), cx);
         Self {
             title: title.into(),
             empty: empty.into(),

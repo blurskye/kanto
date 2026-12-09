@@ -894,7 +894,7 @@ impl ChatView {
     /// it. The last layout measures the overflow, so a frame is requested when it changes and the
     /// next frame decides again.
     fn transcript_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> ListState {
-        let overflow = self.list.max_offset_for_scrollbar().height;
+        let overflow = self.list.max_offset_for_scrollbar().y;
         if overflow != self.list_overflow {
             self.list_overflow = overflow;
             window.request_animation_frame();
@@ -1086,6 +1086,7 @@ impl ChatView {
                         &gpui::KeyDownEvent {
                             keystroke: gpui::Keystroke::parse("escape").unwrap(),
                             is_held: false,
+                            prefer_character_input: false,
                         },
                         window,
                         cx,
@@ -1248,13 +1249,13 @@ impl ChatView {
         }
     }
 
-    pub fn focus_transcript(&self, window: &mut Window) {
-        window.focus(&self.transcript_focus);
+    pub fn focus_transcript(&self, window: &mut Window, cx: &mut gpui::App) {
+        window.focus(&self.transcript_focus, cx);
     }
 
     pub fn focus_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_open {
-            window.focus(&self.panel_focus);
+            window.focus(&self.panel_focus, cx);
             if let Some(side) = &self.sidebar {
                 side.update(cx, |side, _| side.request_focus());
                 cx.notify();
@@ -5170,7 +5171,7 @@ impl ChatView {
 impl ChatView {
     fn after_transcript_layout(&mut self, cx: &mut Context<Self>) {
         // Let the normal top/bottom alignment settle before checking what's on screen.
-        if (self.list.max_offset_for_scrollbar().height > px(0.)) != self.list_bottom {
+        if (self.list.max_offset_for_scrollbar().y > px(0.)) != self.list_bottom {
             cx.notify();
             return;
         }

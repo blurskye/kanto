@@ -306,7 +306,7 @@ impl EditorTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.selecting = true;
         self.point_selection(event.position, event.modifiers.shift, cx);
     }

@@ -163,7 +163,7 @@ impl SavedFiles {
         };
         if !self.loading {
             // More is removed while the next page loads; keep focus in the dialog.
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             self.read_listing(Some((folder.directory_id.clone(), last.id.clone())), cx);
         }
     }
@@ -196,10 +196,10 @@ impl SavedFiles {
                 current.map_or(0, |index| (index + 1) % count)
             };
             if next == 0 {
-                window.focus(&self.close_focus);
+                window.focus(&self.close_focus, cx);
             } else {
                 let index = next - 1;
-                window.focus(self.file_focus.get(index).unwrap_or(&self.more_focus));
+                window.focus(self.file_focus.get(index).unwrap_or(&self.more_focus), cx);
                 self.scroll.scroll_to_item(index);
                 cx.notify();
             }
@@ -359,7 +359,7 @@ impl Render for SavedFiles {
         self.file_focus
             .resize_with(self.files.len(), || cx.focus_handle());
         if std::mem::take(&mut self.focus_pending) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         let card = div()
             .w(px(520.))

@@ -826,7 +826,7 @@ impl Dashboard {
             _ => {}
         })
         .detach();
-        window.focus(&input.focus_handle(cx));
+        window.focus(&input.focus_handle(cx), cx);
         self.answers.insert(
             key,
             Answer {

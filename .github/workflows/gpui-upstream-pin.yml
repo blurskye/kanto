@@ -27,6 +27,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
+      - uses: ilammy/setup-nasm@v1
+        if: runner.os == 'Windows'
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux desktop build dependencies
         if: runner.os == 'Linux'
@@ -35,24 +37,28 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libfontconfig1-dev libfreetype-dev libpulse-dev libudev-dev libwayland-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libssl-dev nasm pkg-config
+            libssl-dev libavcodec-dev libavutil-dev libclang-dev nasm pkg-config
       - name: Check Kanto desktop against pinned GPUI
         shell: python {0}
         run: |
+          from collections import deque
           import json
           import re
           import subprocess
           import sys
 
-          command = ["cargo", "check", "--locked", "-p", "kanto-desktop-native", "--message-format=json"]
+          command = ["cargo", "check", "--locked", "--color", "never", "-p", "kanto-desktop-native", "--message-format=json"]
           process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          recent = deque(maxlen=30)
           cargo_errors = []
+          diagnostics = {}
           current_error = None
           for line in process.stdout:
               try:
                   record = json.loads(line)
               except json.JSONDecodeError:
                   print(line, end="", flush=True)
+                  recent.append(line.rstrip())
                   if re.match(r"^error(?:\[E\d+\])?: ", line):
                       current_error = [line.strip()]
                       cargo_errors.append(current_error)
@@ -68,9 +74,19 @@ jobs:
                   location = ""
                   if span and span["file_name"].startswith("frontends/native/desktop/"):
                       location = f" file={span['file_name']},line={span['line_start']}"
-                  text = diagnostic["message"].replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D")
-                  print(f"::error{location}::{text}", flush=True)
-          for error in cargo_errors:
-              text = "\n".join(error).strip().replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D")
-              print(f"::error title=Cargo check::{text}", flush=True)
-          sys.exit(process.wait())
+                  diagnostics.setdefault(diagnostic["message"], location)
+
+          def escape(message):
+              return message.replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D")
+
+          status = process.wait()
+          if status:
+              for message, location in list(diagnostics.items())[:8]:
+                  print(f"::error{location}::{escape(message)}", flush=True)
+              if cargo_errors or not diagnostics:
+                  detail = "\n\n".join("\n".join(error) for error in cargo_errors) or "\n".join(recent)
+                  print(f"::error title=Cargo check::{escape(detail.strip()[:7500])}", flush=True)
+              if len(diagnostics) > 8:
+                  remaining = "\n".join(list(diagnostics)[8:])
+                  print(f"::notice title=Additional compiler errors::{escape(remaining[:7500])}", flush=True)
+          sys.exit(status)

@@ -1199,6 +1199,7 @@ fn run_bar(
         offset: point(px(0.), px(if live { 2. } else { 4. })),
         blur_radius: px(if live { 18. } else { 16. * glow }),
         spread_radius: px(0.),
+        inset: false,
     }]);
     if inside {
         fill = fill.child(div().single_line().child(record.title.clone()));
@@ -1368,7 +1369,7 @@ fn run_bar(
             })
         })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            window.focus(&focus);
+            window.focus(&focus, cx);
             down.update(cx, |state, cx| {
                 state.pointer_focus = true;
                 cx.notify();

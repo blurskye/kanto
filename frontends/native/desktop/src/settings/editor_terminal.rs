@@ -776,7 +776,7 @@ impl Render for EditorTerminalPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         if std::mem::take(&mut self.focus_pending) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         let page = div()
             .id("editor-settings")

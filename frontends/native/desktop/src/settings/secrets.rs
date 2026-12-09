@@ -509,7 +509,7 @@ impl NewSecretDialog {
         for input in [&name, &value, &login, &key, &note] {
             cx.observe(input, |_, _, cx| cx.notify()).detach();
         }
-        window.focus(&name.read(cx).focus_handle(cx));
+        window.focus(&name.read(cx).focus_handle(cx), cx);
         Self {
             session,
             form: NewSecret {
@@ -564,7 +564,7 @@ impl NewSecretDialog {
         } else {
             self.form.name.read(cx).focus_handle(cx)
         };
-        window.focus(&focus);
+        window.focus(&focus, cx);
         cx.notify();
     }
 

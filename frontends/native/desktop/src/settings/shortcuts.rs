@@ -884,7 +884,7 @@ impl Render for ShortcutsPage {
         let theme = Theme::for_appearance(window.appearance());
         if self.focus_pending {
             self.focus_pending = false;
-            window.focus(&self.recorder);
+            window.focus(&self.recorder, cx);
         }
         let commands_open = self.editor.as_ref().is_some_and(|e| e.commands_open);
         if self.command_focus_pending {
@@ -892,9 +892,9 @@ impl Render for ShortcutsPage {
             // Workspace restores its root focus before this newly mounted field
             // joins the focus tree. Apply the request here, after that root check.
             if commands_open {
-                window.focus(&self.command_search.read(cx).focus_handle(cx));
+                window.focus(&self.command_search.read(cx).focus_handle(cx), cx);
             } else {
-                window.focus(&self.command_trigger);
+                window.focus(&self.command_trigger, cx);
             }
         }
         let command_turn =
@@ -1589,7 +1589,7 @@ mod tests {
         cx.update(|window, cx| {
             page.update(cx, |page, cx| page.open_commands(window, cx));
             // Reproduce the workspace root check before the new field is mounted.
-            window.focus(&cx.focus_handle());
+            window.focus(&cx.focus_handle(), cx);
         });
         cx.run_until_parked();
         cx.simulate_input("model");
@@ -1636,6 +1636,7 @@ mod tests {
             let evt = |keys| KeyDownEvent {
                 keystroke: gpui::Keystroke::parse(keys).unwrap(),
                 is_held: false,
+                prefer_character_input: false,
             };
             let mut sequence = ShortcutSequence::default();
             let mut resolve =

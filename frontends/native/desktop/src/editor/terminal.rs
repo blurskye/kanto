@@ -107,9 +107,9 @@ impl TerminalView {
     }
 
     /// The screen takes the keyboard. A view with a chat starts its shell as it is shown.
-    pub(crate) fn focus(&self, window: &mut Window) {
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
         if self.state.is_some() || self.chat.is_some() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -186,7 +186,7 @@ impl TerminalView {
             && !key.modifiers.alt
             && !key.modifiers.platform
         {
-            window.focus(&self.restart_focus);
+            window.focus(&self.restart_focus, cx);
             cx.notify();
             cx.stop_propagation();
         } else {
@@ -671,7 +671,7 @@ impl TerminalView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     this.selection = this.cell_at(event.position).map(|cell| ScreenSelection {
                         anchor: cell,
                         head: cell,
@@ -799,17 +799,17 @@ impl Render for TerminalView {
                         })
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.restart_or_retry(cx);
-                            this.focus(window);
+                            this.focus(window, cx);
                         }))
                         .on_key_down(cx.listener(
                             |this, event: &KeyDownEvent, window, cx| {
                                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                                     cx.stop_propagation();
                                     this.restart_or_retry(cx);
-                                    this.focus(window);
+                                    this.focus(window, cx);
                                 } else if event.keystroke.key == "tab" {
                                     cx.stop_propagation();
-                                    this.focus(window);
+                                    this.focus(window, cx);
                                     cx.notify();
                                 }
                             },
@@ -1199,7 +1199,8 @@ fn row_line(
                 window.paint_quad(background);
             }
             for (origin, line) in lines {
-                line.paint(origin, line_height, window, cx).ok();
+                line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx)
+                    .ok();
             }
         },
     )
@@ -1634,9 +1635,9 @@ mod tests {
             )
         });
         cx.run_until_parked();
-        view.update_in(cx, |view, window, _| {
+        view.update_in(cx, |view, window, cx| {
             assert!(view.state.is_some(), "the shell starts without a click");
-            view.focus(window);
+            view.focus(window, cx);
             assert!(view.focus.is_focused(window));
         });
     }
@@ -1659,9 +1660,9 @@ mod tests {
                 cx,
             )
         });
-        view.update_in(cx, |view, window, _| {
+        view.update_in(cx, |view, window, cx| {
             view.state = Some(started(TerminalPhase::Exited, None, Some(0)));
-            view.focus(window);
+            view.focus(window, cx);
         });
         cx.simulate_keystrokes("tab");
         view.update_in(cx, |view, window, _| {

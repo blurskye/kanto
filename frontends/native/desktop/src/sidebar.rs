@@ -1842,7 +1842,7 @@ impl Sidebar {
                     .child(mode.label())
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.set_mode(mode, cx);
-                        this.mode_focus.as_ref().unwrap()[index].focus(window);
+                        this.mode_focus.as_ref().unwrap()[index].focus(window, cx);
                     }))
                     .on_key_down(cx.listener(
                         move |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -1853,7 +1853,7 @@ impl Sidebar {
                                 cx.stop_propagation();
                                 this.set_mode(next, cx);
                                 this.mode_focus.as_ref().unwrap()[next.index() as usize]
-                                    .focus(window);
+                                    .focus(window, cx);
                             }
                         },
                     )),
@@ -2045,7 +2045,7 @@ impl Sidebar {
         };
         if let Some(focus) = focus {
             self.reveal_chat_at(index);
-            focus.focus(window);
+            focus.focus(window, cx);
             cx.stop_propagation();
         }
     }
@@ -2226,7 +2226,7 @@ impl Sidebar {
                 })),
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            clicked_focus.focus(window);
+            clicked_focus.focus(window, cx);
             this.open_chat(chat_id, cx);
         }))
         .into_any_element()
@@ -2476,7 +2476,7 @@ impl Sidebar {
                                 }
                                 let cancel = cx.focus_handle().tab_index(0);
                                 this.remove_return_focus = window.focused(cx);
-                                window.focus(&cancel);
+                                window.focus(&cancel, cx);
                                 let token: Rc<str> = Rc::from(bot.as_str());
                                 this.removing = Some(RemoveConfirmation {
                                     bot: token.clone(),
@@ -3110,6 +3110,7 @@ impl Sidebar {
                         offset: point(px(0.), px(0.)),
                         blur_radius: px(0.),
                         spread_radius: px(2.),
+                        inset: false,
                     }]),
             )
         })
@@ -3288,8 +3289,8 @@ impl Sidebar {
         let footer = footer.on_key_down(cx.listener(
             move |this, event: &gpui::KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
-                    "tab" if cancel.is_focused(window) => window.focus(&remove),
-                    "tab" => window.focus(&cancel),
+                    "tab" if cancel.is_focused(window) => window.focus(&remove, cx),
+                    "tab" => window.focus(&cancel, cx),
                     "enter" | "space" if cancel.is_focused(window) => this.close_remove(cx),
                     "enter" | "space" if remove.is_focused(window) => this.remove_bot(cx),
                     _ => return,
@@ -3355,12 +3356,14 @@ fn card_edge(theme: Theme) -> Vec<BoxShadow> {
             offset: point(px(0.), px(0.)),
             blur_radius: px(0.),
             spread_radius: px(1.),
+            inset: false,
         },
         BoxShadow {
             color: hsla(0., 0., 0., if dark { 0.5 } else { 0.06 }),
             offset: point(px(0.), px(1.)),
             blur_radius: px(2.),
             spread_radius: px(0.),
+            inset: false,
         },
     ]
 }
@@ -3487,6 +3490,7 @@ pub(crate) fn row_needs_dot(theme: Theme) -> impl IntoElement {
             offset: point(px(0.), px(0.)),
             blur_radius: px(6.),
             spread_radius: px(0.),
+            inset: false,
         }])
 }
 
@@ -3506,12 +3510,14 @@ fn needs_dot(theme: Theme) -> impl IntoElement {
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(0.),
                 spread_radius: px(2.),
+                inset: false,
             },
             BoxShadow {
                 color: theme.accent.opacity(0.55),
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(6.),
                 spread_radius: px(0.),
+                inset: false,
             },
         ])
 }
@@ -3542,6 +3548,7 @@ pub(crate) fn status_glyph(
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(6.),
                 spread_radius: px(0.),
+                inset: false,
             }])
             .into_any_element(),
     };
@@ -3566,7 +3573,7 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.removing.is_none() {
             if let Some(focus) = self.remove_return_focus.take() {
-                window.focus(&focus);
+                window.focus(&focus, cx);
             }
         }
         let theme = Theme::for_appearance(window.appearance());

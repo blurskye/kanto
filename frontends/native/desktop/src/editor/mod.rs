@@ -147,8 +147,8 @@ pub struct EditorTab {
 }
 
 impl EditorTab {
-    pub(crate) fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus);
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+        window.focus(&self.focus, cx);
     }
 
     pub fn new(session: Session, project: String, cx: &mut Context<Self>) -> Self {
@@ -387,7 +387,7 @@ impl EditorTab {
 
     /// Close a file's tab. A file with unsaved changes asks first, through the close prompt.
     fn close_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus(window);
+        self.focus(window, cx);
         self.request_file_close(index, cx);
         cx.notify();
     }
@@ -509,6 +509,7 @@ impl EditorTab {
                 offset: point(px(0.), px(12.)),
                 blur_radius: px(32.),
                 spread_radius: px(0.),
+                inset: false,
             }])
             .child(div().text_size(px(13.)).child(format!(
                 "Do you want to save the changes you made to {name}?"
@@ -685,7 +686,7 @@ impl EditorTab {
             return;
         }
         *review = DiskReview::Reading;
-        self.focus(window);
+        self.focus(window, cx);
         self.cancel_preedit();
         let connection = self.session.connection.clone();
         net::run(
@@ -753,7 +754,7 @@ impl EditorTab {
             return false;
         }
         *review = DiskReview::Needed;
-        self.focus(window);
+        self.focus(window, cx);
         cx.notify();
         true
     }
@@ -827,7 +828,7 @@ impl EditorTab {
                                 .on_click(cx.listener(
                                     |this, _: &ClickEvent, window, cx| {
                                         if this.adopt_disk_checkpoint(cx) {
-                                            this.focus(window);
+                                            this.focus(window, cx);
                                         }
                                     },
                                 )),
@@ -990,7 +991,7 @@ impl EditorTab {
 
     fn dismiss_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick = None;
-        self.focus(window);
+        self.focus(window, cx);
         cx.notify();
     }
 
@@ -1495,9 +1496,9 @@ impl EditorTab {
                 }
                 self.toggle_tree(cx);
                 if self.tree_shown() {
-                    self.explorer.read(cx).focus(window);
+                    self.explorer.update(cx, |view, cx| view.focus(window, cx));
                 } else {
-                    self.focus(window);
+                    self.focus(window, cx);
                 }
             }
             Command::GoToFile if !blocked => self.open_quick(window, cx),
@@ -1512,7 +1513,7 @@ impl EditorTab {
                     (at + 1) % count
                 };
                 self.activate_file(next, cx);
-                self.focus(window);
+                self.focus(window, cx);
             }
             Command::CloseFile if !blocked => {
                 if let Some(index) = self.files.active() {
@@ -1558,7 +1559,7 @@ impl Render for EditorTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drive_rendered_diagnostics(cx);
         if std::mem::take(&mut self.focus_on_draw) {
-            self.focus(window);
+            self.focus(window, cx);
         }
         let theme = Theme::for_appearance(window.appearance());
         let active = self.active_file_path();

@@ -394,7 +394,7 @@ impl Composer {
             search.set_text("", cx);
             search.set_placeholder("Search projects…", cx);
         });
-        window.focus(&self.search.read(cx).focus_handle(cx));
+        window.focus(&self.search.read(cx).focus_handle(cx), cx);
         cx.emit(ComposerEvent::ProjectsOpened);
         cx.notify();
     }

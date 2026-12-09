@@ -210,7 +210,7 @@ impl Render for QuickFile {
         let theme = Theme::for_appearance(window.appearance());
         if self.focus {
             self.focus = false;
-            window.focus(&self.input.focus_handle(cx));
+            window.focus(&self.input.focus_handle(cx), cx);
         }
         if std::mem::take(&mut self.reveal) && !self.results.matches.is_empty() {
             self.scroll.scroll_to_item(self.results.cursor);

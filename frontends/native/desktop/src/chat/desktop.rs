@@ -144,8 +144,8 @@ impl DesktopTab {
         }
     }
 
-    pub(super) fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus);
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+        window.focus(&self.focus, cx);
     }
 
     /// The tab is showing: its picture is read while it is.
@@ -482,7 +482,7 @@ impl DesktopTab {
         if !self.holding() {
             return;
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let (Some(bounds), Some(size)) = (self.bounds.get(), self.frame_size) else {
             return;
         };
@@ -585,7 +585,7 @@ impl DesktopTab {
             (false, false) => primary_button("desktop-take", "Take control", theme)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.take(cx);
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                 }))
                 .into_any_element(),
         };

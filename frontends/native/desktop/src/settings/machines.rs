@@ -544,7 +544,7 @@ impl MachinesPage {
                 },
             ));
         }
-        window.focus(&code.read(cx).focus_handle(cx));
+        window.focus(&code.read(cx).focus_handle(cx), cx);
         self.pair = Some(PairDialog {
             step: PairStep::Code,
             code,

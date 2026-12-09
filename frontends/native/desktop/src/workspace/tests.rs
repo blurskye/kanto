@@ -293,6 +293,7 @@ fn leader_opens_while_the_palette_is_closing(cx: &mut TestAppContext) {
             &KeyDownEvent {
                 keystroke: gpui::Keystroke::parse("ctrl-space").unwrap(),
                 is_held: false,
+                prefer_character_input: false,
             },
             window,
             cx,
@@ -497,7 +498,9 @@ fn escape_reaches_settings_while_focus_sits_outside_it(cx: &mut TestAppContext) 
         workspace.settings.as_ref().unwrap().0.clone()
     });
     // Focus on the workspace itself, outside Settings: Settings' own Escape never sees the key.
-    workspace.update_in(cx, |workspace, window, _| window.focus(&workspace.focus));
+    workspace.update_in(cx, |workspace, window, cx| {
+        window.focus(&workspace.focus, cx)
+    });
     cx.simulate_keystrokes("escape");
     let closed = workspace.read_with(cx, |workspace, _| workspace.settings.is_none());
     assert!(

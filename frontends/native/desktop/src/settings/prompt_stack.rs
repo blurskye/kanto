@@ -169,6 +169,7 @@ impl Render for DraggedBlock {
                 offset: gpui::point(px(0.), px(10.)),
                 blur_radius: px(28.),
                 spread_radius: px(0.),
+                inset: false,
             }])
             .text_size(px(TEXT_BASE))
             .font_weight(FontWeight::MEDIUM)
@@ -784,7 +785,7 @@ impl PromptStackEditor {
         self.adding = None;
         let id = fresh_id("block");
         let inputs = Self::block_inputs("New block", "", cx);
-        window.focus(&inputs.body.read(cx).focus_handle(cx));
+        window.focus(&inputs.body.read(cx).focus_handle(cx), cx);
         self.inputs.insert(id.clone(), inputs);
         self.opened.insert(id.clone());
         let block = PromptBlock {
@@ -925,7 +926,7 @@ impl PromptStackEditor {
         if palette {
             self.highlight = 0;
             self.palette.update(cx, |input, cx| input.set_text("", cx));
-            window.focus(&self.palette.read(cx).focus_handle(cx));
+            window.focus(&self.palette.read(cx).focus_handle(cx), cx);
         }
         cx.notify();
     }
@@ -1011,7 +1012,7 @@ impl PromptStackEditor {
         self.highlight = 0;
         self.copy_search
             .update(cx, |input, cx| input.set_text("", cx));
-        window.focus(&self.copy_search.read(cx).focus_handle(cx));
+        window.focus(&self.copy_search.read(cx).focus_handle(cx), cx);
         if self.targets.is_none() {
             self.load_targets(cx);
         }

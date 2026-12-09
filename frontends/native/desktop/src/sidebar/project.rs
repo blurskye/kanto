@@ -688,7 +688,7 @@ impl ProjectAdd {
     }
 
     fn near_end(&self) -> bool {
-        self.scroll.max_offset().height + self.scroll.offset().y < px(MORE_AHEAD)
+        self.scroll.max_offset().y + self.scroll.offset().y < px(MORE_AHEAD)
     }
 }
 
@@ -1111,7 +1111,7 @@ impl Sidebar {
     ) -> Option<AnyElement> {
         if self.adding.is_none() {
             if let Some(focus) = self.project_return_focus.take() {
-                window.focus(&focus);
+                window.focus(&focus, cx);
             }
             return None;
         }
@@ -1121,7 +1121,7 @@ impl Sidebar {
             if self.project_return_focus.is_none() {
                 self.project_return_focus = window.focused(cx);
             }
-            window.focus(&add.input.read(cx).focus_handle(cx));
+            window.focus(&add.input.read(cx).focus_handle(cx), cx);
         }
         let add = self.adding.as_ref().unwrap();
         let groups = add.groups(&self.projects, current);
@@ -1325,12 +1325,14 @@ impl Sidebar {
                     offset: point(px(0.), px(1.)),
                     blur_radius: px(2.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
                 BoxShadow {
                     color: hsla(0., 0., 0., 0.18),
                     offset: point(px(0.), px(8.)),
                     blur_radius: px(24.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
             ])
             // A press inside the card is not a press on the scrim behind it.
@@ -1355,7 +1357,7 @@ impl Sidebar {
                     match event.keystroke.key.as_str() {
                         "escape" => sidebar.close_project(cx),
                         // The field is the palette's one stop.
-                        "tab" => window.focus(&input_focus),
+                        "tab" => window.focus(&input_focus, cx),
                         "backspace"
                             if sidebar
                                 .adding

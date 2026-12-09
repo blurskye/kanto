@@ -786,7 +786,7 @@ impl Render for AboutPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         if std::mem::take(&mut self.focus_pending) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         let licences_meta = match &self.licences {
             Some(licences) if !licences.complete => "List may be incomplete".to_owned(),

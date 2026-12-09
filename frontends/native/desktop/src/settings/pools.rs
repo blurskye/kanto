@@ -125,6 +125,7 @@ impl Render for DraggedRoute {
                 offset: gpui::point(px(0.), px(10.)),
                 blur_radius: px(28.),
                 spread_radius: px(0.),
+                inset: false,
             }])
             .text_size(px(TEXT_BASE))
             .font_weight(FontWeight::MEDIUM)
@@ -790,7 +791,7 @@ impl PoolsPage {
         cx.stop_propagation();
         self.changed(|draft| move_route(draft, index, to), cx);
         if let Some(grip) = self.editor.as_ref().and_then(|editor| editor.grips.get(to)) {
-            window.focus(grip);
+            window.focus(grip, cx);
         }
     }
 

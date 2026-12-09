@@ -76,7 +76,7 @@ impl EditorTab {
             self.toggle_panel(window, cx);
         } else {
             self.show_panel(PanelTab::Terminal, window, cx);
-            self.terminal.read(cx).focus(window);
+            self.terminal.update(cx, |view, cx| view.focus(window, cx));
         }
     }
 
@@ -95,9 +95,9 @@ impl EditorTab {
         cx.notify();
     }
 
-    fn restore_terminal_focus(&self, window: &mut Window, cx: &Context<Self>) {
+    fn restore_terminal_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.terminal.read(cx).is_focused(window) {
-            self.focus(window);
+            self.focus(window, cx);
         }
     }
 
@@ -226,7 +226,7 @@ impl EditorTab {
                     },
                     move |window, cx| {
                         if let Some(terminal) = entry.upgrade() {
-                            terminal.read(cx).focus(window);
+                            terminal.update(cx, |view, cx| view.focus(window, cx));
                         }
                     },
                     crate::panes::Kind::Plain,

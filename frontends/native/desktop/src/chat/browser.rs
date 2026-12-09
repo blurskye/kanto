@@ -645,11 +645,11 @@ impl BrowserView {
         })
     }
 
-    pub(super) fn focus_page(&self, window: &mut Window, cx: &gpui::App) {
+    pub(super) fn focus_page(&self, window: &mut Window, cx: &mut gpui::App) {
         if self.page_ready() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         } else {
-            window.focus(&self.address.focus_handle(cx));
+            window.focus(&self.address.focus_handle(cx), cx);
         }
     }
 
@@ -657,7 +657,7 @@ impl BrowserView {
         self.address_editing = true;
         self.address
             .update(cx, |input, cx| input.select_all_text(cx));
-        window.focus(&self.address.focus_handle(cx));
+        window.focus(&self.address.focus_handle(cx), cx);
     }
 
     fn restore_address(&mut self, cx: &mut Context<Self>) {
@@ -823,7 +823,7 @@ impl BrowserView {
         let Some((x, y)) = page_point(bounds, size, event.position) else {
             return;
         };
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         if left {
             self.selection.anchor = Some(event.position);
         }
@@ -965,7 +965,7 @@ impl BrowserView {
         match resolve_address(self.address.read(cx).text()) {
             Some(url) => {
                 if self.navigate(url, cx) && self.page_ready() {
-                    window.focus(&self.focus);
+                    window.focus(&self.focus, cx);
                 }
             }
             None => {
@@ -3054,7 +3054,7 @@ impl Render for BrowserView {
                                         this.address_invalid = false;
                                         this.restore_address(cx);
                                         if this.page_ready() {
-                                            window.focus(&this.focus);
+                                            window.focus(&this.focus, cx);
                                         }
                                         cx.stop_propagation();
                                     }
@@ -3275,7 +3275,7 @@ impl Render for BrowserView {
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             if this.navigate(url.into(), cx) && this.page_ready() {
-                                window.focus(&this.focus);
+                                window.focus(&this.focus, cx);
                             }
                         })),
                 );
@@ -4096,6 +4096,7 @@ mod tests {
             let key = |value| KeyDownEvent {
                 keystroke: gpui::Keystroke::parse(value).unwrap(),
                 is_held: false,
+                prefer_character_input: false,
             };
             for value in [
                 "ctrl-h",

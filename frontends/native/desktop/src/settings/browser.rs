@@ -440,7 +440,7 @@ impl BrowserPage {
                 _ => {}
             },
         );
-        window.focus(&name.focus_handle(cx));
+        window.focus(&name.focus_handle(cx), cx);
         if self.detail.take().is_some() {
             self.trail
                 .update(cx, |trail, cx| trail.close(Page::Browser, cx));

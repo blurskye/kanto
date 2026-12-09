@@ -774,6 +774,7 @@ fn menu_escape_and_held_escape_leave_the_run_going(cx: &mut TestAppContext) {
     cx.simulate_event(gpui::KeyDownEvent {
         keystroke: gpui::Keystroke::parse("escape").unwrap(),
         is_held: true,
+        prefer_character_input: false,
     });
     chat.update_in(cx, |chat, window, cx| {
         assert!(!chat.run.as_ref().unwrap().cancel_requested);
@@ -813,6 +814,7 @@ fn bare_escape_requests_stop_once_and_ignores_repeats(cx: &mut TestAppContext) {
                 &gpui::KeyDownEvent {
                     keystroke: gpui::Keystroke::parse("escape").unwrap(),
                     is_held,
+                    prefer_character_input: false,
                 },
                 window,
                 cx,

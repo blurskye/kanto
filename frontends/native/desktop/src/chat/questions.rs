@@ -291,7 +291,7 @@ impl ChatView {
             }
         };
         self.refresh_question_slot(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
     }
 
     fn focus_question_card(&self, cx: &mut Context<Self>) {

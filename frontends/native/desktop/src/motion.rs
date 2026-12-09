@@ -1203,7 +1203,7 @@ impl Element for Over {
         *self.clip.borrow_mut() = Some(window.content_mask().bounds);
         if let Some(child) = self.child.take() {
             let offset = window.element_offset();
-            window.defer_draw(child, offset, 1);
+            window.defer_draw(child, offset, 1, None);
         }
     }
 

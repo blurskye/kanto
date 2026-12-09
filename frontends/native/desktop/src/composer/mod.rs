@@ -685,7 +685,7 @@ impl Composer {
         // A field has no text to return to; a closed list leaves focus with the page.
         if self.field {
             if self.search.read(cx).focus_handle(cx).is_focused(window) {
-                window.blur();
+                window.blur(cx);
             }
             return;
         }
@@ -698,7 +698,7 @@ impl Composer {
                     .map(|(_, field)| field.read(cx).focus_handle(cx))
             })
             .unwrap_or_else(|| self.input.read(cx).focus_handle(cx));
-        window.focus(&target);
+        window.focus(&target, cx);
     }
 
     /// Opens a runtime panel from a shortcut: Agent, Model, or the Model panel with the keyboard
@@ -959,7 +959,7 @@ impl Composer {
         }
         self.effort_focus = category == Category::Effort && !self.effort_choices().is_empty();
         self.effort_highlight = self.chosen_effort();
-        window.focus(&self.search.read(cx).focus_handle(cx));
+        window.focus(&self.search.read(cx).focus_handle(cx), cx);
         cx.emit(ComposerEvent::CategoryOpened(category));
         cx.notify();
     }

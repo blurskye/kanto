@@ -863,7 +863,7 @@ impl Composer {
                     .child(logo)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.pick_group(provider.clone(), cx);
-                        window.focus(&this.search.read(cx).focus_handle(cx));
+                        window.focus(&this.search.read(cx).focus_handle(cx), cx);
                     })),
             );
         }
